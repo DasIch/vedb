@@ -116,6 +116,17 @@ pub(crate) struct Core {
     pages: BTreeMap<(DatabaseId, usize), Page>,
     tables: BTreeMap<(DatabaseId, String), Vec<usize>>,
 }
+enum Bound<'a> {
+    AppliedIndex,
+    Begin,
+    Commit,
+    Rollback,
+    Create(String, String),
+    Insert(usize, i32),
+    Scan(&'a [usize], &'a str),
+    Constant(Option<i32>),
+}
+
 impl Core {
     pub fn unfinished(&self) -> Vec<u64> {
         self.outcomes
@@ -245,8 +256,9 @@ impl Core {
                 proposal: None,
             };
         }
-        let result =
-            sql::statement(query).and_then(|statement| self.plan(current, statement, index));
+        let result = sql::parse(query)
+            .and_then(|syntax| self.bind(current, query, syntax))
+            .map(|statement| self.plan(current, statement, index));
         result.unwrap_or_else(|error| {
             let state = match current.state {
                 State::Active(writer) => State::Failed(writer),
@@ -264,29 +276,73 @@ impl Core {
         })
     }
 
-    fn plan(
+    fn bind(
         &self,
-        current: &Session,
-        statement: Statement,
-        index: u64,
-    ) -> Result<Decision, Diagnostic> {
+        session: &Session,
+        query: &str,
+        syntax: sql::Syntax,
+    ) -> Result<Bound<'_>, Diagnostic> {
+        let database = session.database;
+        let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
+        let resolve = |table: sql::Span, column: Option<sql::Span>| {
+            let ids = self
+                .tables
+                .get(&(database, query[table.clone()].to_ascii_lowercase()))
+                .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?;
+            let actual = name(&self.pages[&(database, ids[0])], 74).unwrap();
+            if let Some(c) = column
+                && &query[c.clone()] != "*"
+                && !query[c.clone()].eq_ignore_ascii_case(actual)
+            {
+                return Err(sql::diagnostic(query, &c, "42703", "unknown column"));
+            }
+            Ok((ids.as_slice(), actual))
+        };
+        Ok(match syntax.statement {
+            Statement::Commit => Bound::Commit,
+            Statement::Rollback => Bound::Rollback,
+            Statement::Constant(None) => Bound::Constant(None),
+            _ if matches!(session.state, State::Failed(_)) => {
+                return Err(error("25P02", "current transaction is aborted"));
+            }
+            Statement::Create(..) | Statement::Insert(..) if session.replica => {
+                return Err(error("25006", "cannot write in a read-only transaction"));
+            }
+            Statement::Begin => Bound::Begin,
+            Statement::AppliedIndex => Bound::AppliedIndex,
+            Statement::Constant(Some(v)) => Bound::Constant(Some(sql::int4(query, v)?)),
+            Statement::Scan(t, c) => {
+                let (ids, column) = resolve(t, Some(c))?;
+                Bound::Scan(ids, column)
+            }
+            Statement::Insert(t, c, value) => {
+                let (ids, _) = resolve(t, c)?;
+                Bound::Insert(*ids.last().unwrap(), sql::int4(query, value)?)
+            }
+            Statement::Create(t, c) => {
+                if !matches!(session.state, State::Idle) {
+                    return Err(error("0A000", "transactional DDL unsupported"));
+                }
+                let table = query[t.clone()].to_ascii_lowercase();
+                if self.tables.contains_key(&(database, table.clone())) {
+                    return Err(sql::diagnostic(query, &t, "42P07", "table already exists"));
+                }
+                Bound::Create(table, query[c].to_ascii_lowercase())
+            }
+        })
+    }
+
+    fn plan(&self, current: &Session, statement: Bound<'_>, index: u64) -> Decision {
         let database = current.database;
         let mut session = current.state;
-        let success = |state, result, proposal| {
-            Ok(Decision {
-                session: Session {
-                    state,
-                    term: 0,
-                    ..*current
-                },
-                reply: Ok(result),
-                proposal,
-            })
-        };
-        let error = |code, message| Diagnostic {
-            code,
-            message,
-            position: 1,
+        let success = |state, result, proposal| Decision {
+            session: Session {
+                state,
+                term: 0,
+                ..*current
+            },
+            reply: Ok(result),
+            proposal,
         };
         let mut result = ResultSet {
             column: None,
@@ -294,58 +350,41 @@ impl Core {
             rows: vec![],
             tag: String::new(),
         };
-        let missing = error("42P01", "unknown table");
-        let bad_column = error("42703", "unknown column");
         let failed = matches!(session, State::Failed(_));
         let (id, mut page) = match statement {
-            Statement::Commit | Statement::Rollback => {
-                let commit = !failed && matches!(statement, Statement::Commit);
+            Bound::Commit | Bound::Rollback => {
+                let commit = !failed && matches!(statement, Bound::Commit);
                 let proposal = session.writer().map(|id| outcome(id, commit));
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
                 return success(State::Idle, result, proposal);
             }
-            Statement::Constant(None) => return success(session, result, None),
-            _ if failed => return Err(error("25P02", "current transaction is aborted")),
-            Statement::Create(..) | Statement::Insert(..) if current.replica => {
-                return Err(error("25006", "cannot write in a read-only transaction"));
-            }
-            Statement::AppliedIndex => {
+            Bound::Constant(None) => return success(session, result, None),
+            Bound::AppliedIndex => {
                 result.column = Some("vedb_applied_index".into());
                 result.text = Some(self.applied.to_string());
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
-            Statement::Begin => {
+            Bound::Begin => {
                 if matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
                 result.tag = "BEGIN".into();
                 return success(session, result, None);
             }
-            Statement::Constant(Some(v)) => {
+            Bound::Constant(Some(v)) => {
                 result.column = Some("?column?".into());
                 result.rows.push(v);
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }
-            Statement::Scan(t, c) => {
-                let ids = self.tables.get(&(database, t)).ok_or(missing)?;
-                let column = name(&self.pages[&(database, ids[0])], 74).unwrap();
-                if c != "*" && c != column {
-                    return Err(bad_column);
-                }
+            Bound::Scan(ids, column) => {
                 result.column = Some(column.into());
                 result.rows = self.scan(database, ids, session.writer());
                 result.tag = format!("SELECT {}", result.rows.len());
                 return success(session, result, None);
             }
-            Statement::Create(t, c) => {
-                if !matches!(session, State::Idle) {
-                    return Err(error("0A000", "transactional DDL unsupported"));
-                }
-                if self.tables.contains_key(&(database, t.clone())) {
-                    return Err(error("42P07", "table already exists"));
-                }
+            Bound::Create(t, c) => {
                 let mut page = [0; SIZE];
                 for (offset, s) in [(10, t), (74, c)] {
                     page[offset] = s.len() as u8;
@@ -354,19 +393,8 @@ impl Core {
                 result.tag = "CREATE TABLE".into();
                 (self.pages.len(), page)
             }
-            Statement::Insert(t, c, value) => {
-                let mut id = *self
-                    .tables
-                    .get(&(database, t))
-                    .ok_or(missing)?
-                    .last()
-                    .unwrap();
+            Bound::Insert(mut id, value) => {
                 let mut page = self.pages[&(database, id)];
-                if let Some(c) = c
-                    && c != name(&page, 74).unwrap()
-                {
-                    return Err(bad_column);
-                }
                 let mut i = count(&page);
                 if slot(i + 1) > tuple(i) {
                     id = self.pages.len();

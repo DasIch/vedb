@@ -66,7 +66,10 @@ def execute(conn, sql):
     result = conn.exec_(sql.encode())
     # No ORDER BY, so compare multisets.
     rows = sorted(result.get_value(i, 0) for i in range(result.ntuples))
-    return (result.command_status, result.error_field(pq.DiagnosticField.SQLSTATE),
+    code = result.error_field(pq.DiagnosticField.SQLSTATE)
+    position = (result.error_field(pq.DiagnosticField.STATEMENT_POSITION)
+                if code in (b"42P01", b"42703") else None)
+    return (result.command_status, code, position,
             rows, pq.TransactionStatus(conn.transaction_status))
 
 
@@ -91,7 +94,8 @@ def compare(targets, trace, table):
 
 def check_relation_errors(targets):
     trace = [(0, "SELECT missing FROM {}")]
-    for query in ("SELECT * FROM absent", "INSERT INTO absent VALUES (1)"):
+    for query in ("  \tSeLeCt MiSsInG FrOm ExIsTiNg", "\n InSeRt InTo ExIsTiNg (BaD) VALUES (1)",
+                  "   SeLeCt MiSsInG FROM AbSeNt", "  INSERT INTO AbSeNt VALUES (1)"):
         trace.extend([
             (0, query),
             (0, READ),
