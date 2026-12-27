@@ -47,6 +47,8 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 
 ## Execution
 
+- [032 — Resource admission and forward progress](032-resource-admission.md)
+
 - [015 — Execution model](015-execution-model.md)
 - [016 — Plan search](016-plan-search.md)
 - [017 — Session scheduling](017-session-scheduling.md)
