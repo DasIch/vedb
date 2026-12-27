@@ -57,7 +57,7 @@ cargo build --locked
 for id in 1 2 3; do
   VEDB_NODE_ID=$id VEDB_PEERS=56001,56002,56003 \
     VEDB_DATA_DIR="./voter-$id" VEDB_PORT=$((55000 + id)) \
-    target/debug/vedb &
+    VEDB_REPLICA_PORT=$((57000 + id)) target/debug/vedb &
 done
 ```
 
@@ -79,7 +79,7 @@ for port in 55001 55002 55003; do
 done
 ```
 
-Only the primary serves statements. Each statement first commits and
+Only the primary serves statements on `VEDB_PORT`. Each statement first commits and
 applies a fresh Raft no-op, so even reads require a majority and grow
 the journal. Before serving its first statement a new leader also
 replicates aborts for unfinished transactions. A follower or fenced
@@ -87,8 +87,23 @@ primary closes the session with SQLSTATE `08006`. Reconnect after
 failover. If the connection breaks during COMMIT, check the outcome on
 the new primary before deciding what to do. VEDB never replays SQL.
 
+Set `VEDB_REPLICA_PORT` to enable a separate read-only listener in cluster
+mode (57001–57003 above). Only followers admit new replica connections.
+Each session stays on that member and remains read-only after promotion.
+Writes fail with SQLSTATE `25006`. Each READ COMMITTED statement sees the
+locally applied committed state, which may lag the primary. Reconnecting
+to another follower can move the observed state backwards. Run
+`SHOW vedb_applied_index` to see the local applied Raft index on either
+listener.
+
+For short fault tests, set `VEDB_TEST_PAUSE_APPLY_FILE` to a unique path
+per voter. Creating that file pauses follower apply while Raft persists
+entries and SQL continues serving reads. Deferred entries accumulate in
+memory until file removal or promotion.
+
 Run `cargo build --locked && python3 tests/election.py` with stock
-`psql` on PATH. It kills the elected leader, partitions its successor,
+`psql` on PATH. It checks lag and catch-up on one replica connection,
+kills the elected leader, partitions its successor,
 cuts a COMMIT reply and restarts the cluster. Run `cargo test --locked
 database::cluster` for the deterministic schedules, including a crash
 before either follower receives the commit notification.

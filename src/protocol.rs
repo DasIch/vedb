@@ -3,22 +3,22 @@ use vedb::sql::{Diagnostic, ResultSet};
 
 type Message = (u8, Vec<u8>);
 
-fn description(column: String) -> Message {
+fn description(column: String, text: bool) -> Message {
     let mut body = Vec::new();
     body.extend(1u16.to_be_bytes());
     body.extend(column.into_bytes());
     body.push(0);
     body.extend(0u32.to_be_bytes()); // no table
     body.extend(0u16.to_be_bytes()); // no attribute
-    body.extend(23u32.to_be_bytes()); // int4
-    body.extend(4u16.to_be_bytes());
+    let (oid, size): (u32, i16) = if text { (25, -1) } else { (23, 4) };
+    body.extend(oid.to_be_bytes());
+    body.extend(size.to_be_bytes());
     body.extend((-1i32).to_be_bytes()); // no type modifier
     body.extend(0u16.to_be_bytes()); // text format
     (b'T', body)
 }
 
-fn row(value: i32) -> Message {
-    let text = value.to_string();
+fn row(text: String) -> Message {
     let mut body = Vec::with_capacity(6 + text.len());
     body.extend(1u16.to_be_bytes());
     body.extend((text.len() as u32).to_be_bytes());
@@ -27,7 +27,7 @@ fn row(value: i32) -> Message {
 }
 
 pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Message> {
-    let (column, rows, end) = match result {
+    let (column, rows, text, end) = match result {
         Err(error) => {
             let severity = if error.code == "08006" {
                 "FATAL"
@@ -38,7 +38,7 @@ pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = M
                 "S{severity}\0V{severity}\0C{}\0M{}\0P{}\0\0",
                 error.code, error.message, error.position
             );
-            (None, vec![], (b'E', fields.into_bytes()))
+            (None, vec![], None, (b'E', fields.into_bytes()))
         }
         Ok(result) => {
             let end = if result.tag.is_empty() {
@@ -46,13 +46,15 @@ pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = M
             } else {
                 (b'C', format!("{}\0", result.tag).into_bytes())
             };
-            (result.column, result.rows, end)
+            (result.column, result.rows, result.text, end)
         }
     };
+    let is_text = text.is_some();
     column
         .into_iter()
-        .map(description)
-        .chain(rows.into_iter().map(row))
+        .map(move |column| description(column, is_text))
+        .chain(text.into_iter().map(row))
+        .chain(rows.into_iter().map(|v| row(v.to_string())))
         .chain([end])
 }
 
@@ -66,6 +68,7 @@ mod tests {
         let values = tc.draw(gs::vecs(gs::integers::<i32>()));
         let mut messages = response(Ok(ResultSet {
             column: Some("v".into()),
+            text: None,
             rows: values.clone(),
             tag: format!("SELECT {}", values.len()),
         }));

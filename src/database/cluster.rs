@@ -19,6 +19,8 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 
 struct Replica<W> {
     node: Node<W>,
+    pause_file: Option<std::path::PathBuf>,
+    deferred: Vec<raft::eraftpb::Entry>,
     ready_term: Option<u64>,
     pending: Option<Pending>,
 }
@@ -53,12 +55,25 @@ impl<W: Wal> Replica<W> {
                 core: Core::default(),
                 failed: false,
             },
+            pause_file: None,
+            deferred: Vec::new(),
             ready_term: None,
             pending: None,
         })
     }
 
     fn start(&mut self, session: Session, sql: String) -> io::Result<Option<Reply>> {
+        if session.replica {
+            let decision = self
+                .node
+                .core
+                .decide(&session, &sql, self.node.voter.next_index());
+            // Never submit redo from a replica connection, even after promotion.
+            if decision.proposal.is_some() {
+                return Ok(Some(Err(fenced())));
+            }
+            return Ok(Some(Ok(decision)));
+        }
         let Some(term) = self.node.voter.leader_term() else {
             return Ok(Some(Err(fenced())));
         };
@@ -79,11 +94,25 @@ impl<W: Wal> Replica<W> {
 
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
+            // Fault injection delays only state-machine delivery. Keep flushing
+            // and acknowledging Raft traffic, and resume even on an idle tick.
+            let paused = self.node.voter.leader_term().is_none()
+                && self.pause_file.as_ref().is_some_and(|path| path.exists());
+            if !paused && !self.deferred.is_empty() {
+                self.node.apply(Output {
+                    messages: vec![],
+                    committed: std::mem::take(&mut self.deferred),
+                })?;
+            }
             while let Some(mut output) = self.node.flush_ready()? {
                 for msg in output.messages.drain(..) {
                     send(msg);
                 }
-                self.node.apply(output)?;
+                if paused {
+                    self.deferred.extend(output.committed);
+                } else {
+                    self.node.apply(output)?;
+                }
             }
             let Some(mut request) = self.pending.take() else {
                 return Ok(None);
@@ -126,6 +155,7 @@ impl<W: Wal> Replica<W> {
 }
 
 enum Event {
+    Admit(SyncSender<bool>),
     Peer(Message),
     Query(Session, String, SyncSender<Reply>),
 }
@@ -162,6 +192,7 @@ impl Cluster {
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
         let journal = Journal::open_member(path, &store, Some(&format!("{id} {ports:?}")))?;
         let mut replica = Replica::recover(id, store, journal)?;
+        replica.pause_file = std::env::var_os("VEDB_TEST_PAUSE_APPLY_FILE").map(Into::into);
         let (tx, rx) = mpsc::sync_channel(256);
         let address = listener.local_addr()?;
         let events = Arc::new(tx);
@@ -192,6 +223,12 @@ impl Cluster {
             address,
             workers: vec![reader, driver],
         })
+    }
+
+    pub fn replica_session(&self) -> Option<Session> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.events.as_ref()?.send(Event::Admit(tx)).ok()?;
+        rx.recv().ok()?.then(Session::replica)
     }
 
     pub fn execute_in(
@@ -226,6 +263,10 @@ impl Replica<Journal> {
                 None
             } else {
                 match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(Event::Admit(tx)) => {
+                        let _ = tx.send(self.node.voter.is_follower());
+                        None
+                    }
                     Ok(Event::Peer(msg)) => {
                         self.node.voter.step(msg)?;
                         None

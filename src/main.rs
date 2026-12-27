@@ -60,12 +60,37 @@ async fn main() -> io::Result<()> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
     let db = Arc::new(Mutex::new(Server::open(std::path::Path::new(&path))?));
+    let replica = if let Some(port) = std::env::var_os("VEDB_REPLICA_PORT") {
+        if matches!(*db.lock().unwrap(), Server::Local(_)) {
+            return Err(io::Error::other("VEDB_REPLICA_PORT requires cluster mode"));
+        }
+        let port: u16 = port
+            .to_string_lossy()
+            .parse()
+            .map_err(|_| io::Error::other("invalid VEDB_REPLICA_PORT"))?;
+        Some(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?)
+    } else {
+        None
+    };
     println!("Listening on {}", listener.local_addr()?);
+    if let Some(replica) = replica {
+        println!("Replica listening on {}", replica.local_addr()?);
+        tokio::try_join!(
+            listen(listener, db.clone(), false),
+            listen(replica, db, true)
+        )?;
+        Ok(())
+    } else {
+        listen(listener, db, false).await
+    }
+}
+
+async fn listen(listener: TcpListener, db: Shared, replica: bool) -> io::Result<()> {
     loop {
         let (socket, _) = listener.accept().await?;
         let db = db.clone();
         tokio::spawn(async move {
-            if let Err(error) = session(socket, db).await
+            if let Err(error) = session(socket, db, replica).await
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
@@ -98,7 +123,7 @@ async fn send(conn: &mut Connection, tag: u8, body: &[u8]) -> io::Result<()> {
     conn.write_all(body).await
 }
 
-async fn startup(conn: &mut Connection) -> io::Result<()> {
+async fn negotiate(conn: &mut Connection) -> io::Result<()> {
     loop {
         let body = payload(conn, 10000).await?;
         let mut bytes = body.as_slice();
@@ -123,6 +148,11 @@ async fn startup(conn: &mut Connection) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+async fn startup(conn: &mut Connection) -> io::Result<()> {
+    negotiate(conn).await?;
     send(conn, b'R', &0u32.to_be_bytes()).await?;
     for parameter in [
         "server_version\x0018.0\0",
@@ -160,8 +190,24 @@ async fn query(
     Ok(())
 }
 
-async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {
-    let mut state = Session::default();
+async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()> {
+    let mut state = if replica {
+        let server = db.clone();
+        let admitted = tokio::task::spawn_blocking(move || match &*server.lock().unwrap() {
+            Server::Cluster(cluster) => cluster.replica_session(),
+            Server::Local(_) => None,
+        })
+        .await?;
+        let Some(session) = admitted else {
+            let mut conn = BufWriter::new(socket);
+            negotiate(&mut conn).await?;
+            send(&mut conn, b'E', b"SFATAL\0C57P03\0Mreplica unavailable\0\0").await?;
+            return conn.flush().await;
+        };
+        session
+    } else {
+        Session::default()
+    };
     let result = serve(socket, &db, &mut state).await;
     if state.status() != b'I' {
         tokio::task::spawn_blocking(move || {

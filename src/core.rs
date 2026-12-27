@@ -42,6 +42,7 @@ fn tuple(i: usize) -> usize {
 #[derive(Default)]
 pub struct Session {
     state: State,
+    pub(crate) replica: bool,
     pub(crate) term: u64,
 }
 
@@ -54,6 +55,13 @@ enum State {
 }
 
 impl Session {
+    pub(crate) fn replica() -> Self {
+        Self {
+            replica: true,
+            ..Self::default()
+        }
+    }
+
     pub fn status(&self) -> u8 {
         match self.state {
             State::Idle => b'I',
@@ -198,14 +206,18 @@ impl Core {
             };
         }
         let result =
-            sql::statement(query).and_then(|statement| self.plan(current.state, statement, index));
+            sql::statement(query).and_then(|statement| self.plan(current, statement, index));
         result.unwrap_or_else(|error| {
             let state = match current.state {
                 State::Active(writer) => State::Failed(writer),
                 state => state,
             };
             Decision {
-                session: Session { state, term: 0 },
+                session: Session {
+                    state,
+                    term: 0,
+                    replica: current.replica,
+                },
                 reply: Err(error),
                 proposal: None,
             }
@@ -214,13 +226,18 @@ impl Core {
 
     fn plan(
         &self,
-        mut session: State,
+        current: &Session,
         statement: Statement,
         index: u64,
     ) -> Result<Decision, Diagnostic> {
+        let mut session = current.state;
         let success = |state, result, proposal| {
             Ok(Decision {
-                session: Session { state, term: 0 },
+                session: Session {
+                    state,
+                    term: 0,
+                    replica: current.replica,
+                },
                 reply: Ok(result),
                 proposal,
             })
@@ -232,6 +249,7 @@ impl Core {
         };
         let mut result = ResultSet {
             column: None,
+            text: None,
             rows: vec![],
             tag: String::new(),
         };
@@ -247,6 +265,15 @@ impl Core {
             }
             Statement::Constant(None) => return success(session, result, None),
             _ if failed => return Err(error("25P02", "current transaction is aborted")),
+            Statement::Create(..) | Statement::Insert(..) if current.replica => {
+                return Err(error("25006", "cannot write in a read-only transaction"));
+            }
+            Statement::AppliedIndex => {
+                result.column = Some("vedb_applied_index".into());
+                result.text = Some(self.applied.to_string());
+                result.tag = "SHOW".into();
+                return success(session, result, None);
+            }
             Statement::Begin => {
                 if matches!(session, State::Idle) {
                     session = State::Active(None);
