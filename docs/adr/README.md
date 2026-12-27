@@ -32,6 +32,7 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 - [001 § Temporary relations (formerly 039)](001-compatibility-boundary.md#contract-039)
 - [013 — Recovery and torn writes](013-recovery-and-torn-writes.md)
 - [014 — Checkpoint and log truncation](014-checkpoint-and-log-truncation.md)
+- [031 — Archive-replay base backup builder](031-physical-snapshot-capture.md)
 
 ## Transactions
 

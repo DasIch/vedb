@@ -8,7 +8,7 @@ What constitutes a restorable backup?
 
 ## Recommendation and rationale
 
-Start with full backups from a pinned, immutable replica checkpoint snapshot; include undo, catalog, format and replay position. Publish a checksummed manifest last. Budget snapshot disk use and cancel rather than starve the cluster.
+Publish independent full backups from an immutable checkpoint. For recurring backups, freeze a dedicated archive-replay builder at the chosen position; include undo, catalog, format and replay position. Publish a checksummed manifest last. Budget staging space and cancel an incomplete build rather than publish partial state.
 
 ## Alternatives not recommended now
 
