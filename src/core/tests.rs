@@ -176,3 +176,28 @@ fn same_named_tables_are_isolated_across_replay() {
         assert_eq!(rows(db, &sessions[1]), [22]);
     }
 }
+
+#[test]
+fn failed_binding_preserves_writer_until_rollback() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table t (v int)").unwrap();
+    step(&mut core, &mut session, "begin").unwrap();
+    step(&mut core, &mut session, "insert into t values (1)").unwrap();
+    let query = "  InSeRt InTo T (MiSsInG) values (2)";
+    let failed = core.decide(&session, query, core.applied + 1);
+    assert!(failed.proposal.is_none());
+    let error = failed.reply.err().unwrap();
+    assert_eq!((error.code, error.position), ("42703", 18));
+    session = failed.session;
+    assert_eq!(session.status(), b'E');
+    let blocked = core.decide(&session, "select * from absent", core.applied + 1);
+    assert!(blocked.proposal.is_none());
+    assert_eq!(blocked.reply.err().unwrap().code, "25P02");
+    assert_eq!(
+        step(&mut core, &mut session, "commit").unwrap().tag,
+        "ROLLBACK"
+    );
+    assert!(core.unfinished().is_empty());
+    assert!(rows(&core, &session).is_empty());
+}
