@@ -78,3 +78,17 @@ the production frame decoder, Raft replay and recovery against the surviving
 bytes. Hegel shrinks the values, step, failure choice and torn-write offset.
 The fixed tests also interrupt recovery itself. Network partitions and
 multi-voter failover are outside this single-voter simulation.
+
+The COMMIT replay test runs seeds 0 through 15 twice each. To replay one
+schedule and print its ordered events and two inserted values, run
+
+```sh
+VEDB_COMMIT_SEED=42 cargo test --locked replay_commit -- --nocapture
+```
+
+The seed modulo four selects a crash after buffered append, durable
+commit, local apply or reply delivery, respectively. The remaining bits
+generate the row values. The client sees a disconnect in the first three
+cases. Its history must show either both rows or neither across two
+restarts. A separate check requires both rows exactly when the COMMIT
+was flushed to the single voter's durable journal.

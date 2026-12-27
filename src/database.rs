@@ -73,27 +73,42 @@ impl<W: Wal> Node<W> {
         Ok(())
     }
 
-    // A flush completion releases committed entries. Applying them is a
-    // separate step so a crash can lose all volatile state between the two.
-    fn flush_ready(&mut self) -> io::Result<Option<Output>> {
+    fn append_ready(&mut self) -> io::Result<Option<(u64, bool)>> {
         let Some((ticket, bytes)) = self.voter.pending()? else {
             return Ok(None);
         };
-        if !bytes.is_empty() {
+        let needs_sync = !bytes.is_empty();
+        if needs_sync {
             self.journal.append(&encode(bytes)?)?;
+        }
+        Ok(Some((ticket, needs_sync)))
+    }
+
+    // A flush completion releases committed entries. Applying them is a
+    // separate step so a crash can lose all volatile state between the two.
+    fn flush_ready(&mut self) -> io::Result<Option<Output>> {
+        let Some((ticket, needs_sync)) = self.append_ready()? else {
+            return Ok(None);
+        };
+        if needs_sync {
             self.journal.sync()?;
         }
         self.voter.flushed(ticket)
     }
 
+    fn apply(&mut self, output: Output) -> io::Result<()> {
+        for entry in output.committed {
+            self.core
+                .apply_committed(entry.index, &entry.data)
+                .map_err(io::Error::other)?;
+        }
+        self.voter.applied();
+        Ok(())
+    }
+
     fn drive(&mut self, target: u64) -> io::Result<()> {
         while let Some(output) = self.flush_ready()? {
-            for entry in output.committed {
-                self.core
-                    .apply_committed(entry.index, &entry.data)
-                    .map_err(io::Error::other)?;
-            }
-            self.voter.applied();
+            self.apply(output)?;
         }
         if self.core.applied < target {
             return Err(io::Error::other("proposal did not commit"));
