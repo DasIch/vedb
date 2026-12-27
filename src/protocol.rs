@@ -27,7 +27,13 @@ fn row(text: String) -> Message {
 }
 
 pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Message> {
-    let (column, rows, text, end) = match result {
+    responses::<128>(result)
+}
+
+fn responses<const N: usize>(
+    result: Result<ResultSet, Diagnostic>,
+) -> impl Iterator<Item = Message> {
+    let (mut result, mut error) = match result {
         Err(error) => {
             let severity = if error.code == "08006" {
                 "FATAL"
@@ -38,24 +44,36 @@ pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = M
                 "S{severity}\0V{severity}\0C{}\0M{}\0P{}\0\0",
                 error.code, error.message, error.position
             );
-            (None, vec![], None, (b'E', fields.into_bytes()))
+            (None, Some((b'E', fields.into_bytes())))
         }
-        Ok(result) => {
-            let end = if result.tag.is_empty() {
-                (b'I', vec![])
-            } else {
-                (b'C', format!("{}\0", result.tag).into_bytes())
-            };
-            (result.column, result.rows, result.text, end)
-        }
+        Ok(result) => (Some(result), None),
     };
-    let is_text = text.is_some();
-    column
-        .into_iter()
-        .map(move |column| description(column, is_text))
-        .chain(text.into_iter().map(row))
-        .chain(rows.into_iter().map(|v| row(v.to_string())))
-        .chain([end])
+    let mut batch = [0; N];
+    let mut pending = 0..0;
+    std::iter::from_fn(move || {
+        if error.is_some() {
+            return error.take();
+        }
+        let set = result.as_mut()?;
+        if let Some(column) = set.column.take() {
+            return Some(description(column, set.text.is_some()));
+        }
+        if let Some(text) = set.text.take() {
+            return Some(row(text));
+        }
+        if pending.is_empty() {
+            pending = 0..set.pull(&mut batch);
+        }
+        if let Some(i) = pending.next() {
+            return Some(row(batch[i].to_string()));
+        }
+        let tag = result.take()?.tag;
+        Some(if tag.is_empty() {
+            (b'I', vec![])
+        } else {
+            (b'C', format!("{tag}\0").into_bytes())
+        })
+    })
 }
 
 #[cfg(test)]
@@ -63,18 +81,38 @@ mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
 
-    #[hegel::test]
-    fn text_results_preserve_order_and_lengths(tc: TestCase) {
-        let values = tc.draw(gs::vecs(gs::integers::<i32>()));
-        let mut messages = response(Ok(ResultSet {
-            column: Some("v".into()),
-            text: None,
-            rows: values.clone(),
-            tag: format!("SELECT {}", values.len()),
-        }));
+    #[test]
+    fn paused_response_resumes_in_order_and_counts_visible_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = vedb::Database::open(dir.path()).unwrap();
+        db.execute("create table t (v int)").unwrap();
+        for i in 0..7 {
+            db.execute(&format!("insert into t values ({i})")).unwrap();
+        }
+        let mut messages = responses::<2>(db.execute("select * from t"));
         assert_eq!(messages.next().unwrap().0, b'T');
+        for i in 0..7 {
+            assert_eq!(messages.next(), Some(row(i.to_string())));
+            if i == 1 {
+                db.execute("insert into t values (7)").unwrap();
+            }
+        }
+        assert_eq!(messages.next(), Some((b'C', b"SELECT 7\0".to_vec())));
+        assert_eq!(messages.next(), None);
+        let mut disconnected = responses::<2>(db.execute("select * from t"));
+        assert_eq!(disconnected.nth(1), Some(row("0".into())));
+        drop(disconnected);
+        assert_eq!(
+            response(db.execute("select * from t")).last(),
+            Some((b'C', b"SELECT 8\0".to_vec()))
+        );
+    }
+
+    #[hegel::test]
+    fn text_rows_preserve_values_and_lengths(tc: TestCase) {
+        let values = tc.draw(gs::vecs(gs::integers::<i32>()));
         for value in &values {
-            let (tag, body) = messages.next().unwrap();
+            let (tag, body) = row(value.to_string());
             assert_eq!(tag, b'D');
             assert_eq!(&body[..2], &[0, 1]);
             assert_eq!(
@@ -83,10 +121,5 @@ mod tests {
             );
             assert_eq!(&body[6..], value.to_string().as_bytes());
         }
-        assert_eq!(
-            messages.next(),
-            Some((b'C', format!("SELECT {}\0", values.len()).into_bytes()))
-        );
-        assert!(messages.next().is_none());
     }
 }

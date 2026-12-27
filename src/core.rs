@@ -1,7 +1,10 @@
 //! Deterministic SQL decisions and committed redo application.
 //! A decision can be discarded without changing either the session or the heap.
 use crate::sql::{self, Diagnostic, ResultSet, Statement};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+};
 
 type InvalidRedo = &'static str;
 
@@ -109,6 +112,11 @@ enum Outcome {
 #[derive(Default)]
 pub(crate) struct Core {
     pub(crate) applied: u64,
+    heap: Arc<RwLock<Heap>>,
+}
+
+#[derive(Default)]
+struct Heap {
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
@@ -129,7 +137,10 @@ enum Bound<'a> {
 
 impl Core {
     pub fn unfinished(&self) -> Vec<u64> {
-        self.outcomes
+        self.heap
+            .read()
+            .unwrap()
+            .outcomes
             .iter()
             .filter_map(|(&id, state)| (*state == Outcome::Open).then_some(id))
             .collect()
@@ -139,11 +150,20 @@ impl Core {
         if lsn != self.applied + 1 {
             return Err("noncontiguous apply");
         }
-        self.apply(lsn, data)?;
+        self.heap.write().unwrap().apply(lsn, data)?;
         self.applied = lsn;
         Ok(())
     }
 
+    pub fn decide(&self, current: &Session, query: &str, index: u64) -> Decision {
+        self.heap
+            .read()
+            .unwrap()
+            .decide(self, current, query, index)
+    }
+}
+
+impl Heap {
     fn apply(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
         if data.is_empty() {
             return Ok(());
@@ -218,26 +238,7 @@ impl Core {
         Ok(())
     }
 
-    fn scan(&self, database: DatabaseId, ids: &[usize], writer_id: Option<u64>) -> Vec<i32> {
-        let mut rows = vec![];
-        for &id in ids {
-            let p = &self.pages[&(database, id)];
-            for i in 0..count(p) {
-                // One immutable applied frontier per statement.
-                if let Some(&writer) = self.writers.get(&(database, id, i))
-                    && writer_id != Some(writer)
-                    && !matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= self.applied)
-                {
-                    continue;
-                }
-                let at = u16::from_le_bytes(p[slot(i)..slot(i + 1)].try_into().unwrap()) as usize;
-                rows.push(i32::from_le_bytes(p[at..at + 4].try_into().unwrap()));
-            }
-        }
-        rows
-    }
-
-    pub fn decide(&self, current: &Session, query: &str, index: u64) -> Decision {
+    fn decide(&self, core: &Core, current: &Session, query: &str, index: u64) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
         if let Some(writer) = current.state.writer()
@@ -258,7 +259,7 @@ impl Core {
         }
         let result = sql::parse(query)
             .and_then(|syntax| self.bind(current, query, syntax))
-            .map(|statement| self.plan(current, statement, index));
+            .map(|statement| self.plan(core, current, statement, index));
         result.unwrap_or_else(|error| {
             let state = match current.state {
                 State::Active(writer) => State::Failed(writer),
@@ -332,7 +333,7 @@ impl Core {
         })
     }
 
-    fn plan(&self, current: &Session, statement: Bound<'_>, index: u64) -> Decision {
+    fn plan(&self, core: &Core, current: &Session, statement: Bound<'_>, index: u64) -> Decision {
         let database = current.database;
         let mut session = current.state;
         let success = |state, result, proposal| Decision {
@@ -347,7 +348,8 @@ impl Core {
         let mut result = ResultSet {
             column: None,
             text: None,
-            rows: vec![],
+            rows: Rows::Empty,
+            returned: 0,
             tag: String::new(),
         };
         let failed = matches!(session, State::Failed(_));
@@ -361,7 +363,7 @@ impl Core {
             Bound::Constant(None) => return success(session, result, None),
             Bound::AppliedIndex => {
                 result.column = Some("vedb_applied_index".into());
-                result.text = Some(self.applied.to_string());
+                result.text = Some(core.applied.to_string());
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
@@ -374,14 +376,26 @@ impl Core {
             }
             Bound::Constant(Some(v)) => {
                 result.column = Some("?column?".into());
-                result.rows.push(v);
+                result.rows = Rows::Scalar(v);
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }
             Bound::Scan(ids, column) => {
                 result.column = Some(column.into());
-                result.rows = self.scan(database, ids, session.writer());
-                result.tag = format!("SELECT {}", result.rows.len());
+                // Inserts only append to the last page or add a new page.
+                // Freeze both bounds since autocommit slots have no writer.
+                let last = &self.pages[&(database, *ids.last().unwrap())];
+                result.rows = Rows::Scan(Scan {
+                    heap: core.heap.clone(),
+                    table: (database, name(last, 10).unwrap().into()),
+                    pages: ids.len(),
+                    last_count: count(last),
+                    frontier: core.applied,
+                    writer: session.writer(),
+                    page: 0,
+                    slot: 0,
+                });
+                result.tag = "SELECT".into();
                 return success(session, result, None);
             }
             Bound::Create(t, c) => {
@@ -419,6 +433,60 @@ impl Core {
             redo.extend(b"COMMIT");
         }
         success(session, result, Some(redo))
+    }
+}
+
+pub(crate) enum Rows {
+    Empty,
+    Scalar(i32),
+    Scan(Scan),
+}
+
+pub(crate) struct Scan {
+    heap: Arc<RwLock<Heap>>,
+    table: (DatabaseId, String),
+    pages: usize,
+    last_count: usize,
+    frontier: u64,
+    writer: Option<u64>,
+    page: usize,
+    slot: usize,
+}
+
+impl Scan {
+    pub(crate) fn pull(&mut self, buffer: &mut [i32]) -> usize {
+        let database = self.table.0;
+        let mut written = 0;
+        while self.page < self.pages {
+            // Even a long run of invisible rows releases the lock between pages.
+            let heap = self.heap.read().unwrap();
+            let id = heap.tables[&self.table][self.page];
+            let p = &heap.pages[&(database, id)];
+            let end = if self.page + 1 == self.pages {
+                self.last_count
+            } else {
+                count(p)
+            };
+            while self.slot < end {
+                let i = self.slot;
+                self.slot += 1;
+                if let Some(&writer) = heap.writers.get(&(database, id, i))
+                    && self.writer != Some(writer)
+                    && !matches!(heap.outcomes[&writer], Outcome::Committed(at) if at <= self.frontier)
+                {
+                    continue;
+                }
+                let at = tuple(i);
+                buffer[written] = i32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+                written += 1;
+                if written == buffer.len() {
+                    return written;
+                }
+            }
+            self.page += 1;
+            self.slot = 0;
+        }
+        written
     }
 }
 

@@ -59,7 +59,7 @@ fn boot(mut durable: Vec<u8>) -> Node<Disk> {
 }
 
 fn run(node: &mut Node<Disk>, session: &mut Session, sql: &str) -> Vec<i32> {
-    node.execute(session, sql).unwrap().rows
+    node.execute(session, sql).unwrap().collect_rows()
 }
 
 #[derive(Debug, Clone, Copy)]

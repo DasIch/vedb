@@ -83,8 +83,48 @@ pub(crate) enum Statement {
 pub struct ResultSet {
     pub column: Option<String>,
     pub text: Option<String>,
-    pub rows: Vec<i32>,
+    pub(crate) rows: crate::core::Rows,
     pub tag: String,
+    pub(crate) returned: usize,
+}
+
+impl ResultSet {
+    /// Fill a nonempty reusable buffer. Zero indicates completion, at which
+    /// point the SELECT tag includes the total number of rows returned.
+    pub fn pull(&mut self, buffer: &mut [i32]) -> usize {
+        use crate::core::Rows;
+        assert!(!buffer.is_empty());
+        match &mut self.rows {
+            Rows::Empty => 0,
+            Rows::Scalar(value) => {
+                buffer[0] = *value;
+                self.rows = Rows::Empty;
+                1
+            }
+            Rows::Scan(scan) => {
+                let n = scan.pull(buffer);
+                self.returned += n;
+                if n == 0 {
+                    self.tag = format!("SELECT {}", self.returned);
+                    self.rows = Rows::Empty;
+                }
+                n
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_rows(mut self) -> Vec<i32> {
+        let mut rows = Vec::new();
+        let mut batch = [0; 16];
+        loop {
+            let n = self.pull(&mut batch);
+            if n == 0 {
+                return rows;
+            }
+            rows.extend_from_slice(&batch[..n]);
+        }
+    }
 }
 
 pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {

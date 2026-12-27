@@ -130,7 +130,11 @@ async fn payload(conn: &mut Connection, max: u32) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-async fn send(conn: &mut Connection, tag: u8, body: &[u8]) -> io::Result<()> {
+async fn send(
+    conn: &mut (impl tokio::io::AsyncWrite + Unpin),
+    tag: u8,
+    body: &[u8],
+) -> io::Result<()> {
     conn.write_u8(tag).await?;
     conn.write_u32(4 + body.len() as u32).await?;
     conn.write_all(body).await
@@ -205,7 +209,7 @@ async fn startup(conn: &mut Connection) -> io::Result<()> {
 }
 
 async fn query(
-    conn: &mut Connection,
+    conn: &mut (impl tokio::io::AsyncWrite + Unpin),
     sql: &str,
     db: Shared,
     state: &mut Session,
@@ -294,4 +298,40 @@ async fn serve(mut conn: Connection, db: &Shared, state: &mut Session) -> io::Re
             }
         }
     }
+}
+
+#[tokio::test]
+async fn disconnect_while_writing_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut local = Database::open(dir.path()).unwrap();
+    local.execute("create table t (v int)").unwrap();
+    for i in 0..4 {
+        local
+            .execute(&format!("insert into t values ({i})"))
+            .unwrap();
+    }
+    let db = Arc::new(Mutex::new(Server::Local(Box::new(local))));
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    let mut session = Session::default();
+    let read = async {
+        assert_eq!(reader.read_u8().await.unwrap(), b'T');
+        let len = reader.read_u32().await.unwrap();
+        reader
+            .read_exact(&mut vec![0; len as usize - 4])
+            .await
+            .unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), b'D');
+        // With only one byte of capacity the writer is blocked mid-row.
+        assert!(db.try_lock().is_ok());
+        drop(reader);
+    };
+    let (result, ()) = tokio::join!(
+        query(&mut writer, "select * from t", db.clone(), &mut session),
+        read
+    );
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    db.lock()
+        .unwrap()
+        .execute_in(&mut session, "insert into t values (4)")
+        .unwrap();
 }

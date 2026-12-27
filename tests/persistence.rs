@@ -54,11 +54,11 @@ fn incomplete_tail_is_discarded_before_appending_again() {
     for cut in [1, 15, 16, 30, bytes.len() - prefix as usize - 1] {
         fs::write(&wal, &bytes[..prefix as usize + cut]).unwrap();
         let mut db = Database::open(path).unwrap();
-        assert_eq!(db.execute("select * from t").unwrap().rows, [i32::MIN]);
+        assert_eq!(rows(db.execute("select * from t").unwrap()), [i32::MIN]);
         db.execute("insert into t values (7)").unwrap();
         drop(db);
         let mut db = Database::open(path).unwrap();
-        assert_eq!(db.execute("select v from t").unwrap().rows, [i32::MIN, 7]);
+        assert_eq!(rows(db.execute("select v from t").unwrap()), [i32::MIN, 7]);
     }
 }
 
@@ -90,7 +90,7 @@ fn shared_page_recovers_only_committed_writers() {
     db.execute_in(&mut b, "insert into t values (2)").unwrap();
     db.execute_in(&mut b, "commit").unwrap();
     assert_eq!(
-        db.execute_in(&mut a, "select * from t").unwrap().rows,
+        rows(db.execute_in(&mut a, "select * from t").unwrap()),
         [1, 2]
     );
     db.execute_in(&mut b, "begin").unwrap();
@@ -99,6 +99,18 @@ fn shared_page_recovers_only_committed_writers() {
     drop(db);
     for _ in 0..2 {
         let mut db = Database::open(dir.path()).unwrap();
-        assert_eq!(db.execute("select * from t").unwrap().rows, [2]);
+        assert_eq!(rows(db.execute("select * from t").unwrap()), [2]);
+    }
+}
+
+fn rows(mut result: vedb::sql::ResultSet) -> Vec<i32> {
+    let mut batch = [0; 2];
+    let mut values = Vec::new();
+    loop {
+        let n = result.pull(&mut batch);
+        if n == 0 {
+            return values;
+        }
+        values.extend_from_slice(&batch[..n]);
     }
 }
