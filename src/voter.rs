@@ -102,15 +102,18 @@ impl Voter {
     }
 }
 
-pub(crate) fn replay(store: &MemStorage, bytes: &[u8]) -> io::Result<()> {
+// Validate the whole replacement before mutating the recovered log.
+fn decode_batch(bytes: &[u8], old: &HardState, last: u64) -> io::Result<(HardState, Vec<Entry>)> {
     let mut input = protobuf::CodedInputStream::from_bytes(bytes);
     let hs: HardState = input.read_message()?;
     let mut entries = Vec::<Entry>::new();
-    let mut next = store.last_index().map_err(io::Error::other)? + 1;
-    let old = store.rl().hard_state().clone();
+    let mut next = last
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("log exhausted"))?;
     while !input.eof()? {
         let entry: Entry = input.read_message()?;
-        if entry.index <= old.commit
+        if entry.index == u64::MAX
+            || entry.index <= old.commit
             || entry.index > next
             || (!entries.is_empty() && entry.index != next)
         {
@@ -122,8 +125,51 @@ pub(crate) fn replay(store: &MemStorage, bytes: &[u8]) -> io::Result<()> {
     if hs.term < old.term || hs.commit < old.commit || hs.commit >= next {
         return Err(io::Error::other("invalid hard state"));
     }
+    Ok((hs, entries))
+}
+
+pub(crate) fn replay(store: &MemStorage, bytes: &[u8]) -> io::Result<()> {
+    let last = store.last_index().map_err(io::Error::other)?;
+    let (hs, entries) = decode_batch(bytes, store.rl().hard_state(), last)?;
     let mut storage = store.wl();
     storage.append(&entries).map_err(io::Error::other)?;
     storage.set_hardstate(hs);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hegel::{TestCase, generators as gs};
+
+    #[hegel::test]
+    fn replay_protects_the_committed_prefix(tc: TestCase) {
+        let last = tc.draw(gs::integers::<u64>().min_value(1).max_value(50));
+        let committed = tc.draw(gs::integers::<u64>().max_value(last));
+        let first = tc.draw(gs::integers::<u64>().max_value(last + 2));
+        let old = HardState {
+            term: 1,
+            commit: committed,
+            ..Default::default()
+        };
+        let new = HardState {
+            term: 2,
+            commit: committed,
+            ..Default::default()
+        };
+        let mut bytes = vec![];
+        new.write_length_delimited_to_vec(&mut bytes).unwrap();
+        let entry = Entry {
+            term: 2,
+            index: first,
+            ..Default::default()
+        };
+        entry.write_length_delimited_to_vec(&mut bytes).unwrap();
+        let batch = decode_batch(&bytes, &old, last);
+        if (committed + 1..=last + 1).contains(&first) {
+            assert_eq!(batch.unwrap(), (new, vec![entry]));
+        } else {
+            assert!(batch.is_err());
+        }
+    }
 }

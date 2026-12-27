@@ -7,6 +7,13 @@ use std::{
 };
 
 const SEGMENT: u64 = 16 * 1024 * 1024;
+const HEADER: usize = 16;
+
+pub(crate) trait Wal {
+    fn append(&mut self, frame: &[u8]) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
 pub struct Journal {
     dir: File,
     path: PathBuf,
@@ -57,54 +64,97 @@ impl Journal {
             file,
         })
     }
+}
 
-    pub fn persist(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
+impl Wal for Journal {
+    fn append(&mut self, frame: &[u8]) -> io::Result<()> {
         if self.file.metadata()?.len() >= SEGMENT {
             self.number += 1;
             self.file = File::create_new(segment(&self.path, self.number))?;
             self.dir.sync_all()?;
         }
-        let len = bytes.len() as u32;
-        self.file.write_all(b"VED1")?;
-        self.file.write_all(&len.to_le_bytes())?;
-        self.file.write_all(&(!len).to_le_bytes())?;
-        self.file.write_all(&crc32fast::hash(bytes).to_le_bytes())?;
-        self.file.write_all(bytes)?;
+        self.file.write_all(frame)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
         self.file.sync_all()
     }
 }
 
-fn recover(mut file: File, last: bool, store: &MemStorage) -> io::Result<()> {
-    let size = file.metadata()?.len();
-    let mut pos = 0;
-    while size - pos >= 16 {
-        let mut header = [0; 16];
-        file.read_exact(&mut header)?;
-        let word = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
-        let len = word(4);
-        if &header[..4] != b"VED1" || len != !word(8) || len as u64 > SEGMENT {
-            return Err(io::Error::other("invalid WAL header"));
-        }
-        if size - pos - 16 < len as u64 {
-            break;
-        }
-        let mut bytes = vec![0; len as usize];
-        file.read_exact(&mut bytes)?;
-        if crc32fast::hash(&bytes) != word(12) {
-            return Err(io::Error::other("WAL checksum mismatch"));
-        }
-        replay(store, &bytes)?;
-        pos += 16 + len as u64;
+pub(crate) fn encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if bytes.len() as u64 > SEGMENT {
+        return Err(io::Error::other("oversize WAL frame"));
     }
-    if pos != size {
-        if !last {
-            return Err(io::Error::other("truncated interior WAL segment"));
-        }
-        file.set_len(pos)?;
+    let len = bytes.len() as u32;
+    let mut frame = Vec::with_capacity(HEADER + bytes.len());
+    frame.extend(b"VED1");
+    frame.extend(len.to_le_bytes());
+    frame.extend((!len).to_le_bytes());
+    frame.extend(crc32fast::hash(bytes).to_le_bytes());
+    frame.extend(bytes);
+    Ok(frame)
+}
+
+// None means a short final write. Never treat a bad checksum as a short write.
+fn decode(frame: &[u8]) -> io::Result<Option<&[u8]>> {
+    if frame.len() < HEADER {
+        return Ok(None);
+    }
+    let word = |i| u32::from_le_bytes(frame[i..i + 4].try_into().unwrap());
+    let len = word(4);
+    if &frame[..4] != b"VED1" || len != !word(8) || len as u64 > SEGMENT {
+        return Err(io::Error::other("invalid WAL header"));
+    }
+    let Some(bytes) = frame.get(HEADER..HEADER + len as usize) else {
+        return Ok(None);
+    };
+    if crc32fast::hash(bytes) != word(12) {
+        return Err(io::Error::other("WAL checksum mismatch"));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn replay_segment(segment: &[u8], last: bool, store: &MemStorage) -> io::Result<usize> {
+    let mut pos = 0;
+    while let Some(bytes) = decode(&segment[pos..])? {
+        replay(store, bytes)?;
+        pos += HEADER + bytes.len();
+    }
+    if pos != segment.len() && !last {
+        return Err(io::Error::other("truncated interior WAL segment"));
+    }
+    Ok(pos)
+}
+
+fn recover(mut file: File, last: bool, store: &MemStorage) -> io::Result<()> {
+    // Rotation happens before append, so the final frame can cross the limit.
+    let max = 2 * SEGMENT + HEADER as u64;
+    if file.metadata()?.len() > max {
+        return Err(io::Error::other("oversize WAL segment"));
+    }
+    let mut segment = Vec::new();
+    file.read_to_end(&mut segment)?;
+    let valid = replay_segment(&segment, last, store)?;
+    if valid != segment.len() {
+        file.set_len(valid as u64)?;
         file.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hegel::{TestCase, generators as gs};
+
+    #[hegel::test]
+    fn frame_round_trip_and_damage(tc: TestCase) {
+        let payload = tc.draw(gs::binary().min_size(1).max_size(8192));
+        let mut frame = encode(&payload).unwrap();
+        assert_eq!(decode(&frame).unwrap(), Some(payload.as_slice()));
+        let cut = tc.draw(gs::integers::<usize>().max_value(frame.len() - 1));
+        assert_eq!(decode(&frame[..cut]).unwrap(), None);
+        frame[cut] ^= 1;
+        assert!(decode(&frame).is_err());
+    }
 }

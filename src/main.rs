@@ -1,5 +1,6 @@
+mod protocol;
 use std::sync::{Arc, Mutex};
-use vedb::Database;
+use vedb::{Database, Session};
 type Shared = Arc<Mutex<Database>>;
 
 use std::io::{self, ErrorKind};
@@ -90,52 +91,43 @@ async fn startup(conn: &mut Connection) -> io::Result<()> {
     Ok(())
 }
 
-async fn query(conn: &mut Connection, sql: &str, db: Shared) -> io::Result<()> {
+async fn query(
+    conn: &mut Connection,
+    sql: &str,
+    db: Shared,
+    state: &mut Session,
+) -> io::Result<()> {
     let sql = sql.to_owned();
-    let result = match tokio::task::spawn_blocking(move || db.lock().unwrap().execute(&sql)).await?
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            let fields = format!(
-                "SERROR\0VERROR\0C{}\0M{}\0P{}\0\0",
-                error.code, error.message, error.position
-            );
-            return send(conn, b'E', fields.as_bytes()).await;
-        }
-    };
-    if let Some(column) = result.column {
-        let mut description = Vec::new();
-        description.write_u16(1).await?;
-        description.extend_from_slice(column.as_bytes());
-        description.push(0);
-        description.write_u32(0).await?; // no table
-        description.write_u16(0).await?; // no attribute
-        description.write_u32(23).await?; // int4
-        description.write_u16(4).await?;
-        description.write_i32(-1).await?; // no type modifier
-        description.write_u16(0).await?; // text format
-        send(conn, b'T', &description).await?;
+    let mut session = std::mem::take(state);
+    let (session, result) = tokio::task::spawn_blocking(move || {
+        let result = db.lock().unwrap().execute_in(&mut session, &sql);
+        (session, result)
+    })
+    .await?;
+    *state = session;
+    for (tag, body) in protocol::response(result) {
+        send(conn, tag, &body).await?;
     }
-    for value in result.rows {
-        let text = value.to_string();
-        let mut row = Vec::new();
-        row.write_u16(1).await?;
-        row.write_u32(text.len() as u32).await?;
-        row.extend_from_slice(text.as_bytes());
-        send(conn, b'D', &row).await?;
-    }
-    if result.tag.is_empty() {
-        send(conn, b'I', &[]).await
-    } else {
-        send(conn, b'C', format!("{}\0", result.tag).as_bytes()).await
-    }
+    Ok(())
 }
 
 async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {
+    let mut state = Session::default();
+    let result = serve(socket, &db, &mut state).await;
+    if state.status() != b'I' {
+        tokio::task::spawn_blocking(move || {
+            let _ = db.lock().unwrap().execute_in(&mut state, "ROLLBACK");
+        })
+        .await?;
+    }
+    result
+}
+
+async fn serve(socket: TcpStream, db: &Shared, state: &mut Session) -> io::Result<()> {
     let mut conn = BufWriter::new(socket);
     startup(&mut conn).await?;
     loop {
-        send(&mut conn, b'Z', b"I").await?;
+        send(&mut conn, b'Z', &[state.status()]).await?;
         conn.flush().await?;
         let tag = conn.read_u8().await?;
         let body = payload(&mut conn, 1024 * 1024).await?;
@@ -148,7 +140,7 @@ async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {
                     .ok_or_else(|| {
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
-                query(&mut conn, sql, db.clone()).await?;
+                query(&mut conn, sql, db.clone(), state).await?;
             }
             _ => {
                 send(

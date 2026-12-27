@@ -83,6 +83,9 @@ fn constant(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
 }
 
 pub(crate) enum Statement {
+    Begin,
+    Commit,
+    Rollback,
     Create(String, String),
     Insert(String, Option<String>, i32),
     Scan(String, String),
@@ -108,6 +111,14 @@ pub(crate) fn statement(sql: &str) -> Result<Statement, Diagnostic> {
         position: 1,
     };
     match tokens.as_slice() {
+        ["begin", "transaction" | "work", modes @ ..]
+        | ["start", "transaction", modes @ ..]
+        | ["begin", modes @ ..] => match modes {
+            [] | ["isolation", "level", "read", "committed"] => Ok(Statement::Begin),
+            _ => Err(unsupported),
+        },
+        ["commit"] | ["commit", "transaction" | "work"] => Ok(Statement::Commit),
+        ["rollback"] | ["rollback", "transaction" | "work"] => Ok(Statement::Rollback),
         [
             "create",
             "table",

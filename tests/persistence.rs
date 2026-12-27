@@ -75,3 +75,30 @@ fn damaged_frame_fences_startup() {
     fs::write(wal, bytes).unwrap();
     assert!(Database::open(path).is_err());
 }
+
+#[test]
+fn shared_page_recovers_only_committed_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table t (v int)").unwrap();
+    let mut a = vedb::Session::default();
+    let mut b = vedb::Session::default();
+    for session in [&mut a, &mut b] {
+        db.execute_in(session, "begin").unwrap();
+    }
+    db.execute_in(&mut a, "insert into t values (1)").unwrap();
+    db.execute_in(&mut b, "insert into t values (2)").unwrap();
+    db.execute_in(&mut b, "commit").unwrap();
+    assert_eq!(
+        db.execute_in(&mut a, "select * from t").unwrap().rows,
+        [1, 2]
+    );
+    db.execute_in(&mut b, "begin").unwrap();
+    db.execute_in(&mut b, "insert into t values (3)").unwrap();
+    db.execute_in(&mut b, "rollback").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = Database::open(dir.path()).unwrap();
+        assert_eq!(db.execute("select * from t").unwrap().rows, [2]);
+    }
+}

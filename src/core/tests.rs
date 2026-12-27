@@ -1,0 +1,148 @@
+use super::*;
+use hegel::{TestCase, generators as gs};
+
+fn step(core: &mut Core, session: &mut Session, sql: &str) -> Result<ResultSet, Diagnostic> {
+    let index = core.applied + 1;
+    let decision = core.decide(session, sql, index);
+    if let Some(redo) = decision.proposal {
+        assert!(decision.reply.is_ok());
+        core.apply_committed(index, &redo).unwrap();
+    }
+    *session = decision.session;
+    decision.reply
+}
+
+fn rows(core: &Core, session: &Session) -> Vec<i32> {
+    let read = core.decide(session, "select * from t", core.applied + 1);
+    assert!(read.proposal.is_none());
+    let mut rows = read.reply.unwrap().rows;
+    rows.sort_unstable();
+    rows
+}
+
+#[hegel::test]
+fn proposed_changes_are_invisible_until_apply(tc: TestCase) {
+    let value = tc.draw(gs::integers::<i32>());
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    let reader = Session::default();
+    step(&mut core, &mut writer, "create table t (v int)").unwrap();
+    step(&mut core, &mut writer, "begin").unwrap();
+    let sql = format!("insert into t values ({value})");
+    let insert = core.decide(&writer, &sql, 2);
+    assert_eq!(insert.proposal, core.decide(&writer, &sql, 2).proposal);
+    assert!(rows(&core, &writer).is_empty());
+    let redo = insert.proposal.unwrap();
+    assert!(core.apply_committed(3, &redo).is_err());
+    assert_eq!(core.applied, 1);
+    core.apply_committed(2, &redo).unwrap();
+    assert_eq!(rows(&core, &insert.session), [value]);
+    let commit = core.decide(&insert.session, "commit", 3);
+    assert!(rows(&core, &reader).is_empty());
+    core.apply_committed(3, &commit.proposal.unwrap()).unwrap();
+    assert_eq!(rows(&core, &reader), [value]);
+}
+
+// Independent oracle: each session accumulates a private list of values.
+// It knows nothing about pages, writer IDs, redo bytes or Raft.
+#[derive(Default)]
+struct Client {
+    session: Session,
+    private: Option<Vec<i32>>,
+    failed: bool,
+}
+
+#[hegel::test]
+fn two_session_histories(tc: TestCase) {
+    let commands = tc.draw(
+        gs::vecs(gs::integers::<u8>().max_value(11))
+            .min_size(1)
+            .max_size(80),
+    );
+    let mut core = Core::default();
+    let mut clients = [Client::default(), Client::default()];
+    let mut committed = Vec::new();
+    step(&mut core, &mut Session::default(), "create table t (v int)").unwrap();
+    for (i, code) in commands.into_iter().enumerate() {
+        let client = &mut clients[usize::from(code % 2)];
+        let value = i as i32;
+        let insert = format!("insert into t values ({value})");
+        let sql = [
+            "begin",
+            &insert,
+            "commit",
+            "rollback",
+            "select missing from t",
+            "select v from t",
+        ][usize::from(code / 2)];
+        let reply = step(&mut core, &mut client.session, sql);
+        match sql {
+            "commit" | "rollback" => {
+                let commit = sql == "commit" && !client.failed;
+                if let Some(writes) = client.private.take()
+                    && commit
+                {
+                    committed.extend(writes);
+                }
+                client.failed = false;
+                assert_eq!(
+                    reply.unwrap().tag,
+                    if commit { "COMMIT" } else { "ROLLBACK" }
+                );
+            }
+            _ if client.failed => assert_eq!(reply.err().unwrap().code, "25P02"),
+            "select missing from t" => {
+                assert_eq!(reply.err().unwrap().code, "42703");
+                client.failed = client.private.is_some();
+            }
+            "begin" => {
+                reply.unwrap();
+                client.private.get_or_insert_default();
+            }
+            "select v from t" => {
+                reply.unwrap();
+            }
+            _ => {
+                reply.unwrap();
+                client
+                    .private
+                    .as_mut()
+                    .unwrap_or(&mut committed)
+                    .push(value);
+            }
+        }
+        for client in &clients {
+            if client.failed {
+                assert_eq!(client.session.status(), b'E');
+                continue;
+            }
+            assert_eq!(
+                client.session.status(),
+                if client.private.is_some() { b'T' } else { b'I' }
+            );
+            let mut expected = committed.clone();
+            expected.extend(client.private.iter().flatten());
+            expected.sort_unstable();
+            assert_eq!(rows(&core, &client.session), expected);
+        }
+    }
+}
+
+#[test]
+fn visibility_survives_page_rollover_and_later_full_images() {
+    let mut core = Core::default();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    step(&mut core, &mut a, "create table t (v int)").unwrap();
+    step(&mut core, &mut a, "begin").unwrap();
+    // Fill the first page with provisional rows and spill onto the second.
+    for _ in 0..=(SIZE - HEADER) / 6 {
+        step(&mut core, &mut a, "insert into t values (1)").unwrap();
+    }
+    assert_eq!(core.pages.len(), 2);
+    step(&mut core, &mut b, "insert into t values (2)").unwrap();
+    assert_eq!(rows(&core, &b), [2]);
+    step(&mut core, &mut a, "rollback").unwrap();
+    step(&mut core, &mut b, "insert into t values (3)").unwrap();
+    assert_eq!(rows(&core, &a), [2, 3]);
+}

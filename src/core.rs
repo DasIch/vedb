@@ -1,0 +1,321 @@
+//! Deterministic SQL decisions and committed redo application.
+//! A decision can be discarded without changing either the session or the heap.
+use crate::sql::{self, Diagnostic, ResultSet, Statement};
+use std::collections::BTreeMap;
+
+type InvalidRedo = &'static str;
+
+pub(crate) struct Decision {
+    pub session: Session,
+    pub reply: Result<ResultSet, Diagnostic>,
+    pub proposal: Option<Vec<u8>>,
+}
+
+pub(crate) fn outcome(writer: u64, commit: bool) -> Vec<u8> {
+    let mut redo = writer.to_le_bytes().to_vec();
+    redo.extend(if commit { b"COMMIT" } else { b"ABORT!" });
+    redo
+}
+
+// A full image contains LSN, count, two length-prefixed identifiers,
+// then u16 slots growing toward int4 tuples packed from the end.
+const SIZE: usize = 4096;
+const HEADER: usize = 138;
+type Page = [u8; SIZE];
+fn count(page: &Page) -> usize {
+    u16::from_le_bytes(page[8..10].try_into().unwrap()) as usize
+}
+fn name(page: &Page, at: usize) -> Result<&str, InvalidRedo> {
+    let n = page[at] as usize;
+    if !(1..=63).contains(&n) {
+        return Err("invalid identifier length");
+    }
+    std::str::from_utf8(&page[at + 1..at + 1 + n]).map_err(|_| "invalid identifier encoding")
+}
+fn slot(i: usize) -> usize {
+    HEADER + 2 * i
+}
+fn tuple(i: usize) -> usize {
+    SIZE - 4 * (i + 1)
+}
+
+#[derive(Default)]
+pub struct Session(State);
+
+#[derive(Clone, Copy, Default)]
+enum State {
+    #[default]
+    Idle,
+    Active(Option<u64>),
+    Failed(Option<u64>),
+}
+
+impl Session {
+    pub fn status(&self) -> u8 {
+        match self.0 {
+            State::Idle => b'I',
+            State::Active(_) => b'T',
+            State::Failed(_) => b'E',
+        }
+    }
+}
+
+impl State {
+    fn writer(&self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Active(id) | Self::Failed(id) => *id,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum Outcome {
+    Open,
+    Committed(u64),
+    Aborted,
+}
+
+#[derive(Default)]
+pub(crate) struct Core {
+    pub(crate) applied: u64,
+    // Append-only slots never change identity, even when a later image
+    // of the same page includes inserts by several different writers.
+    writers: BTreeMap<(usize, usize), u64>,
+    outcomes: BTreeMap<u64, Outcome>,
+    pages: Vec<Page>,
+    tables: BTreeMap<String, Vec<usize>>,
+}
+impl Core {
+    pub fn unfinished(&self) -> Vec<u64> {
+        self.outcomes
+            .iter()
+            .filter_map(|(&id, state)| (*state == Outcome::Open).then_some(id))
+            .collect()
+    }
+
+    pub fn apply_committed(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
+        if lsn != self.applied + 1 {
+            return Err("noncontiguous apply");
+        }
+        self.apply(lsn, data)?;
+        self.applied = lsn;
+        Ok(())
+    }
+
+    fn apply(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
+        if data.is_empty() {
+            return Ok(());
+        } // election no-op
+        if data.len() == 14 {
+            let writer = u64::from_le_bytes(data[..8].try_into().unwrap());
+            let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
+                return Err("invalid transaction outcome");
+            };
+            *status = match &data[8..] {
+                b"COMMIT" => Outcome::Committed(lsn),
+                b"ABORT!" => Outcome::Aborted,
+                _ => return Err("invalid outcome"),
+            };
+            return Ok(());
+        }
+        let writer = match data.get(8 + SIZE..) {
+            Some(b"COMMIT") => None, // original autocommit format
+            Some(tag) if tag.len() == 8 => Some(u64::from_le_bytes(tag.try_into().unwrap())),
+            _ => return Err("invalid redo"),
+        };
+        let id = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+        let page: Page = data[8..8 + SIZE].try_into().unwrap();
+        if page[..8] != lsn.to_le_bytes()
+            || id > self.pages.len()
+            || count(&page) > (SIZE - HEADER) / 6
+        {
+            return Err("invalid page image");
+        }
+        let table = name(&page, 10)?;
+        name(&page, 74)?;
+        for i in 0..count(&page) {
+            if page[slot(i)..slot(i + 1)] != (tuple(i) as u16).to_le_bytes() {
+                return Err("invalid heap slot");
+            }
+        }
+        if let Some(writer) = writer {
+            if count(&page) != self.pages.get(id).map_or(0, count) + 1 {
+                return Err("invalid provisional insert");
+            }
+            if writer == lsn {
+                self.outcomes.insert(writer, Outcome::Open);
+            } else if self.outcomes.get(&writer) != Some(&Outcome::Open) {
+                return Err("unknown writer");
+            }
+            self.writers.insert((id, count(&page) - 1), writer);
+        }
+        if id == self.pages.len() {
+            self.tables.entry(table.into()).or_default().push(id);
+            self.pages.push(page);
+        } else if u64::from_le_bytes(self.pages[id][..8].try_into().unwrap()) < lsn {
+            self.pages[id] = page;
+        }
+        Ok(())
+    }
+
+    fn scan(&self, ids: &[usize], writer_id: Option<u64>) -> Vec<i32> {
+        let mut rows = vec![];
+        for &id in ids {
+            let p = &self.pages[id];
+            for i in 0..count(p) {
+                // One immutable applied frontier per statement.
+                if let Some(&writer) = self.writers.get(&(id, i))
+                    && writer_id != Some(writer)
+                    && !matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= self.applied)
+                {
+                    continue;
+                }
+                let at = u16::from_le_bytes(p[slot(i)..slot(i + 1)].try_into().unwrap()) as usize;
+                rows.push(i32::from_le_bytes(p[at..at + 4].try_into().unwrap()));
+            }
+        }
+        rows
+    }
+
+    pub fn decide(&self, current: &Session, query: &str, index: u64) -> Decision {
+        // A caller of the embedded API may retain a session across a restart.
+        // Never allow such a handle to resurrect or finish a resolved writer.
+        if let Some(writer) = current.0.writer()
+            && self.outcomes.get(&writer) != Some(&Outcome::Open)
+        {
+            return Decision {
+                session: Session::default(),
+                reply: Err(Diagnostic {
+                    code: "08003",
+                    message: "transaction session expired",
+                    position: 1,
+                }),
+                proposal: None,
+            };
+        }
+        let result =
+            sql::statement(query).and_then(|statement| self.plan(current.0, statement, index));
+        result.unwrap_or_else(|error| {
+            let state = match current.0 {
+                State::Active(writer) => State::Failed(writer),
+                state => state,
+            };
+            Decision {
+                session: Session(state),
+                reply: Err(error),
+                proposal: None,
+            }
+        })
+    }
+
+    fn plan(
+        &self,
+        mut session: State,
+        statement: Statement,
+        index: u64,
+    ) -> Result<Decision, Diagnostic> {
+        let success = |state, result, proposal| {
+            Ok(Decision {
+                session: Session(state),
+                reply: Ok(result),
+                proposal,
+            })
+        };
+        let error = |code, message| Diagnostic {
+            code,
+            message,
+            position: 1,
+        };
+        let mut result = ResultSet {
+            column: None,
+            rows: vec![],
+            tag: String::new(),
+        };
+        let missing = error("0A000", "unknown table");
+        let bad_column = error("42703", "unknown column");
+        let failed = matches!(session, State::Failed(_));
+        let (id, mut page) = match statement {
+            Statement::Commit | Statement::Rollback => {
+                let commit = !failed && matches!(statement, Statement::Commit);
+                let proposal = session.writer().map(|id| outcome(id, commit));
+                result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
+                return success(State::Idle, result, proposal);
+            }
+            Statement::Constant(None) => return success(session, result, None),
+            _ if failed => return Err(error("25P02", "current transaction is aborted")),
+            Statement::Begin => {
+                if matches!(session, State::Idle) {
+                    session = State::Active(None);
+                }
+                result.tag = "BEGIN".into();
+                return success(session, result, None);
+            }
+            Statement::Constant(Some(v)) => {
+                result.column = Some("?column?".into());
+                result.rows.push(v);
+                result.tag = "SELECT 1".into();
+                return success(session, result, None);
+            }
+            Statement::Scan(t, c) => {
+                let ids = self.tables.get(&t).ok_or(missing)?;
+                let column = name(&self.pages[ids[0]], 74).unwrap();
+                if c != "*" && c != column {
+                    return Err(bad_column);
+                }
+                result.column = Some(column.into());
+                result.rows = self.scan(ids, session.writer());
+                result.tag = format!("SELECT {}", result.rows.len());
+                return success(session, result, None);
+            }
+            Statement::Create(t, c) => {
+                if !matches!(session, State::Idle) {
+                    return Err(error("0A000", "transactional DDL unsupported"));
+                }
+                if self.tables.contains_key(&t) {
+                    return Err(error("42P07", "table already exists"));
+                }
+                let mut page = [0; SIZE];
+                for (offset, s) in [(10, t), (74, c)] {
+                    page[offset] = s.len() as u8;
+                    page[offset + 1..offset + 1 + s.len()].copy_from_slice(s.as_bytes());
+                }
+                result.tag = "CREATE TABLE".into();
+                (self.pages.len(), page)
+            }
+            Statement::Insert(t, c, value) => {
+                let mut id = *self.tables.get(&t).ok_or(missing)?.last().unwrap();
+                let mut page = self.pages[id];
+                if let Some(c) = c
+                    && c != name(&page, 74).unwrap()
+                {
+                    return Err(bad_column);
+                }
+                let mut i = count(&page);
+                if slot(i + 1) > tuple(i) {
+                    id = self.pages.len();
+                    page[HEADER..].fill(0);
+                    i = 0;
+                }
+                page[8..10].copy_from_slice(&((i + 1) as u16).to_le_bytes());
+                page[slot(i)..slot(i + 1)].copy_from_slice(&(tuple(i) as u16).to_le_bytes());
+                page[tuple(i)..tuple(i) + 4].copy_from_slice(&value.to_le_bytes());
+                result.tag = "INSERT 0 1".into();
+                (id, page)
+            }
+        };
+        page[..8].copy_from_slice(&index.to_le_bytes());
+        let mut redo = (id as u64).to_le_bytes().to_vec();
+        redo.extend(page);
+        if let State::Active(writer) = &mut session {
+            // The first insert's log position identifies this transaction across restarts.
+            redo.extend(writer.get_or_insert(index).to_le_bytes());
+        } else {
+            redo.extend(b"COMMIT");
+        }
+        success(session, result, Some(redo))
+    }
+}
+
+#[cfg(test)]
+mod tests;
