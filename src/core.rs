@@ -40,7 +40,10 @@ fn tuple(i: usize) -> usize {
 }
 
 #[derive(Default)]
-pub struct Session(State);
+pub struct Session {
+    state: State,
+    pub(crate) term: u64,
+}
 
 #[derive(Clone, Copy, Default)]
 enum State {
@@ -52,7 +55,7 @@ enum State {
 
 impl Session {
     pub fn status(&self) -> u8 {
-        match self.0 {
+        match self.state {
             State::Idle => b'I',
             State::Active(_) => b'T',
             State::Failed(_) => b'E',
@@ -181,7 +184,7 @@ impl Core {
     pub fn decide(&self, current: &Session, query: &str, index: u64) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
-        if let Some(writer) = current.0.writer()
+        if let Some(writer) = current.state.writer()
             && self.outcomes.get(&writer) != Some(&Outcome::Open)
         {
             return Decision {
@@ -195,14 +198,14 @@ impl Core {
             };
         }
         let result =
-            sql::statement(query).and_then(|statement| self.plan(current.0, statement, index));
+            sql::statement(query).and_then(|statement| self.plan(current.state, statement, index));
         result.unwrap_or_else(|error| {
-            let state = match current.0 {
+            let state = match current.state {
                 State::Active(writer) => State::Failed(writer),
                 state => state,
             };
             Decision {
-                session: Session(state),
+                session: Session { state, term: 0 },
                 reply: Err(error),
                 proposal: None,
             }
@@ -217,7 +220,7 @@ impl Core {
     ) -> Result<Decision, Diagnostic> {
         let success = |state, result, proposal| {
             Ok(Decision {
-                session: Session(state),
+                session: Session { state, term: 0 },
                 reply: Ok(result),
                 proposal,
             })

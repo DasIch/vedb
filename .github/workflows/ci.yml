@@ -14,3 +14,4 @@ jobs:
           HEGEL_TEST_CASES: "1000"
       - run: cargo build --locked
       - run: bash tests/psql.sh
+      - run: python3 tests/election.py

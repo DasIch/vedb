@@ -1,4 +1,4 @@
-//! Synchronous single-voter shell. Only publish a decision after its
+//! SQL and persistence shared by standalone and clustered servers. Only publish a decision after its
 //! proposal has been flushed, committed and applied.
 use crate::{
     core::{Core, Session, outcome},
@@ -6,6 +6,8 @@ use crate::{
     sql::{Diagnostic, ResultSet},
     voter::{Output, Voter},
 };
+mod cluster;
+pub use cluster::Cluster;
 use raft::storage::MemStorage;
 use std::{io, path::Path};
 

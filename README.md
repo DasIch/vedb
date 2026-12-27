@@ -11,7 +11,7 @@ Set `VEDB_PORT` to change the server port. The server binds only to IPv4
 loopback and accepts local connections without authentication or encryption.
 
 Set `VEDB_DATA_DIR` to choose a data directory (default `./vedb-data`).
-Use one server per directory. Startup replays the single voter's journal
+Use one server per directory. Startup replays the local voter's journal
 before accepting queries. The journal grows without compaction.
 
 The simple query protocol accepts one statement per request. Outside a transaction, each write
@@ -47,6 +47,52 @@ It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`.
 
+## Three local voters
+
+Run this example from the repository root on a trusted host. All SQL and
+Raft ports are unauthenticated IPv4 loopback listeners.
+
+```sh
+cargo build --locked
+for id in 1 2 3; do
+  VEDB_NODE_ID=$id VEDB_PEERS=56001,56002,56003 \
+    VEDB_DATA_DIR="./voter-$id" VEDB_PORT=$((55000 + id)) \
+    target/debug/vedb &
+done
+```
+
+Each voter needs its own persistent directory. Use the same ordered list
+of Raft ports on all three nodes. Node IDs start at 1. Restart each node
+with its original ID, peer list and directory. Never replace a lost voter
+with an empty directory in a running cluster. Membership is fixed.
+`VEDB_RAFT_PORT` optionally overrides the local Raft bind port so a TCP
+proxy can listen on the advertised port during fault tests.
+
+After election, find the primary by probing the SQL ports with a read.
+
+```sh
+for port in 55001 55002 55003; do
+  if psql -XAt -h 127.0.0.1 -p "$port" -c 'SELECT 1'; then
+    echo "Primary on $port"
+    break
+  fi
+done
+```
+
+Only the primary serves statements. Each statement first commits and
+applies a fresh Raft no-op, so even reads require a majority and grow
+the journal. Before serving its first statement a new leader also
+replicates aborts for unfinished transactions. A follower or fenced
+primary closes the session with SQLSTATE `08006`. Reconnect after
+failover. If the connection breaks during COMMIT, check the outcome on
+the new primary before deciding what to do. VEDB never replays SQL.
+
+Run `cargo build --locked && python3 tests/election.py` with stock
+`psql` on PATH. It kills the elected leader, partitions its successor,
+cuts a COMMIT reply and restarts the cluster. Run `cargo test --locked
+database::cluster` for the deterministic schedules, including a crash
+before either follower receives the commit notification.
+
 ## Core and shell
 
 `Core::decide` takes an immutable view of the applied database, a session,
@@ -76,8 +122,8 @@ and committed rows. The simulator replaces file I/O with buffered and
 durable byte arrays. It discards volatile state at a chosen step and runs
 the production frame decoder, Raft replay and recovery against the surviving
 bytes. Hegel shrinks the values, step, failure choice and torn-write offset.
-The fixed tests also interrupt recovery itself. Network partitions and
-multi-voter failover are outside this single-voter simulation.
+The fixed tests also interrupt recovery itself. The three-voter tests reuse
+the simulated disks with virtual ticks and a FIFO message queue.
 
 The COMMIT replay test runs seeds 0 through 15 twice each. To replay one
 schedule and print its ordered events and two inserted values, run
