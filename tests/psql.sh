@@ -25,7 +25,7 @@ printf '1\n' | diff -u - "$tmp/result"
 
 # One psql session. Check the error before the next query resets SQLSTATE.
 psql -XAt >"$tmp/result" <<'SQL'
-SELECT * FROM unsupported;
+SELECT 1 + 1;
 \echo :SQLSTATE
 SELECT 42;
 SQL

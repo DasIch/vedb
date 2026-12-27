@@ -89,6 +89,24 @@ def compare(targets, trace, table):
             conn.finish()
 
 
+def check_relation_errors(targets):
+    trace = [(0, "SELECT missing FROM {}")]
+    for query in ("SELECT * FROM absent", "INSERT INTO absent VALUES (1)"):
+        trace.extend([
+            (0, query),
+            (0, READ),
+            (0, "BEGIN"),
+            (0, query),
+            (0, READ),
+            (0, "ROLLBACK"),
+            (0, READ),
+        ])
+    failure = compare(targets, trace, "existing")
+    if failure:
+        i, pg, vedb = failure
+        raise AssertionError(f"step={i} query={trace[i][1]} PostgreSQL={pg} VEDB={vedb}")
+
+
 def check(targets, seed):
     trace = list(schedule(seed))
     failure = compare(targets, trace, f"t{seed}")
@@ -107,6 +125,7 @@ def check(targets, seed):
 
 if __name__ == "__main__":
     with servers() as targets:
+        check_relation_errors(targets)
         for seed in map(int, sys.argv[1:]) if sys.argv[1:] else range(32):
             print(f"seed={seed}", flush=True)
             check(targets, seed)
