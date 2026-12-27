@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use vedb::Database;
+use vedb::{Database, Session};
 type Shared = Arc<Mutex<Database>>;
 
 use std::io::{self, ErrorKind};
@@ -90,10 +90,21 @@ async fn startup(conn: &mut Connection) -> io::Result<()> {
     Ok(())
 }
 
-async fn query(conn: &mut Connection, sql: &str, db: Shared) -> io::Result<()> {
+async fn query(
+    conn: &mut Connection,
+    sql: &str,
+    db: Shared,
+    state: &mut Session,
+) -> io::Result<()> {
     let sql = sql.to_owned();
-    let result = match tokio::task::spawn_blocking(move || db.lock().unwrap().execute(&sql)).await?
-    {
+    let mut session = std::mem::take(state);
+    let (session, result) = tokio::task::spawn_blocking(move || {
+        let result = db.lock().unwrap().execute_in(&mut session, &sql);
+        (session, result)
+    })
+    .await?;
+    *state = session;
+    let result = match result {
         Ok(rows) => rows,
         Err(error) => {
             let fields = format!(
@@ -132,10 +143,22 @@ async fn query(conn: &mut Connection, sql: &str, db: Shared) -> io::Result<()> {
 }
 
 async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {
+    let mut state = Session::default();
+    let result = serve(socket, &db, &mut state).await;
+    if state.status() != b'I' {
+        tokio::task::spawn_blocking(move || {
+            let _ = db.lock().unwrap().execute_in(&mut state, "ROLLBACK");
+        })
+        .await?;
+    }
+    result
+}
+
+async fn serve(socket: TcpStream, db: &Shared, state: &mut Session) -> io::Result<()> {
     let mut conn = BufWriter::new(socket);
     startup(&mut conn).await?;
     loop {
-        send(&mut conn, b'Z', b"I").await?;
+        send(&mut conn, b'Z', &[state.status()]).await?;
         conn.flush().await?;
         let tag = conn.read_u8().await?;
         let body = payload(&mut conn, 1024 * 1024).await?;
@@ -148,7 +171,7 @@ async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {
                     .ok_or_else(|| {
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
-                query(&mut conn, sql, db.clone()).await?;
+                query(&mut conn, sql, db.clone(), state).await?;
             }
             _ => {
                 send(
