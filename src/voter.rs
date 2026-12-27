@@ -1,13 +1,14 @@
 use protobuf::Message as _;
 use raft::{
     Config, RawNode, Ready, Storage,
-    eraftpb::{Entry, HardState, Message},
+    eraftpb::{ConfChangeV2, ConfState, Entry, EntryType, HardState, Message},
     storage::MemStorage,
 };
 use std::io;
 
 pub struct Voter {
     node: RawNode<MemStorage>,
+    retired: std::collections::BTreeSet<u64>,
     pending: Option<(Ready, Vec<u8>)>,
 }
 
@@ -29,6 +30,7 @@ impl Voter {
         let node = RawNode::new(&config, store, &logger).map_err(io::Error::other)?;
         Ok(Self {
             node,
+            retired: Default::default(),
             pending: None,
         })
     }
@@ -41,12 +43,60 @@ impl Voter {
         self.node.tick();
     }
 
+    pub(crate) fn has_leader(&self) -> bool {
+        self.node.raft.leader_id != 0
+    }
     pub(crate) fn is_follower(&self) -> bool {
         self.node.raft.state == raft::StateRole::Follower
     }
 
     pub(crate) fn leader_term(&self) -> Option<u64> {
         (self.node.raft.state == raft::StateRole::Leader).then_some(self.node.raft.term)
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.node.raft.id
+    }
+
+    pub(crate) fn membership(&self) -> ConfState {
+        self.node.raft.prs().conf().to_conf_state()
+    }
+
+    pub(crate) fn retired(&self, id: u64) -> bool {
+        self.retired.contains(&id)
+    }
+
+    pub(crate) fn caught_up(&self, id: u64) -> bool {
+        self.node
+            .raft
+            .prs()
+            .get(id)
+            .is_some_and(|p| p.matched == self.next_index() - 1)
+    }
+
+    pub(crate) fn change(&mut self, change: ConfChangeV2) -> io::Result<()> {
+        self.node
+            .propose_conf_change(vec![], change)
+            .map_err(io::Error::other)
+    }
+
+    pub(crate) fn apply_entry(&mut self, entry: &mut Entry) -> io::Result<()> {
+        if entry.get_entry_type() == EntryType::EntryConfChangeV2 {
+            let change = ConfChangeV2::parse_from_bytes(&entry.data)?;
+            let before = self.membership();
+            let after = self
+                .node
+                .apply_conf_change(&change)
+                .map_err(io::Error::other)?;
+            for id in before.voters_outgoing.iter().chain(&before.learners) {
+                if !after.voters.contains(id) && !after.learners.contains(id) {
+                    self.retired.insert(*id);
+                }
+            }
+            // Membership occupies a log position but has no SQL redo.
+            entry.clear_data();
+        }
+        Ok(())
     }
 
     pub fn step(&mut self, msg: Message) -> io::Result<()> {

@@ -55,16 +55,39 @@ Raft ports are unauthenticated IPv4 loopback listeners.
 ```sh
 cargo build --locked
 for id in 1 2 3; do
-  VEDB_NODE_ID=$id VEDB_PEERS=56001,56002,56003 \
+  VEDB_CLUSTER_ID=71023 VEDB_BOOTSTRAP=1 VEDB_NODE_ID=$id VEDB_PEERS=56001,56002,56003 \
     VEDB_DATA_DIR="./voter-$id" VEDB_PORT=$((55000 + id)) \
     VEDB_REPLICA_PORT=$((57000 + id)) target/debug/vedb &
 done
 ```
 
-Each voter needs its own persistent directory. Use the same ordered list
-of Raft ports on all three nodes. Node IDs start at 1. Restart each node
-with its original ID, peer list and directory. Never replace a lost voter
-with an empty directory in a running cluster. Membership is fixed.
+Choose a unique nonzero unsigned 64-bit `VEDB_CLUSTER_ID` for each cluster.
+**Use `VEDB_BOOTSTRAP=1` only for the first launch of the three original
+voters.** Remove it from restart commands and deployment configuration.
+Leaving it enabled on an empty volume would recreate a voter that forgot
+its votes. Never reuse a cluster ID for disaster recovery.
+
+Restart with the same cluster ID, ordered peer ports, `VEDB_NODE_ID` (routing
+slot 1 through 3) and persistent directory. The server validates these
+against the durable `member` file and replays the journal. Earlier cluster
+directories without a cluster ID are incompatible. Keep the identity and
+journal together and never copy or roll back an individual voter.
+
+If one volume is permanently lost, stop the old process and start its slot
+with an empty directory and bootstrap disabled. It saves a fresh member ID
+and requests admission. The surviving majority commits learner admission,
+replicates the retained log and replaces the old ID through joint consensus.
+Wait for replica SQL readiness or a successful primary query on the new
+member before taking another voter down. Restart interrupted replacements
+with their existing directory. Retired volumes must stay out of service.
+
+Without a surviving majority, replacements report that they are waiting
+for quorum and writes cannot proceed. Restore connectivity or restart
+intact members first. Permanent loss of a majority requires operator-led
+disaster recovery from verified backups in a separate cluster. A lone
+journal may lack acknowledged transactions. Never enable bootstrap to
+repair a partition or replace missing members.
+
 `VEDB_RAFT_PORT` optionally overrides the local Raft bind port so a TCP
 proxy can listen on the advertised port during fault tests.
 
@@ -82,8 +105,9 @@ done
 Only the primary serves statements on `VEDB_PORT`. Each statement first commits and
 applies a fresh Raft no-op, so even reads require a majority and grow
 the journal. Before serving its first statement a new leader also
-replicates aborts for unfinished transactions. A follower or fenced
-primary closes the session with SQLSTATE `08006`. Reconnect after
+replicates aborts for unfinished transactions. Unavailable members reject
+new connections with SQLSTATE `57P03`. A fenced primary closes existing
+sessions with SQLSTATE `08006` on their next query. Reconnect after
 failover. If the connection breaks during COMMIT, check the outcome on
 the new primary before deciding what to do. VEDB never replays SQL.
 
@@ -104,7 +128,9 @@ memory until file removal or promotion.
 Run `cargo build --locked && python3 tests/election.py` with stock
 `psql` on PATH. It checks lag and catch-up on one replica connection,
 kills the elected leader, partitions its successor,
-cuts a COMMIT reply and restarts the cluster. Run `cargo test --locked
+cuts a COMMIT reply and restarts the cluster. It also loses one or two
+volumes, interrupts learner catch-up and joint consensus, and tries to
+elect a leader with a retired disk. Run `cargo test --locked
 database::cluster` for the deterministic schedules, including a crash
 before either follower receives the commit notification.
 

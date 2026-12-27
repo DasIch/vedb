@@ -10,16 +10,10 @@ struct Sim {
     cut: Option<usize>,
 }
 
-fn boot(index: usize, disk: Disk) -> Replica<Disk> {
-    let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
-    replay_segment(&disk.durable, true, &store).unwrap();
-    Replica::recover(VOTERS[index], store, disk).unwrap()
-}
-
 impl Sim {
     fn new() -> Self {
         Self {
-            members: std::array::from_fn(|i| boot(i, Disk::default())),
+            members: std::array::from_fn(|i| reopen(VOTERS[i], Disk::default())),
             messages: VecDeque::new(),
             cut: None,
         }
@@ -33,11 +27,11 @@ impl Sim {
 
     fn deliver(&mut self) -> Option<Reply> {
         let msg = self.messages.pop_front().unwrap();
-        let i = msg.to as usize - 1;
-        if self.cut == Some(i) || self.cut == Some(msg.from as usize - 1) {
+        let i = slot(msg.to);
+        if self.cut == Some(i) || self.cut == Some(slot(msg.from)) {
             return None;
         }
-        self.members[i].node.voter.step(msg).unwrap();
+        self.members[i].receive(msg).unwrap();
         self.drive(i)
     }
 
@@ -46,7 +40,7 @@ impl Sim {
         for i in 0..3 {
             let voter = &mut self.members[i].node.voter;
             voter.set_timeout(20 + 3 * i);
-            voter.tick();
+            self.members[i].tick(|m| self.messages.push_back(m));
             reply = self.drive(i).or(reply);
         }
         while !self.messages.is_empty() {
@@ -70,7 +64,7 @@ impl Sim {
     fn crash(&mut self, i: usize) {
         self.cut = Some(i);
         let disk = std::mem::take(&mut self.members[i].node.journal);
-        self.members[i] = boot(i, disk);
+        self.members[i] = reopen(self.members[i].node.voter.id(), disk);
     }
 
     fn begin_query(&mut self, i: usize, session: &mut Session, sql: &str) {
@@ -184,13 +178,14 @@ fn lost_commit_reply_is_atomic() {
 #[test]
 fn journal_is_bound_to_the_member_and_peer_list() {
     let dir = tempfile::tempdir().unwrap();
-    let open = |id, ports| Cluster::open(dir.path(), id, ports, Some(0));
+    let open = |id, ports| Cluster::open(dir.path(), id, ports, Some(0), 42, true);
     let ports = [56001, 56002, 56003];
     drop(open(1, ports).unwrap());
     assert!(Database::open(dir.path()).is_err());
+    assert!(Cluster::open(dir.path(), 1, ports, Some(0), 43, false).is_err());
     assert!(open(2, ports).is_err());
     assert!(open(1, [56001, 56002, 56004]).is_err());
-    drop(open(1, ports).unwrap());
+    drop(Cluster::open(dir.path(), 1, ports, Some(0), 42, false).unwrap());
 }
 
 #[test]
@@ -233,4 +228,130 @@ fn replica_hides_provisional_rows_and_stays_read_only_after_promotion() {
     assert_eq!(sim.elect(), follower);
     assert_eq!(local(&mut sim, "create table u(v int)"), Err("25006"));
     assert_eq!(local(&mut sim, "insert into t values(7)"), Err("25006"));
+}
+
+fn reopen(id: u64, disk: Disk) -> Replica<Disk> {
+    let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
+    replay_segment(&disk.durable, true, &store).unwrap();
+    let mut r = Replica::recover(id, store, disk).unwrap();
+    r.drive(|_| {}).unwrap();
+    r
+}
+
+#[test]
+fn replacement_requires_surviving_quorum() {
+    for lost_both in [false, true] {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        let mut s = Session::default();
+        sim.sql(0, &mut s, "create table t(v int)");
+        sim.cut = Some(2);
+        sim.sql(0, &mut s, "insert into t values(42)");
+        sim.members[1] = reopen(5, Disk::default());
+        sim.cut = Some(0);
+        if lost_both {
+            sim.members[2] = reopen(6, Disk::default());
+            sim.cut = None;
+        }
+        for _ in 0..80 {
+            sim.tick();
+        }
+        for r in &sim.members {
+            assert!(r.node.voter.leader_term().is_none());
+        }
+        if lost_both {
+            continue;
+        }
+        sim.cut = None;
+        let leader = sim.elect();
+        for _ in 0..30 {
+            sim.tick();
+        }
+        for r in &sim.members {
+            let c = r.node.voter.membership();
+            assert!(
+                c.voters.contains(&5)
+                    && c.voters.len() == 3
+                    && c.learners.is_empty()
+                    && c.voters_outgoing.is_empty(),
+                "{c:?}"
+            );
+        }
+        sim.cut = Some(leader);
+        let next = sim.elect();
+        assert_eq!(sim.sql(next, &mut s, "select * from t"), [42]);
+    }
+}
+
+#[test]
+fn resume_membership_and_fence_returned_disk() {
+    for joint in [false, true] {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        let mut s = Session::default();
+        sim.sql(0, &mut s, "create table t(v int)");
+        sim.sql(0, &mut s, "insert into t values(7)");
+        let retired = std::mem::replace(&mut sim.members[1], reopen(5, Disk::default()));
+        sim.members[1].tick(|m| sim.messages.push_back(m));
+        while !sim.messages.is_empty() {
+            sim.deliver();
+            let c = sim.members[0].node.voter.membership();
+            let reached = if joint {
+                !c.voters_outgoing.is_empty()
+            } else {
+                c.learners == [5]
+            };
+            if reached {
+                break;
+            }
+        }
+        let c = sim.members[0].node.voter.membership();
+        assert_eq!(c.voters_outgoing.is_empty(), !joint);
+        assert!(joint || c.learners == [5]);
+        sim.messages.clear();
+        for r in &mut sim.members {
+            *r = reopen(r.node.voter.id(), std::mem::take(&mut r.node.journal));
+        }
+        sim.elect();
+        for _ in 0..50 {
+            sim.tick();
+        }
+        for r in &sim.members {
+            assert!(r.node.voter.retired(2));
+            assert_eq!(r.node.voter.membership().voters.len(), 3);
+        }
+        let active = std::mem::replace(&mut sim.members[1], reopen(2, retired.node.journal));
+        sim.cut = Some(0);
+        for _ in 0..80 {
+            sim.tick();
+        }
+        assert!(
+            sim.members
+                .iter()
+                .all(|r| r.node.voter.leader_term().is_none())
+        );
+        sim.members[1] = active;
+        let leader = sim.elect();
+        assert_eq!(sim.sql(leader, &mut s, "select * from t"), [7]);
+    }
+}
+
+#[test]
+fn three_empty_slots_never_bootstrap_by_timeout() {
+    let mut sim = Sim::new();
+    for (i, r) in sim.members.iter_mut().enumerate() {
+        *r = reopen(VOTERS[i] + 3, Disk::default());
+    }
+    for _ in 0..100 {
+        sim.tick();
+    }
+    for r in &mut sim.members {
+        assert!(r.joining());
+        assert!(r.node.voter.leader_term().is_none());
+        assert_eq!(r.node.voter.next_index(), 1);
+        assert!(matches!(
+            r.start(Session::default(), "select 1".into()),
+            Ok(Some(Err(_)))
+        ));
+    }
 }

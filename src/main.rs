@@ -15,9 +15,15 @@ impl Server {
                 .map_err(|_| io::Error::other("invalid cluster configuration"))
         }
         let env = |name| std::env::var(name).map_err(io::Error::other);
-        if ["VEDB_NODE_ID", "VEDB_PEERS", "VEDB_RAFT_PORT"]
-            .iter()
-            .all(|key| std::env::var_os(key).is_none())
+        if [
+            "VEDB_NODE_ID",
+            "VEDB_PEERS",
+            "VEDB_RAFT_PORT",
+            "VEDB_CLUSTER_ID",
+            "VEDB_BOOTSTRAP",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
         {
             return Ok(Self::Local(Box::new(Database::open(path)?)));
         }
@@ -32,7 +38,14 @@ impl Server {
             .ok()
             .map(|s| number(&s))
             .transpose()?;
-        Ok(Self::Cluster(vedb::Cluster::open(path, id, ports, bind)?))
+        Ok(Self::Cluster(vedb::Cluster::open(
+            path,
+            id,
+            ports,
+            bind,
+            number(&env("VEDB_CLUSTER_ID")?)?,
+            std::env::var("VEDB_BOOTSTRAP").as_deref() == Ok("1"),
+        )?))
     }
 
     fn execute_in(
@@ -191,22 +204,22 @@ async fn query(
 }
 
 async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()> {
-    let mut state = if replica {
-        let server = db.clone();
-        let admitted = tokio::task::spawn_blocking(move || match &*server.lock().unwrap() {
-            Server::Cluster(cluster) => cluster.replica_session(),
-            Server::Local(_) => None,
-        })
-        .await?;
-        let Some(session) = admitted else {
-            let mut conn = BufWriter::new(socket);
-            negotiate(&mut conn).await?;
-            send(&mut conn, b'E', b"SFATAL\0C57P03\0Mreplica unavailable\0\0").await?;
-            return conn.flush().await;
+    let server = db.clone();
+    let admitted = tokio::task::spawn_blocking(move || match &*server.lock().unwrap() {
+        Server::Cluster(cluster) => cluster.admit(replica),
+        Server::Local(_) => Some(Session::default()),
+    })
+    .await?;
+    let Some(mut state) = admitted else {
+        let mut conn = BufWriter::new(socket);
+        negotiate(&mut conn).await?;
+        let error: &[u8] = if replica {
+            b"SFATAL\0C57P03\0Mreplica unavailable\0\0"
+        } else {
+            b"SFATAL\0C57P03\0Mprimary unavailable, requires Raft quorum and completed membership\0\0"
         };
-        session
-    } else {
-        Session::default()
+        send(&mut conn, b'E', error).await?;
+        return conn.flush().await;
     };
     let result = serve(socket, &db, &mut state).await;
     if state.status() != b'I' {
