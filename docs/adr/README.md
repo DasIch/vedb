@@ -56,6 +56,8 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 
 ## Operations
 
+- [033 — Logical change capture](033-logical-change-capture.md)
+
 - [019 — Archive protocol](019-archive-protocol.md)
 - [020 — Base backups](020-base-backups.md)
 - [021 — Point-in-time recovery](021-point-in-time-recovery.md)
