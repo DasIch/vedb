@@ -1,0 +1,77 @@
+use raft::eraftpb::{Entry, Message, MessageType};
+use vedb::voter::Voter;
+
+#[test]
+fn append_response_waits_for_covering_flush() {
+    let mut follower = Voter::new(2, vec![1, 2]).unwrap();
+    let mut append = Message::default();
+    append.set_msg_type(MessageType::MsgAppend);
+    append.from = 1;
+    append.to = 2;
+    append.term = 1;
+    let entry = Entry {
+        term: 1,
+        index: 1,
+        ..Default::default()
+    };
+    append.mut_entries().push(entry);
+    follower.step(append).unwrap();
+    let (ticket, bytes) = follower.pending().unwrap().unwrap();
+    let buffered = bytes.to_vec();
+    let mut input = protobuf::CodedInputStream::from_bytes(&buffered);
+    let state: raft::eraftpb::HardState = input.read_message().unwrap();
+    let persisted: Entry = input.read_message().unwrap();
+    assert_eq!((state.term, persisted.index, persisted.term), (1, 1, 1));
+    assert!(follower.flushed(ticket - 1).unwrap().is_none());
+    assert_eq!(
+        follower.pending().unwrap().unwrap(),
+        (ticket, buffered.as_slice())
+    );
+    let output = follower.flushed(ticket).unwrap().unwrap();
+    assert_eq!(output.messages.len(), 1);
+    let ack = &output.messages[0];
+    assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
+    assert!(!ack.reject);
+    assert_eq!((ack.to, ack.index), (1, 1));
+}
+
+use std::fs;
+use vedb::Database;
+
+#[test]
+fn incomplete_tail_is_discarded_before_appending_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let wal = path.join("0000000000000000.wal");
+    let mut db = Database::open(path).unwrap();
+    db.execute("create table t (v int)").unwrap();
+    db.execute("insert into t (v) values (-2147483648)")
+        .unwrap();
+    let prefix = fs::metadata(&wal).unwrap().len();
+    db.execute("insert into t values (9)").unwrap();
+    drop(db);
+    let bytes = fs::read(&wal).unwrap();
+    for cut in [1, 15, 16, 30, bytes.len() - prefix as usize - 1] {
+        fs::write(&wal, &bytes[..prefix as usize + cut]).unwrap();
+        let mut db = Database::open(path).unwrap();
+        assert_eq!(db.execute("select * from t").unwrap().rows, [i32::MIN]);
+        db.execute("insert into t values (7)").unwrap();
+        drop(db);
+        let mut db = Database::open(path).unwrap();
+        assert_eq!(db.execute("select v from t").unwrap().rows, [i32::MIN, 7]);
+    }
+}
+
+#[test]
+fn damaged_frame_fences_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = Database::open(path).unwrap();
+    db.execute("create table t (v integer)").unwrap();
+    drop(db);
+    let wal = path.join("0000000000000000.wal");
+    let mut bytes = fs::read(&wal).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(wal, bytes).unwrap();
+    assert!(Database::open(path).is_err());
+}
