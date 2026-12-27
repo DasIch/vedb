@@ -4,8 +4,13 @@ On Apple Silicon, put `protoc` 3.x on PATH for the Raft build (tested with 3.21.
 Run `cargo run` and connect from another terminal with stock PostgreSQL tools.
 
 ```sh
-PGHOST=127.0.0.1 PGPORT=55432 psql -XAtc 'SELECT 1'
+PGHOST=127.0.0.1 PGPORT=55432 psql -d postgres -XAtc 'SELECT 1'
 ```
+
+Both SQL listeners serve one database, `postgres`. If the startup packet
+omits the database or supplies an empty name, VEDB uses the startup user
+name. Other database names fail with SQLSTATE `3D000`. Existing journals
+belong to `postgres`.
 
 Set `VEDB_PORT` to change the server port. The server binds only to IPv4
 loopback and accepts local connections without authentication or encryption.
@@ -95,7 +100,7 @@ After election, find the primary by probing the SQL ports with a read.
 
 ```sh
 for port in 55001 55002 55003; do
-  if psql -XAt -h 127.0.0.1 -p "$port" -c 'SELECT 1'; then
+  if psql -d postgres -XAt -h 127.0.0.1 -p "$port" -c 'SELECT 1'; then
     echo "Primary on $port"
     break
   fi
