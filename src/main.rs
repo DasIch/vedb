@@ -1,3 +1,4 @@
+mod protocol;
 use std::sync::{Arc, Mutex};
 use vedb::{Database, Session};
 type Shared = Arc<Mutex<Database>>;
@@ -104,42 +105,10 @@ async fn query(
     })
     .await?;
     *state = session;
-    let result = match result {
-        Ok(rows) => rows,
-        Err(error) => {
-            let fields = format!(
-                "SERROR\0VERROR\0C{}\0M{}\0P{}\0\0",
-                error.code, error.message, error.position
-            );
-            return send(conn, b'E', fields.as_bytes()).await;
-        }
-    };
-    if let Some(column) = result.column {
-        let mut description = Vec::new();
-        description.write_u16(1).await?;
-        description.extend_from_slice(column.as_bytes());
-        description.push(0);
-        description.write_u32(0).await?; // no table
-        description.write_u16(0).await?; // no attribute
-        description.write_u32(23).await?; // int4
-        description.write_u16(4).await?;
-        description.write_i32(-1).await?; // no type modifier
-        description.write_u16(0).await?; // text format
-        send(conn, b'T', &description).await?;
+    for (tag, body) in protocol::response(result) {
+        send(conn, tag, &body).await?;
     }
-    for value in result.rows {
-        let text = value.to_string();
-        let mut row = Vec::new();
-        row.write_u16(1).await?;
-        row.write_u32(text.len() as u32).await?;
-        row.extend_from_slice(text.as_bytes());
-        send(conn, b'D', &row).await?;
-    }
-    if result.tag.is_empty() {
-        send(conn, b'I', &[]).await
-    } else {
-        send(conn, b'C', format!("{}\0", result.tag).as_bytes()).await
-    }
+    Ok(())
 }
 
 async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {

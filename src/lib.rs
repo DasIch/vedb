@@ -1,5 +1,7 @@
+mod core;
 mod database;
 mod journal;
 pub mod sql;
 pub mod voter;
-pub use database::{Database, Session};
+pub use core::Session;
+pub use database::Database;

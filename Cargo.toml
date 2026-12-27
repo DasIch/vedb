@@ -11,4 +11,5 @@ slog = "2.8.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [dev-dependencies]
+hegeltest = "0.54.10"
 tempfile = "3.27.0"

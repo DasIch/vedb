@@ -1,0 +1,203 @@
+//! Single-voter simulation. Only the disk and client delivery are simulated.
+//! A step is one synchronous operation, with no background tasks or timers.
+use super::*;
+use crate::journal::replay_segment;
+use hegel::{TestCase, generators as gs};
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Fault {
+    #[default]
+    None,
+    TornAppend(usize),
+    SyncFailed,
+    LostSyncCompletion,
+}
+
+#[derive(Default)]
+struct Disk {
+    durable: Vec<u8>,
+    buffered: Vec<u8>,
+    fault: Fault,
+}
+
+impl Wal for Disk {
+    fn append(&mut self, frame: &[u8]) -> io::Result<()> {
+        assert!(self.buffered.is_empty());
+        if let Fault::TornAppend(offset) = self.fault {
+            self.durable.extend(&frame[..offset % frame.len()]);
+            return Err(io::Error::other("short write"));
+        }
+        self.buffered.extend(frame);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        assert!(!self.buffered.is_empty());
+        if matches!(self.fault, Fault::SyncFailed) {
+            return Err(io::Error::other("flush failed"));
+        }
+        self.durable.append(&mut self.buffered);
+        if matches!(self.fault, Fault::LostSyncCompletion) {
+            return Err(io::Error::other("lost flush completion"));
+        }
+        Ok(())
+    }
+}
+
+fn boot(mut durable: Vec<u8>) -> Node<Disk> {
+    let store = MemStorage::new_with_conf_state((vec![1], vec![]));
+    let valid = replay_segment(&durable, true, &store).unwrap();
+    durable.truncate(valid);
+    Node::recover(
+        store,
+        Disk {
+            durable,
+            ..Disk::default()
+        },
+    )
+    .unwrap()
+}
+
+fn run(node: &mut Node<Disk>, session: &mut Session, sql: &str) -> Vec<i32> {
+    node.execute(session, sql).unwrap().rows
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    Storage(Fault),
+    BeforeApply,
+    LostReply,
+    Acknowledged,
+}
+
+fn simulate(cut: Cut, fail_at: usize, values: &[i32]) {
+    let mut node = boot(vec![]);
+    let mut a = Session::default();
+    let mut b = Session::default();
+    run(&mut node, &mut a, "create table t (v int)");
+    run(&mut node, &mut a, "begin");
+    run(&mut node, &mut a, "insert into t values (0)");
+    // An acknowledged transaction shares a page with the unfinished one.
+    run(&mut node, &mut b, "begin");
+    run(&mut node, &mut b, "insert into t values (42)");
+    run(&mut node, &mut b, "commit");
+    let mut commands: Vec<_> = values
+        .iter()
+        .map(|v| format!("insert into t values ({v})"))
+        .collect();
+    commands.push("commit".into());
+    for sql in &commands[..fail_at] {
+        run(&mut node, &mut a, sql);
+    }
+    let sql = &commands[fail_at];
+    let frontier = node.core.applied;
+    match cut {
+        Cut::Storage(fault) => {
+            node.journal.fault = fault;
+            assert_eq!(node.execute(&mut a, sql).err().unwrap().code, "58030");
+            assert_eq!(node.core.applied, frontier);
+            assert_eq!(a.status(), b'T');
+            // No reads or further proposals on a fenced voter.
+            for query in ["select * from t", "insert into t values (777)"] {
+                assert_eq!(node.execute(&mut b, query).err().unwrap().code, "58030");
+            }
+        }
+        Cut::BeforeApply => {
+            let plan = node.core.decide(&a, sql, node.voter.next_index());
+            node.voter.propose(plan.proposal.unwrap()).unwrap();
+            let ready = node.flush_ready().unwrap().unwrap();
+            assert_eq!(ready.committed.last().unwrap().index, frontier + 1);
+            assert_eq!(node.core.applied, frontier);
+        }
+        Cut::LostReply => {
+            let plan = node.core.decide(&a, sql, node.voter.next_index());
+            node.persist(plan.proposal.unwrap()).unwrap();
+            assert_eq!(node.core.applied, frontier + 1);
+        }
+        Cut::Acknowledged => {
+            run(&mut node, &mut a, sql);
+            assert_eq!(node.core.applied, frontier + 1);
+        }
+    }
+
+    // Only a complete, surviving COMMIT can make any of a's writes visible.
+    let mut expected = vec![42];
+    if sql == "commit" && !matches!(cut, Cut::Storage(Fault::TornAppend(_) | Fault::SyncFailed)) {
+        expected.push(0);
+        expected.extend(values);
+    }
+    for _ in 0..2 {
+        node = boot(node.journal.durable);
+        assert!(node.core.unfinished().is_empty());
+        let mut reader = Session::default();
+        let mut observed = run(&mut node, &mut reader, "select * from t");
+        observed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(observed, expected, "{cut:?} at {fail_at} for {values:?}");
+        run(&mut node, &mut reader, "insert into t values (99)");
+        expected.push(99);
+    }
+}
+
+const CUTS: [Cut; 6] = [
+    Cut::Storage(Fault::TornAppend(17)),
+    Cut::Storage(Fault::SyncFailed),
+    Cut::Storage(Fault::LostSyncCompletion),
+    Cut::BeforeApply,
+    Cut::LostReply,
+    Cut::Acknowledged,
+];
+
+#[test]
+fn crash_matrix() {
+    for cut in CUTS {
+        for step in 0..=2 {
+            simulate(cut, step, &[1, 2]);
+        }
+    }
+}
+
+#[hegel::test]
+fn generated_crashes(tc: TestCase) {
+    let values = tc.draw(gs::vecs(gs::integers::<i32>()).max_size(8));
+    let step = tc.draw(gs::integers::<usize>().max_value(values.len()));
+    let mut cut = CUTS[tc.draw(gs::integers::<usize>().max_value(CUTS.len() - 1))];
+    if let Cut::Storage(Fault::TornAppend(_)) = cut {
+        cut = Cut::Storage(Fault::TornAppend(tc.draw(gs::integers::<usize>())));
+    }
+    simulate(cut, step, &values);
+}
+
+#[test]
+fn crash_during_recovery_abort() {
+    let mut node = boot(vec![]);
+    let mut session = Session::default();
+    run(&mut node, &mut session, "create table t (v int)");
+    run(&mut node, &mut session, "begin");
+    run(&mut node, &mut session, "insert into t values (1)");
+    let mut durable = node.journal.durable;
+
+    // First recovery fails while writing the abort. On the second attempt
+    // the abort reaches disk, but the process never sees its completion.
+    for fault in [Fault::TornAppend(9), Fault::LostSyncCompletion] {
+        let store = MemStorage::new_with_conf_state((vec![1], vec![]));
+        let valid = replay_segment(&durable, true, &store).unwrap();
+        durable.truncate(valid);
+        let disk = Disk {
+            durable,
+            ..Disk::default()
+        };
+        let mut recovering = Node::campaign(store, disk).unwrap();
+        assert_eq!(recovering.core.unfinished().len(), 1);
+        recovering.journal.fault = fault;
+        assert!(recovering.abort_unfinished().is_err());
+        durable = recovering.journal.durable;
+    }
+    let mut node = boot(durable);
+    assert!(node.core.unfinished().is_empty());
+    assert_eq!(
+        node.execute(&mut session, "commit").err().unwrap().code,
+        "08003"
+    );
+    assert!(run(&mut node, &mut Session::default(), "select * from t").is_empty());
+}

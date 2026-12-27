@@ -46,3 +46,35 @@ Run `cargo build --locked && python tests/visibility.py` as a non-root user.
 It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`.
+
+## Core and shell
+
+`Core::decide` takes an immutable view of the applied database, a session,
+SQL text and the next log index. It returns a candidate session, reply and
+optional redo proposal. Discarding a decision has no effect. Only
+`Core::apply_committed` advances the database, one contiguous entry at a
+time. The same transition runs during recovery.
+
+`Node` in `src/database.rs` drives the voter and the journal. It waits for
+append and sync before reporting a flush to Raft, then applies committed
+entries before publishing the session and reply. The TCP shell streams
+the messages produced by `src/protocol.rs`.
+
+### Reproducing tests
+
+`cargo test --locked` includes the Hegel properties and deterministic
+single-voter simulations. CI uses the GitHub Actions run ID as the Hegel
+seed. For example, to replay a run with seed 42 or run the fixed cases:
+
+```sh
+HEGEL_SEED=42 HEGEL_TEST_CASES=1000 cargo test --locked
+cargo test --locked database::simulation::crash_matrix
+```
+
+The core tests compare interleaved statements against a model of private
+and committed rows. The simulator replaces file I/O with buffered and
+durable byte arrays. It discards volatile state at a chosen step and runs
+the production frame decoder, Raft replay and recovery against the surviving
+bytes. Hegel shrinks the values, step, failure choice and torn-write offset.
+The fixed tests also interrupt recovery itself. Network partitions and
+multi-voter failover are outside this single-voter simulation.
