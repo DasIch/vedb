@@ -201,3 +201,5 @@ fn crash_during_recovery_abort() {
     );
     assert!(run(&mut node, &mut Session::default(), "select * from t").is_empty());
 }
+
+mod commit;
