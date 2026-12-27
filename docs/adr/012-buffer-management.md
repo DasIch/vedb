@@ -1,4 +1,4 @@
-# ADR 016: Buffer management
+# ADR 012: Buffer management
 
 Status: Accepted · Area: Persistence
 

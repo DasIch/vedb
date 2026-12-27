@@ -1,4 +1,4 @@
-# ADR 028: Archive protocol
+# ADR 019: Archive protocol
 
 Status: Accepted · Area: Operations
 

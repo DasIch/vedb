@@ -1,4 +1,4 @@
-# ADR 029: Base backups
+# ADR 020: Base backups
 
 Status: Accepted · Area: Operations
 

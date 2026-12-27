@@ -1,4 +1,4 @@
-# ADR 024: Execution model
+# ADR 015: Execution model
 
 Status: Accepted · Area: Execution
 

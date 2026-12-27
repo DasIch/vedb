@@ -1,4 +1,4 @@
-# ADR 008: Membership and fencing
+# ADR 006: Membership and fencing
 
 Status: Accepted · Area: Availability
 

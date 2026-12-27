@@ -1,4 +1,4 @@
-# ADR 009: Read routing
+# ADR 007: Read routing
 
 Status: Accepted · Area: Availability
 

@@ -1,4 +1,4 @@
-# ADR 011: Scaling boundary
+# ADR 008: Scaling boundary
 
 Status: Accepted · Area: Availability
 

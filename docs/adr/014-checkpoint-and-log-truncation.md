@@ -1,4 +1,4 @@
-# ADR 018: Checkpoint and log truncation
+# ADR 014: Checkpoint and log truncation
 
 Status: Accepted · Area: Persistence
 

@@ -1,4 +1,4 @@
-# ADR 030: Point-in-time recovery
+# ADR 021: Point-in-time recovery
 
 Status: Accepted · Area: Operations
 

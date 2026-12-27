@@ -1,4 +1,4 @@
-# ADR 038: Sequences and identity allocation
+# ADR 027: Sequences and identity allocation
 
 Status: Accepted · Area: Transactions
 

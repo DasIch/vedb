@@ -9,29 +9,29 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 - [002 — SQL front end](002-sql-front-end.md)
 - [001 § Values and ordering (formerly 003)](001-compatibility-boundary.md#contract-003)
 - [001 § Catalog and metadata (formerly 004)](001-compatibility-boundary.md#contract-004)
-- [005 — Extension boundary](005-extension-boundary.md)
+- [003 — Extension boundary](003-extension-boundary.md)
 
 ## Availability
 
-- [006 — Replication unit](006-replication-unit.md)
-- [007 — Commit contract](007-commit-contract.md)
-- [008 — Membership and fencing](008-membership-and-fencing.md)
-- [009 — Read routing](009-read-routing.md)
+- [004 — Replication unit](004-replication-unit.md)
+- [005 — Commit contract](005-commit-contract.md)
+- [006 — Membership and fencing](006-membership-and-fencing.md)
+- [007 — Read routing](007-read-routing.md)
 - [001 § Connection continuity (formerly 010)](001-compatibility-boundary.md#contract-010)
-- [011 — Scaling boundary](011-scaling-boundary.md)
+- [008 — Scaling boundary](008-scaling-boundary.md)
 
 ## Persistence
 
-- [012 — Primary layout](012-primary-layout.md)
-- [013 — Row version placement](013-row-version-placement.md)
-- [015 — Version reclamation](015-version-reclamation.md)
-- [016 — Buffer management](016-buffer-management.md)
-- [036 — File I/O mode](036-file-io-mode.md)
-- [037 — Large variable-length values](037-large-values.md)
-- [038 — Sequences and identity allocation](038-sequences-and-identity.md)
+- [009 — Primary layout](009-primary-layout.md)
+- [010 — Row version placement](010-row-version-placement.md)
+- [011 — Version reclamation](011-version-reclamation.md)
+- [012 — Buffer management](012-buffer-management.md)
+- [025 — File I/O mode](025-file-io-mode.md)
+- [026 — Large variable-length values](026-large-values.md)
+- [027 — Sequences and identity allocation](027-sequences-and-identity.md)
 - [001 § Temporary relations (formerly 039)](001-compatibility-boundary.md#contract-039)
-- [017 — Recovery and torn writes](017-recovery-and-torn-writes.md)
-- [018 — Checkpoint and log truncation](018-checkpoint-and-log-truncation.md)
+- [013 — Recovery and torn writes](013-recovery-and-torn-writes.md)
+- [014 — Checkpoint and log truncation](014-checkpoint-and-log-truncation.md)
 
 ## Transactions
 
@@ -42,26 +42,26 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 
 ## Execution
 
-- [024 — Execution model](024-execution-model.md)
-- [025 — Plan search](025-plan-search.md)
-- [026 — Session scheduling](026-session-scheduling.md)
-- [027 — Analytical storage](027-analytical-storage.md)
+- [015 — Execution model](015-execution-model.md)
+- [016 — Plan search](016-plan-search.md)
+- [017 — Session scheduling](017-session-scheduling.md)
+- [018 — Analytical storage](018-analytical-storage.md)
 
 ## Operations
 
-- [028 — Archive protocol](028-archive-protocol.md)
-- [029 — Base backups](029-base-backups.md)
-- [030 — Point-in-time recovery](030-point-in-time-recovery.md)
-- [032 — Access control](032-access-control.md)
+- [019 — Archive protocol](019-archive-protocol.md)
+- [020 — Base backups](020-base-backups.md)
+- [021 — Point-in-time recovery](021-point-in-time-recovery.md)
+- [022 — Access control](022-access-control.md)
 - [001 § Change feeds (formerly 033)](001-compatibility-boundary.md#contract-033)
-- [034 — Observability](034-observability.md)
-- [035 — Format upgrades](035-format-upgrades.md)
+- [023 — Observability](023-observability.md)
+- [024 — Format upgrades](024-format-upgrades.md)
 
 ## Cross-record research notes
 
-- **Failover is not read consistency.** [etcd's API guarantees](https://etcd.io/docs/v3.5/learning/api_guarantees/) distinguish default linearizable operations from cheaper, potentially stale reads. ADR 009 adopts that distinction, not etcd's name “serializable” for the stale mode: SQL isolation and replica freshness are separate contracts.
-- **Update amplification depends on workload.** [Uber's migration retrospective](https://www.uber.com/blog/postgres-to-mysql-migration/) is an operator critique, not a universal benchmark. [PostgreSQL's HOT documentation](https://www.postgresql.org/docs/18/storage-hot.html) explains why page space and which columns change matter. For ADR 013, vary fillfactor, row growth and indexed-column updates, and record the actual HOT rate in the PG baseline before attributing a win to undo.
-- **A backup is a dependency chain.** [PostgreSQL continuous archiving](https://www.postgresql.org/docs/18/continuous-archiving.html) requires uninterrupted WAL but not an atomic filesystem snapshot when its online backup protocol is followed. ADR 029 deliberately chooses an immutable checkpoint snapshot to simplify the first backup protocol, not because fuzzy backups are impossible.
+- **Failover is not read consistency.** [etcd's API guarantees](https://etcd.io/docs/v3.5/learning/api_guarantees/) distinguish default linearizable operations from cheaper, potentially stale reads. ADR 007 adopts that distinction, not etcd's name “serializable” for the stale mode: SQL isolation and replica freshness are separate contracts.
+- **Update amplification depends on workload.** [Uber's migration retrospective](https://www.uber.com/blog/postgres-to-mysql-migration/) is an operator critique, not a universal benchmark. [PostgreSQL's HOT documentation](https://www.postgresql.org/docs/18/storage-hot.html) explains why page space and which columns change matter. For ADR 010, vary fillfactor, row growth and indexed-column updates, and record the actual HOT rate in the PG baseline before attributing a win to undo.
+- **A backup is a dependency chain.** [PostgreSQL continuous archiving](https://www.postgresql.org/docs/18/continuous-archiving.html) requires uninterrupted WAL but not an atomic filesystem snapshot when its online backup protocol is followed. ADR 020 deliberately chooses an immutable checkpoint snapshot to simplify the first backup protocol, not because fuzzy backups are impossible.
 
 ## Scope for subsequent review rounds
 

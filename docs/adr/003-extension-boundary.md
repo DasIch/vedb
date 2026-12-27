@@ -1,4 +1,4 @@
-# ADR 005: Extension boundary
+# ADR 003: Extension boundary
 
 Status: Accepted · Area: Contract
 

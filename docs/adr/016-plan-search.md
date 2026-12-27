@@ -1,4 +1,4 @@
-# ADR 025: Plan search
+# ADR 016: Plan search
 
 Status: Accepted · Area: Execution
 

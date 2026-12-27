@@ -1,4 +1,4 @@
-# ADR 036: File I/O mode
+# ADR 025: File I/O mode
 
 Status: Accepted · Area: Persistence
 

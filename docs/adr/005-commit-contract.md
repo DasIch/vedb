@@ -1,10 +1,10 @@
-# ADR 007: Commit acknowledgment policy
+# ADR 005: Commit acknowledgment policy
 
 Status: Accepted · Area: Availability
 
 ## Decision and rationale
 
-Use one commit contract: return SQL `COMMIT` success after the transaction's commit record belongs to the durably committed Raft prefix and the leader has applied the transaction locally. In the three-voter group of ADR 006, the leader and either follower must persist the relevant log prefix. Advance the commit index according to Raft's current-term rule. This keeps acknowledged transactions recoverable across automatic promotion and makes them visible to subsequent transactions on the leader under the applicable isolation rules.
+Use one commit contract: return SQL `COMMIT` success after the transaction's commit record belongs to the durably committed Raft prefix and the leader has applied the transaction locally. In the three-voter group of ADR 004, the leader and either follower must persist the relevant log prefix. Advance the commit index according to Raft's current-term rule. This keeps acknowledged transactions recoverable across automatic promotion and makes them visible to subsequent transactions on the leader under the applicable isolation rules.
 
 Archive committed WAL asynchronously. Report the latest position restorable from a retained base backup and contiguous archived WAL. This position defines disaster recovery after loss of the cluster; the Raft commit index defines durability across ordinary failover.
 

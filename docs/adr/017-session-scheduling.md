@@ -1,4 +1,4 @@
-# ADR 026: Session scheduling
+# ADR 017: Session scheduling
 
 Status: Accepted · Area: Execution
 

@@ -1,4 +1,4 @@
-# ADR 012: Primary layout
+# ADR 009: Primary layout
 
 Status: Accepted · Area: Persistence
 

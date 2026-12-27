@@ -1,4 +1,4 @@
-# ADR 013: Row version placement
+# ADR 010: Row version placement
 
 Status: Accepted · Area: Persistence
 

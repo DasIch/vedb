@@ -1,4 +1,4 @@
-# File I/O: evidence for ADR 036
+# File I/O: evidence for ADR 025
 
 Scope: ordinary filesystem-backed data and transaction logs. Cache bypass, asynchronous submission and stable-storage completion are independent choices.
 

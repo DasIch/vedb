@@ -31,7 +31,7 @@ Include properties for READ COMMITTED visibility after an intervening commit, RE
 
 ## Detailed compatibility contract
 
-These accepted clauses preserve the original decisions, including implementation obligations, exceptions, alternatives, review gates and references. Former numbers are retained for traceability.
+These accepted clauses preserve the original decisions, including implementation obligations, exceptions, alternatives, review gates and references. Former numbers refer to the pre-consolidation register (Git commit 7c24682), not the current ADRs.
 
 - [Values and ordering](#contract-003) (formerly ADR 003)
 - [Catalog and metadata](#contract-004) (formerly ADR 004)
@@ -154,7 +154,7 @@ Use property-based tests through libpq against PostgreSQL 18 and VEDB. Generate 
 
 Record the seed and schedule; shrink rows, operations and scheduling steps while preserving the failure. Keep minimized counterexamples as regression tests. Exercise checker sensitivity with intentionally invalid histories (dirty read, changed repeatable read, nonserializable committed cycle).
 
-Run generated isolation workloads against the production core in the deterministic simulator from ADR 006. Generate fault schedules together with transactions; accelerate rare legal conditions such as page splits and delayed lock wakeups. Reuse a client-history format across simulation and Jepsen-style black-box tests on Kubernetes. Record isolation level, connection target, invocation/completion, observations and known versus ambiguous outcomes. Keep checkers independent of internal state. Use Elle for larger supported workloads and exact SQL models for small predicate-sensitive histories.
+Run generated isolation workloads against the production core in the deterministic simulator from ADR 004. Generate fault schedules together with transactions; accelerate rare legal conditions such as page splits and delayed lock wakeups. Reuse a client-history format across simulation and Jepsen-style black-box tests on Kubernetes. Record isolation level, connection target, invocation/completion, observations and known versus ambiguous outcomes. Keep checkers independent of internal state. Use Elle for larger supported workloads and exact SQL models for small predicate-sensitive histories.
 
 #### References
 

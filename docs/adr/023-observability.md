@@ -1,4 +1,4 @@
-# ADR 034: Observability
+# ADR 023: Observability
 
 Status: Accepted · Area: Operations
 

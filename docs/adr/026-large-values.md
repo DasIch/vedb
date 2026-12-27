@@ -1,4 +1,4 @@
-# ADR 037: Large variable-length values
+# ADR 026: Large variable-length values
 
 Status: Accepted · Area: Persistence
 

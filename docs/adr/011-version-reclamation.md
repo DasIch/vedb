@@ -1,4 +1,4 @@
-# ADR 015: Version reclamation
+# ADR 011: Version reclamation
 
 Status: Accepted · Area: Persistence
 
@@ -8,7 +8,7 @@ Who establishes that obsolete row and index versions are safe to reuse, and what
 
 ## Contract
 
-For the undo prototype in ADR 013, track snapshot visibility and rollback dependencies. Use a conservative safe horizon and an incremental purge queue. Discover candidates from committed update/delete history; in bounded batches prune obsolete undo and stale index entries, and recycle deleted row handles only after outstanding references are safe. Keep the chain needed to reconstruct the oldest eligible version, including intermediate deltas. Budget purge IO and expose horizon age, oldest blocker, retained bytes (estimated), purge backlog and reusable capacity.
+For the undo prototype in ADR 010, track snapshot visibility and rollback dependencies. Use a conservative safe horizon and an incremental purge queue. Discover candidates from committed update/delete history; in bounded batches prune obsolete undo and stale index entries, and recycle deleted row handles only after outstanding references are safe. Keep the chain needed to reconstruct the oldest eligible version, including intermediate deltas. Budget purge IO and expose horizon age, oldest blocker, retained bytes (estimated), purge backlog and reusable capacity.
 
 A replica can serve an old snapshot while its apply position advances. Before it applies a replicated cleanup that would invalidate that snapshot, it must either delay replay or explicitly cancel the conflicting query/transaction. Prefer bounded replay delay followed by cancellation on the replica rather than letting an isolated reader indefinitely pin primary storage. Make retention limits and cancellations observable. On the primary, prefer warnings and purge catch-up first; treat snapshot expiration or write backpressure under storage pressure as an explicit operator policy. Choose defaults against the migration contract in ADR 001.
 

@@ -1,4 +1,4 @@
-# ADR 006: Replication unit and leader election
+# ADR 004: Replication unit and leader election
 
 Status: Accepted · Area: Availability
 

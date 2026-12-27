@@ -1,4 +1,4 @@
-# ADR 035: Format upgrades
+# ADR 024: Format upgrades
 
 Status: Accepted · Area: Operations
 

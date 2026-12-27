@@ -1,4 +1,4 @@
-# ADR 017: Recovery and torn writes
+# ADR 013: Recovery and torn writes
 
 Status: Accepted · Area: Persistence
 

@@ -1,4 +1,4 @@
-# ADR 032: Access control
+# ADR 022: Access control
 
 Status: Accepted · Area: Operations
 

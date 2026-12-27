@@ -1,4 +1,4 @@
-# ADR 027: Row-oriented OLTP storage
+# ADR 018: Row-oriented OLTP storage
 
 Status: Accepted · Area: Execution
 
