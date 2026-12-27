@@ -294,7 +294,7 @@ impl Core {
             rows: vec![],
             tag: String::new(),
         };
-        let missing = error("0A000", "unknown table");
+        let missing = error("42P01", "unknown table");
         let bad_column = error("42703", "unknown column");
         let failed = matches!(session, State::Failed(_));
         let (id, mut page) = match statement {
