@@ -89,7 +89,7 @@ impl Sim {
             if let Some(result) = reply {
                 let decision = result.unwrap();
                 *session = decision.session;
-                return decision.reply.unwrap().rows;
+                return decision.reply.unwrap().collect_rows();
             }
         }
         panic!("query stalled: {sql}");
@@ -218,7 +218,7 @@ fn replica_hides_provisional_rows_and_stays_read_only_after_promotion() {
             .unwrap()
             .unwrap();
         reader = decision.session;
-        decision.reply.map(|r| r.rows).map_err(|e| e.code)
+        decision.reply.map(|r| r.collect_rows()).map_err(|e| e.code)
     };
     assert!(local(&mut sim, "select * from t").unwrap().is_empty());
     drop(pause);

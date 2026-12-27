@@ -15,7 +15,7 @@ fn step(core: &mut Core, session: &mut Session, sql: &str) -> Result<ResultSet, 
 fn rows(core: &Core, session: &Session) -> Vec<i32> {
     let read = core.decide(session, "select * from t", core.applied + 1);
     assert!(read.proposal.is_none());
-    let mut rows = read.reply.unwrap().rows;
+    let mut rows = read.reply.unwrap().collect_rows();
     rows.sort_unstable();
     rows
 }
@@ -139,7 +139,7 @@ fn visibility_survives_page_rollover_and_later_full_images() {
     for _ in 0..=(SIZE - HEADER) / 6 {
         step(&mut core, &mut a, "insert into t values (1)").unwrap();
     }
-    assert_eq!(core.pages.len(), 2);
+    assert_eq!(core.heap.read().unwrap().pages.len(), 2);
     step(&mut core, &mut b, "insert into t values (2)").unwrap();
     assert_eq!(rows(&core, &b), [2]);
     step(&mut core, &mut a, "rollback").unwrap();
@@ -200,4 +200,44 @@ fn failed_binding_preserves_writer_until_rollback() {
     );
     assert!(core.unfinished().is_empty());
     assert!(rows(&core, &session).is_empty());
+}
+
+#[test]
+fn tiny_pulls_keep_one_snapshot_and_release_the_heap() {
+    let mut core = Core::default();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    step(&mut core, &mut a, "create table t (v int)").unwrap();
+    step(&mut core, &mut a, "begin").unwrap();
+    for i in 0..700 {
+        step(&mut core, &mut a, &format!("insert into t values ({i})")).unwrap();
+    }
+    step(&mut core, &mut b, "begin").unwrap();
+    step(&mut core, &mut b, "insert into t values (700)").unwrap();
+    let mut scan = step(&mut core, &mut a, "select * from t").unwrap();
+    let mut batch = [0; 3];
+    assert_eq!(scan.pull(&mut batch), 3);
+    assert_eq!(batch, [0, 1, 2]);
+    step(&mut core, &mut b, "commit").unwrap();
+    step(&mut core, &mut b, "insert into t values (701)").unwrap();
+    let mut expected = 3..700;
+    loop {
+        let n = scan.pull(&mut batch);
+        if n == 0 {
+            break;
+        }
+        for &value in &batch[..n] {
+            assert_eq!(expected.next(), Some(value));
+        }
+    }
+    assert_eq!(expected.next(), None);
+    assert_eq!(scan.tag, "SELECT 700");
+    assert_eq!(Arc::strong_count(&core.heap), 1);
+    assert_eq!(rows(&core, &a), (0..702).collect::<Vec<_>>());
+
+    let mut interrupted = step(&mut core, &mut a, "select * from t").unwrap();
+    assert_eq!(interrupted.pull(&mut batch), 3);
+    assert!(core.heap.try_write().is_ok());
+    drop(interrupted);
+    assert_eq!(Arc::strong_count(&core.heap), 1);
 }
