@@ -35,6 +35,8 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 
 ## Transactions
 
+- [028 — Transaction lifecycle across SQL, WAL and Raft](028-transaction-lifecycle.md)
+
 - [001 § Isolation contract (formerly 019)](001-compatibility-boundary.md#contract-019)
 - [001 § Locking and deadlocks (formerly 020)](001-compatibility-boundary.md#contract-020)
 - [001 § Atomicity scope (formerly 021)](001-compatibility-boundary.md#contract-021)
