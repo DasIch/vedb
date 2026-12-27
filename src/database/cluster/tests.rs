@@ -192,3 +192,45 @@ fn journal_is_bound_to_the_member_and_peer_list() {
     assert!(open(1, [56001, 56002, 56004]).is_err());
     drop(open(1, ports).unwrap());
 }
+
+#[test]
+fn replica_hides_provisional_rows_and_stays_read_only_after_promotion() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut writer = Session::default();
+    sim.sql(leader, &mut writer, "create table t(v int)");
+    sim.sql(leader, &mut writer, "begin");
+    sim.sql(leader, &mut writer, "insert into t values(42)");
+    sim.tick();
+    let follower = 1;
+    let before = sim.members[follower].node.core.applied;
+    assert_eq!(before, sim.members[leader].node.core.applied);
+    assert_eq!(sim.members[follower].node.core.unfinished().len(), 1);
+    let pause = tempfile::NamedTempFile::new().unwrap();
+    sim.members[follower].pause_file = Some(pause.path().into());
+    sim.sql(leader, &mut writer, "commit");
+    sim.tick();
+    assert_eq!(
+        sim.members[follower].deferred.last().unwrap().index,
+        sim.members[leader].node.core.applied
+    );
+    assert_eq!(sim.members[follower].node.core.applied, before);
+    let mut reader = Session::replica();
+    let mut local = |sim: &mut Sim, sql: &str| {
+        let decision = sim.members[follower]
+            .start(std::mem::take(&mut reader), sql.into())
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        reader = decision.session;
+        decision.reply.map(|r| r.rows).map_err(|e| e.code)
+    };
+    assert!(local(&mut sim, "select * from t").unwrap().is_empty());
+    drop(pause);
+    sim.tick();
+    assert_eq!(local(&mut sim, "select * from t").unwrap(), [42]);
+    sim.cut = Some(leader);
+    assert_eq!(sim.elect(), follower);
+    assert_eq!(local(&mut sim, "create table u(v int)"), Err("25006"));
+    assert_eq!(local(&mut sim, "insert into t values(7)"), Err("25006"));
+}

@@ -23,7 +23,12 @@ def relay(index, proxy, target, isolated):
     while True:
         conn, _ = proxy.accept()
         with conn:
-            data = conn.makefile("rb").read()
+            try:
+                data = conn.makefile("rb").read()
+            except ConnectionResetError:
+                continue
+            if len(data) < 4 or len(data) - 4 < int.from_bytes(data[:4], "big"):
+                continue  # voter killed mid-frame
             # Raft protobuf starts with msg_type, to and from (small varints).
             assert data[4:10:2] == b"\x08\x10\x18" and data[7] == index
             if index in isolated or data[9] in isolated:
@@ -72,8 +77,61 @@ def cut_commit(proxy, endpoint, forwarded):
                     client.sendall(data)
 
 
+def lagging_replica(leader, follower):
+    endpoint = replicas[follower]
+    show = "show vedb_applied_index"
+    read = "select * from lag"
+    assert sql(replicas[leader], show).returncode != 0
+    sql(ports[leader], "create table lag(v int)", "insert into lag values (1)").check_returncode()
+    args = ["psql", "-XAtq", "-h", HOST, "-p", str(endpoint)]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=dict(os.environ, PGSSLMODE="disable",
+                          PGGSSENCMODE="disable")) as client:
+        def query(statement):
+            client.stdin.write(f"{statement};\n\\echo END :SQLSTATE\n".encode())
+            client.stdin.flush()
+            output = b""
+            while select.select([client.stdout], [], [], 5)[0]:
+                data = os.read(client.stdout.fileno(), 4096)
+                assert data, output
+                output += data
+                if b"END " in output and output.endswith(b"\n"):
+                    return output.decode()
+            raise AssertionError(output)
+
+        def wait_for(rows):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                result = query(read)
+                if result == rows + "END 00000\n":
+                    return
+                time.sleep(0.05)
+            raise AssertionError(result)
+
+        try:
+            wait_for("1\n")
+            pause = Path(root) / str(follower) / "pause"
+            pause.touch()
+            before = query(show)
+            sql(ports[leader], "begin", "insert into lag values (2)",
+                "insert into lag values (3)", "commit").check_returncode()
+            assert sql(ports[leader], read).stdout == "1\n2\n3\n"
+            assert query(read) == "1\nEND 00000\n"
+            assert query(show) == before
+            assert query("begin") == "END 00000\n"
+            assert query("insert into lag values (4)").endswith("END 25006\n")
+            assert query(read).endswith("END 25P02\n")
+            assert query("rollback") == "END 00000\n"
+            pause.unlink()
+            wait_for("1\n2\n3\n")
+            assert int(query(show).split()[0]) > int(before.split()[0])
+        finally:
+            client.terminate()
+
+
 def start(i):
-    env = dict(os.environ, VEDB_NODE_ID=str(i), VEDB_PORT=str(ports[i]),
+    env = dict(os.environ, VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
+               VEDB_TEST_PAUSE_APPLY_FILE=str(Path(root) / str(i) / "pause"), VEDB_PORT=str(ports[i]),
                VEDB_DATA_DIR=str(Path(root) / str(i)), VEDB_RAFT_PORT=str(targets[i]),
                VEDB_PEERS=",".join(str(port(p)) for p in proxies))
     processes[i] = subprocess.Popen(["target/debug/vedb"], env=env)
@@ -89,9 +147,10 @@ nodes = range(1, 4)
 isolated = set()
 processes = {}
 proxies = [listener() for _ in nodes]
-reserved = [listener() for _ in range(6)]
+reserved = [listener() for _ in range(9)]
 ports = dict(zip(nodes, map(port, reserved)))
-targets = dict(zip(nodes, map(port, reserved[3:])))
+targets = dict(zip(nodes, map(port, reserved[3:6])))
+replicas = dict(zip(nodes, map(port, reserved[6:])))
 for sock in reserved:
     sock.close()
 with tempfile.TemporaryDirectory() as root:
@@ -101,6 +160,7 @@ with tempfile.TemporaryDirectory() as root:
                              daemon=True).start()
             start(i)
         leader = primary(nodes)
+        lagging_replica(leader, next(i for i in nodes if i != leader))
         read = "select * from t"
         sql(ports[leader], "create table t(v int)", "begin", "insert into t values (42)",
             "commit").check_returncode()

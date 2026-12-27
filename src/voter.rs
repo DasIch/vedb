@@ -41,6 +41,10 @@ impl Voter {
         self.node.tick();
     }
 
+    pub(crate) fn is_follower(&self) -> bool {
+        self.node.raft.state == raft::StateRole::Follower
+    }
+
     pub(crate) fn leader_term(&self) -> Option<u64> {
         (self.node.raft.state == raft::StateRole::Leader).then_some(self.node.raft.term)
     }

@@ -83,6 +83,7 @@ fn constant(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
 }
 
 pub(crate) enum Statement {
+    AppliedIndex,
     Begin,
     Commit,
     Rollback,
@@ -94,6 +95,7 @@ pub(crate) enum Statement {
 
 pub struct ResultSet {
     pub column: Option<String>,
+    pub text: Option<String>,
     pub rows: Vec<i32>,
     pub tag: String,
 }
@@ -111,6 +113,7 @@ pub(crate) fn statement(sql: &str) -> Result<Statement, Diagnostic> {
         position: 1,
     };
     match tokens.as_slice() {
+        ["show", "vedb_applied_index"] => Ok(Statement::AppliedIndex),
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
         | ["begin", modes @ ..] => match modes {
