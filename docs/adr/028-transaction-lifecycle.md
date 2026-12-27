@@ -28,3 +28,13 @@ Interleave a transaction larger than the memory budget with a small committing t
 - [InnoDB crash recovery](https://dev.mysql.com/doc/refman/8.4/en/innodb-recovery.html)
 - [SQLite WAL format](https://www.sqlite.org/fileformat2.html#walformat)
 - [CockroachDB transaction layer](https://www.cockroachlabs.com/docs/stable/architecture/transaction-layer)
+
+## Accepted amendment: voter append durability
+
+Use an append-only segmented journal with framed, checksummed batches. Append success through N promises that a restart recovers the matching prefix through N, absent a later legitimate replacement. This is local durability, not quorum commitment. Persist term/vote changes before sending dependent responses. Group flushes are allowed; acknowledge only after the covering flush, including required segment creation metadata, is durable.
+
+Replace an uncommitted suffix logically: journal its replacement boundary and replacement entries as one recoverable batch. Retain the old bytes until safe compaction. Before acknowledgment, a crash may recover the old suffix or complete replacement; after acknowledgment it must recover the replacement. Never replace committed history. Distinguish an incomplete tail from corruption in established durable history; fence and repair the replica on the latter.
+
+A transactional embedded store could atomically persist entries and hard state but adds another journal/compaction path under the database redo stream. Test power loss across all write, rollover, flush and response boundaries, including hard-state updates; verify matched prefixes and no loss of committed entries.
+
+References: [etcd Raft storage contract](https://github.com/etcd-io/raft#usage), [SQLite WAL framing](https://www.sqlite.org/fileformat2.html#walformat).

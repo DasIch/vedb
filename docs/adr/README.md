@@ -10,6 +10,7 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 - [001 § Values and ordering (formerly 003)](001-compatibility-boundary.md#contract-003)
 - [001 § Catalog and metadata (formerly 004)](001-compatibility-boundary.md#contract-004)
 - [003 — Extension boundary](003-extension-boundary.md)
+- [034 — Database namespaces within a cluster](034-database-namespaces.md)
 
 ## Availability
 
