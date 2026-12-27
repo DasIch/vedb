@@ -53,9 +53,11 @@ impl Journal {
         match (identity, member.try_exists()?) {
             (None, false) => {}
             (Some(id), false) if names.is_empty() => {
-                let mut file = File::create_new(member)?;
+                let temp = path.join("member.tmp");
+                let mut file = File::create(&temp)?;
                 file.write_all(id.as_bytes())?;
                 file.sync_all()?;
+                fs::rename(temp, member)?;
                 dir.sync_all()?;
             }
             (Some(id), true) if fs::read_to_string(&member)? == id => {}

@@ -1,7 +1,9 @@
 //! One thread owns the voter. SQL requests are serialized by the server,
 //! but replication and elections continue while a statement waits for quorum.
 use super::*;
+mod membership;
 use crate::core::Decision;
+use membership::slot;
 use protobuf::Message as _;
 use raft::eraftpb::Message;
 use std::{
@@ -19,6 +21,7 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 
 struct Replica<W> {
     node: Node<W>,
+    join: Option<u64>,
     pause_file: Option<std::path::PathBuf>,
     deferred: Vec<raft::eraftpb::Entry>,
     ready_term: Option<u64>,
@@ -55,6 +58,7 @@ impl<W: Wal> Replica<W> {
                 core: Core::default(),
                 failed: false,
             },
+            join: None,
             pause_file: None,
             deferred: Vec::new(),
             ready_term: None,
@@ -63,6 +67,16 @@ impl<W: Wal> Replica<W> {
     }
 
     fn start(&mut self, session: Session, sql: String) -> io::Result<Option<Reply>> {
+        if self.node.voter.retired(self.node.voter.id()) {
+            return Ok(Some(Err(fenced())));
+        }
+        if self.joining() {
+            return Ok(Some(Err(Diagnostic {
+                code: "08006",
+                message: "replacement waiting for Raft quorum and catch-up",
+                position: 1,
+            })));
+        }
         if session.replica {
             let decision = self
                 .node
@@ -114,6 +128,9 @@ impl<W: Wal> Replica<W> {
                     self.node.apply(output)?;
                 }
             }
+            if self.reconcile()? {
+                continue;
+            }
             let Some(mut request) = self.pending.take() else {
                 return Ok(None);
             };
@@ -155,7 +172,10 @@ impl<W: Wal> Replica<W> {
 }
 
 enum Event {
-    Admit(SyncSender<bool>),
+    Admit {
+        replica: bool,
+        reply: SyncSender<bool>,
+    },
     Peer(Message),
     Query(Session, String, SyncSender<Reply>),
 }
@@ -178,20 +198,36 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
-    pub fn open(path: &Path, id: u64, ports: [u16; 3], bind: Option<u16>) -> io::Result<Self> {
-        if !VOTERS.contains(&id)
+    pub fn open(
+        path: &Path,
+        id: u64,
+        ports: [u16; 3],
+        bind: Option<u16>,
+        cluster: u64,
+        bootstrap: bool,
+    ) -> io::Result<Self> {
+        if cluster == 0
+            || !VOTERS.contains(&id)
             || ports.contains(&0)
             || (0..3).any(|i| ports[..i].contains(&ports[i]))
         {
             return Err(io::Error::other(
-                "expected node 1..3 and three distinct peer ports",
+                "expected nonzero cluster ID, node 1..3 and three distinct peer ports",
             ));
         }
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, bind.unwrap_or(ports[id as usize - 1])))?;
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
-        let journal = Journal::open_member(path, &store, Some(&format!("{id} {ports:?}")))?;
+        let (id, identity) = membership::identity(path, id, ports, cluster, bootstrap)?;
+        let journal = Journal::open_member(path, &store, Some(&identity))?;
         let mut replica = Replica::recover(id, store, journal)?;
+        // Replay committed membership before accepting packets or ticking.
+        replica.drive(|_| {})?;
+        if replica.joining() {
+            eprintln!(
+                "Member {id} waiting for surviving Raft quorum to authorize replacement and catch-up"
+            );
+        }
         replica.pause_file = std::env::var_os("VEDB_TEST_PAUSE_APPLY_FILE").map(Into::into);
         let (tx, rx) = mpsc::sync_channel(256);
         let address = listener.local_addr()?;
@@ -202,17 +238,14 @@ impl Cluster {
                 let Some(incoming) = incoming.upgrade() else {
                     break;
                 };
-                if let Ok(msg) = receive(socket)
-                    && msg.to == id
-                    && msg.from != id
-                    && VOTERS.contains(&msg.from)
+                if let Ok(msg) = receive(socket, cluster)
                     && incoming.send(Event::Peer(msg)).is_err()
                 {
                     break;
                 }
             }
         });
-        let peers = ports.map(sender);
+        let peers = ports.map(|port| sender(port, cluster));
         let driver = thread::spawn(move || {
             if let Err(error) = replica.run(rx, peers) {
                 eprintln!("Raft stopped: {error}");
@@ -226,9 +259,22 @@ impl Cluster {
     }
 
     pub fn replica_session(&self) -> Option<Session> {
+        self.admit(true)
+    }
+
+    pub fn admit(&self, replica: bool) -> Option<Session> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.events.as_ref()?.send(Event::Admit(tx)).ok()?;
-        rx.recv().ok()?.then(Session::replica)
+        self.events
+            .as_ref()?
+            .send(Event::Admit { replica, reply: tx })
+            .ok()?;
+        rx.recv().ok()?.then(|| {
+            if replica {
+                Session::replica()
+            } else {
+                Session::default()
+            }
+        })
     }
 
     pub fn execute_in(
@@ -259,16 +305,25 @@ impl Replica<Journal> {
         loop {
             let reply = if Instant::now() >= next {
                 next = Instant::now() + TICK;
-                self.node.voter.tick();
+                self.tick(|msg| {
+                    let _ = peers[slot(msg.to)].try_send(msg);
+                });
                 None
             } else {
                 match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                    Ok(Event::Admit(tx)) => {
-                        let _ = tx.send(self.node.voter.is_follower());
+                    Ok(Event::Admit { replica, reply }) => {
+                        let voter = &self.node.voter;
+                        let available = if replica {
+                            voter.is_follower() && voter.has_leader()
+                        } else {
+                            voter.leader_term().is_some()
+                        };
+                        let _ =
+                            reply.send(available && !self.joining() && !voter.retired(voter.id()));
                         None
                     }
                     Ok(Event::Peer(msg)) => {
-                        self.node.voter.step(msg)?;
+                        self.receive(msg)?;
                         None
                     }
                     Ok(Event::Query(session, sql, tx)) => {
@@ -281,7 +336,7 @@ impl Replica<Journal> {
             };
             let progress = self.drive(|msg| {
                 // A full queue is packet loss. Raft retries on heartbeats.
-                let _ = peers[msg.to as usize - 1].try_send(msg);
+                let _ = peers[slot(msg.to)].try_send(msg);
             })?;
             if let Some(result) = reply.or(progress) {
                 let _ = client.take().unwrap().send(result);
@@ -290,7 +345,7 @@ impl Replica<Journal> {
     }
 }
 
-fn receive(mut socket: TcpStream) -> io::Result<Message> {
+fn receive(mut socket: TcpStream, cluster: u64) -> io::Result<Message> {
     socket.set_read_timeout(Some(TIMEOUT))?;
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
@@ -300,10 +355,15 @@ fn receive(mut socket: TcpStream) -> io::Result<Message> {
     }
     let mut bytes = vec![0; len];
     socket.read_exact(&mut bytes)?;
+    let mut tag = [0; 8];
+    socket.read_exact(&mut tag)?;
+    if tag != cluster.to_be_bytes() {
+        return Err(io::Error::other("foreign cluster"));
+    }
     Ok(Message::parse_from_bytes(&bytes)?)
 }
 
-fn sender(port: u16) -> SyncSender<Message> {
+fn sender(port: u16, cluster: u64) -> SyncSender<Message> {
     let (tx, rx) = mpsc::sync_channel::<Message>(32);
     thread::spawn(move || {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -315,7 +375,9 @@ fn sender(port: u16) -> SyncSender<Message> {
                     .write_all(&(bytes.len() as u32).to_be_bytes())
                     .is_ok()
             {
-                let _ = socket.write_all(&bytes);
+                let _ = socket
+                    .write_all(&bytes)
+                    .and_then(|_| socket.write_all(&cluster.to_be_bytes()));
             }
         }
     });

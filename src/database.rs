@@ -99,7 +99,8 @@ impl<W: Wal> Node<W> {
     }
 
     fn apply(&mut self, output: Output) -> io::Result<()> {
-        for entry in output.committed {
+        for mut entry in output.committed {
+            self.voter.apply_entry(&mut entry)?;
             self.core
                 .apply_committed(entry.index, &entry.data)
                 .map_err(io::Error::other)?;

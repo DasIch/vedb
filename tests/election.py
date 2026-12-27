@@ -1,4 +1,5 @@
 """Black-box failover with stock psql and loopback TCP fault injection."""
+import itertools
 import os
 import select
 import socket
@@ -19,6 +20,29 @@ def port(sock):
     return sock.getsockname()[1]
 
 
+def fields(payload):
+    """Read varints and length-delimited fields from Raft protobufs."""
+    stream = iter(payload)
+
+    def varint():
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = next(stream)
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise AssertionError("invalid varint")
+
+    for tag in stream:
+        assert tag < 128 and tag % 8 in (0, 2)
+        yield tag >> 3, varint() if tag % 8 == 0 else bytes(itertools.islice(stream, varint()))
+
+
+def leaves_joint(entry):
+    record = dict(fields(entry))
+    return record.get(1) == 2 and not record.get(4)
+
+
 def relay(index, proxy, target, isolated):
     while True:
         conn, _ = proxy.accept()
@@ -27,11 +51,21 @@ def relay(index, proxy, target, isolated):
                 data = conn.makefile("rb").read()
             except ConnectionResetError:
                 continue
-            if len(data) < 4 or len(data) - 4 < int.from_bytes(data[:4], "big"):
+            if len(data) < 4 or len(data) - 12 < int.from_bytes(data[:4], "big"):
                 continue  # voter killed mid-frame
-            # Raft protobuf starts with msg_type, to and from (small varints).
-            assert data[4:10:2] == b"\x08\x10\x18" and data[7] == index
-            if index in isolated or data[9] in isolated:
+            message = fields(data[4:-8])
+            kind, destination, origin = (next(message)[1] for _ in range(3))
+            if hold_leave.is_set() and kind == 3 and any(
+                    leaves_joint(entry) for tag, entry in message if tag == 7):
+                leaving.set()
+                continue
+            if index in blocked:
+                if destination > 3 and kind == 3:
+                    learner_append.set()
+                continue
+            assert (destination - 1) % 3 + 1 == index
+            source = (origin - 1) % 3 + 1
+            if index in isolated or source in isolated:
                 continue
             try:
                 with socket.create_connection((HOST, target), timeout=1) as peer:
@@ -129,8 +163,8 @@ def lagging_replica(leader, follower):
             client.terminate()
 
 
-def start(i):
-    env = dict(os.environ, VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
+def start(i, bootstrap=False):
+    env = dict(os.environ, VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
                VEDB_TEST_PAUSE_APPLY_FILE=str(Path(root) / str(i) / "pause"), VEDB_PORT=str(ports[i]),
                VEDB_DATA_DIR=str(Path(root) / str(i)), VEDB_RAFT_PORT=str(targets[i]),
                VEDB_PEERS=",".join(str(port(p)) for p in proxies))
@@ -143,6 +177,83 @@ def kill(i):
     process.wait()
 
 
+def replace_volume(leader):
+    lost, stale = sorted(set(nodes) - {leader})
+    volume = Path(root) / str(lost)
+    retired = Path(root) / "retired"
+    replacement = Path(root) / "replacement"
+    read = "select * from durable"
+    isolated.add(stale)
+    sql(ports[leader], "create table durable(v int)", "begin",
+        "insert into durable values(123)", "commit").check_returncode()
+    kill(lost)
+    volume.rename(retired)
+    kill(leader)
+    isolated.clear()
+    start(lost)
+    time.sleep(2)
+    for i in [lost, stale]:
+        assert sql(ports[i], "insert into durable values(0)").returncode != 0
+        assert sql(ports[i], "select 1").returncode != 0
+    assert "quorum" in sql(ports[lost], read).stderr
+    assert sql(replicas[lost], read).returncode != 0
+    identity = (volume / "member").read_text()
+    assert int(identity.split()[0]) > 3
+
+    # Drop replication to the learner while allowing discovery requests out.
+    blocked.add(lost)
+    start(leader)
+    assert sql(ports[primary(nodes)], read).stdout == "123\n"
+    assert learner_append.wait(5)
+    kill(lost)
+    start(lost)
+    hold_leave.set()
+    blocked.clear()
+    # Interrupt the leader after it enters joint consensus but before
+    # either follower can acknowledge the final configuration.
+    assert leaving.wait(10)
+    kill(leader)
+    hold_leave.clear()
+    start(leader)
+    deadline = time.monotonic() + 10
+    while sql(replicas[lost], read).stdout != "123\n":
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    assert (volume / "member").read_text() == identity
+    kill(leader)
+    assert sql(ports[primary(processes)], read).stdout == "123\n"
+
+    # A retired disk and one survivor cannot form a quorum.
+    kill(lost)
+    volume.rename(replacement)
+    retired.rename(volume)
+    start(lost)
+    time.sleep(2)
+    for i in processes:
+        assert sql(ports[i], "select 1").returncode != 0
+    kill(lost)
+    volume.rename(retired)
+    replacement.rename(volume)
+    start(lost)
+    assert sql(ports[primary(processes)], read).stdout == "123\n"
+
+    kill(lost)
+    volume.rename(replacement)
+    start(lost)
+    (Path(root) / str(leader)).rename(Path(root) / "second-loss")
+    start(leader)
+    time.sleep(2)
+    for i in nodes:
+        result = sql(ports[i], "select 1")
+        assert result.returncode != 0
+        if i != stale:
+            assert "quorum" in result.stderr
+
+
+hold_leave = threading.Event()
+leaving = threading.Event()
+blocked = set()
+learner_append = threading.Event()
 nodes = range(1, 4)
 isolated = set()
 processes = {}
@@ -158,7 +269,7 @@ with tempfile.TemporaryDirectory() as root:
         for i in nodes:
             threading.Thread(target=relay, args=(i, proxies[i-1], targets[i], isolated),
                              daemon=True).start()
-            start(i)
+            start(i, bootstrap=True)
         leader = primary(nodes)
         lagging_replica(leader, next(i for i in nodes if i != leader))
         read = "select * from t"
@@ -191,6 +302,7 @@ with tempfile.TemporaryDirectory() as root:
         for i in nodes:
             start(i)
         assert sql(ports[primary(nodes)], read).stdout == rows
+        replace_volume(primary(nodes))
     finally:
         for i in list(processes):
             kill(i)

@@ -1,0 +1,147 @@
+use super::*;
+use raft::eraftpb::{
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType::*, ConfChangeV2, MessageType,
+};
+
+// The low residue routes packets. Only the complete ID identifies a voter.
+pub(super) fn slot(id: u64) -> usize {
+    ((id - 1) % 3) as usize
+}
+
+pub(super) fn identity(
+    path: &Path,
+    ordinal: u64,
+    ports: [u16; 3],
+    cluster: u64,
+    bootstrap: bool,
+) -> io::Result<(u64, String)> {
+    let member = path.join("member");
+    let id = if member.try_exists()? {
+        std::fs::read_to_string(member)?
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&id| id != 0 && slot(id) == slot(ordinal))
+            .ok_or_else(|| io::Error::other("invalid member identity"))?
+    } else if bootstrap {
+        ordinal
+    } else {
+        let mut bytes = [0; 8];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        (1 + (u64::from_le_bytes(bytes) >> 2)) * 3 + ordinal
+    };
+    Ok((id, format!("{id} {cluster} {ordinal} {ports:?}")))
+}
+
+impl<W: Wal> Replica<W> {
+    pub(super) fn joining(&self) -> bool {
+        let v = &self.node.voter;
+        let conf = v.membership();
+        v.id() > 3
+            && !v.retired(v.id())
+            && (!conf.voters.contains(&v.id())
+                || (!conf.voters_outgoing.is_empty() && !conf.voters_outgoing.contains(&v.id())))
+    }
+
+    pub(super) fn tick(&mut self, mut send: impl FnMut(Message)) {
+        let voter = &mut self.node.voter;
+        voter.tick();
+        if self.joining() {
+            let from = self.node.voter.id();
+            for to in VOTERS {
+                if slot(to) != slot(from) {
+                    // A termless join request is addressed to a discovery slot.
+                    // Never pass a network proposal through to RawNode.
+                    let mut msg = Message {
+                        from,
+                        to,
+                        ..Default::default()
+                    };
+                    msg.set_msg_type(MessageType::MsgPropose);
+                    send(msg);
+                }
+            }
+        }
+    }
+
+    pub(super) fn receive(&mut self, msg: Message) -> io::Result<()> {
+        let v = &mut self.node.voter;
+        if msg.from == 0 || msg.to == 0 || v.retired(msg.from) || slot(msg.from) == slot(v.id()) {
+            return Ok(());
+        }
+        if msg.get_msg_type() == MessageType::MsgPropose {
+            if msg.from > 3
+                && v.leader_term().is_some()
+                && v.membership().voters.iter().all(|&id| id != msg.from)
+            {
+                self.join = Some(msg.from);
+            }
+            return Ok(());
+        }
+        if msg.to != v.id() {
+            return Ok(());
+        }
+        if matches!(
+            msg.get_msg_type(),
+            MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
+        ) && !v.membership().voters.contains(&v.id())
+        {
+            return Ok(());
+        }
+        v.step(msg)
+    }
+
+    // Reconstruct the next step from committed configuration on every leader.
+    // Wait for the current term barrier and any outstanding proposal first.
+    pub(super) fn reconcile(&mut self) -> io::Result<bool> {
+        let v = &mut self.node.voter;
+        if v.leader_term().is_none() {
+            self.join = None;
+            return Ok(false);
+        }
+        if self.node.core.applied + 1 != v.next_index() {
+            return Ok(false);
+        }
+        let conf = v.membership();
+        let mut change = ConfChangeV2::default();
+        let mut add = |node_id, kind| {
+            let mut item = ConfChangeSingle {
+                node_id,
+                ..Default::default()
+            };
+            item.set_change_type(kind);
+            change.mut_changes().push(item);
+        };
+        if !conf.voters_outgoing.is_empty() {
+            // Empty V2 leaves joint consensus.
+        } else if let Some(&id) = conf.learners.first() {
+            if v.caught_up(id) {
+                let old = *conf
+                    .voters
+                    .iter()
+                    .find(|&&old| slot(old) == slot(id))
+                    .unwrap();
+                add(old, RemoveNode);
+                add(id, AddNode);
+                change.set_transition(ConfChangeTransition::Explicit);
+            } else if self
+                .join
+                .is_some_and(|new| slot(new) == slot(id) && new != id && !v.retired(new))
+            {
+                add(id, RemoveNode);
+            } else {
+                return Ok(false);
+            }
+        } else if let Some(id) = self
+            .join
+            .take()
+            .filter(|id| !v.retired(*id) && !conf.voters.contains(id))
+        {
+            add(id, AddLearnerNode);
+        } else {
+            return Ok(false);
+        }
+        v.change(change)?;
+        Ok(true)
+    }
+}
