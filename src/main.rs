@@ -1,4 +1,6 @@
-mod sql;
+use std::sync::{Arc, Mutex};
+use vedb::Database;
+type Shared = Arc<Mutex<Database>>;
 
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
@@ -11,11 +13,14 @@ async fn main() -> io::Result<()> {
         .parse()
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid VEDB_PORT"))?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
+    let db = Arc::new(Mutex::new(Database::open(std::path::Path::new(&path))?));
     println!("Listening on {}", listener.local_addr()?);
     loop {
         let (socket, _) = listener.accept().await?;
+        let db = db.clone();
         tokio::spawn(async move {
-            if let Err(error) = session(socket).await
+            if let Err(error) = session(socket, db).await
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
@@ -85,8 +90,10 @@ async fn startup(conn: &mut Connection) -> io::Result<()> {
     Ok(())
 }
 
-async fn query(conn: &mut Connection, sql: &str) -> io::Result<()> {
-    let rows = match sql::execute(sql) {
+async fn query(conn: &mut Connection, sql: &str, db: Shared) -> io::Result<()> {
+    let sql = sql.to_owned();
+    let result = match tokio::task::spawn_blocking(move || db.lock().unwrap().execute(&sql)).await?
+    {
         Ok(rows) => rows,
         Err(error) => {
             let fields = format!(
@@ -96,36 +103,35 @@ async fn query(conn: &mut Connection, sql: &str) -> io::Result<()> {
             return send(conn, b'E', fields.as_bytes()).await;
         }
     };
-    let mut count = 0;
-    for value in rows {
-        if count == 0 {
-            let mut description = Vec::new();
-            description.write_u16(1).await?;
-            description.extend_from_slice(b"?column?\0");
-            description.write_u32(0).await?; // no table
-            description.write_u16(0).await?; // no attribute
-            description.write_u32(23).await?; // int4
-            description.write_u16(4).await?;
-            description.write_i32(-1).await?; // no type modifier
-            description.write_u16(0).await?; // text format
-            send(conn, b'T', &description).await?;
-        }
+    if let Some(column) = result.column {
+        let mut description = Vec::new();
+        description.write_u16(1).await?;
+        description.extend_from_slice(column.as_bytes());
+        description.push(0);
+        description.write_u32(0).await?; // no table
+        description.write_u16(0).await?; // no attribute
+        description.write_u32(23).await?; // int4
+        description.write_u16(4).await?;
+        description.write_i32(-1).await?; // no type modifier
+        description.write_u16(0).await?; // text format
+        send(conn, b'T', &description).await?;
+    }
+    for value in result.rows {
         let text = value.to_string();
         let mut row = Vec::new();
         row.write_u16(1).await?;
         row.write_u32(text.len() as u32).await?;
         row.extend_from_slice(text.as_bytes());
         send(conn, b'D', &row).await?;
-        count += 1;
     }
-    if count == 0 {
+    if result.tag.is_empty() {
         send(conn, b'I', &[]).await
     } else {
-        send(conn, b'C', format!("SELECT {count}\0").as_bytes()).await
+        send(conn, b'C', format!("{}\0", result.tag).as_bytes()).await
     }
 }
 
-async fn session(socket: TcpStream) -> io::Result<()> {
+async fn session(socket: TcpStream, db: Shared) -> io::Result<()> {
     let mut conn = BufWriter::new(socket);
     startup(&mut conn).await?;
     loop {
@@ -142,7 +148,7 @@ async fn session(socket: TcpStream) -> io::Result<()> {
                     .ok_or_else(|| {
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
-                query(&mut conn, sql).await?;
+                query(&mut conn, sql, db.clone()).await?;
             }
             _ => {
                 send(

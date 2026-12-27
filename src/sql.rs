@@ -36,7 +36,7 @@ fn parse(sql: &str) -> Result<Option<Select>, Diagnostic> {
     let mut tokens = scan(sql);
     let unsupported = |span: Range<usize>| Diagnostic {
         code: "0A000",
-        message: "only SELECT of one nonnegative int4 literal is supported",
+        message: "unsupported SQL statement",
         position: sql[..span.start].chars().count() + 1,
     };
     let Some(keyword) = tokens.next() else {
@@ -67,7 +67,7 @@ fn parse(sql: &str) -> Result<Option<Select>, Diagnostic> {
     Ok(Some(Select { literal }))
 }
 
-pub fn execute(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
+fn constant(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
     let statement = parse(sql)?;
     let value = statement
         .map(|select| {
@@ -82,6 +82,64 @@ pub fn execute(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
     Ok(value.into_iter())
 }
 
+pub(crate) enum Statement {
+    Create(String, String),
+    Insert(String, Option<String>, i32),
+    Scan(String, String),
+    Constant(Option<i32>),
+}
+
+pub struct ResultSet {
+    pub column: Option<String>,
+    pub rows: Vec<i32>,
+    pub tag: String,
+}
+
+pub(crate) fn statement(sql: &str) -> Result<Statement, Diagnostic> {
+    let lower = sql.to_ascii_lowercase();
+    let mut tokens: Vec<_> = scan(&lower).take(13).map(|r| &lower[r]).collect();
+    if tokens.last() == Some(&";") {
+        tokens.pop();
+    }
+    let name = |s: &str| s.len() <= 63 && s.as_bytes()[0].is_ascii_alphabetic();
+    let unsupported = Diagnostic {
+        code: "0A000",
+        message: "unsupported SQL statement",
+        position: 1,
+    };
+    match tokens.as_slice() {
+        [
+            "create",
+            "table",
+            t,
+            "(",
+            c,
+            "int" | "integer" | "int4",
+            ")",
+        ] if name(t) && name(c) => Ok(Statement::Create(t.to_string(), c.to_string())),
+        ["select", c, "from", t] if name(t) && (name(c) || *c == "*") => {
+            Ok(Statement::Scan(t.to_string(), c.to_string()))
+        }
+        ["insert", "into", t, rest @ ..] if name(t) => {
+            let (col, rest) = match rest {
+                ["(", c, ")", tail @ ..] if name(c) => (Some(c.to_string()), tail),
+                _ => (None, rest),
+            };
+            let literal = match rest {
+                ["values", "(", n, ")"] => n.to_string(),
+                ["values", "(", "-", n, ")"] => format!("-{n}"),
+                _ => return Err(unsupported),
+            };
+            Ok(Statement::Insert(
+                t.to_string(),
+                col,
+                literal.parse().map_err(|_| unsupported)?,
+            ))
+        }
+        _ => Ok(Statement::Constant(constant(sql)?.next())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,9 +151,9 @@ mod tests {
             (" sElEcT\t0042 ;\n", 42),
             ("select 2147483647", i32::MAX),
         ] {
-            assert!(execute(sql).unwrap().eq([expected]));
+            assert!(constant(sql).unwrap().eq([expected]));
         }
-        assert!(execute(" ; ").unwrap().next().is_none());
+        assert!(constant(" ; ").unwrap().next().is_none());
     }
 
     #[test]
@@ -108,7 +166,7 @@ mod tests {
             ("SELECT π", 8),
             ("SELECT", 7),
         ] {
-            assert_eq!(execute(sql).err().unwrap().position, position);
+            assert_eq!(constant(sql).err().unwrap().position, position);
         }
     }
 }
