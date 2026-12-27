@@ -38,6 +38,7 @@ Each record carries its review status. Working assumptions: PostgreSQL 18 client
 
 - [028 — Transaction lifecycle across SQL, WAL and Raft](028-transaction-lifecycle.md)
 - [029 — MVCC snapshot representation](029-mvcc-snapshot-representation.md)
+- [001 § Shared UNLOGGED relations](001-compatibility-boundary.md#unlogged-relations)
 - [030 — Serializable enforcement](030-serializable-enforcement.md)
 
 - [001 § Isolation contract (formerly 019)](001-compatibility-boundary.md#contract-019)
