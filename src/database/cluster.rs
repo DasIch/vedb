@@ -263,17 +263,19 @@ impl Cluster {
     }
 
     pub fn admit(&self, replica: bool) -> Option<Session> {
+        self.admit_in(replica, crate::DatabaseId::default())
+    }
+
+    pub fn admit_in(&self, replica: bool, database: crate::DatabaseId) -> Option<Session> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.events
             .as_ref()?
             .send(Event::Admit { replica, reply: tx })
             .ok()?;
         rx.recv().ok()?.then(|| {
-            if replica {
-                Session::replica()
-            } else {
-                Session::default()
-            }
+            let mut session = Session::new(database);
+            session.replica = replica;
+            session
         })
     }
 

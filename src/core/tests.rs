@@ -146,3 +146,33 @@ fn visibility_survives_page_rollover_and_later_full_images() {
     step(&mut core, &mut b, "insert into t values (3)").unwrap();
     assert_eq!(rows(&core, &a), [2, 3]);
 }
+
+#[test]
+fn same_named_tables_are_isolated_across_replay() {
+    let mut core = Core::default();
+    let mut recovered = Core::default();
+    let mut sessions = [Session::default(), Session::new(DatabaseId(1))];
+    for (db, sql) in [
+        (0, "create table t(v int)"),
+        (1, "create table t(v int)"),
+        (1, "begin"),
+        (1, "insert into t values (22)"),
+        (0, "insert into t values (11)"),
+        (1, "commit"),
+    ] {
+        let index = core.applied + 1;
+        let decision = core.decide(&sessions[db], sql, index);
+        decision.reply.unwrap();
+        sessions[db] = decision.session;
+        if let Some(redo) = decision.proposal {
+            core.apply_committed(index, &redo).unwrap();
+            // Replay the first CREATE in the legacy format without a database prefix.
+            let record = if index == 1 { &redo[8..] } else { &redo };
+            recovered.apply_committed(index, record).unwrap();
+        }
+    }
+    for db in [&core, &recovered] {
+        assert_eq!(rows(db, &sessions[0]), [11]);
+        assert_eq!(rows(db, &sessions[1]), [22]);
+    }
+}

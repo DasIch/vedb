@@ -75,7 +75,7 @@ def relay(index, proxy, target, isolated):
 
 
 def sql(endpoint, *queries):
-    args = ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", HOST, "-p", str(endpoint)]
+    args = ["psql", "-d", "postgres", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", HOST, "-p", str(endpoint)]
     for query in queries:
         args.extend(["-c", query])
     return subprocess.run(args, env=dict(os.environ, PGSSLMODE="disable", PGGSSENCMODE="disable"),
@@ -111,13 +111,34 @@ def cut_commit(proxy, endpoint, forwarded):
                     client.sendall(data)
 
 
+def check_database(endpoint):
+    for params, expected in [
+        (b"user\0postgres\0database\0missing\0", b"E"),
+        (b"user\0missing\0", b"E"),
+        (b"user\0postgres\0", b"R"),
+        (b"user\0other\0database\0postgres\0", b"R"),
+    ]:
+        packet = (3 << 16).to_bytes(4, "big") + params + b"\0"
+        with socket.create_connection((HOST, endpoint), timeout=5) as conn:
+            conn.sendall((len(packet) + 4).to_bytes(4, "big") + packet)
+            with conn.makefile("rb") as stream:
+                assert stream.read(1) == expected
+                length = int.from_bytes(stream.read(4), "big")
+                body = stream.read(length - 4)
+                if expected == b"E":
+                    assert b"C3D000" in body.split(b"\0"), body
+                    assert stream.read(1) == b""
+
+
 def lagging_replica(leader, follower):
     endpoint = replicas[follower]
+    check_database(ports[leader])
+    check_database(endpoint)
     show = "show vedb_applied_index"
     read = "select * from lag"
     assert sql(replicas[leader], show).returncode != 0
     sql(ports[leader], "create table lag(v int)", "insert into lag values (1)").check_returncode()
-    args = ["psql", "-XAtq", "-h", HOST, "-p", str(endpoint)]
+    args = ["psql", "-d", "postgres", "-XAtq", "-h", HOST, "-p", str(endpoint)]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, env=dict(os.environ, PGSSLMODE="disable",
                           PGGSSENCMODE="disable")) as client:
@@ -277,6 +298,7 @@ with tempfile.TemporaryDirectory() as root:
             "commit").check_returncode()
         kill(leader)
         successor = primary(processes)
+        check_database(ports[successor])
         assert sql(ports[successor], read).stdout == "42\n"
         start(leader)
         isolated.add(successor)

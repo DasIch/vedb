@@ -39,8 +39,19 @@ fn tuple(i: usize) -> usize {
     SIZE - 4 * (i + 1)
 }
 
+/// ID zero owns the original, unscoped journal records.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DatabaseId(u64);
+
+impl DatabaseId {
+    pub fn resolve(name: &[u8]) -> Option<Self> {
+        (name == b"postgres").then_some(Self::default())
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
+    database: DatabaseId,
     state: State,
     pub(crate) replica: bool,
     pub(crate) term: u64,
@@ -55,6 +66,14 @@ enum State {
 }
 
 impl Session {
+    pub fn new(database: DatabaseId) -> Self {
+        Self {
+            database,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn replica() -> Self {
         Self {
             replica: true,
@@ -92,10 +111,10 @@ pub(crate) struct Core {
     pub(crate) applied: u64,
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
-    writers: BTreeMap<(usize, usize), u64>,
+    writers: BTreeMap<(DatabaseId, usize, usize), u64>,
     outcomes: BTreeMap<u64, Outcome>,
-    pages: Vec<Page>,
-    tables: BTreeMap<String, Vec<usize>>,
+    pages: BTreeMap<(DatabaseId, usize), Page>,
+    tables: BTreeMap<(DatabaseId, String), Vec<usize>>,
 }
 impl Core {
     pub fn unfinished(&self) -> Vec<u64> {
@@ -130,6 +149,15 @@ impl Core {
             };
             return Ok(());
         }
+        // Scoped images prefix the legacy page record with the database ID.
+        const SCOPED_IMAGE: usize = 8 + 8 + SIZE; // database, page number, page
+        let (database, data) = match data.get(SCOPED_IMAGE..) {
+            Some(tag) if matches!(tag.len(), 6 | 8) => (
+                DatabaseId(u64::from_le_bytes(data[..8].try_into().unwrap())),
+                &data[8..],
+            ),
+            _ => (DatabaseId::default(), data),
+        };
         let writer = match data.get(8 + SIZE..) {
             Some(b"COMMIT") => None, // original autocommit format
             Some(tag) if tag.len() == 8 => Some(u64::from_le_bytes(tag.try_into().unwrap())),
@@ -144,6 +172,13 @@ impl Core {
             return Err("invalid page image");
         }
         let table = name(&page, 10)?;
+        let key = (database, id);
+        if id < self.pages.len() {
+            let previous = self.pages.get(&key).ok_or("wrong database for page")?;
+            if previous[10..HEADER] != page[10..HEADER] {
+                return Err("changed relation for page");
+            }
+        }
         name(&page, 74)?;
         for i in 0..count(&page) {
             if page[slot(i)..slot(i + 1)] != (tuple(i) as u16).to_le_bytes() {
@@ -151,7 +186,7 @@ impl Core {
             }
         }
         if let Some(writer) = writer {
-            if count(&page) != self.pages.get(id).map_or(0, count) + 1 {
+            if count(&page) != self.pages.get(&key).map_or(0, count) + 1 {
                 return Err("invalid provisional insert");
             }
             if writer == lsn {
@@ -159,24 +194,26 @@ impl Core {
             } else if self.outcomes.get(&writer) != Some(&Outcome::Open) {
                 return Err("unknown writer");
             }
-            self.writers.insert((id, count(&page) - 1), writer);
+            self.writers
+                .insert((database, id, count(&page) - 1), writer);
         }
         if id == self.pages.len() {
-            self.tables.entry(table.into()).or_default().push(id);
-            self.pages.push(page);
-        } else if u64::from_le_bytes(self.pages[id][..8].try_into().unwrap()) < lsn {
-            self.pages[id] = page;
+            self.tables
+                .entry((database, table.into()))
+                .or_default()
+                .push(id);
         }
+        self.pages.insert(key, page);
         Ok(())
     }
 
-    fn scan(&self, ids: &[usize], writer_id: Option<u64>) -> Vec<i32> {
+    fn scan(&self, database: DatabaseId, ids: &[usize], writer_id: Option<u64>) -> Vec<i32> {
         let mut rows = vec![];
         for &id in ids {
-            let p = &self.pages[id];
+            let p = &self.pages[&(database, id)];
             for i in 0..count(p) {
                 // One immutable applied frontier per statement.
-                if let Some(&writer) = self.writers.get(&(id, i))
+                if let Some(&writer) = self.writers.get(&(database, id, i))
                     && writer_id != Some(writer)
                     && !matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= self.applied)
                 {
@@ -196,7 +233,10 @@ impl Core {
             && self.outcomes.get(&writer) != Some(&Outcome::Open)
         {
             return Decision {
-                session: Session::default(),
+                session: Session {
+                    state: State::Idle,
+                    ..*current
+                },
                 reply: Err(Diagnostic {
                     code: "08003",
                     message: "transaction session expired",
@@ -216,7 +256,7 @@ impl Core {
                 session: Session {
                     state,
                     term: 0,
-                    replica: current.replica,
+                    ..*current
                 },
                 reply: Err(error),
                 proposal: None,
@@ -230,13 +270,14 @@ impl Core {
         statement: Statement,
         index: u64,
     ) -> Result<Decision, Diagnostic> {
+        let database = current.database;
         let mut session = current.state;
         let success = |state, result, proposal| {
             Ok(Decision {
                 session: Session {
                     state,
                     term: 0,
-                    replica: current.replica,
+                    ..*current
                 },
                 reply: Ok(result),
                 proposal,
@@ -288,13 +329,13 @@ impl Core {
                 return success(session, result, None);
             }
             Statement::Scan(t, c) => {
-                let ids = self.tables.get(&t).ok_or(missing)?;
-                let column = name(&self.pages[ids[0]], 74).unwrap();
+                let ids = self.tables.get(&(database, t)).ok_or(missing)?;
+                let column = name(&self.pages[&(database, ids[0])], 74).unwrap();
                 if c != "*" && c != column {
                     return Err(bad_column);
                 }
                 result.column = Some(column.into());
-                result.rows = self.scan(ids, session.writer());
+                result.rows = self.scan(database, ids, session.writer());
                 result.tag = format!("SELECT {}", result.rows.len());
                 return success(session, result, None);
             }
@@ -302,7 +343,7 @@ impl Core {
                 if !matches!(session, State::Idle) {
                     return Err(error("0A000", "transactional DDL unsupported"));
                 }
-                if self.tables.contains_key(&t) {
+                if self.tables.contains_key(&(database, t.clone())) {
                     return Err(error("42P07", "table already exists"));
                 }
                 let mut page = [0; SIZE];
@@ -314,8 +355,13 @@ impl Core {
                 (self.pages.len(), page)
             }
             Statement::Insert(t, c, value) => {
-                let mut id = *self.tables.get(&t).ok_or(missing)?.last().unwrap();
-                let mut page = self.pages[id];
+                let mut id = *self
+                    .tables
+                    .get(&(database, t))
+                    .ok_or(missing)?
+                    .last()
+                    .unwrap();
+                let mut page = self.pages[&(database, id)];
                 if let Some(c) = c
                     && c != name(&page, 74).unwrap()
                 {
@@ -335,7 +381,8 @@ impl Core {
             }
         };
         page[..8].copy_from_slice(&index.to_le_bytes());
-        let mut redo = (id as u64).to_le_bytes().to_vec();
+        let mut redo = database.0.to_le_bytes().to_vec();
+        redo.extend((id as u64).to_le_bytes());
         redo.extend(page);
         if let State::Active(writer) = &mut session {
             // The first insert's log position identifies this transaction across restarts.

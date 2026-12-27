@@ -1,6 +1,6 @@
 mod protocol;
 use std::sync::{Arc, Mutex};
-use vedb::{Database, Session};
+use vedb::{Database, DatabaseId, Session};
 type Shared = Arc<Mutex<Server>>;
 
 enum Server {
@@ -136,7 +136,35 @@ async fn send(conn: &mut Connection, tag: u8, body: &[u8]) -> io::Result<()> {
     conn.write_all(body).await
 }
 
-async fn negotiate(conn: &mut Connection) -> io::Result<()> {
+fn startup_database(parameters: &[u8]) -> io::Result<Option<DatabaseId>> {
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid startup parameters");
+    let mut fields = parameters.split_inclusive(|&byte| byte == 0);
+    let mut user = None;
+    let mut database = None;
+    loop {
+        let key = fields.next().ok_or_else(invalid)?;
+        if key == b"\0" {
+            if fields.next().is_some() {
+                return Err(invalid());
+            }
+            break;
+        }
+        let value = fields.next().ok_or_else(invalid)?;
+        let value = value.strip_suffix(&[0]).ok_or_else(invalid)?;
+        match key {
+            b"user\0" => user = Some(value),
+            b"database\0" => database = Some(value),
+            _ => {}
+        }
+    }
+    let name = database
+        .filter(|name| !name.is_empty())
+        .or(user)
+        .unwrap_or_default();
+    Ok(DatabaseId::resolve(name))
+}
+
+async fn negotiate(conn: &mut Connection) -> io::Result<Option<DatabaseId>> {
     loop {
         let body = payload(conn, 10000).await?;
         let mut bytes = body.as_slice();
@@ -151,7 +179,7 @@ async fn negotiate(conn: &mut Connection) -> io::Result<()> {
                     // Negotiate protocol 3.0, zero unrecognized options.
                     send(conn, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]).await?;
                 }
-                break;
+                return startup_database(bytes);
             }
             _ => {
                 return Err(io::Error::new(
@@ -161,11 +189,9 @@ async fn negotiate(conn: &mut Connection) -> io::Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 async fn startup(conn: &mut Connection) -> io::Result<()> {
-    negotiate(conn).await?;
     send(conn, b'R', &0u32.to_be_bytes()).await?;
     for parameter in [
         "server_version\x0018.0\0",
@@ -204,15 +230,23 @@ async fn query(
 }
 
 async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()> {
+    let mut conn = BufWriter::new(socket);
+    let Some(database) = negotiate(&mut conn).await? else {
+        send(
+            &mut conn,
+            b'E',
+            b"SFATAL\0C3D000\0Mdatabase does not exist\0\0",
+        )
+        .await?;
+        return conn.flush().await;
+    };
     let server = db.clone();
     let admitted = tokio::task::spawn_blocking(move || match &*server.lock().unwrap() {
-        Server::Cluster(cluster) => cluster.admit(replica),
-        Server::Local(_) => Some(Session::default()),
+        Server::Cluster(cluster) => cluster.admit_in(replica, database),
+        Server::Local(_) => Some(Session::new(database)),
     })
     .await?;
     let Some(mut state) = admitted else {
-        let mut conn = BufWriter::new(socket);
-        negotiate(&mut conn).await?;
         let error: &[u8] = if replica {
             b"SFATAL\0C57P03\0Mreplica unavailable\0\0"
         } else {
@@ -221,7 +255,7 @@ async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()>
         send(&mut conn, b'E', error).await?;
         return conn.flush().await;
     };
-    let result = serve(socket, &db, &mut state).await;
+    let result = serve(conn, &db, &mut state).await;
     if state.status() != b'I' {
         tokio::task::spawn_blocking(move || {
             let _ = db.lock().unwrap().execute_in(&mut state, "ROLLBACK");
@@ -231,8 +265,7 @@ async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()>
     result
 }
 
-async fn serve(socket: TcpStream, db: &Shared, state: &mut Session) -> io::Result<()> {
-    let mut conn = BufWriter::new(socket);
+async fn serve(mut conn: Connection, db: &Shared, state: &mut Session) -> io::Result<()> {
     startup(&mut conn).await?;
     loop {
         send(&mut conn, b'Z', &[state.status()]).await?;
