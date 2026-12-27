@@ -14,8 +14,8 @@ enum Fault {
 }
 
 #[derive(Default)]
-struct Disk {
-    durable: Vec<u8>,
+pub(super) struct Disk {
+    pub(super) durable: Vec<u8>,
     buffered: Vec<u8>,
     fault: Fault,
 }

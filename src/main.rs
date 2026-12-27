@@ -1,7 +1,51 @@
 mod protocol;
 use std::sync::{Arc, Mutex};
 use vedb::{Database, Session};
-type Shared = Arc<Mutex<Database>>;
+type Shared = Arc<Mutex<Server>>;
+
+enum Server {
+    Local(Box<Database>),
+    Cluster(vedb::Cluster),
+}
+
+impl Server {
+    fn open(path: &std::path::Path) -> io::Result<Self> {
+        fn number<T: std::str::FromStr>(s: &str) -> io::Result<T> {
+            s.parse()
+                .map_err(|_| io::Error::other("invalid cluster configuration"))
+        }
+        let env = |name| std::env::var(name).map_err(io::Error::other);
+        if ["VEDB_NODE_ID", "VEDB_PEERS", "VEDB_RAFT_PORT"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+        {
+            return Ok(Self::Local(Box::new(Database::open(path)?)));
+        }
+        let id = number(&env("VEDB_NODE_ID")?)?;
+        let ports = env("VEDB_PEERS")?
+            .split(',')
+            .map(number)
+            .collect::<io::Result<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| io::Error::other("expected three VEDB_PEERS ports"))?;
+        let bind = std::env::var("VEDB_RAFT_PORT")
+            .ok()
+            .map(|s| number(&s))
+            .transpose()?;
+        Ok(Self::Cluster(vedb::Cluster::open(path, id, ports, bind)?))
+    }
+
+    fn execute_in(
+        &mut self,
+        session: &mut Session,
+        sql: &str,
+    ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
+        match self {
+            Self::Local(db) => db.execute_in(session, sql),
+            Self::Cluster(db) => db.execute_in(session, sql),
+        }
+    }
+}
 
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
@@ -15,7 +59,7 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid VEDB_PORT"))?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
-    let db = Arc::new(Mutex::new(Database::open(std::path::Path::new(&path))?));
+    let db = Arc::new(Mutex::new(Server::open(std::path::Path::new(&path))?));
     println!("Listening on {}", listener.local_addr()?);
     loop {
         let (socket, _) = listener.accept().await?;
@@ -105,8 +149,13 @@ async fn query(
     })
     .await?;
     *state = session;
+    let fatal = matches!(&result, Err(error) if error.code == "08006");
     for (tag, body) in protocol::response(result) {
         send(conn, tag, &body).await?;
+    }
+    if fatal {
+        conn.flush().await?;
+        return Err(io::ErrorKind::ConnectionReset.into());
     }
     Ok(())
 }

@@ -1,0 +1,285 @@
+//! One thread owns the voter. SQL requests are serialized by the server,
+//! but replication and elections continue while a statement waits for quorum.
+use super::*;
+use crate::core::Decision;
+use protobuf::Message as _;
+use raft::eraftpb::Message;
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
+    sync::mpsc::{self, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+const TICK: Duration = Duration::from_millis(50);
+const TIMEOUT: Duration = Duration::from_millis(250);
+const VOTERS: [u64; 3] = [1, 2, 3];
+
+struct Replica<W> {
+    node: Node<W>,
+    ready_term: Option<u64>,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    term: u64,
+    target: u64,
+    stage: Stage,
+}
+
+enum Stage {
+    Barrier(Session, String),
+    Apply(Decision),
+}
+
+type Reply = Result<Decision, Diagnostic>;
+
+fn fenced() -> Diagnostic {
+    Diagnostic {
+        code: "08006",
+        message: "primary unavailable, commit outcome unknown",
+        position: 1,
+    }
+}
+
+impl<W: Wal> Replica<W> {
+    fn recover(id: u64, store: MemStorage, journal: W) -> io::Result<Self> {
+        Ok(Self {
+            node: Node {
+                voter: Voter::recover(id, store)?,
+                journal,
+                core: Core::default(),
+                failed: false,
+            },
+            ready_term: None,
+            pending: None,
+        })
+    }
+
+    fn start(&mut self, session: Session, sql: String) -> io::Result<Option<Reply>> {
+        let Some(term) = self.node.voter.leader_term() else {
+            return Ok(Some(Err(fenced())));
+        };
+        if session.status() != b'I' && session.term != term {
+            return Ok(Some(Err(fenced())));
+        }
+        // A fresh committed no-op provides a quorum read barrier and also
+        // covers the new leader's entire inherited prefix on its first query.
+        let target = self.node.voter.next_index();
+        self.node.voter.propose(vec![])?;
+        self.pending = Some(Pending {
+            term,
+            target,
+            stage: Stage::Barrier(session, sql),
+        });
+        Ok(None)
+    }
+
+    fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
+        loop {
+            while let Some(mut output) = self.node.flush_ready()? {
+                for msg in output.messages.drain(..) {
+                    send(msg);
+                }
+                self.node.apply(output)?;
+            }
+            let Some(mut request) = self.pending.take() else {
+                return Ok(None);
+            };
+            if self.node.voter.leader_term() != Some(request.term) {
+                return Ok(Some(Err(fenced())));
+            }
+            if self.node.core.applied < request.target {
+                self.pending = Some(request);
+                return Ok(None);
+            }
+            match request.stage {
+                Stage::Apply(decision) => return Ok(Some(Ok(decision))),
+                Stage::Barrier(session, sql) => {
+                    if self.ready_term != Some(request.term) {
+                        for writer in self.node.core.unfinished() {
+                            self.node.voter.propose(outcome(writer, false))?;
+                        }
+                        self.ready_term = Some(request.term);
+                        request.target = self.node.voter.next_index() - 1;
+                        request.stage = Stage::Barrier(session, sql);
+                    } else {
+                        let mut decision =
+                            self.node
+                                .core
+                                .decide(&session, &sql, self.node.voter.next_index());
+                        decision.session.term = request.term;
+                        let Some(redo) = decision.proposal.take() else {
+                            return Ok(Some(Ok(decision)));
+                        };
+                        request.target = self.node.voter.next_index();
+                        self.node.voter.propose(redo)?;
+                        request.stage = Stage::Apply(decision);
+                    }
+                }
+            }
+            self.pending = Some(request);
+        }
+    }
+}
+
+enum Event {
+    Peer(Message),
+    Query(Session, String, SyncSender<Reply>),
+}
+
+pub struct Cluster {
+    events: Option<Arc<SyncSender<Event>>>,
+    address: SocketAddr,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.events.take();
+        // Wake accept so it observes that the last SQL owner has gone.
+        let _ = TcpStream::connect_timeout(&self.address, TIMEOUT);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Cluster {
+    pub fn open(path: &Path, id: u64, ports: [u16; 3], bind: Option<u16>) -> io::Result<Self> {
+        if !VOTERS.contains(&id)
+            || ports.contains(&0)
+            || (0..3).any(|i| ports[..i].contains(&ports[i]))
+        {
+            return Err(io::Error::other(
+                "expected node 1..3 and three distinct peer ports",
+            ));
+        }
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, bind.unwrap_or(ports[id as usize - 1])))?;
+        let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
+        let journal = Journal::open_member(path, &store, Some(&format!("{id} {ports:?}")))?;
+        let mut replica = Replica::recover(id, store, journal)?;
+        let (tx, rx) = mpsc::sync_channel(256);
+        let address = listener.local_addr()?;
+        let events = Arc::new(tx);
+        let incoming = Arc::downgrade(&events);
+        let reader = thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let Some(incoming) = incoming.upgrade() else {
+                    break;
+                };
+                if let Ok(msg) = receive(socket)
+                    && msg.to == id
+                    && msg.from != id
+                    && VOTERS.contains(&msg.from)
+                    && incoming.send(Event::Peer(msg)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let peers = ports.map(sender);
+        let driver = thread::spawn(move || {
+            if let Err(error) = replica.run(rx, peers) {
+                eprintln!("Raft stopped: {error}");
+            }
+        });
+        Ok(Self {
+            events: Some(events),
+            address,
+            workers: vec![reader, driver],
+        })
+    }
+
+    pub fn execute_in(
+        &mut self,
+        session: &mut Session,
+        sql: &str,
+    ) -> Result<ResultSet, Diagnostic> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.events
+            .as_ref()
+            .unwrap()
+            .send(Event::Query(std::mem::take(session), sql.into(), tx))
+            .map_err(|_| fenced())?;
+        let decision = rx.recv().map_err(|_| fenced())??;
+        *session = decision.session;
+        decision.reply
+    }
+}
+
+impl Replica<Journal> {
+    fn run(
+        &mut self,
+        rx: mpsc::Receiver<Event>,
+        peers: [SyncSender<Message>; 3],
+    ) -> io::Result<()> {
+        let mut next = Instant::now() + TICK;
+        let mut client = None;
+        loop {
+            let reply = if Instant::now() >= next {
+                next = Instant::now() + TICK;
+                self.node.voter.tick();
+                None
+            } else {
+                match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(Event::Peer(msg)) => {
+                        self.node.voter.step(msg)?;
+                        None
+                    }
+                    Ok(Event::Query(session, sql, tx)) => {
+                        client = Some(tx);
+                        self.start(session, sql)?
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => return Ok(()),
+                }
+            };
+            let progress = self.drive(|msg| {
+                // A full queue is packet loss. Raft retries on heartbeats.
+                let _ = peers[msg.to as usize - 1].try_send(msg);
+            })?;
+            if let Some(result) = reply.or(progress) {
+                let _ = client.take().unwrap().send(result);
+            }
+        }
+    }
+}
+
+fn receive(mut socket: TcpStream) -> io::Result<Message> {
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    let mut length = [0; 4];
+    socket.read_exact(&mut length)?;
+    let len = u32::from_be_bytes(length) as usize;
+    if len > 2 * 1024 * 1024 {
+        return Err(io::Error::other("oversize peer message"));
+    }
+    let mut bytes = vec![0; len];
+    socket.read_exact(&mut bytes)?;
+    Ok(Message::parse_from_bytes(&bytes)?)
+}
+
+fn sender(port: u16) -> SyncSender<Message> {
+    let (tx, rx) = mpsc::sync_channel::<Message>(32);
+    thread::spawn(move || {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        for msg in rx {
+            if let Ok(mut socket) = TcpStream::connect_timeout(&addr, TIMEOUT)
+                && socket.set_write_timeout(Some(TIMEOUT)).is_ok()
+                && let Ok(bytes) = msg.write_to_bytes()
+                && socket
+                    .write_all(&(bytes.len() as u32).to_be_bytes())
+                    .is_ok()
+            {
+                let _ = socket.write_all(&bytes);
+            }
+        }
+    });
+    tx
+}
+
+#[cfg(test)]
+mod tests;

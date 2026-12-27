@@ -22,12 +22,29 @@ impl Voter {
     }
     pub(crate) fn recover(id: u64, store: MemStorage) -> io::Result<Self> {
         let logger = slog::Logger::root(slog::Discard, slog::o!());
-        let node = RawNode::new(&Config::new(id), store, &logger).map_err(io::Error::other)?;
+        let mut config = Config::new(id);
+        config.check_quorum = true;
+        config.pre_vote = true;
+        config.max_size_per_msg = 1024 * 1024;
+        let node = RawNode::new(&config, store, &logger).map_err(io::Error::other)?;
         Ok(Self {
             node,
             pending: None,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn set_timeout(&mut self, ticks: usize) {
+        self.node.raft.set_randomized_election_timeout(ticks);
+    }
+
+    pub(crate) fn tick(&mut self) {
+        self.node.tick();
+    }
+
+    pub(crate) fn leader_term(&self) -> Option<u64> {
+        (self.node.raft.state == raft::StateRole::Leader).then_some(self.node.raft.term)
+    }
+
     pub fn step(&mut self, msg: Message) -> io::Result<()> {
         assert!(self.pending.is_none());
         self.node.step(msg).map_err(io::Error::other)

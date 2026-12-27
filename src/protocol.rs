@@ -29,8 +29,13 @@ fn row(value: i32) -> Message {
 pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Message> {
     let (column, rows, end) = match result {
         Err(error) => {
+            let severity = if error.code == "08006" {
+                "FATAL"
+            } else {
+                "ERROR"
+            };
             let fields = format!(
-                "SERROR\0VERROR\0C{}\0M{}\0P{}\0\0",
+                "S{severity}\0V{severity}\0C{}\0M{}\0P{}\0\0",
                 error.code, error.message, error.position
             );
             (None, vec![], (b'E', fields.into_bytes()))

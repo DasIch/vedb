@@ -4,4 +4,5 @@ mod journal;
 pub mod sql;
 pub mod voter;
 pub use core::Session;
+pub use database::Cluster;
 pub use database::Database;

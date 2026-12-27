@@ -27,6 +27,14 @@ fn segment(path: &Path, n: u64) -> PathBuf {
 
 impl Journal {
     pub fn open(path: &Path, store: &MemStorage) -> io::Result<Self> {
+        Self::open_member(path, store, None)
+    }
+
+    pub(crate) fn open_member(
+        path: &Path,
+        store: &MemStorage,
+        identity: Option<&str>,
+    ) -> io::Result<Self> {
         if !path.exists() {
             fs::create_dir(path)?;
             File::open(path.canonicalize()?.parent().unwrap())?.sync_all()?;
@@ -39,6 +47,19 @@ impl Journal {
             if p.extension().is_some_and(|s| s == "wal") {
                 names.push(p);
             }
+        }
+        // An unmarked existing journal belongs to a standalone server.
+        let member = path.join("member");
+        match (identity, member.try_exists()?) {
+            (None, false) => {}
+            (Some(id), false) if names.is_empty() => {
+                let mut file = File::create_new(member)?;
+                file.write_all(id.as_bytes())?;
+                file.sync_all()?;
+                dir.sync_all()?;
+            }
+            (Some(id), true) if fs::read_to_string(&member)? == id => {}
+            _ => return Err(io::Error::other("Raft membership mismatch")),
         }
         names.sort();
         for (i, p) in names.iter().enumerate() {
