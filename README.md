@@ -256,8 +256,14 @@ Each worker reads the Raft committed prefix asynchronously. SQL acknowledgments
 can precede upload. Each `<cluster>/<history>/<index>.wal` contains the ASCII
 magic VEA1, those three little-endian u64 values, one protobuf Raft entry and
 a little-endian CRC32 of all preceding bytes. Voters use conditional creation
-and compare the full readback before continuing. Restart retries from index
-one. Conflicting bytes stop progress and produce a diagnostic on stderr.
+and compare the full readback. After a failed upload the worker can verify
+up to 15 later entries while retrying the gap. Only a contiguous verified
+prefix advances the archive position. Restart retries from index one.
+Conflicting bytes block the frontier and produce a diagnostic on stderr.
+
+Uploads never release local WAL space. If the retained journal reaches
+the admission watermark, increase `VEDB_WAL_BYTES` with sufficient disk
+and memory headroom and restart to resume writes.
 This initial archive format leaves VED2 unchanged. Keep a VEA1 reader and
 the entire prefix from bootstrap for replay.
 

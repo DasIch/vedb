@@ -165,7 +165,10 @@ fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec
             .take(limit + 1)
             .read_to_end(&mut output)?;
         if output.len() as u64 > limit {
-            return Err(io::Error::other("oversize archive response"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize archive response",
+            ));
         }
         Ok(())
     })();
@@ -183,6 +186,9 @@ fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec
 #[derive(Default)]
 pub(crate) struct Cursor {
     pub(crate) verified: u64,
+    // Bit n records a successful readback at verified + 1 + n.
+    complete: u16,
+    next: u32,
 }
 
 impl Cursor {
@@ -194,8 +200,10 @@ impl Cursor {
         store: &MemStorage,
         mut request: impl FnMut(u64, Option<&[u8]>, u64) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<bool> {
-        let index = self.verified + 1;
+        let offset = self.next_offset();
+        let index = self.verified + 1 + u64::from(offset);
         let Some(entry) = committed(store, index)? else {
+            self.next = 0;
             return Ok(false);
         };
         let bytes = archive.seal(&entry)?;
@@ -203,10 +211,52 @@ impl Cursor {
         let limit = (bytes.len() as u64).max(4096);
         request(index, Some(&bytes), 4096)?;
         if request(index, None, limit)?.as_deref() != Some(&bytes) {
-            return Err(io::Error::other("missing or conflicting archive segment"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("missing or conflicting archive segment {index}"),
+            ));
         }
-        self.verified = index;
+        self.record_readback(offset);
         Ok(true)
+    }
+
+    fn next_offset(&mut self) -> u32 {
+        // Scan ahead after a failed request, then retry from the first gap.
+        let offset = self.next + (self.complete >> self.next).trailing_ones();
+        let offset = if offset == u16::BITS { 0 } else { offset };
+        self.next = (offset + 1) % u16::BITS;
+        offset
+    }
+
+    fn record_readback(&mut self, offset: u32) {
+        self.complete |= 1 << offset;
+        while self.complete & 1 != 0 {
+            self.complete >>= 1;
+            self.verified += 1;
+            self.next = 0;
+        }
+    }
+}
+
+#[test]
+fn every_window_of_upload_outcomes_recovers() {
+    // Enumerate the first 16 completions, then let all retries succeed.
+    // Model individual positions independently of the sliding bitmap.
+    for failures in 0..=u16::MAX {
+        let mut cursor = Cursor::default();
+        let mut seen = [false; 48];
+        for attempt in 0..48 {
+            let offset = cursor.next_offset();
+            let slot = cursor.verified as usize + offset as usize;
+            assert!(!seen[slot]);
+            if attempt >= 16 || failures & (1 << attempt) == 0 {
+                seen[slot] = true;
+                cursor.record_readback(offset);
+            }
+            let prefix = seen.iter().take_while(|&&done| done).count();
+            assert_eq!(cursor.verified as usize, prefix, "failures={failures:#x}");
+        }
+        assert!(cursor.verified >= 32, "failures={failures:#x}");
     }
 }
 
@@ -245,7 +295,7 @@ fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
                     Ok(true) => Duration::ZERO,
                     Ok(false) => Duration::from_millis(100),
                     Err(err) => {
-                        eprintln!("archive position {}: {err}", cursor.verified + 1);
+                        eprintln!("archive blocked at {}: {err}", cursor.verified + 1);
                         Duration::from_secs(2)
                     }
                 };
@@ -261,26 +311,7 @@ fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
 /// first absent object when discovering the contiguous frontier.
 pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<()> {
     let archive = Archive::config(None)?;
-    let mut core = Core::default();
-    let mut position = 0;
-    while target != Some(position) {
-        let index = position + 1;
-        let Some(bytes) = archive.request(index, None)? else {
-            if target.is_some() {
-                return Err(io::Error::other(format!("missing segment {index}")));
-            }
-            break;
-        };
-        let entry = archive.verify(index, &bytes)?;
-        let redo = match entry.get_entry_type() {
-            EntryType::EntryNormal => entry.data.as_ref(),
-            EntryType::EntryConfChangeV2 => &[],
-            _ => return Err(io::Error::other("unsupported membership entry")),
-        };
-        core.apply_committed(index, redo)
-            .map_err(io::Error::other)?;
-        position = index;
-    }
+    let (core, position) = replay(&archive, target)?;
     println!(
         "cluster={} history={} position={} open={}",
         archive.cluster,
@@ -306,6 +337,30 @@ pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<(
         }
     }
     Ok(())
+}
+
+pub(crate) fn replay(archive: &Archive, target: Option<u64>) -> io::Result<(Core, u64)> {
+    let mut core = Core::default();
+    let mut position = 0;
+    while target != Some(position) {
+        let index = position + 1;
+        let Some(bytes) = archive.request(index, None)? else {
+            if target.is_some() {
+                return Err(io::Error::other(format!("missing segment {index}")));
+            }
+            break;
+        };
+        let entry = archive.verify(index, &bytes)?;
+        let redo = match entry.get_entry_type() {
+            EntryType::EntryNormal => entry.data.as_ref(),
+            EntryType::EntryConfChangeV2 => &[],
+            _ => return Err(io::Error::other("unsupported membership entry")),
+        };
+        core.apply_committed(index, redo)
+            .map_err(io::Error::other)?;
+        position = index;
+    }
+    Ok((core, position))
 }
 
 #[test]
@@ -366,20 +421,46 @@ fn competing_uploaders_cannot_replace_a_segment() {
     other.term += 1;
     conflicting.wl().append(&[other]).unwrap();
     conflicting.wl().mut_hard_state().commit = 1;
-    assert!(
-        cursor
-            .step(&archive(), &conflicting, |i, p, limit| archive()
-                .bounded_request(i, p, limit))
-            .unwrap_err()
-            .to_string()
-            .contains("conflicting")
-    );
+    let error = cursor
+        .step(&archive(), &conflicting, |i, p, limit| {
+            archive().bounded_request(i, p, limit)
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("conflicting"));
     assert_eq!(cursor.verified, 0);
     assert_eq!(
         archive().request(1, None).unwrap().unwrap(),
         archive().seal(&entries[0]).unwrap()
     );
     assert!(archive().request(2, None).unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn oversized_conflict_preserves_object_and_frontier() {
+    let archive = Archive::for_test(9);
+    let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let mut entry = Entry {
+        index: 1,
+        term: 1,
+        ..Default::default()
+    };
+    store.wl().append(std::slice::from_ref(&entry)).unwrap();
+    store.wl().mut_hard_state().commit = 1;
+    entry.data = vec![1; 8192].into();
+    let existing = archive.seal(&entry).unwrap();
+    assert!(archive.request(1, Some(&existing)).unwrap().is_some());
+
+    let mut cursor = Cursor::default();
+    let error = cursor
+        .step(&archive, &store, |i, p, limit| {
+            archive.bounded_request(i, p, limit)
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(cursor.verified, 0);
+    assert_eq!(archive.request(1, None).unwrap().unwrap(), existing);
 }
 
 #[test]

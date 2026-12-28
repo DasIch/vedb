@@ -78,7 +78,24 @@ impl Sim {
     }
 
     fn sql(&mut self, i: usize, session: &mut Session, sql: &str) -> Vec<i32> {
-        self.begin_query(i, session, sql);
+        self.try_sql(i, session, sql).unwrap()
+    }
+
+    fn try_sql(
+        &mut self,
+        i: usize,
+        session: &mut Session,
+        sql: &str,
+    ) -> Result<Vec<i32>, Diagnostic> {
+        if let Some(reply) = self.members[i]
+            .start(std::mem::take(session), sql.into())
+            .unwrap()
+        {
+            let decision = reply?;
+            *session = decision.session;
+            return decision.reply.map(ResultSet::collect_rows);
+        }
+        assert!(self.drive(i).is_none());
         // Stop immediately on local apply, before sending commit notifications.
         for _ in 0..200 {
             let reply = if self.messages.is_empty() {
@@ -89,7 +106,7 @@ impl Sim {
             if let Some(result) = reply {
                 let decision = result.unwrap();
                 *session = decision.session;
-                return decision.reply.unwrap().collect_rows();
+                return decision.reply.map(ResultSet::collect_rows);
             }
         }
         panic!("query stalled: {sql}");
@@ -810,25 +827,59 @@ fn archive_takeover_after_creation_before_readback() {
         sim.sql(successor, &mut Session::default(), "select * from t"),
         [42]
     );
-    let store = durable(&sim, successor);
-    let committed = store.rl().hard_state().commit;
-    assert!(committed > 1);
-    let mut retry = Cursor::default();
-    for index in 1..=committed {
-        assert!(
-            retry
-                .step(&archive, &store, |i, p, _| {
-                    assert_eq!(i, index);
-                    let result = archive.request(i, p)?;
-                    if p.is_some() {
-                        assert_eq!(result.is_none(), index == 1);
-                    }
-                    Ok(result)
-                })
-                .unwrap()
-        );
-        assert_eq!(retry.verified, index);
+    // Stall all uploads while the successor consumes its remaining WAL.
+    let disk = &mut sim.members[successor].node.journal;
+    disk.limit = Some(disk.durable.len() as u64 + OVERHEAD + 16384);
+    let mut expected = vec![42];
+    for value in 100..200 {
+        let sql = format!("insert into t values({value})");
+        if let Err(error) = sim.try_sql(successor, &mut session, &sql) {
+            assert_eq!(error.code, "53100");
+            break;
+        }
+        expected.push(value);
+    }
+    assert!((2..101).contains(&expected.len()));
+    let committed = durable(&sim, successor).rl().hard_state().commit;
+    assert!(archive.request(2, None).unwrap().is_none());
+
+    // Restart from scratch with the same missing middle object. Later
+    // conditional creates now encounter the objects from the first pass.
+    for restart in [false, true] {
+        let store = durable(&sim, successor);
+        let mut retry = Cursor::default();
+        for index in 1..=4 {
+            let result = retry.step(&archive, &store, |i, p, _| {
+                assert_eq!(i, index);
+                if i == 2 && p.is_some() {
+                    return Err(io::Error::other("withheld upload"));
+                }
+                let result = archive.request(i, p)?;
+                if p.is_some() {
+                    assert_eq!(result.is_none(), restart || i == 1);
+                }
+                Ok(result)
+            });
+            assert_eq!(result.is_err(), index == 2);
+            assert_eq!(retry.verified, 1);
+        }
+        assert!(archive.request(4, None).unwrap().is_some());
+        assert_eq!(crate::archive::replay(&archive, None).unwrap().1, 1);
+        if restart {
+            for _ in 0..=committed {
+                if retry.verified == committed {
+                    break;
+                }
+                retry
+                    .step(&archive, &store, |i, p, _| archive.request(i, p))
+                    .unwrap();
+            }
+            assert_eq!(retry.verified, committed);
+        }
     }
     assert_eq!(archive.request(1, None).unwrap().unwrap(), created);
-    assert!(archive.request(committed + 1, None).unwrap().is_none());
+    let (core, position) = crate::archive::replay(&archive, None).unwrap();
+    assert_eq!(position, committed);
+    let rows = core.decide(&Session::default(), "select * from t", position + 1);
+    assert_eq!(rows.reply.unwrap().collect_rows(), expected);
 }

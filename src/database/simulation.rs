@@ -17,6 +17,7 @@ enum Fault {
 pub(super) struct Disk {
     pub(super) durable: Vec<u8>,
     pub(super) remaining: Option<u64>,
+    pub(super) limit: Option<u64>,
     buffered: Vec<u8>,
     fault: Fault,
 }
@@ -24,6 +25,9 @@ pub(super) struct Disk {
 impl Wal for Disk {
     fn permits(&self, forward: u64, rollback: u64, _: u64) -> bool {
         self.remaining.is_none_or(|n| forward + rollback <= n)
+            && self
+                .limit
+                .is_none_or(|n| forward + rollback <= n.saturating_sub(self.durable.len() as u64))
     }
     fn append(&mut self, frame: &[u8]) -> io::Result<()> {
         assert!(self.buffered.is_empty());
