@@ -405,6 +405,11 @@ fn receive(mut socket: TcpStream, cluster: u64) -> io::Result<Message> {
     socket.set_read_timeout(Some(TIMEOUT))?;
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
+    // A legacy receiver rejects this prefix as an oversized message.
+    if length != *b"VED2" {
+        return Err(io::Error::other("incompatible peer format"));
+    }
+    socket.read_exact(&mut length)?;
     let len = u32::from_be_bytes(length) as usize;
     if len > 2 * 1024 * 1024 {
         return Err(io::Error::other("oversize peer message"));
@@ -428,7 +433,8 @@ fn sender(port: u16, cluster: u64) -> SyncSender<Message> {
                 && socket.set_write_timeout(Some(TIMEOUT)).is_ok()
                 && let Ok(bytes) = msg.write_to_bytes()
                 && socket
-                    .write_all(&(bytes.len() as u32).to_be_bytes())
+                    .write_all(b"VED2")
+                    .and_then(|_| socket.write_all(&(bytes.len() as u32).to_be_bytes()))
                     .is_ok()
             {
                 let _ = socket

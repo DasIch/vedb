@@ -114,3 +114,47 @@ fn rows(mut result: vedb::sql::ResultSet) -> Vec<i32> {
         values.extend_from_slice(&batch[..n]);
     }
 }
+
+// Captured before VED2: CREATE t, autocommit 1, commit 2, roll back 3.
+const OLD: &[u8] = include_bytes!("fixtures/ved1.wal");
+const WAL: &str = "0000000000000000.wal";
+
+#[test]
+fn offline_upgrade_preserves_visibility_and_can_restart_from_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("old");
+    fs::create_dir(&source).unwrap();
+    let wal = source.join(WAL);
+    fs::write(&wal, OLD).unwrap();
+    assert!(Database::open(&source).is_err());
+    assert_eq!(fs::read(&wal).unwrap(), OLD);
+
+    // Fail after copying valid frames. Even a short unknown header is fatal.
+    let interrupted = dir.path().join("interrupted");
+    let damaged = [OLD, b"VED9"].concat();
+    fs::write(&wal, &damaged).unwrap();
+    assert!(vedb::upgrade(&source, &interrupted).is_err());
+    assert!(Database::open(&interrupted).is_err());
+    assert_eq!(fs::read(&wal).unwrap(), damaged);
+
+    fs::write(&wal, OLD).unwrap();
+    let target = dir.path().join("new");
+    assert!(
+        std::process::Command::new(env!("CARGO_BIN_EXE_vedb"))
+            .arg("upgrade")
+            .arg(&source)
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(vedb::upgrade(&source, &target).is_err());
+    assert!(fs::read(target.join(WAL)).unwrap().starts_with(b"VED2"));
+    let mut db = Database::open(&target).unwrap();
+    assert_eq!(rows(db.execute("select * from t").unwrap()), [1, 2]);
+    db.execute("insert into t values (4)").unwrap();
+    drop(db);
+    let mut db = Database::open(&target).unwrap();
+    assert_eq!(rows(db.execute("select * from t").unwrap()), [1, 2, 4]);
+    assert_eq!(fs::read(wal).unwrap(), OLD);
+}

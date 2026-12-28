@@ -18,6 +18,8 @@ loopback and accepts local connections without authentication or encryption.
 Set `VEDB_DATA_DIR` to choose a data directory (default `./vedb-data`).
 Use one server per directory. Startup replays the local voter's journal
 before accepting queries. The journal grows without compaction.
+Older VED1 directories require an [offline upgrade to VED2](docs/adr/024-format-upgrades.md#ved1-to-ved2-is-migration-required)
+before startup. Stop all voters before converting any volume.
 
 The simple query protocol accepts one statement per request. Outside a transaction, each write
 autocommits after Raft persistence, commitment and local application.

@@ -6,6 +6,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+pub(crate) mod redo;
+use redo::Command;
+
 type InvalidRedo = &'static str;
 
 pub(crate) struct Decision {
@@ -15,9 +18,7 @@ pub(crate) struct Decision {
 }
 
 pub(crate) fn outcome(writer: u64, commit: bool) -> Vec<u8> {
-    let mut redo = writer.to_le_bytes().to_vec();
-    redo.extend(if commit { b"COMMIT" } else { b"ABORT!" });
-    redo
+    Command::Outcome(writer, commit).encode()
 }
 
 // A full image contains LSN, count, two length-prefixed identifiers,
@@ -165,37 +166,27 @@ impl Core {
 
 impl Heap {
     fn apply(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
-        if data.is_empty() {
-            return Ok(());
-        } // election no-op
-        if data.len() == 14 {
-            let writer = u64::from_le_bytes(data[..8].try_into().unwrap());
-            let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
-                return Err("invalid transaction outcome");
-            };
-            *status = match &data[8..] {
-                b"COMMIT" => Outcome::Committed(lsn),
-                b"ABORT!" => Outcome::Aborted,
-                _ => return Err("invalid outcome"),
-            };
-            return Ok(());
-        }
-        // Scoped images prefix the legacy page record with the database ID.
-        const SCOPED_IMAGE: usize = 8 + 8 + SIZE; // database, page number, page
-        let (database, data) = match data.get(SCOPED_IMAGE..) {
-            Some(tag) if matches!(tag.len(), 6 | 8) => (
-                DatabaseId(u64::from_le_bytes(data[..8].try_into().unwrap())),
-                &data[8..],
+        let (database, id, page, writer) = match redo::decode(data)? {
+            Command::Noop => return Ok(()),
+            Command::Outcome(writer, commit) => {
+                let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
+                    return Err("invalid transaction outcome");
+                };
+                *status = if commit {
+                    Outcome::Committed(lsn)
+                } else {
+                    Outcome::Aborted
+                };
+                return Ok(());
+            }
+            Command::Image(db, id, page, writer) => (
+                db,
+                usize::try_from(id).map_err(|_| "invalid page number")?,
+                page,
+                writer,
             ),
-            _ => (DatabaseId::default(), data),
         };
-        let writer = match data.get(8 + SIZE..) {
-            Some(b"COMMIT") => None, // original autocommit format
-            Some(tag) if tag.len() == 8 => Some(u64::from_le_bytes(tag.try_into().unwrap())),
-            _ => return Err("invalid redo"),
-        };
-        let id = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
-        let page: Page = data[8..8 + SIZE].try_into().unwrap();
+        let page: Page = page.try_into().unwrap();
         if page[..8] != lsn.to_le_bytes()
             || id > self.pages.len()
             || count(&page) > (SIZE - HEADER) / 6
@@ -423,15 +414,13 @@ impl Heap {
             }
         };
         page[..8].copy_from_slice(&index.to_le_bytes());
-        let mut redo = database.0.to_le_bytes().to_vec();
-        redo.extend((id as u64).to_le_bytes());
-        redo.extend(page);
-        if let State::Active(writer) = &mut session {
+        let writer = if let State::Active(writer) = &mut session {
             // The first insert's log position identifies this transaction across restarts.
-            redo.extend(writer.get_or_insert(index).to_le_bytes());
+            Some(*writer.get_or_insert(index))
         } else {
-            redo.extend(b"COMMIT");
-        }
+            None
+        };
+        let redo = Command::Image(database, id as u64, &page, writer).encode();
         success(session, result, Some(redo))
     }
 }
