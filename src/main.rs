@@ -60,6 +60,9 @@ impl Server {
         if [
             "VEDB_NODE_ID",
             "VEDB_PEERS",
+            "VEDB_PEER_CA",
+            "VEDB_PEER_CERT",
+            "VEDB_PEER_KEY",
             "VEDB_RAFT_PORT",
             "VEDB_CLUSTER_ID",
             "VEDB_BOOTSTRAP",
@@ -70,12 +73,7 @@ impl Server {
             return Ok(Self::Local(Arc::new(Mutex::new(Database::open(path)?))));
         }
         let id = number(&env("VEDB_NODE_ID")?)?;
-        let ports = env("VEDB_PEERS")?
-            .split(',')
-            .map(number)
-            .collect::<io::Result<Vec<_>>>()?
-            .try_into()
-            .map_err(|_| io::Error::other("expected three VEDB_PEERS ports"))?;
+        let ports = env("VEDB_PEERS")?.parse::<vedb::Peers>()?;
         let bind = setting("VEDB_RAFT_PORT", std::env::var_os("VEDB_RAFT_PORT"))?;
         Ok(Self::Cluster(vedb::Cluster::open(
             path,
@@ -122,14 +120,7 @@ async fn main() -> io::Result<()> {
         [] => (),
         [cmd] if cmd == "archive-position" => return vedb::inspect_archive(None, None),
         [cmd, base, target, path, ports] if cmd == "archive-restore" => {
-            let peers = ports
-                .to_string_lossy()
-                .split(',')
-                .map(str::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(io::Error::other)?
-                .try_into()
-                .map_err(|_| io::Error::other("expected three ports"))?;
+            let peers = ports.to_string_lossy().parse::<vedb::Peers>()?;
             let target = target.to_string_lossy();
             let base = base.to_string_lossy().parse().map_err(io::Error::other)?;
             return match target.strip_prefix("utc-us:") {

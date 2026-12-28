@@ -91,10 +91,16 @@ impl<W: Wal> Replica<W> {
         }
         if matches!(
             msg.get_msg_type(),
-            MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
-        ) && !v.membership().voters.contains(&v.id())
-        {
-            return Ok(());
+            MessageType::MsgRequestVote
+                | MessageType::MsgRequestPreVote
+                | MessageType::MsgRequestVoteResponse
+                | MessageType::MsgRequestPreVoteResponse
+        ) {
+            let conf = v.membership();
+            let voting = |id| conf.voters.contains(&id) || conf.voters_outgoing.contains(&id);
+            if !voting(v.id()) || !voting(msg.from) {
+                return Ok(());
+            }
         }
         if let Some(last) = msg.entries.last() {
             // Reserve before step can produce a successful append response.
