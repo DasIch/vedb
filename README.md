@@ -55,7 +55,7 @@ at startup. The journal grows without compaction.
 
 ## Contributing
 
-Start with the [source map](docs/module-map.md) and [design decisions](docs/adr/README.md).
+See the [design decisions](docs/adr/README.md) for architectural context.
 Run `./scripts/check` before submitting changes. It needs rustfmt, Clippy,
 OpenSSL, Python 3 and `psql`. See the [testing guide](docs/testing.md) for
 individual checks and comparisons with PostgreSQL 18.
