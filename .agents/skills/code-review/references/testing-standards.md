@@ -1,0 +1,30 @@
+# Verification standards
+
+Use the [ADR index](../../../../docs/adr/README.md) to follow the numbered sources. Apply the [review skill's enforcement rules](../SKILL.md).
+
+- **T1** Property-based testing (001, 002, 004). Default to Hegel for meaningful input spaces or invariants. Inspect generators, edge cases, shrinking and assertions.
+- **T2** Deterministic simulation testing (DST, 004, 005, 006). Exercise schedule-sensitive correctness, distributed transitions, durability and recovery with virtual time, controlled delivery and separate buffered and durable state.
+- **T3** Independent oracles (001, 004). Check against an independent model, reference system or separately specified invariant. Explain how the check could detect a production bug.
+- **T4** Differential testing (001, 002). Compare PostgreSQL-visible behavior through libpq against PostgreSQL 18, allowing all legal race outcomes.
+- **T5** Reproducibility (002, 004). Capture seed, build, workload and ordered scheduling and fault decisions. Replay, minimize and retain failures as regressions.
+- **T6** Fault boundaries (004, 005, 013, 028). Inject failures immediately before and after append, flush, commit, apply, visibility and reply as applicable.
+- **T7** Safety and liveness (004, 032). Check invariants at every step and separately check eventual progress once faults cease and prerequisites return.
+- **T8** Real processes (004). Complement simulations with real clients, filesystems, partitions, process kills and restarts to validate shell assumptions.
+- **T9** Exploration bounds (004). Report schedules, fault classes, election paths, isolation workloads and input bounds exercised. Distinguish fixed regressions and bounded exhaustive CI runs from longer randomized campaigns.
+
+## Select evidence by change
+
+| Change | Expected evidence |
+|---|---|
+| Pure algorithm | Generated properties and focused examples |
+| Parser or binder | Generated valid and malformed differential cases |
+| Encoding or durable format | Round trips, malformed inputs and compatibility properties |
+| Transactions | Generated histories checked against independent isolation models, including ambiguous commits |
+| Raft or membership | DST with generated delivery schedules, partitions, quorum loss and interrupted membership changes |
+| WAL or recovery | DST with crashes, truncation, torn writes and persistence boundaries |
+| Resource admission | Generated exhaustion and recovery workloads |
+| Network protocol | Real clients and malformed input |
+| Mechanical refactor | Existing relevant regressions |
+| Bug fix | Reproducing regression, generalized into a property when meaningful |
+
+Combine rows for overlapping changes. Explain why any applicable evidence is missing and what uncertainty remains.

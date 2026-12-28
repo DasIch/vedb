@@ -17,6 +17,14 @@ Run two read-only reviews in parallel with fresh-context agents when supported. 
 
 ### Standards
 
+Read both [engineering standards](references/engineering-standards.md) and [testing standards](references/testing-standards.md). Include both in the standards reviewer's brief. Identify affected subsystems, read the relevant accepted ADRs in [the index](../../../docs/adr/README.md), and select verification methods by behavior changed. Report relevant tests, exploration bounds and gaps. Cite the standard ID and ADR for each applicable finding.
+
+- **Blocking** applies to violations of accepted architectural or correctness invariants, including A1–A3 where relevant, and missing evidence essential to correctness.
+- **Required when applicable** is the default for other applicable standards. Require a concrete justification for omissions and flag unsupported exceptions.
+- **Advisory** applies to discretionary maintenance and optimization opportunities.
+
+Review introduced changes and regressions. Unrelated gaps between the current implementation and the target architecture do not block a PR.
+
 Apply all relevant Rust best practices requiring judgment, including ones outside this checklist. Consult Rust documentation, the Rust API Guidelines, Rustonomicon and dependency contracts when uncertain. Check what automated tools actually enforce and inspect semantic gaps even when checks pass.
 
 - **Design**. Check module boundaries, minimal visibility, idiomatic traits and iterators, precise names, coherent abstractions and domain types that exclude invalid states. Look for duplication, scattered changes, repeated branching, misplaced responsibilities, groups of parameters and speculative abstractions. Treat smells as judgment calls and respect documented conventions.
