@@ -182,34 +182,73 @@ fn accept_retry_is_bounded_and_selective() {
     assert!(accept_delay(&ErrorKind::InvalidInput.into(), 0).is_none());
 }
 
-async fn listen(
-    listener: TcpListener,
-    db: Shared,
-    replica: bool,
-    pool: Arc<tokio::sync::Semaphore>,
-) -> io::Result<()> {
-    // Each connection can retain one query while waiting for the FIFO gate.
-    let sessions = Arc::new(tokio::sync::Semaphore::new(128));
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut failures = 0u32;
+// Count completed sessions until their results have been collected.
+const MAX_SESSIONS: usize = 128;
+
+async fn accept_session(
+    listener: &TcpListener,
+    tasks: &mut tokio::task::JoinSet<()>,
+) -> io::Result<(TcpStream, std::net::SocketAddr)> {
     loop {
-        let permit = sessions.clone().acquire_owned().await.unwrap();
-        let accepted = tokio::select! {
+        return tokio::select! {
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = result {
                     eprintln!("SQL session task failed: {error}");
                 }
                 continue;
             }
-            accepted = listener.accept() => accepted,
+            accepted = listener.accept(), if tasks.len() < MAX_SESSIONS => accepted,
         };
+    }
+}
+
+#[tokio::test]
+async fn session_limit_requires_reaping_before_accept() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    tasks.spawn(async { wait.await.unwrap() });
+    for _ in 1..MAX_SESSIONS {
+        tasks.spawn(std::future::pending());
+    }
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = accept_session(&listener, &mut tasks) => panic!("accepted while full"),
+        _ = tokio::task::yield_now() => {}
+    }
+    release.send(()).unwrap();
+    let _connection = accept_session(&listener, &mut tasks).await.unwrap();
+    assert_eq!(tasks.len(), MAX_SESSIONS - 1);
+    // Keep one slot cycling while all other sessions stay busy.
+    for _ in 0..MAX_SESSIONS * 2 {
+        tasks.spawn(async {});
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let _next = accept_session(&listener, &mut tasks).await.unwrap();
+        assert_eq!(tasks.len(), MAX_SESSIONS - 1);
+    }
+}
+
+async fn listen(
+    listener: TcpListener,
+    db: Shared,
+    replica: bool,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut failures = 0u32;
+    loop {
+        let accepted = accept_session(&listener, &mut tasks).await;
         let socket = match accepted {
             Ok((socket, _)) => socket,
             Err(error) => {
                 let Some(delay) = accept_delay(&error, failures) else {
                     return Err(error);
                 };
-                drop(permit);
                 eprintln!("SQL accept failed, retrying in {delay:?}: {error}");
                 failures = failures.saturating_add(1);
                 tokio::time::sleep(delay).await;
@@ -220,7 +259,6 @@ async fn listen(
         let db = db.clone();
         let pool = pool.clone();
         tasks.spawn(async move {
-            let _permit = permit;
             if let Err(error) = session(socket, db, replica, pool).await
                 && !matches!(
                     error.kind(),
