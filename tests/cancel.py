@@ -20,20 +20,28 @@ def run(target, reference):
             assert conn.exec_(b"insert into t values(123456789)").status == pq.ExecStatus.COMMAND_OK
     with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    conn.send_query(b"select * from t")
-    assert select.select([conn.socket], [], [], 10)[0]
-    cancel = conn.cancel_conn()
-    cancel.blocking()
-    cancel.finish()
-    result = conn.get_result()
-    assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", result.status
-    assert conn.get_result() is None
-    assert conn.transaction_status == pq.TransactionStatus.INERROR
-    error = conn.exec_(b"select 1")
-    assert error.error_field(pq.DiagnosticField.SQLSTATE) == b"25P02"
-    assert conn.exec_(b"rollback").status == pq.ExecStatus.COMMAND_OK
-    assert conn.exec_(b"select * from t").ntuples == 0
-    assert conn.exec_(b"select 1").get_value(0, 0) == b"1"
+    assert conn.exec_(b"commit").status == pq.ExecStatus.COMMAND_OK
+    assert conn.exec_(b"create table marker(v int)").status == pq.ExecStatus.COMMAND_OK
+    for extended in (False, True):
+        assert conn.exec_(b"begin").status == pq.ExecStatus.COMMAND_OK
+        assert conn.exec_(b"insert into marker values(1)").status == pq.ExecStatus.COMMAND_OK
+        if extended:
+            conn.send_query_params(b"select * from t", [])
+        else:
+            conn.send_query(b"select * from t")
+        assert select.select([conn.socket], [], [], 10)[0]
+        cancel = conn.cancel_conn()
+        cancel.blocking()
+        cancel.finish()
+        result = conn.get_result()
+        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", result.status
+        assert conn.get_result() is None
+        assert conn.transaction_status == pq.TransactionStatus.INERROR
+        error = conn.exec_(b"select 1")
+        assert error.error_field(pq.DiagnosticField.SQLSTATE) == b"25P02"
+        assert conn.exec_(b"rollback").status == pq.ExecStatus.COMMAND_OK
+        assert conn.exec_(b"select * from marker").ntuples == 0
+        assert conn.exec_(b"select 1").get_value(0, 0) == b"1"
     stale = conn.cancel_conn()
     conn.finish()
     stale.blocking()

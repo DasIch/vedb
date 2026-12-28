@@ -486,12 +486,7 @@ fn cancelled_client_retains_gate_until_driver_finishes() {
             panic!()
         };
         assert!(rx.try_recv().is_err());
-        assert!(
-            client
-                .reply
-                .send(Ok(core.decide(&session, &sql, 1)))
-                .is_ok()
-        );
+        assert!(client.reply.send(Ok(core.decide(&session, sql, 1))).is_ok());
         assert!(query.as_mut().poll(&mut cx).is_ready());
     }
 }
