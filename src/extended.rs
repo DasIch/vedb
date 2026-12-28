@@ -1,4 +1,5 @@
 //! Per-connection extended query protocol. Only Execute can produce SQL effects.
+mod simple;
 #[cfg(test)]
 mod tests;
 

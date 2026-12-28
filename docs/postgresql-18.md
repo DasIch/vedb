@@ -20,7 +20,7 @@ may fail before they run your first query.
 Specify `dbname=postgres`. If the name is empty or missing, VEDB uses the
 login name. Any other database name fails with `3D000` on either listener.
 
-Send one statement per simple query. Table and column names are unquoted ASCII identifiers
+Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 256 tokens and
 expressions allow 32 levels of nesting. Applications that need multiple
 columns, updates, deletes, stronger isolation or
@@ -38,7 +38,19 @@ SELECT 2 + 3 * 4 AS "MixedCase";
 SELECT $tag$a;b$tag$;
 ```
 
-Writes outside a transaction commit automatically. In the table from the
+Send several statements in one simple Query message to run them in an
+implicit transaction. The 256-token limit covers the entire message.
+VEDB checks syntax before executing any statement. At execution time,
+the first error stops the batch and rolls back the implicit transaction,
+including table definitions and writes. Empty statements are skipped.
+An entirely empty query returns one EmptyQueryResponse.
+
+An explicit `BEGIN` keeps the current transaction open across messages.
+`COMMIT` and `ROLLBACK` end it immediately. Remaining statements start a
+new implicit transaction. The [libpq batch tests](../tests/diff_batches.py)
+compare command tags, errors and transaction state with PostgreSQL 18.
+
+A single write outside a transaction commits automatically. In the table from the
 quick start, the first query below sees 42 and 7. The second sees only 42
 if no other session has written to the table. Row order is unspecified.
 
@@ -60,7 +72,7 @@ and transaction metadata. If the connection drops during a commit,
 ## Transactional table definitions
 
 Before first use, check the [catalog upgrade boundary](upgrades.md#transactional-catalog).
-Use either query protocol. Submit each statement separately.
+Use either query protocol. Extended Parse accepts one statement at a time.
 
 ```sql
 BEGIN;

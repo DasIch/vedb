@@ -1,0 +1,109 @@
+//! A simple Query owns one cancellation signal and one ReadyForQuery.
+//! Transaction boundaries also end the lifetime of named portals.
+use super::*;
+use crate::{Shared, cancel, query, stream_steps};
+use vedb::sql::simple::{Command, batch};
+
+impl Extended {
+    pub async fn simple_query(
+        &mut self,
+        conn: &mut Connection,
+        sql: &str,
+        db: &Shared,
+        state: &mut Session,
+        backend: &cancel::Backend,
+    ) -> Result<(), Failure> {
+        self.simple();
+        let result = match batch(sql) {
+            Ok(None) => {
+                query(conn, sql, db.clone(), state, backend, &mut self.locks).await?;
+                return Ok(self.sync(db, state).await?);
+            }
+            Ok(Some(commands)) => {
+                let cancel = backend.begin();
+                let result = self.commands(conn, commands, db, state, &cancel).await;
+                backend.finish();
+                result
+            }
+            Err(error) => Err(Failure::Sql(error)),
+        };
+        if let Err(Failure::Sql(_)) = result {
+            state.fail();
+            self.sync(db, state).await?;
+        }
+        result
+    }
+
+    async fn commands(
+        &mut self,
+        conn: &mut Connection,
+        commands: Vec<Command<'_>>,
+        db: &Server,
+        state: &mut Session,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), Failure> {
+        if commands.is_empty() {
+            self.sync(db, state).await?;
+            send(conn, b'I', &[]).await?;
+            return Ok(());
+        }
+        let multiple = commands.len() > 1;
+        let mut commands = commands.into_iter();
+        while let Some(command) = commands.next() {
+            if multiple && state.status() == b'I' && !command.begin {
+                db.execute_cancellable(state, "BEGIN", cancel.clone())
+                    .await?;
+                self.implicit = true;
+            }
+            // PostgreSQL permits LOCK TABLE inside a simple-query batch.
+            let set = self
+                .locks
+                .execute(conn, db, state, command.text.into(), cancel.clone(), false)
+                .await
+                .map_err(|e| command.locate(e))?;
+            if command.begin || state.status() == b'I' {
+                // BEGIN makes the implicit block explicit, keeping its writes.
+                self.implicit = false;
+            }
+            let scan = set.is_scan();
+            let signal = set.column.is_some().then_some(cancel);
+            let steps = Pending {
+                steps: protocol::response(Ok(set)),
+                tag: None,
+            };
+            let complete = stream_steps(conn, scan, steps, signal)
+                .await?
+                .ok_or_else(|| state.cancel_statement())?;
+            let tag = complete
+                .tag
+                .expect("successful statement has a command tag");
+            if commands.len() == 0 {
+                self.sync(db, state).await?;
+            } else {
+                self.cleanup(state);
+            }
+            send(conn, b'C', &tag).await?;
+        }
+        Ok(())
+    }
+}
+
+// Stream rows in bounded batches but withhold the final CommandComplete
+// until the implicit transaction's durable outcome is known.
+struct Pending<I> {
+    steps: I,
+    tag: Option<Vec<u8>>,
+}
+
+impl<I: Iterator<Item = protocol::Step>> Iterator for Pending<I> {
+    type Item = protocol::Step;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.steps.next()? {
+            protocol::Step::Send((b'C', tag)) => {
+                self.tag = Some(tag);
+                None
+            }
+            step => Some(step),
+        }
+    }
+}

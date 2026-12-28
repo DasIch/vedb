@@ -58,6 +58,7 @@ mod access;
 mod expression;
 pub(crate) use access::{Access, Operation, Rights};
 mod scan;
+pub mod simple;
 pub(crate) use expression::Value;
 
 pub(crate) enum Statement {
