@@ -11,6 +11,7 @@ may fail before they run your first query.
 | --- | --- | --- |
 | Connection | Protocol 3.0, database `postgres`, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields and filter rows | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py) |
+| Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
 | Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
 | Extended protocol | Prepared reads, inserts, table definitions, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
@@ -108,6 +109,36 @@ Creating a table or renaming one reserves the destination name separately.
 A drop followed by a create assigns a fresh identity. Prepared statements
 resolve names again and reject incompatible result columns with `0A000`.
 Dropping tables does not reclaim their pages or earlier catalog versions.
+
+## Table privileges
+
+Configure [authenticated logins](server.md#table-privileges) first.
+For a table owned by `app`, the owner can run these statements individually.
+
+```sql
+GRANT SELECT, INSERT ON TABLE samples TO reader;
+REVOKE INSERT ON samples FROM reader;
+```
+
+An SQL administrator can run `ALTER TABLE samples OWNER TO reader`.
+The previous owner's privileges move to the new owner. Renaming a table
+preserves privileges. Dropping and recreating it resets them.
+
+Grant or revoke SELECT, INSERT, both, or ALL PRIVILEGES on one table
+for one role or PUBLIC. Use double quotes to preserve case in role names.
+ALL includes the privileges for every LOCK TABLE mode. SELECT permits
+ACCESS SHARE. INSERT also permits ROW SHARE and ROW EXCLUSIVE. VEDB
+does not support role membership, SET ROLE, grant options or column grants.
+A user without ownership or administrative authority gets `42501` on
+privilege changes even when PostgreSQL would only warn.
+
+Privileges use the same commit, rollback and replica replay rules as
+table definitions. A lagging replica can retain access until it applies
+a revocation. Wait for the replica's applied index to reach the revocation
+before directing sensitive reads there. An already streaming result can
+finish. VEDB checks prepared access at Parse, Describe, Bind and Execute,
+including resumed portals. A denial can therefore arrive earlier than in
+PostgreSQL. A bound scan cannot use a replacement table's permissions.
 
 ## Table locks
 

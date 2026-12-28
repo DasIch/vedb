@@ -151,6 +151,38 @@ fn authenticated_cluster() {
     );
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("25006"));
+    let run_as = |i: usize, user: &str, password: &str, statement: &str| {
+        sql(
+            client(root, ports[i], password).args(["-U", user, "-v", "VERBOSITY=verbose"]),
+            statement,
+        )
+    };
+    let allowed = |i, user, password| {
+        let output = run_as(i, user, password, "SELECT * FROM t");
+        if !output.status.success() && !String::from_utf8_lossy(&output.stderr).contains("42501") {
+            return None;
+        }
+        Some(output.status.success())
+    };
+    assert_eq!(allowed(leader, "reader", "first"), Some(false));
+    assert!(
+        run_as(leader, "app", "first", "GRANT SELECT ON t TO reader")
+            .status
+            .success()
+    );
+    wait_for(|| (allowed(follower + 3, "reader", "first") == Some(true)).then_some(()));
+    assert!(
+        run_as(leader, "app", "first", "REVOKE SELECT ON t FROM reader")
+            .status
+            .success()
+    );
+    wait_for(|| (allowed(follower + 3, "reader", "first") == Some(false)).then_some(()));
+    assert!(
+        run_as(leader, "manager", "first", "ALTER TABLE t OWNER TO reader")
+            .status
+            .success()
+    );
+    assert_eq!(allowed(leader, "app", "first"), Some(false));
     registry(root, "second", 42);
     for i in [leader, follower + 3] {
         assert!(!accepts(i, "first"));
@@ -175,6 +207,10 @@ fn authenticated_cluster() {
     for i in [follower, leader + 3] {
         wait_for(|| accepts(i, "second").then_some(()));
         assert!(!accepts(i, "first"));
+    }
+    for i in [follower, leader + 3] {
+        assert_eq!(allowed(i, "app", "second"), Some(false));
+        assert_eq!(allowed(i, "reader", "second"), Some(true));
     }
     let leader = follower;
     drop(nodes[leader].take());

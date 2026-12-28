@@ -7,12 +7,14 @@ pub(crate) struct Relation(pub(super) DatabaseId, pub(super) usize);
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Binding {
+    pub owner: Option<RoleId>,
     pub relation: Relation,
     pub version: u64,
     pub descriptor: String,
 }
 
 pub(crate) struct Change {
+    pub(super) edit: Option<Edit>,
     pub(super) relation: Relation,
     pub(super) expected_version: u64,
     pub(super) before: String,
@@ -21,21 +23,34 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    pub(crate) fn has_access(&self) -> bool {
+        self.edit.is_some()
+    }
+
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         let Relation(database, root) = self.relation;
         out.extend(database.0.to_le_bytes());
         out.extend((root as u64).to_le_bytes());
         out.extend(self.expected_version.to_le_bytes());
+        // A length above the identifier limit distinguishes ACL records
+        // even if a truncated CREATE loses its entire owner suffix.
+        if self.has_access() {
+            out.push(0x80);
+        }
         for s in [&self.before, &self.after, &self.descriptor] {
             out.push(s.len() as u8);
             out.extend(s.as_bytes());
+        }
+        if let Some(edit) = self.edit {
+            edit.encode(out)
         }
     }
 
     pub(super) fn decode(mut bytes: &[u8]) -> Result<Self, InvalidRedo> {
         let invalid = "invalid catalog change";
         let (header, rest) = bytes.split_at_checked(24).ok_or(invalid)?;
-        bytes = rest;
+        let access = rest.starts_with(&[0x80]);
+        bytes = if access { &rest[1..] } else { rest };
         let mut read = || {
             let (&len, rest) = bytes.split_first().ok_or(invalid)?;
             let (s, tail) = rest.split_at_checked(len as usize).ok_or(invalid)?;
@@ -54,6 +69,7 @@ impl Change {
             before: read()?,
             after: read()?,
             descriptor: read()?,
+            edit: Edit::decode(bytes)?,
         };
         tuple::fields(&row.descriptor)?;
         if [&row.before, &row.after]
@@ -62,8 +78,13 @@ impl Change {
         {
             return Err(invalid);
         }
-        if !bytes.is_empty()
-            || row.before == row.after
+        let valid_edit = match row.edit {
+            None => row.before != row.after,
+            Some(Edit::Owner(_)) if row.before.is_empty() => !row.after.is_empty(),
+            Some(_) => !row.before.is_empty() && row.before == row.after,
+        };
+        if access != row.has_access()
+            || !valid_edit
             || row.before.is_empty() != (row.expected_version == 0)
         {
             return Err(invalid);
@@ -90,6 +111,7 @@ pub(super) struct Catalog {
     // SQL name is dropped and reused. New allocations use #<root> instead.
     legacy: BTreeMap<(DatabaseId, String), Relation>,
     pub records: Vec<u8>,
+    pub(super) grants: access::Grants,
 }
 
 impl Catalog {
@@ -99,6 +121,11 @@ impl Catalog {
 }
 
 impl Heap {
+    pub(super) fn visible_version(&self, writer: Option<u64>, viewer: Option<u64>) -> bool {
+        writer == viewer
+            || writer.is_none_or(|id| matches!(self.outcomes[&id], Outcome::Committed(_)))
+    }
+
     pub(super) fn lookup(
         &self,
         db: DatabaseId,
@@ -110,11 +137,7 @@ impl Heap {
             .get(&(db, table.into()))?
             .iter()
             .rev()
-            .find(|v| {
-                v.writer == owner
-                    || v.writer
-                        .is_none_or(|id| matches!(self.outcomes[&id], Outcome::Committed(_)))
-            })?
+            .find(|v| self.visible_version(v.writer, owner))?
             .row
             .as_ref()
     }
@@ -173,6 +196,7 @@ impl Heap {
                     vec![Version {
                         writer: None,
                         row: Some(Binding {
+                            owner: None,
                             relation: rel,
                             version: id as u64 + 1,
                             descriptor: name(page, 74)?.into(),
@@ -216,7 +240,13 @@ impl Heap {
         {
             return Err("stale catalog change");
         }
-        if !change.after.is_empty() && self.lookup(db, &change.after, writer).is_some() {
+        let mut owner = self
+            .lookup(db, &change.before, writer)
+            .and_then(|b| b.owner);
+        if change.before != change.after
+            && !change.after.is_empty()
+            && self.lookup(db, &change.after, writer).is_some()
+        {
             return Err("duplicate catalog name");
         }
         if change.before.is_empty() {
@@ -246,6 +276,12 @@ impl Heap {
             self.open.insert(lsn);
             self.outcomes.insert(lsn, Outcome::Open);
         }
+        if let Some(edit) = change.edit {
+            self.edit_rights(relation, owner, writer, edit);
+            if let Edit::Owner(role) = edit {
+                owner = Some(role)
+            }
+        }
         let bytes = &mut self.catalog.records;
         bytes.extend(lsn.to_le_bytes());
         bytes.extend(writer.unwrap_or(0).to_le_bytes());
@@ -253,7 +289,7 @@ impl Heap {
         bytes.push(0);
         change.encode(bytes);
         bytes[offset] = (bytes.len() - offset - 1) as u8;
-        if !change.before.is_empty() {
+        if !change.before.is_empty() && change.before != change.after {
             self.catalog
                 .names
                 .entry((db, change.before))
@@ -268,6 +304,7 @@ impl Heap {
                 .push(Version {
                     writer,
                     row: Some(Binding {
+                        owner,
                         relation,
                         version: lsn,
                         descriptor: change.descriptor,

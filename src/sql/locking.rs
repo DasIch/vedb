@@ -59,6 +59,17 @@ impl Query {
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
             Create(t, _) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
+            Access(a) => (
+                a.table,
+                if matches!(a.operation, super::Operation::Owner) {
+                    Mode::AccessExclusive
+                } else {
+                    // Serialize ACL versions through transaction end while still
+                    // allowing a revoke between a portal's Bind and Execute.
+                    Mode::ShareUpdateExclusive
+                },
+                false,
+            ),
             Drop(t) => (t, Mode::AccessExclusive, false),
             Rename(t, new) => {
                 return Some(Action::Reserve(

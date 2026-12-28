@@ -4,6 +4,7 @@ use super::*;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 mod format;
 mod membership;
+mod snapshot;
 mod transfer;
 mod transport;
 use crate::core::Decision;
@@ -27,7 +28,7 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 struct Replica<W> {
     node: Node<W>,
     rollout: format::Rollout,
-    restored: bool,
+    origin: u64,
     join: Option<u64>,
     pause_file: Option<std::path::PathBuf>,
     replication_stopped: bool,
@@ -73,7 +74,7 @@ impl<W: Wal> Replica<W> {
                 archive_source: None,
             },
             rollout: format::Rollout::default(),
-            restored: false,
+            origin: 0,
             join: None,
             pause_file: None,
             replication_stopped: false,
@@ -168,6 +169,7 @@ impl<W: Wal> Replica<W> {
             let was_active = self.node.core.activated;
             let had_typed = self.node.core.typed_active;
             let had_catalog = self.node.core.catalog_active;
+            let had_access = self.node.core.access_active;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
             let paused = self.node.voter.leader_term().is_none()
@@ -180,7 +182,14 @@ impl<W: Wal> Replica<W> {
             }
             while let Some(mut output) = self.node.flush_ready()? {
                 for msg in output.messages.drain(..) {
-                    send(self.advertise(msg));
+                    if msg.get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot {
+                        // MemStorage supplies metadata only. Never send that as
+                        // state. Resume probing after the advertised position.
+                        // Only a successful append can advance matched.
+                        self.node.voter.probe_after_snapshot(msg.to);
+                    } else {
+                        send(self.advertise(msg));
+                    }
                 }
                 if paused {
                     self.deferred.extend(output.committed);
@@ -191,6 +200,7 @@ impl<W: Wal> Replica<W> {
             if !was_active && self.node.core.activated
                 || !had_catalog && self.node.core.catalog_active
                 || !had_typed && self.node.core.typed_active
+                || !had_access && self.node.core.access_active
             {
                 // A legacy join may have arrived during the proposal.
                 // Capable learners retry discovery on every tick.
@@ -247,9 +257,7 @@ impl<W: Wal> Replica<W> {
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
-                        if format::catalog_change(&redo) && !self.catalog_ready(request.term)
-                            || format::typed_change(&redo) && !self.typed_ready(request.term)
-                        {
+                        if !self.catalog_ready(request.term, &redo) {
                             decision.reply = Err(Diagnostic {
                                 code: "0A000",
                                 message: "all voters must support the new storage format",
@@ -289,6 +297,7 @@ enum Event {
         reply: oneshot::Sender<Option<(u64, u64)>>,
     },
     Transfer(u64, oneshot::Sender<transfer::ResultCode>),
+    Handoff(oneshot::Sender<io::Result<Vec<u8>>>),
     Peer(Packet),
     Query(Session, Query, Client),
 }
@@ -430,22 +439,24 @@ impl Cluster {
         let tls = peers.tls(id, cluster)?;
         let address = peers.listen_address(id, std::env::var_os("VEDB_RAFT_HOST"), bind)?;
         let listener = TcpListener::bind(address)?;
-        let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
-        let (id, mut identity) = peers.identity(path, id, cluster, bootstrap)?;
-        let (index, seed) = Self::load_seed(path, &mut identity, &store)?;
-        let mut journal = Journal::open_member(path, &store, Some(&identity))?;
-        // Seed replay may evict and write pages. Hold the journal directory
-        // lock before touching any shared data file.
-        let pages = heap_file::open(path)?;
-        let core = journal.restore(pages, seed.as_deref().map(|image| (index, image)))?;
-        let archive = crate::archive::start(&store, Some(cluster), seed)?;
+        let (id, identity) = peers.identity(path, id, cluster, bootstrap)?;
+        let snapshot::Volume {
+            store,
+            mut journal,
+            image,
+            index,
+            installed,
+        } = snapshot::Volume::open(path, &identity, cluster)?;
+        let pages = heap_file::open(journal.path())?;
+        let core = journal.restore(pages, image.as_deref().map(|bytes| (index, bytes)))?;
+        let archive = crate::archive::start(&store, Some(cluster), image, installed)?;
         let mut replica = Replica::recover(id, store, journal)?;
         if let Some(uploader) = &archive {
             replica.node.archive_source = Some(uploader.source);
             replica.fences = Some(FenceSchedule::configured()?);
         }
         replica.rollout.requested = reader.is_some();
-        replica.restored = index != 0;
+        replica.origin = index;
         let origin = core.applied;
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
@@ -638,6 +649,12 @@ impl Replica<Journal> {
                         }
                         None
                     }
+                    Ok(Event::Handoff(reply)) => {
+                        if !reply.is_closed() {
+                            let _ = reply.send(self.handoff());
+                        }
+                        None
+                    }
                     Ok(Event::Peer(packet)) => {
                         self.receive(packet.msg)?;
                         None
@@ -673,7 +690,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let magic = length;
-    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6" | b"VED8") {
+    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8") {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;

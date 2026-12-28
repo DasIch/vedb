@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Query {
     pub(crate) sql: Arc<str>,
+    pub(crate) grantee: Option<crate::RoleId>,
     pub(crate) granted: bool,
     pub(crate) phase: Phase,
 }
@@ -21,6 +22,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
         Self {
             sql: sql.as_ref().into(),
             granted: false,
+            grantee: None,
             phase: Phase::Simple,
         }
     }
@@ -62,9 +64,10 @@ impl Query {
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
             Statement::Insert(..) => (Kind::Insert, None),
-            Statement::Create(..) | Statement::Rename(..) | Statement::Drop(..) => {
-                (Kind::Ddl, None)
-            }
+            Statement::Access(..)
+            | Statement::Create(..)
+            | Statement::Rename(..)
+            | Statement::Drop(..) => (Kind::Ddl, None),
         };
         let parameter =
             slot.is_some() || scan::tokens(sql)?.iter().any(|s| &sql[s.clone()] == "$1");
@@ -83,6 +86,7 @@ impl Query {
             Self {
                 sql: sql.into(),
                 granted: false,
+                grantee: None,
                 phase: Phase::Describe,
             },
             kind,
@@ -91,14 +95,54 @@ impl Query {
     }
 
     pub fn references_relation(&self) -> bool {
-        parse(&self.sql)
-            .is_ok_and(|s| matches!(s.statement, Statement::Insert(..) | Statement::Scan(..)))
+        parse(&self.sql).is_ok_and(|s| {
+            matches!(
+                s.statement,
+                Statement::Insert(..)
+                    | Statement::Scan(Some(_), _)
+                    | Statement::Access(..)
+                    | Statement::Lock(..)
+                    | Statement::Drop(..)
+                    | Statement::Rename(..)
+            )
+        })
+    }
+
+    /// Check explicit locks and table administration before queueing.
+    /// The actual operation binds again under the granted lock.
+    pub fn before_wait(&self) -> Option<Self> {
+        matches!(
+            parse(&self.sql).ok()?.statement,
+            Statement::Lock(..)
+                | Statement::Drop(..)
+                | Statement::Rename(..)
+                | Statement::Access(..)
+        )
+        .then(|| Self {
+            phase: Phase::Describe,
+            ..self.clone()
+        })
+    }
+
+    /// Resolve named roles in the SQL shell, never during replay.
+    pub fn target_role(&self) -> Option<String> {
+        if let Statement::Access(access) = parse(&self.sql).ok()?.statement {
+            access.role
+        } else {
+            None
+        }
+    }
+
+    pub fn with_grantee(mut self, id: crate::RoleId) -> Self {
+        self.grantee = Some(id);
+        self
     }
 
     pub fn bind(&self, value: Option<i32>) -> Self {
         Self {
             sql: self.sql.clone(),
             granted: false,
+            grantee: None,
             phase: Phase::Execute(value),
         }
     }

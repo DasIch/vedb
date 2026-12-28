@@ -1,0 +1,153 @@
+"""Compare table access through authenticated libpq sessions before and after transfer."""
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import random
+import socket
+import subprocess
+import tempfile
+import time
+
+from psycopg import pq
+from diff_extended import observe
+from visibility import servers
+
+
+BINARY = Path("target/debug/vedb").resolve()
+
+
+def wait(probe):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if result := probe():
+            return result
+        time.sleep(0.05)
+    raise AssertionError("timed out waiting for voter")
+
+
+def compare(pg, clients, sql, *, prepared=False):
+    def execute(conn):
+        result = conn.exec_prepared(b"scan", []) if prepared else conn.exec_(sql)
+        return observe(conn, result) + ([[result.get_value(i, j) for j in range(result.nfields)]
+                                       for i in range(result.ntuples)],)
+
+    expected = execute(pg)
+    for client in clients:
+        actual = execute(client)
+        assert expected == actual, (sql, expected, actual)
+    return expected[2]
+
+
+def exercise(root, postgres, connections):
+    def connect(target, user):
+        conn = pq.PGconn.connect(f"{target} user={user} dbname=postgres connect_timeout=3".encode())
+        connections.callback(conn.finish)
+        assert conn.status == pq.ConnStatus.OK, conn.error_message
+        return conn
+
+    pg = connect(postgres, "postgres")
+    assert pg.server_version // 10000 == 18
+    assert pg.exec_(b"CREATE ROLE app LOGIN").command_status == b"CREATE ROLE"
+    assert pg.exec_(b"CREATE ROLE reader LOGIN").command_status == b"CREATE ROLE"
+    assert pg.exec_(b"GRANT CREATE ON SCHEMA public TO app, reader").command_status == b"GRANT"
+    pg_owner = connect(postgres, "app")
+    pg_reader = connect(postgres, "reader")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", "sql.key", "-out", "sql.pem"], cwd=root, capture_output=True, check=True)
+    with (root / "roles").open("wb") as file:
+        file.write(b"VEDB-SQL-1 42\n")
+        for i, user in enumerate([b"postgres", b"reader", b"app"], 1):
+            verifier = pg.encrypt_password(b"test", user, b"scram-sha-256")
+            file.write(str(i).encode() + b" " + user + b" " + verifier +
+                       (b" admin\n" if user == b"postgres" else b"\n"))
+
+    with ExitStack() as stack:
+        ports = [stack.enter_context(socket.create_server(("127.0.0.1", 0))).getsockname()[1]
+                 for _ in range(9)]
+    for i in range(3):
+        env = dict(os.environ, VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP="1", VEDB_NODE_ID=str(i+1),
+                   VEDB_DATA_DIR=str(i), VEDB_TRANSFER="1", VEDB_PEERS=",".join(map(str, ports[6:])),
+                   VEDB_PORT=str(ports[i]), VEDB_REPLICA_PORT=str(ports[i+3]),
+                   VEDB_SQL_CERT="sql.pem", VEDB_SQL_KEY="sql.key", VEDB_SQL_ROLES="roles")
+        voter = connections.enter_context(subprocess.Popen([BINARY], cwd=root, env=env))
+        connections.callback(voter.kill)
+
+    def target(i):
+        return (f"host=127.0.0.1 port={ports[i]} password=test sslmode=verify-full "
+                f"sslrootcert={root}/sql.pem channel_binding=require gssencmode=disable")
+
+    def ready(i):
+        conn = pq.PGconn.connect(f"{target(i)} user=app dbname=postgres connect_timeout=3".encode())
+        try:
+            return conn.status == pq.ConnStatus.OK and conn.exec_(b"select 1").ntuples == 1
+        finally:
+            conn.finish()
+
+    leader, = wait(lambda: [i for i in range(3) if ready(i)])
+    follower = (leader + 1) % 3
+    wait(lambda: ready(follower + 3))
+    admin = connect(target(leader), "postgres")
+    owner = connect(target(leader), "app")
+    readers = [connect(target(i), "reader") for i in (leader, follower+3)]
+
+    def catch_up():
+        def position(c):
+            return int(c.exec_(b"SHOW vedb_applied_index").get_value(0, 0))
+
+        barrier = position(owner)
+        wait(lambda: position(readers[1]) >= barrier)
+
+    scan = b"SELECT * FROM t"
+    for sql in [b"CREATE TABLE t(v int, data text, flag bool)", b"INSERT INTO t VALUES (1, 'hello', NULL)"]:
+        assert compare(pg_owner, [owner], sql) is None
+    catch_up()
+    assert compare(pg_reader, readers, scan) == b"42501"
+    assert compare(pg_reader, [readers[0]], b"DROP TABLE t") == b"42501"
+    assert compare(pg_owner, [owner], b"ALTER TABLE t OWNER TO reader") == b"42501"
+    assert compare(pg_owner, [owner], b"GRANT SELECT ON t TO absent") == b"42704"
+    for privilege in [b"SELECT", b"INSERT", b"ALL"]:
+        assert compare(pg_owner, [owner], b"GRANT %s ON t TO reader" % privilege) is None
+        for mode in [b"ACCESS SHARE", b"ROW SHARE", b"ROW EXCLUSIVE", b"SHARE UPDATE EXCLUSIVE",
+                     b"SHARE", b"SHARE ROW EXCLUSIVE", b"EXCLUSIVE", b"ACCESS EXCLUSIVE"]:
+            assert compare(pg_reader, [readers[0]], b"BEGIN") is None
+            compare(pg_reader, [readers[0]], b"LOCK TABLE t IN %s MODE" % mode)
+            assert compare(pg_reader, [readers[0]], b"ROLLBACK") is None
+        assert compare(pg_owner, [owner], b"REVOKE ALL ON t FROM reader") is None
+    assert compare(pg_owner, [owner], b"GRANT SELECT ON TABLE t TO reader") is None
+    catch_up()
+    for conn in [pg_reader, *readers]:
+        assert conn.prepare(b"scan", scan).status == pq.ExecStatus.COMMAND_OK
+    assert compare(pg_reader, readers, scan, prepared=True) is None
+    assert compare(pg_owner, [owner], b"REVOKE SELECT ON t FROM reader") is None
+    catch_up()
+    assert compare(pg_reader, readers, scan, prepared=True) == b"42501"
+
+    rng = random.Random(71)
+    for _ in range(16):
+        privilege = rng.choice([b"SELECT", b"INSERT", b"ALL", b"SELECT, INSERT"])
+        command = rng.choice([b"GRANT %s ON t TO reader", b"REVOKE %s ON t FROM reader"])
+        assert compare(pg_owner, [owner], command % privilege) is None
+        compare(pg_reader, [readers[0]], b"INSERT INTO t VALUES (3, NULL, true)")
+        catch_up()
+        compare(pg_reader, readers, scan, prepared=True)
+    assert compare(pg_owner, [owner], b"GRANT ALL ON t TO reader") is None
+    for sql in [b"DROP TABLE t", b"CREATE TABLE t(v int, data text, flag bool)", b"INSERT INTO t VALUES (9, 'new', false)"]:
+        assert compare(pg_owner, [owner], sql) is None
+    catch_up()
+    assert compare(pg_reader, readers, scan, prepared=True) == b"42501"
+    assert compare(pg, [admin], b"ALTER TABLE t OWNER TO reader") is None
+    catch_up()
+    assert compare(pg_reader, readers, scan, prepared=True) is None
+    assert compare(pg_owner, [owner], scan) == b"42501"
+    subprocess.run([BINARY, "transfer-leadership", str(leader), str(follower+1)],
+                   cwd=root, timeout=10, check=True)
+    for i in (follower, leader + 3):
+        wait(lambda: ready(i))
+        assert compare(pg_reader, [connect(target(i), "reader")], scan) is None
+        assert compare(pg_owner, [connect(target(i), "app")], scan) == b"42501"
+
+
+if __name__ == "__main__":
+    with servers() as (postgres, _), tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+        exercise(Path(work), postgres, stack)

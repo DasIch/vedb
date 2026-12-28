@@ -26,7 +26,7 @@ fn encoded_size(heap: &Heap) -> usize {
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        19 + SIZE as u64 + 24 + 16 + 12 + 17 + 27 + 3 * 63;
+        19 + SIZE as u64 + 24 + 16 + 12 + 17 + 27 + 3 * 63 + 11;
 
     pub(crate) fn checkpoint_size(&self) -> u64 {
         encoded_size(&self.heap.lock().unwrap()) as u64 + u64::from(self.activated) * 4
@@ -153,6 +153,7 @@ impl Core {
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
+        let mut access_active = false;
         let mut last_root = None;
         let mut previous = 0;
         while !catalog.is_empty() {
@@ -165,6 +166,7 @@ impl Core {
             let (&len, rest) = catalog.split_first().ok_or_else(invalid)?;
             let (body, rest) = rest.split_at_checked(len as usize).ok_or_else(invalid)?;
             let row = Change::decode(body).map_err(io::Error::other)?;
+            access_active |= row.has_access();
             if row.before.is_empty() {
                 if last_root.is_some_and(|id| id >= row.relation.1) {
                     return Err(invalid());
@@ -203,6 +205,7 @@ impl Core {
         Ok(Self {
             applied: position,
             activated,
+            access_active,
             catalog_active: !heap.catalog.records.is_empty(),
             typed_active,
             last_time,

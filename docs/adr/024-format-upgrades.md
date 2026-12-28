@@ -187,3 +187,20 @@ binary network byte order. UTF8 and bytea carry a little-endian u16 byte
 length and raw bytes. The first NULL on an existing int4 table allocates
 a version 2 continuation page. Earlier pages remain version 1. Checkpoints
 retain each page version and restore the switch from the images.
+
+## Table access records
+
+[Table access activation](../upgrades.md#table-access) uses field 1002
+(reader 1, protected 3) and VED7 framing for the first append and
+post-activation traffic. When typed rows are active, VED8 carries both
+capabilities. Table access also requires catalog support. The first
+access record persists this decision, including for aborted transactions.
+
+In opcodes 32 and 33 and the VEC5 catalog section, an access record adds
+byte 0x80 immediately before the old name length and ten bytes after
+the column descriptor. These are an operation (1 owner, 2 grant, 3 revoke),
+privilege bits (1 SELECT, 2 INSERT, 3 both, 7 ALL, 0 for owner), and a
+little-endian u64 cluster role ID. Zero denotes PUBLIC on grants and
+revocations. Authenticated CREATE includes an owner. Later access changes
+use identical old and new names, scoped by database, root and version.
+The previous encodings remain valid for unowned CREATE, rename and drop.

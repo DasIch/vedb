@@ -61,6 +61,7 @@ impl<W: Wal> Replica<W> {
                     let mut msg = Message {
                         from,
                         to,
+                        index: self.node.core.applied,
                         ..Default::default()
                     };
                     msg.set_msg_type(MessageType::MsgPropose);
@@ -81,9 +82,11 @@ impl<W: Wal> Replica<W> {
         let v = &mut self.node.voter;
         // Only a local operator can request the drain. Never let a peer
         // bypass the admission barrier via RawNode's transfer command.
-        if msg.get_msg_type() == MessageType::MsgTransferLeader
-            || msg.get_msg_type() == MessageType::MsgTimeoutNow
-                && !v.current_leader(msg.from, msg.term)
+        if matches!(
+            msg.get_msg_type(),
+            MessageType::MsgSnapshot | MessageType::MsgTransferLeader
+        ) || msg.get_msg_type() == MessageType::MsgTimeoutNow
+            && !v.current_leader(msg.from, msg.term)
         {
             return Ok(());
         }
@@ -94,8 +97,11 @@ impl<W: Wal> Replica<W> {
                 && v.membership().voters.iter().all(|&id| id != msg.from)
             {
                 // Empty learners cannot reconstruct the compacted prefix from WAL.
-                if self.restored {
-                    eprintln!("Restored cluster cannot admit empty learner {}", msg.from);
+                if msg.index < self.origin {
+                    eprintln!(
+                        "Missing prefix, install an archive snapshot for learner {}",
+                        msg.from
+                    );
                     return Ok(());
                 }
                 self.join = Some(msg.from);

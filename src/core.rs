@@ -6,11 +6,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod access;
 pub(crate) mod buffer;
 mod catalog;
+use access::{Edit, Usage};
 mod checkpoint;
 mod tuple;
-use catalog::{Catalog, Change, Relation};
+pub(crate) use catalog::Relation;
+use catalog::{Binding, Catalog, Change};
 pub(crate) mod redo;
 use redo::Command;
 mod bind;
@@ -94,6 +97,7 @@ pub(crate) struct Core {
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
     pub(crate) typed_active: bool,
+    pub(crate) access_active: bool,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
 }
@@ -196,6 +200,7 @@ impl Core {
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
         let typed = command.typed();
+        let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let catalog = matches!(command, Command::Catalog(..));
         self.heap.lock().unwrap().apply(lsn, command, beyond)?;
         if beyond {
@@ -207,6 +212,7 @@ impl Core {
         }
         self.catalog_active |= catalog;
         self.typed_active |= typed;
+        self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
         self.applied = lsn;
         Ok(true)

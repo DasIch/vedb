@@ -49,6 +49,7 @@ impl Drop for DirectoryLock {
 }
 
 pub struct Journal {
+    pub(crate) root: Option<DirectoryLock>,
     checkpoints: checkpoint::Checkpoints,
     used: u64,
     limit: u64,
@@ -82,6 +83,23 @@ fn segments(path: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 impl Journal {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn sync_directory(&self) -> io::Result<()> {
+        self.root.as_ref().unwrap_or(&self.dir).sync_all()
+    }
+
+    pub(crate) fn room_for_snapshot(&self, bytes: u64, writers: u64) -> io::Result<()> {
+        if available(&self.dir.0)?.saturating_sub(self.reserve)
+            < bytes.saturating_add(writers.saturating_add(1).saturating_mul(OVERHEAD))
+        {
+            return Err(io::Error::other("insufficient disk headroom for snapshot"));
+        }
+        Ok(())
+    }
+
     pub fn open(path: &Path, store: &MemStorage) -> io::Result<Self> {
         Self::open_member(path, store, None)
     }
@@ -132,6 +150,7 @@ impl Journal {
         dir.sync_all()?;
         let heap = crate::config::HeapBudget::configured()?;
         Ok(Self {
+            root: None,
             checkpoints,
             used,
             limit: byte_setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
@@ -298,6 +317,7 @@ pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
         out.sync_all()?;
     }
     let mut journal = Journal {
+        root: None,
         checkpoints: Default::default(),
         used: 0,
         limit: 0,

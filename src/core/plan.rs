@@ -30,6 +30,9 @@ impl Heap {
         match &statement {
             Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
                 result.fields = plan.output.clone();
+                if let Bound::Scan(table, ..) = &statement {
+                    result.relation = Some(*table);
+                }
             }
             Bound::Scalar(value, alias) => {
                 column = Some(alias.clone());
@@ -169,6 +172,10 @@ impl Heap {
             Bound::Catalog(change) => {
                 result.tag = if change.before.is_empty() {
                     "CREATE TABLE"
+                } else if matches!(change.edit, Some(Edit::Grant(..))) {
+                    "GRANT"
+                } else if matches!(change.edit, Some(Edit::Revoke(..))) {
+                    "REVOKE"
                 } else if change.after.is_empty() {
                     "DROP TABLE"
                 } else {
@@ -179,6 +186,7 @@ impl Heap {
                 // Old voters understand the original autocommit CREATE image
                 // until the first catalog operation switches the history.
                 let redo = if writer.is_none()
+                    && !change.has_access()
                     && change.before.is_empty()
                     && !change.descriptor.starts_with('!')
                     && self.catalog.records.is_empty()

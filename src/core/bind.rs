@@ -36,16 +36,19 @@ impl Heap {
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
         let owner = session.state.writer();
-        let mut resolve = |table: sql::Span, scan: bool| {
+        let mut resolve = |table: sql::Span, usage: Usage| {
             let binding = self
                 .lookup(database, &query[table.clone()].to_ascii_lowercase(), owner)
                 .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
                 .clone();
+            if !self.permits(session, &binding, usage) {
+                return Err(access::denied("permission denied for table"));
+            }
             let ids = &self.tables[&binding.relation];
             let id = *ids.last().unwrap();
             let last = self
                 .pages
-                .pin(database, id, scan && ids.len() > 1)
+                .pin(database, id, matches!(usage, Usage::Read) && ids.len() > 1)
                 .map_err(storage_error)?;
             Ok((id, ids.len(), last, binding))
         };
@@ -56,7 +59,8 @@ impl Heap {
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
-            Statement::Drop(..)
+            Statement::Access(..)
+            | Statement::Drop(..)
             | Statement::Rename(..)
             | Statement::Create(..)
             | Statement::Insert(..)
@@ -79,7 +83,7 @@ impl Heap {
                         ));
                     }
                 }
-                resolve(table, false)?;
+                resolve(table, Usage::Lock(mode))?;
                 Bound::Lock
             }
             Statement::Blockers(_) => {
@@ -103,13 +107,13 @@ impl Heap {
             Statement::Setting(name, value) => Bound::Setting(name, value),
             Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
             Statement::Scan(Some(t), select) => {
-                let (_, pages, last, binding) = resolve(t, true)?;
+                let (_, pages, last, binding) = resolve(t, Usage::Read)?;
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let plan = select.bind(request, &fields)?;
                 Bound::Scan(binding.relation, pages, last, fields, plan)
             }
             Statement::Insert(t, cols, values) => {
-                let (id, _, last, binding) = resolve(t, false)?;
+                let (id, _, last, binding) = resolve(t, Usage::Insert)?;
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let row = sql::typed::insert(request, &fields, cols, values)?;
                 let bytes = tuple::Encoded::new(&last, &fields, row)?;
@@ -122,10 +126,25 @@ impl Heap {
                 }
                 Bound::Catalog(Change {
                     relation: Relation(database, self.pages.len()),
+                    edit: session.role.map(Edit::Owner),
                     expected_version: 0,
                     before: String::new(),
                     after,
                     descriptor: tuple::descriptor(&c)?,
+                })
+            }
+            Statement::Access(access) => {
+                let table = query[access.table.clone()].to_ascii_lowercase();
+                let binding = self.lookup(database, &table, owner).ok_or_else(|| {
+                    sql::diagnostic(query, &access.table, "42P01", "unknown table")
+                })?;
+                Bound::Catalog(Change {
+                    relation: binding.relation,
+                    expected_version: binding.version,
+                    before: table.clone(),
+                    after: table,
+                    descriptor: binding.descriptor.clone(),
+                    edit: Some(binding.edit(session, request, access)?),
                 })
             }
             Statement::Rename(ref t, _) | Statement::Drop(ref t) => {
@@ -133,6 +152,7 @@ impl Heap {
                 let binding = self
                     .lookup(database, &before, owner)
                     .ok_or_else(|| sql::diagnostic(query, t, "42P01", "unknown table"))?;
+                binding.check_owner(session)?;
                 let mut after = String::new();
                 if let Statement::Rename(_, new) = syntax.statement {
                     after = query[new.clone()].to_ascii_lowercase();
@@ -148,6 +168,7 @@ impl Heap {
                 Bound::Catalog(Change {
                     relation: binding.relation,
                     expected_version: binding.version,
+                    edit: None,
                     before,
                     after,
                     descriptor: binding.descriptor.clone(),

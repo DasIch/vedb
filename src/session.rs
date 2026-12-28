@@ -39,10 +39,14 @@ pub(super) async fn session(
         send(&mut conn, b'E', error).await?;
         return conn.flush().await;
     };
-    if let Some(role) = role {
-        state = state.authenticated(role);
+    if let Some(identity) = role {
+        state = if identity.admin {
+            state.administrator(identity.role)
+        } else {
+            state.authenticated(identity.role)
+        };
     }
-    let result = serve(conn, &db, &mut state, pool, locks).await;
+    let result = serve(conn, &db, &mut state, pool, locks, auth).await;
     if state.status() != b'I' {
         let _ = db.execute_in(&mut state, "ROLLBACK").await;
     }
@@ -55,11 +59,13 @@ async fn serve(
     state: &mut Session,
     pool: Arc<tokio::sync::Semaphore>,
     locks: locks::Manager,
+    auth: Option<Arc<auth::Auth>>,
 ) -> io::Result<()> {
     let (backend, key) = cancel::Backend::register()?;
     startup(&mut conn).await?;
     send(&mut conn, b'K', &key).await?;
-    let mut extended = extended::Extended::new(locks::Locks::new(locks, backend.pid()));
+    let mut extended =
+        extended::Extended::new(locks::Locks::new(locks, backend.pid()).with_auth(auth));
     let mut ready = true;
     loop {
         if ready {
@@ -195,6 +201,7 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
                 &mut Session::default(),
                 pool,
                 locks::Manager::default(),
+                None,
             )
             .await
         });

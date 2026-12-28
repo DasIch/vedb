@@ -54,11 +54,14 @@ pub(crate) fn diagnostic(
     }
 }
 
+mod access;
 mod expression;
+pub(crate) use access::{Access, Operation, Rights};
 mod scan;
 pub(crate) use expression::Value;
 
 pub(crate) enum Statement {
+    Access(Access),
     Lock(Span, Mode, bool),
     Blockers(u32),
     Timeout(u32, bool),
@@ -159,6 +162,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         }
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
             Statement::Rename(at(2), at(5))
+        }
+        ["grant" | "revoke" | "alter", ..] => {
+            access::parse(sql, &tokens, &spans).ok_or_else(|| unsupported(&span))?
         }
         ["drop", "table", t] if name(t) => Statement::Drop(at(2)),
         ["select", number] | ["select", "-" | "+", number]

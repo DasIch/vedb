@@ -212,6 +212,6 @@ seed as its first base. Supply its position explicitly to backup and replay.
 `VEDB_RESTORE_BYTES` (default 64 MiB) limits each input base, output
 checkpoint and startup seed. Allow extra memory for replay and transfers.
 
-A restored cluster lacks the earlier log needed to add an empty replacement
-voter. If one volume fails, the remaining two can serve SQL. Verify the
-new history and restore again to regain three voters.
+If a restored voter loses its volume, keep the surviving majority running.
+[Install an archive snapshot](cluster.md#install-an-archive-snapshot) in
+the same cluster and history before starting a replacement learner.

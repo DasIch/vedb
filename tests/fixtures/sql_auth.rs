@@ -18,11 +18,14 @@ pub fn registry(root: &Path, password: &str, cluster: u64) {
     else {
         unreachable!()
     };
-    let roles = format!(
-        "VEDB-SQL-1 {cluster}\n7 app SCRAM-SHA-256$4096:{}${}:{}\n",
+    let verifier = format!(
+        "SCRAM-SHA-256$4096:{}${}:{}",
         STANDARD.encode(salt),
         STANDARD.encode(stored_key),
         STANDARD.encode(server_key)
+    );
+    let roles = format!(
+        "VEDB-SQL-1 {cluster}\n7 app {verifier}\n8 reader {verifier}\n9 manager {verifier} admin\n"
     );
     fs::write(root.join("new"), roles).unwrap();
     fs::rename(root.join("new"), root.join("roles")).unwrap();
