@@ -33,11 +33,11 @@ Verify the published target, head SHA, draft status and body. Return the PR link
 
 ### Summary
 
-Explain the problem and resulting behavior. Use a small before/after flow, diff sketch or file tree when it clarifies the change.
+Explain the problem and resulting behavior. Include a Mermaid diagram when the change affects component relationships, state transitions or the order of interactions. Use a UML class diagram for relationships, a UML state diagram for transitions or a sequence diagram for interactions. Limit the diagram to the changed behavior and the context needed to read it.
 
 ### Evidence
 
-Show concrete before and after results, exact commands and relevant regression tests. Include the reviewed revisions, Standards and Spec outcomes, remaining risks and checks skipped. Label unavailable evidence honestly.
+Use the PR's CI checks as the source for routine validation and its results. Include evidence reviewers cannot get from those checks, such as concrete before and after results, manual verification with exact commands, or a regression test that explains the behavior being protected. Include the reviewed revisions, Standards and Spec outcomes, remaining risks and material verification gaps.
 
 ### Merge Danger
 
