@@ -520,3 +520,257 @@ fn paused_apply_reaches_a_bound_and_catches_up() {
         sim.members[0].node.core.applied
     );
 }
+
+mod schedules {
+    use super::*;
+    use hegel::{Hegel, Settings, TestCase, generators as gs};
+    use raft::eraftpb::{Entry, MessageType};
+    use std::collections::BTreeMap;
+
+    struct Schedule {
+        sim: Sim,
+        down: [bool; 3],
+        leaders: BTreeMap<u64, u64>,
+        prefix: Vec<Entry>,
+        acknowledged: usize,
+    }
+
+    impl Schedule {
+        fn check(&mut self) {
+            let logs = self.sim.members.each_ref().map(|r| {
+                let v = &r.node.voter;
+                if let Some(term) = v.leader_term() {
+                    assert_eq!(
+                        *self.leaders.entry(term).or_insert(v.id()),
+                        v.id(),
+                        "term {term}"
+                    );
+                }
+                let (commit, log) = v.persisted_log();
+                assert!(r.node.core.applied <= commit as u64);
+                let common = commit.min(self.prefix.len());
+                assert_eq!(self.prefix[..common], log[..common]);
+                self.prefix.extend_from_slice(&log[common..commit]);
+                log
+            });
+            // Followers can have the entry without knowing it committed.
+            let ack = &self.prefix[..self.acknowledged];
+            assert!(
+                logs.iter().filter(|log| log.starts_with(ack)).count() >= 2,
+                "lost acknowledged prefix"
+            );
+        }
+
+        fn tick(&mut self, i: usize, timeout: usize) {
+            if self.down[i] {
+                return;
+            }
+            let r = &mut self.sim.members[i];
+            r.node.voter.set_timeout(timeout);
+            r.tick(|m| self.sim.messages.push_back(m));
+            assert!(self.sim.drive(i).is_none());
+            self.check();
+        }
+
+        fn deliver(&mut self, n: usize) -> Option<Reply> {
+            let m = self.sim.messages.remove(n).unwrap();
+            let i = slot(m.to);
+            if self.down[i]
+                || [i, slot(m.from)]
+                    .into_iter()
+                    .any(|j| self.sim.cut == Some(j))
+            {
+                return None;
+            }
+            self.sim.members[i].receive(m).unwrap();
+            let reply = self.sim.drive(i);
+            self.check();
+            reply
+        }
+
+        fn round(&mut self) {
+            for i in 0..3 {
+                self.tick(i, 20 + 3 * i)
+            }
+            for _ in 0..512 {
+                if self.sim.messages.is_empty() {
+                    return;
+                }
+                assert!(self.deliver(0).is_none());
+            }
+            panic!("message budget exhausted");
+        }
+
+        fn query(&mut self, i: usize, sql: &str) -> Vec<i32> {
+            self.sim.begin_query(i, &mut Session::default(), sql);
+            self.check();
+            for _ in 0..200 {
+                if self.sim.messages.is_empty() {
+                    break;
+                }
+                if let Some(reply) = self.deliver(0) {
+                    return reply.unwrap().reply.unwrap().collect_rows();
+                }
+            }
+            panic!("stalled: {sql}");
+        }
+
+        fn restart(&mut self, i: usize) {
+            let r = &mut self.sim.members[i];
+            *r = reopen(r.node.voter.id(), std::mem::take(&mut r.node.journal));
+            self.down[i] = false;
+            self.check();
+        }
+
+        // Each byte selects a fault or a queue offset. Keep this mapping stable
+        // so a minimized trace can be pasted directly into a regression.
+        fn faults(&mut self, steps: &[u8]) {
+            for &step in steps {
+                let i = usize::from(step % 3);
+                match step {
+                    0..=23 => {
+                        for _ in 0..=step / 3 {
+                            self.tick(i, 20 + usize::from(step / 3))
+                        }
+                    }
+                    24..=26 => self.sim.cut = Some(i),
+                    27 => self.sim.cut = None,
+                    28..=30 => {
+                        self.restart(i);
+                        self.down[i] = true
+                    }
+                    31..=33 => self.restart(i),
+                    _ if !self.sim.messages.is_empty() => {
+                        let n = usize::from(step - 34) % self.sim.messages.len();
+                        self.deliver(n);
+                    }
+                    _ => {}
+                }
+                self.check();
+            }
+            self.sim.cut = None;
+            for i in 0..3 {
+                if self.down[i] {
+                    self.restart(i)
+                }
+            }
+        }
+
+        fn run(replace: bool, steps: &[u8]) {
+            let mut s = Self {
+                sim: Sim::new(),
+                down: [false; 3],
+                leaders: BTreeMap::new(),
+                prefix: vec![],
+                acknowledged: 0,
+            };
+            for _ in 0..20 {
+                s.round()
+            }
+            s.query(0, "create table t(v int)");
+            s.query(0, "insert into t values(42)");
+            s.acknowledged = s.sim.members[0].node.core.applied as usize;
+            s.check();
+            s.round();
+            // Hold a real response from voter 2 across the transition.
+            s.tick(0, 20);
+            let n = s
+                .sim
+                .messages
+                .iter()
+                .position(|m| m.to == 2 && m.get_msg_type() == MessageType::MsgHeartbeat)
+                .unwrap();
+            s.deliver(n);
+            let n = s
+                .sim
+                .messages
+                .iter()
+                .position(|m| m.from == 2 && m.get_msg_type() == MessageType::MsgHeartbeatResponse)
+                .unwrap();
+            let late = s.sim.messages.remove(n).unwrap();
+            if replace {
+                s.sim.members[1] = reopen(5, Disk::default());
+            } else {
+                s.sim.cut = Some(0);
+            }
+            s.check();
+            let (before, after) = steps.split_at(steps.len() / 2);
+            if replace {
+                s.tick(1, 23)
+            }
+            s.faults(before);
+            if !replace {
+                s.sim.cut = Some(0)
+            }
+            for _ in 0..80 {
+                s.round();
+                let transitioned = if replace {
+                    s.sim.members[0].node.voter.retired(2)
+                } else {
+                    s.leaders.values().any(|&id| id != 1)
+                };
+                if transitioned {
+                    break;
+                }
+            }
+            if replace {
+                assert!(s.sim.members[0].node.voter.retired(2))
+            } else {
+                assert!(s.leaders.values().any(|&id| id != 1))
+            }
+            s.sim.cut = None;
+            s.sim.messages.push_front(late);
+            s.deliver(0);
+
+            s.faults(after);
+            for _ in 0..80 {
+                s.round()
+            }
+            let leader = s
+                .sim
+                .members
+                .iter()
+                .position(|r| r.node.voter.leader_term().is_some())
+                .expect("no leader after healing");
+            s.query(leader, "insert into t values(43)");
+            s.acknowledged = s.sim.members[leader].node.core.applied as usize;
+            s.check();
+            let mut rows = s.query(leader, "select * from t");
+            rows.sort();
+            assert_eq!(rows, [42, 43]);
+        }
+    }
+
+    #[test]
+    fn stale_reply_after_election() {
+        Schedule::run(false, &[])
+    }
+    #[test]
+    fn stale_reply_after_replacement() {
+        Schedule::run(true, &[])
+    }
+
+    #[test]
+    fn every_single_action_after_stale_reply() {
+        for replace in [false, true] {
+            for step in 0..=95 {
+                Schedule::run(replace, &[step]);
+            }
+        }
+    }
+
+    #[test]
+    fn raft_schedules() {
+        let seed = std::env::var("HEGEL_SEED").map_or(31, |s| s.parse().unwrap());
+        Hegel::new(move |tc: TestCase| {
+            let replace = tc.draw(gs::booleans());
+            let steps = tc.draw(gs::vecs(gs::integers::<u8>().max_value(95)).max_size(64));
+            tc.note(&format!(
+                "HEGEL_SEED={seed} replace={replace} steps={steps:?}"
+            ));
+            Schedule::run(replace, &steps);
+        })
+        .settings(Settings::default().seed(Some(seed)))
+        .run();
+    }
+}
