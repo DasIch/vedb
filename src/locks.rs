@@ -123,6 +123,9 @@ impl Locks {
         let mut inspect = None;
         if state.status() != b'E' {
             match query.lock_action(state.status() == b'T' && !implicit) {
+                // Let the binder reject forbidden replica modes without
+                // queuing behind readers on the standby.
+                Some(Action::Acquire(_, mode, _)) if !state.permits_table_lock(mode) => {}
                 Some(Action::Acquire(table, mode, nowait)) => {
                     if let Err(error) = self
                         .acquire(

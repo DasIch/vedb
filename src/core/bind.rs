@@ -60,18 +60,16 @@ impl Heap {
             }
             Statement::Lock(table, mode, _) => {
                 if !matches!(request.phase, sql::Phase::Describe) {
+                    if session.status() == b'T' && !session.permits_table_lock(mode) {
+                        return Err(error(
+                            "25006",
+                            "cannot acquire this lock in a read-only transaction",
+                        ));
+                    }
                     if session.status() != b'T' || !request.granted {
                         return Err(error(
                             "25P01",
                             "LOCK TABLE can only be used in transaction blocks",
-                        ));
-                    }
-                    if session.replica
-                        && !matches!(mode, sql::Mode::AccessShare | sql::Mode::RowShare)
-                    {
-                        return Err(error(
-                            "25006",
-                            "cannot acquire this lock in a read-only transaction",
                         ));
                     }
                 }

@@ -28,6 +28,10 @@ impl Session {
             .unwrap_or(self.timeout)
     }
 
+    pub fn permits_table_lock(&self, mode: sql::Mode) -> bool {
+        !self.replica || matches!(mode, sql::Mode::AccessShare | sql::Mode::RowShare)
+    }
+
     pub fn lock_scope(&self) -> (DatabaseId, Option<(u64, u64)>) {
         (self.database, self.admission)
     }

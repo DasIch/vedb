@@ -501,3 +501,16 @@ fn scalar_failures_and_limits() {
         assert_eq!(decision.reply.err().unwrap().code, code, "{sql}");
     }
 }
+
+#[test]
+fn replica_rejects_strong_locks_without_waiting_for_a_grant() {
+    let mut core = Core::default();
+    step(&mut core, &mut Session::default(), "CREATE TABLE t(v int)").unwrap();
+    let mut session = Session::replica();
+    step(&mut core, &mut session, "BEGIN").unwrap();
+    assert!(session.permits_table_lock(sql::Mode::RowShare));
+    assert!(!session.permits_table_lock(sql::Mode::AccessExclusive));
+    let err = step(&mut core, &mut session, "LOCK TABLE t").err().unwrap();
+    assert_eq!(err.code, "25006");
+    assert_eq!(session.status(), b'E');
+}
