@@ -65,6 +65,31 @@ impl FromStr for Peers {
 }
 
 impl Peers {
+    // Kubernetes persists a stable Service address but binds the current
+    // Pod IP. Never widen the plaintext, loopback-only transport.
+    pub(super) fn listen_address(
+        &self,
+        ordinal: u64,
+        host: Option<std::ffi::OsString>,
+        port: Option<u16>,
+    ) -> io::Result<SocketAddr> {
+        let mut address = self.addresses[slot(ordinal)];
+        if let Some(host) = host {
+            if self.ids.is_none() {
+                return Err(io::Error::other("VEDB_RAFT_HOST requires peer TLS"));
+            }
+            address.set_ip(
+                host.to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| io::Error::other("invalid VEDB_RAFT_HOST"))?,
+            );
+        }
+        if let Some(port) = port {
+            address.set_port(port);
+        }
+        Ok(address)
+    }
+
     pub(super) fn validate(&self) -> io::Result<()> {
         for (i, address) in self.addresses.iter().enumerate() {
             if address.port() == 0
@@ -287,4 +312,24 @@ fn signed_client_cannot_speak_for_another_member() {
             _ => assert_eq!(result.unwrap_err().to_string(), "unconfigured member"),
         }
     }
+}
+
+#[test]
+fn bind_ip_is_local_to_authenticated_transport() {
+    let peers: Peers = "1@10.1.0.1:5600,2@10.1.0.2:5600,3@10.1.0.3:5600"
+        .parse()
+        .unwrap();
+    let host = Some("10.2.0.4".into());
+    let bound = peers.listen_address(2, host.clone(), Some(5610)).unwrap();
+    assert_eq!(bound.to_string(), "10.2.0.4:5610");
+    assert_eq!(
+        peers.listen_address(2, None, None).unwrap().to_string(),
+        "10.1.0.2:5600"
+    );
+    assert!(peers.listen_address(2, Some("bad".into()), None).is_err());
+    assert!(
+        Peers::from([1, 2, 3])
+            .listen_address(2, host, None)
+            .is_err()
+    );
 }

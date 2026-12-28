@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: vedb-router}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vedb-router}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [vedb-0, vedb-1, vedb-2]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vedb-router}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: vedb-router}
+subjects: [{kind: ServiceAccount, name: vedb-router}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vedb-router}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: vedb-router}}
+  template:
+    metadata: {labels: {app: vedb-router}}
+    spec:
+      serviceAccountName: vedb-router
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: router
+          image: localhost/vedb:issue64
+          command: [python3, /usr/local/bin/routes.py]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          env:
+            - {name: PGUSER, value: router}
+            - {name: PGHOST, value: vedb}
+            - {name: PGSSLMODE, value: verify-full}
+            - {name: PGSSLROOTCERT, value: /tls/ca.pem}
+            - {name: PGCHANNELBINDING, value: require}
+            - {name: PGGSSENCMODE, value: disable}
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: vedb-router, key: password}}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: tls
+          secret:
+            secretName: vedb-router
+            items: [{key: ca.pem, path: ca.pem}]

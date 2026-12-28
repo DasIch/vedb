@@ -1,0 +1,13 @@
+FROM docker.io/library/rust:bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler cmake
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src/ src/
+RUN CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --jobs 1 --locked --release --bin vedb
+
+FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 postgresql-client && rm -rf /var/lib/apt/lists/*
+COPY --from=build /build/target/release/vedb /usr/local/bin/
+COPY deploy/kubernetes/start.sh deploy/kubernetes/routes.py /usr/local/bin/
+USER 10001:10001
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/start.sh"]

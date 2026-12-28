@@ -1,0 +1,9 @@
+*
+!Cargo.lock
+!Cargo.toml
+!src
+!src/**
+!deploy
+!deploy/kubernetes
+!deploy/kubernetes/start.sh
+!deploy/kubernetes/routes.py

@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: Service
+metadata: {name: vedb-peers}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: vedb}
+  ports: [{name: raft, port: 5600}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vedb-slot-0}
+spec:
+  publishNotReadyAddresses: true
+  ipFamilies: [IPv4]
+  selector: {statefulset.kubernetes.io/pod-name: vedb-0}
+  ports: [{name: raft, port: 5600}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vedb-slot-1}
+spec:
+  publishNotReadyAddresses: true
+  ipFamilies: [IPv4]
+  selector: {statefulset.kubernetes.io/pod-name: vedb-1}
+  ports: [{name: raft, port: 5600}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vedb-slot-2}
+spec:
+  publishNotReadyAddresses: true
+  ipFamilies: [IPv4]
+  selector: {statefulset.kubernetes.io/pod-name: vedb-2}
+  ports: [{name: raft, port: 5600}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vedb}
+spec:
+  selector: {app: vedb, vedb.org/route: primary}
+  ports: [{name: sql, port: 5432, targetPort: primary}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vedb-repl}
+spec:
+  selector: {app: vedb, vedb.org/route: replica}
+  ports: [{name: sql, port: 5432, targetPort: replica}]
