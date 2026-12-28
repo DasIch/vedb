@@ -89,7 +89,31 @@ The simulator runs 16 fixed schedules plus Hegel cases (2,000 random
 cases nightly). These bounds exclude overlapping calls, follower reads
 and stronger isolation levels.
 
+## Cancelling a statement
+
+Use libpq cancellation on the current connection. Both listeners accept
+protocol 3.0 CancelRequest packets. Each connection gets a random backend
+ID and secret. Wait for the cancellation request to finish and drain the
+original query before sending another one. The key identifies a session,
+so a late request arriving during a new statement can cancel that statement.
+Idle requests have no effect and disconnect retires the key.
+
+A cancelled statement reports `57014`. In an explicit transaction, issue
+ROLLBACK before resuming. Cancellation interrupts admission waits, pending
+read barriers and scans between complete protocol messages. Keep reading
+the socket so a blocked row can finish. A write already dispatched for
+persistence runs to completion or fencing and may succeed.
+
+After building with the visibility prerequisites above, run
+`VEDB_CANCEL_PYTHON=$(which python) cargo test --locked --bin vedb cancel`
+for a slow-consumer comparison against PostgreSQL 18. The test uses a small
+socket buffer and checks rollback and reuse after the error.
+
 ## Admission limits
+
+Each listener admits 128 sessions, plus one extra startup task for
+cancellation. Startup negotiation times out after 30 seconds. When full,
+new logins receive `53300` after negotiation.
 
 Set these per process before starting VEDB. Use a whole number of bytes
 or append a case-sensitive unit. Binary units are `KiB`, `MiB`, `GiB` and

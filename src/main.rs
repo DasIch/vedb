@@ -1,3 +1,4 @@
+mod cancel;
 mod protocol;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -92,9 +93,23 @@ impl Server {
         session: &mut Session,
         sql: &str,
     ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.execute_cancellable(session, sql, rx).await
+    }
+
+    async fn execute_cancellable(
+        &self,
+        session: &mut Session,
+        sql: &str,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
         match self {
             Self::Local(db) => {
-                let mut db = db.clone().lock_owned().await;
+                let mut db = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|v| *v) => return Err(session.cancel_statement()),
+                    db = db.clone().lock_owned() => db,
+                };
                 let mut state = std::mem::take(session);
                 let sql = sql.to_owned();
                 let (state, result) = tokio::task::spawn_blocking(move || {
@@ -106,7 +121,7 @@ impl Server {
                 *session = state;
                 result
             }
-            Self::Cluster(db) => db.execute_async(session, sql).await,
+            Self::Cluster(db) => db.execute_cancellable(session, sql, cancel).await,
         }
     }
 }
@@ -237,7 +252,8 @@ fn accept_retry_is_bounded_and_selective() {
 }
 
 // Count completed sessions until their results have been collected.
-const MAX_SESSIONS: usize = 128;
+// Leave room for a CancelRequest even with 128 established sessions.
+const MAX_TASKS: usize = 128 + 1;
 
 async fn accept_session(
     listener: &TcpListener,
@@ -251,7 +267,7 @@ async fn accept_session(
                 }
                 continue;
             }
-            accepted = listener.accept(), if tasks.len() < MAX_SESSIONS => accepted,
+            accepted = listener.accept(), if tasks.len() < MAX_TASKS => accepted,
         };
     }
 }
@@ -262,7 +278,7 @@ async fn session_limit_requires_reaping_before_accept() {
     let mut tasks = tokio::task::JoinSet::new();
     let (release, wait) = tokio::sync::oneshot::channel();
     tasks.spawn(async { wait.await.unwrap() });
-    for _ in 1..MAX_SESSIONS {
+    for _ in 1..MAX_TASKS {
         tasks.spawn(std::future::pending());
     }
     let _client = TcpStream::connect(listener.local_addr().unwrap())
@@ -275,15 +291,15 @@ async fn session_limit_requires_reaping_before_accept() {
     }
     release.send(()).unwrap();
     let _connection = accept_session(&listener, &mut tasks).await.unwrap();
-    assert_eq!(tasks.len(), MAX_SESSIONS - 1);
+    assert_eq!(tasks.len(), MAX_TASKS - 1);
     // Keep one slot cycling while all other sessions stay busy.
-    for _ in 0..MAX_SESSIONS * 2 {
+    for _ in 0..MAX_TASKS * 2 {
         tasks.spawn(async {});
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let _next = accept_session(&listener, &mut tasks).await.unwrap();
-        assert_eq!(tasks.len(), MAX_SESSIONS - 1);
+        assert_eq!(tasks.len(), MAX_TASKS - 1);
     }
 }
 
@@ -294,6 +310,7 @@ async fn listen(
     pool: Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
+    let logins = Arc::new(tokio::sync::Semaphore::new(MAX_TASKS - 1));
     let mut failures = 0u32;
     loop {
         let accepted = accept_session(&listener, &mut tasks).await;
@@ -312,8 +329,9 @@ async fn listen(
         failures = 0;
         let db = db.clone();
         let pool = pool.clone();
+        let logins = logins.clone();
         tasks.spawn(async move {
-            if let Err(error) = session(socket, db, replica, pool).await
+            if let Err(error) = session(socket, db, replica, pool, logins).await
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
@@ -378,11 +396,20 @@ fn startup_database(parameters: &[u8]) -> io::Result<Option<DatabaseId>> {
     Ok(DatabaseId::resolve(name))
 }
 
-async fn negotiate(conn: &mut Connection) -> io::Result<Option<DatabaseId>> {
+enum Startup {
+    Login(Option<DatabaseId>),
+    Cancel,
+}
+
+async fn negotiate(conn: &mut Connection) -> io::Result<Startup> {
     loop {
         let body = payload(conn, 10000).await?;
         let mut bytes = body.as_slice();
         match bytes.read_u32().await? {
+            80877102 if bytes.len() == 8 => {
+                cancel::request(bytes.try_into().unwrap());
+                return Ok(Startup::Cancel);
+            }
             80877103 | 80877104 if bytes.is_empty() => {
                 // Decline SSLRequest and GSSENCRequest.
                 conn.write_all(b"N").await?;
@@ -393,7 +420,7 @@ async fn negotiate(conn: &mut Connection) -> io::Result<Option<DatabaseId>> {
                     // Negotiate protocol 3.0, zero unrecognized options.
                     send(conn, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]).await?;
                 }
-                return startup_database(bytes);
+                return startup_database(bytes).map(Startup::Login);
             }
             _ => {
                 return Err(io::Error::new(
@@ -423,10 +450,26 @@ async fn query(
     sql: &str,
     db: Shared,
     state: &mut Session,
+    backend: &cancel::Backend,
 ) -> io::Result<()> {
-    let result = db.execute_in(state, sql).await;
+    let cancel = backend.begin();
+    let result = db.execute_cancellable(state, sql, cancel.clone()).await;
+    // Never replace a completed write's reply with a cancellation.
+    let streaming = result.as_ref().is_ok_and(|set| set.column.is_some());
     let fatal = matches!(&result, Err(error) if error.code == "08006");
     for (i, step) in protocol::response(result).enumerate() {
+        // Check at frame boundaries so a partial DataRow cannot corrupt
+        // the next response. The scan iterator examines at most one page.
+        if streaming && *cancel.borrow() {
+            state.cancel_statement();
+            send(
+                conn,
+                b'E',
+                b"SERROR\0VERROR\0C57014\0Mcanceling statement due to user request\0\0",
+            )
+            .await?;
+            break;
+        }
         match step {
             protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
             protocol::Step::Yield => tokio::task::yield_now().await,
@@ -435,6 +478,7 @@ async fn query(
             tokio::task::yield_now().await;
         }
     }
+    backend.finish();
     if fatal {
         conn.flush().await?;
         return Err(io::ErrorKind::ConnectionReset.into());
@@ -447,9 +491,24 @@ async fn session(
     db: Shared,
     replica: bool,
     pool: Arc<tokio::sync::Semaphore>,
+    logins: Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
     let mut conn = BufWriter::new(socket);
-    let Some(database) = negotiate(&mut conn).await? else {
+    let Startup::Login(database) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), negotiate(&mut conn)).await??
+    else {
+        return Ok(());
+    };
+    let Ok(_slot) = logins.try_acquire() else {
+        send(
+            &mut conn,
+            b'E',
+            b"SFATAL\0C53300\0Mtoo many connections\0\0",
+        )
+        .await?;
+        return conn.flush().await;
+    };
+    let Some(database) = database else {
         send(
             &mut conn,
             b'E',
@@ -484,7 +543,9 @@ async fn serve(
     state: &mut Session,
     pool: Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
+    let (backend, key) = cancel::Backend::register()?;
     startup(&mut conn).await?;
+    send(&mut conn, b'K', &key).await?;
     loop {
         send(&mut conn, b'Z', &[state.status()]).await?;
         conn.flush().await?;
@@ -520,7 +581,7 @@ async fn serve(
                     .ok_or_else(|| {
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
-                query(&mut conn, sql, db.clone(), state).await?;
+                query(&mut conn, sql, db.clone(), state, &backend).await?;
             }
             _ => {
                 send(
@@ -562,8 +623,15 @@ async fn disconnect_while_writing_a_scan() {
             .unwrap();
         drop(reader);
     };
+    let (backend, _) = cancel::Backend::register().unwrap();
     let (result, ()) = tokio::join!(
-        query(&mut writer, "select * from t", db.clone(), &mut session),
+        query(
+            &mut writer,
+            "select * from t",
+            db.clone(),
+            &mut session,
+            &backend
+        ),
         read
     );
     assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
@@ -606,4 +674,127 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
     drop(first);
     assert!(t1.await.unwrap().is_err());
     assert_eq!(pool.available_permits(), 32 * 1024 + 30);
+}
+
+#[tokio::test]
+async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(Mutex::new(Database::open(dir.path()).unwrap()));
+    let db = Arc::new(Server::Local(local.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(65536));
+    let task = tokio::spawn(listen(listener, db, false, pool.clone()));
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let params = b"\0\x03\0\0user\0postgres\0\0";
+    conn.write_u32(params.len() as u32 + 4).await.unwrap();
+    conn.write_all(params).await.unwrap();
+    let mut conn = BufWriter::new(conn);
+    let mut key = Vec::new();
+    loop {
+        let tag = conn.read_u8().await.unwrap();
+        let data = payload(&mut conn, 1024).await.unwrap();
+        if tag == b'K' {
+            key = data;
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    send(&mut conn, b'Q', b"begin\0").await.unwrap();
+    conn.flush().await.unwrap();
+    assert_eq!(conn.read_u8().await.unwrap(), b'C');
+    payload(&mut conn, 1024).await.unwrap();
+    assert_eq!(conn.read_u8().await.unwrap(), b'Z');
+    assert_eq!(payload(&mut conn, 1024).await.unwrap(), b"T");
+    let guard = local.lock().await;
+    send(&mut conn, b'Q', b"select 1\0").await.unwrap();
+    conn.flush().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while pool.available_permits() == 65536 {
+            tokio::task::yield_now().await;
+        }
+        let mut cancel = TcpStream::connect(addr).await.unwrap();
+        cancel.write_u32(16).await.unwrap();
+        cancel.write_u32(80877102).await.unwrap();
+        cancel.write_all(&key).await.unwrap();
+        assert_eq!(cancel.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(conn.read_u8().await.unwrap(), b'E');
+        let error = payload(&mut conn, 1024).await.unwrap();
+        assert!(error.windows(6).any(|s| s == b"C57014"));
+        assert_eq!(conn.read_u8().await.unwrap(), b'Z');
+        assert_eq!(payload(&mut conn, 1024).await.unwrap(), b"E");
+    })
+    .await
+    .unwrap();
+    assert_eq!(pool.available_permits(), 65536);
+    drop(guard);
+    drop(conn);
+    task.abort();
+}
+
+// Set a small TCP window to exercise a real blocked stream without a
+// timing-dependent sleep or a production test hook.
+#[tokio::test]
+async fn cancel_with_libpq() {
+    let Some(python) = std::env::var_os("VEDB_CANCEL_PYTHON") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    ))));
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(4096).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let pool = Arc::new(tokio::sync::Semaphore::new(65536));
+    let task = tokio::spawn(listen(socket.listen(16).unwrap(), db, false, pool.clone()));
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(python)
+            .arg("-B")
+            .arg("tests/cancel.py")
+            .arg(port.to_string())
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(pool.available_permits(), 65536);
+    task.abort();
+}
+
+#[tokio::test]
+async fn cancel_mid_frame_preserves_row_and_next_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    ))));
+    let (backend, key) = cancel::Backend::register().unwrap();
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    let mut state = Session::default();
+    let write = async {
+        query(&mut writer, "select 1", db.clone(), &mut state, &backend)
+            .await
+            .unwrap();
+        query(&mut writer, "select 2", db, &mut state, &backend)
+            .await
+            .unwrap();
+    };
+    let read = async {
+        for (i, tag) in b"TDETDC".iter().enumerate() {
+            assert_eq!(reader.read_u8().await.unwrap(), *tag);
+            if i == 1 {
+                cancel::request(key);
+            }
+            let n = reader.read_u32().await.unwrap();
+            let mut body = vec![0; n as usize - 4];
+            reader.read_exact(&mut body).await.unwrap();
+            if *tag == b'E' {
+                assert!(body.windows(6).any(|s| s == b"C57014"));
+            }
+        }
+    };
+    tokio::join!(write, read);
 }
