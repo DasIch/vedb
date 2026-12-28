@@ -1,6 +1,6 @@
 # Verification standards
 
-Use the [ADR index](../../../../docs/adr/README.md) to follow the numbered sources. Apply the [review skill's enforcement rules](../SKILL.md).
+Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/README.md).
 
 - **T1** Property-based testing (001, 002, 004). Default to Hegel for meaningful input spaces or invariants. Inspect generators, edge cases, shrinking and assertions.
 - **T2** Deterministic simulation testing (DST, 004, 005, 006). Exercise schedule-sensitive correctness, distributed transitions, durability and recovery with virtual time, controlled delivery and separate buffered and durable state.
@@ -26,5 +26,9 @@ Use the [ADR index](../../../../docs/adr/README.md) to follow the numbered sourc
 | Network protocol | Real clients and malformed input |
 | Mechanical refactor | Existing relevant regressions |
 | Bug fix | Reproducing regression, generalized into a property when meaningful |
+| Documentation or ADR | Check references, internal consistency and agreement with accepted decisions |
+| Agent instructions or skills | Exercise representative invocation branches and completion criteria |
+| Build, dependencies or CI | Validate affected configuration and run affected build or CI commands |
+| Test infrastructure | Show the test detects the intended failure and passes on correct behavior |
 
 Combine rows for overlapping changes. Explain why any applicable evidence is missing and what uncertainty remains.

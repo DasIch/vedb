@@ -1,6 +1,6 @@
 # VEDB engineering standards
 
-Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/README.md). Read the decisions and verification sections for the affected behavior. Apply the enforcement rules in [the review skill](../SKILL.md).
+Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/README.md).
 
 ## Architecture
 
