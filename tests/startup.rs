@@ -8,6 +8,11 @@ fn invalid_configuration_stops_startup() {
             vec![("VEDB_FOREGROUND_BYTES", "1Mb")],
             "invalid VEDB_FOREGROUND_BYTES",
         ),
+        (vec![("VEDB_HEAP_BYTES", "1KiB")], "VEDB_HEAP_BYTES"),
+        (
+            vec![("VEDB_HEAP_BYTES", "4KiB"), ("VEDB_DIRTY_BYTES", "8KiB")],
+            "VEDB_DIRTY_BYTES",
+        ),
         (vec![("VEDB_REPLICA_PORT", "0")], "requires cluster mode"),
         (
             vec![("VEDB_NODE_ID", "1"), ("VEDB_PEERS", "1001,1002")],

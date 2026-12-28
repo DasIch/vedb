@@ -13,7 +13,7 @@ fn word(input: &mut &[u8]) -> io::Result<u64> {
 
 impl Core {
     pub(crate) fn checkpoint(&self, budget: u64) -> io::Result<Vec<u8>> {
-        let heap = self.heap.read().unwrap();
+        let mut heap = self.heap.lock().unwrap();
         let size = 36
             + heap.pages.len() * (19 + SIZE)
             + heap.writers.len() * 24
@@ -27,10 +27,10 @@ impl Core {
         bytes.extend(self.applied.to_le_bytes());
         bytes.extend((heap.pages.len() as u64).to_le_bytes());
         bytes.extend((heap.outcomes.len() as u64).to_le_bytes());
-        let mut pages: Vec<_> = heap.pages.iter().collect();
-        pages.sort_unstable_by_key(|((_, id), _)| *id);
-        for (&(db, id), page) in pages {
-            bytes.extend(Command::Image(db, id as u64, page, None).encode());
+        for id in 0..heap.pages.len() {
+            let db = heap.pages.database(id);
+            let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
+            bytes.extend(Command::Image(db, id as u64, &*page, None).encode());
         }
         for (&writer, status) in &heap.outcomes {
             bytes.extend(writer.to_le_bytes());
@@ -53,6 +53,14 @@ impl Core {
     }
 
     pub(crate) fn restore(position: u64, bytes: &[u8]) -> io::Result<Self> {
+        Self::restore_into(position, bytes, buffer::Pages::default())
+    }
+
+    pub(crate) fn restore_into(
+        position: u64,
+        bytes: &[u8],
+        frames: buffer::Pages,
+    ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
         let fenced = bytes.starts_with(b"VEC3");
         let (last_time, mut input) =
@@ -66,7 +74,10 @@ impl Core {
         }
         let pages = word(&mut input)?;
         let outcomes = word(&mut input)?;
-        let mut heap = Heap::default();
+        let mut heap = Heap {
+            pages: frames,
+            ..Heap::default()
+        };
         let mut databases = Vec::new();
         for expected in 0..pages {
             let (image, rest) = input.split_at_checked(19 + SIZE).ok_or_else(invalid)?;
@@ -102,7 +113,8 @@ impl Core {
             let slot = word(&mut input)? as usize;
             let writer = word(&mut input)?;
             let db = *databases.get(id).ok_or_else(invalid)?;
-            if slot >= count(&heap.pages[&(db, id)])
+            let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
+            if slot >= count(&page)
                 || !heap.outcomes.contains_key(&writer)
                 || heap.writers.insert((db, id, slot), writer).is_some()
             {
@@ -113,7 +125,7 @@ impl Core {
             applied: position,
             last_time,
             fenced,
-            heap: Arc::new(RwLock::new(heap)),
+            heap: Arc::new(Mutex::new(heap)),
         })
     }
 }

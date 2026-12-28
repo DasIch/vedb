@@ -328,7 +328,7 @@ impl Cluster {
         {
             return Err(io::Error::other("restored archive history mismatch"));
         }
-        let core = Core::restore(index, &image)?;
+        let core = Core::restore_into(index, &image, heap_file::open(path)?)?;
         // Preserve page LSNs and writer IDs, but discard all source Raft membership.
         let mut snapshot = raft::eraftpb::Snapshot::default();
         let meta = snapshot.mut_metadata();
@@ -365,6 +365,11 @@ impl Cluster {
         let (id, mut identity) = membership::identity(path, id, ports, cluster, bootstrap)?;
         let (core, seed) = Self::load_seed(path, &mut identity, &store)?;
         let journal = Journal::open_member(path, &store, Some(&identity))?;
+        let core = if seed.is_none() {
+            Core::with_pages(heap_file::open(path)?)
+        } else {
+            core
+        };
         let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
         if archive.is_some() {

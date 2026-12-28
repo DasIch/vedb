@@ -59,3 +59,4 @@ jobs:
           .venv/bin/pip install 'psycopg[binary]'
       - run: cargo build --locked
       - run: .venv/bin/python tests/visibility.py
+      - run: .venv/bin/python tests/heap.py

@@ -95,11 +95,15 @@ impl Journal {
             .create(true)
             .open(segment(path, number))?;
         dir.sync_all()?;
+        let heap = crate::config::HeapBudget::configured()?;
         Ok(Self {
             used,
             limit: byte_setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
-            reserve: byte_setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?,
-            engine: byte_setting("VEDB_ENGINE_BYTES", 512 * 1024 * 1024)?,
+            reserve: byte_setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?
+                .saturating_add(heap.dirty)
+                .saturating_add(crate::core::SIZE as u64),
+            engine: byte_setting("VEDB_ENGINE_BYTES", 512 * 1024 * 1024)?
+                .saturating_sub(heap.capacity),
             dir,
             path: path.into(),
             number,

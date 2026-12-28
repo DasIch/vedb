@@ -412,7 +412,7 @@ pub fn inspect_from(base: Option<u64>, target: Option<u64>, query: Option<&str>)
         }
         let mut rows = [0; 128];
         loop {
-            let count = result.pull(&mut rows);
+            let count = result.pull(&mut rows)?;
             if count == 0 {
                 break;
             }
