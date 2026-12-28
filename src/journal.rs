@@ -16,12 +16,36 @@ pub(crate) trait Wal {
     fn sync(&mut self) -> io::Result<()>;
 }
 
+pub(crate) struct DirectoryLock(File);
+
+impl DirectoryLock {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent spawn may retain the open file description until exec.
+        // Closing our descriptor alone would leave the next opener locked out.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("directory unlock failed: {error}");
+        }
+    }
+}
+
 pub struct Journal {
     used: u64,
     limit: u64,
     reserve: u64,
     engine: u64,
-    dir: File,
+    dir: DirectoryLock,
     path: PathBuf,
     number: u64,
     file: File,
@@ -62,8 +86,7 @@ impl Journal {
             fs::create_dir(path)?;
             File::open(path.canonicalize()?.parent().unwrap())?.sync_all()?;
         }
-        let dir = File::open(path)?;
-        dir.try_lock()?;
+        let dir = DirectoryLock::acquire(path)?;
         let names = segments(path)?;
         // An unmarked existing journal belongs to a standalone server.
         let member = path.join("member");
@@ -137,7 +160,7 @@ impl Wal for Journal {
             .saturating_add(index.saturating_mul(512));
         retained <= self.engine
             && needed <= self.limit.saturating_sub(self.used)
-            && available(&self.dir).is_ok_and(|free| needed <= free.saturating_sub(self.reserve))
+            && available(&self.dir.0).is_ok_and(|free| needed <= free.saturating_sub(self.reserve))
     }
 
     fn append(&mut self, frame: &[u8]) -> io::Result<()> {
@@ -231,15 +254,13 @@ fn recover(file: File, last: bool, store: &MemStorage) -> io::Result<()> {
 
 /// Convert a stopped VED1 volume into a new directory. Never modify the source.
 pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
-    let lock = File::open(source)?;
-    lock.try_lock()?;
+    let _source_lock = DirectoryLock::acquire(source)?;
     let names = segments(source)?;
     if names.is_empty() {
         return Err(io::Error::other("no source journal"));
     }
     fs::create_dir(target)?;
-    let dir = File::open(target)?;
-    dir.try_lock()?;
+    let dir = DirectoryLock::acquire(target)?;
     // Both generations reject a non-numeric WAL name after interruption.
     let marker = target.join("incomplete.wal");
     File::create_new(&marker)?.sync_all()?;
@@ -346,4 +367,19 @@ fn disk_watermark_and_retained_wal_gate_growth_after_restart() {
     assert!(!wal.permits(50, 51, 3));
     wal.reserve = u64::MAX;
     assert!(!wal.permits(1, 0, 3));
+}
+
+#[test]
+fn journal_releases_lock_even_with_an_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Journal::open(dir.path(), &MemStorage::new());
+    let owner = open().unwrap();
+    // Model a child holding the same open file description between fork and exec.
+    let inherited = owner.dir.0.try_clone().unwrap();
+    assert!(matches!(open(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    drop(owner);
+    let next = open().unwrap();
+    drop(inherited);
+    assert!(matches!(open(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    drop(next);
 }

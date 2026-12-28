@@ -45,7 +45,7 @@ def production_lines(report):
 
 def added_lines(base, path):
     diff = subprocess.check_output(
-        ["git", "diff", "--unified=0", "--no-color", base, "HEAD", "--", str(path)],
+        ["git", "diff", "--unified=0", "--no-color", base, "--", str(path)],
         text=True,
     )
     for start, count in re.findall(r"^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@", diff, re.M):
@@ -70,7 +70,12 @@ if __name__ == "__main__":
     passed = check("Production", lines, 85)
     if len(sys.argv) > 2 and sys.argv[2]:
         changed = {(p, n) for p in {p for p, _ in lines} for n in added_lines(sys.argv[2], p)}
-        patch = {key: lines[key] for key in changed & lines.keys()}
+        # git diff omits new files until they enter the index.
+        new_files = subprocess.check_output(
+            ["git", "ls-files", "--others", "-z", "--", "src"], text=True
+        )
+        untracked = {Path(p).resolve() for p in new_files.split("\0") if p}
+        patch = {key: hits for key, hits in lines.items() if key in changed or key[0] in untracked}
         passed &= check("Changed", patch, 90)
         for (path, number), hits in sorted(patch.items()):
             if not hits:

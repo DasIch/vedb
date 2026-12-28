@@ -300,8 +300,7 @@ impl Cluster {
         if !path.try_exists()? {
             fs::create_dir(path)?;
         }
-        let root = File::open(path)?;
-        root.try_lock()?;
+        let root = crate::journal::DirectoryLock::acquire(path)?;
         if fs::read_dir(path)?.next().is_some() {
             return Err(io::Error::other("restore directory must be empty"));
         }
