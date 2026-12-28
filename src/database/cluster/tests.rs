@@ -1577,52 +1577,6 @@ fn promotion_replays_catalog_and_rows_with_one_outcome() {
 }
 
 #[test]
-fn catalog_requires_capable_members_and_fences_old_peers() {
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    let mut s = Session::default();
-    sim.sql(leader, &mut s, "create table t(v int)");
-    sim.tick();
-    let term = sim.members[leader].node.voter.leader_term().unwrap();
-    let mut old = Message {
-        from: 3,
-        to: 1,
-        term,
-        ..Default::default()
-    };
-    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-    sim.cut = Some(2);
-    assert!(sim.members[leader].compatible(&old));
-    assert_eq!(
-        sim.try_sql(leader, &mut s, "drop table t")
-            .unwrap_err()
-            .code,
-        "0A000"
-    );
-    assert!(!sim.members[leader].node.core.catalog_active);
-    sim.cut = None;
-    sim.sql(leader, &mut s, "select * from t");
-    sim.tick();
-    sim.begin_query(leader, &mut s, "drop table t");
-    while !sim.messages.iter().any(|m| format::magic(m) == b"VED6") {
-        sim.deliver();
-    }
-    let first = sim
-        .messages
-        .iter()
-        .find(|m| format::magic(m) == b"VED6")
-        .unwrap();
-    assert!(!sim.members[leader].node.core.catalog_active);
-    let mut bytes = vec![];
-    write_frame(&mut bytes, first, 19).unwrap();
-    assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
-    bytes[..4].copy_from_slice(b"VED4");
-    assert!(read_frame(&bytes[..], 19).is_err());
-    sim.tick().unwrap().unwrap().reply.unwrap();
-    assert!(!sim.members[leader].compatible(&old));
-}
-
-#[test]
 fn typed_tables_require_capable_peers_and_survive_promotion() {
     let mut sim = Sim::new();
     let leader = sim.elect();
@@ -1680,4 +1634,50 @@ fn typed_tables_require_capable_peers_and_survive_promotion() {
     sim.crash(leader);
     let promoted = sim.elect();
     assert_eq!(sim.sql(promoted, &mut Session::default(), query), [19]);
+}
+
+#[test]
+fn catalog_requires_capable_members_and_fences_old_peers() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut s = Session::default();
+    sim.sql(leader, &mut s, "create table t(v int)");
+    sim.tick();
+    let term = sim.members[leader].node.voter.leader_term().unwrap();
+    let mut old = Message {
+        from: 3,
+        to: 1,
+        term,
+        ..Default::default()
+    };
+    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+    sim.cut = Some(2);
+    assert!(sim.members[leader].compatible(&old));
+    assert_eq!(
+        sim.try_sql(leader, &mut s, "drop table t")
+            .unwrap_err()
+            .code,
+        "0A000"
+    );
+    assert!(!sim.members[leader].node.core.catalog_active);
+    sim.cut = None;
+    sim.sql(leader, &mut s, "select * from t");
+    sim.tick();
+    sim.begin_query(leader, &mut s, "drop table t");
+    while !sim.messages.iter().any(|m| format::magic(m) == b"VED6") {
+        sim.deliver();
+    }
+    let first = sim
+        .messages
+        .iter()
+        .find(|m| format::magic(m) == b"VED6")
+        .unwrap();
+    assert!(!sim.members[leader].node.core.catalog_active);
+    let mut bytes = vec![];
+    write_frame(&mut bytes, first, 19).unwrap();
+    assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
+    bytes[..4].copy_from_slice(b"VED4");
+    assert!(read_frame(&bytes[..], 19).is_err());
+    sim.tick().unwrap().unwrap().reply.unwrap();
+    assert!(!sim.members[leader].compatible(&old));
 }
