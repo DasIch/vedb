@@ -111,6 +111,9 @@ fn two_session_histories(tc: TestCase) {
                     .push(value);
             }
         }
+        // Check the independent visibility model after recovering every prefix.
+        let image = core.checkpoint(u64::MAX).unwrap();
+        core = Core::restore(core.applied, &image).unwrap();
         for client in &clients {
             if client.failed {
                 assert_eq!(client.session.status(), b'E');
@@ -284,5 +287,43 @@ fn checkpoint_preserves_mixed_slot_owners() {
             vec![1]
         };
         assert_eq!(rows(&restored, &Session::default()), expected);
+    }
+}
+
+#[test]
+fn checkpoint_validates_page_order_and_slot_references() {
+    let mut core = Core::default();
+    for db in [2, 0, 1] {
+        let mut writer = Session::new(DatabaseId(db));
+        step(&mut core, &mut writer, "create table t (v int)").unwrap();
+        step(&mut core, &mut writer, "begin").unwrap();
+        step(
+            &mut core,
+            &mut writer,
+            &format!("insert into t values ({db})"),
+        )
+        .unwrap();
+        step(&mut core, &mut writer, "commit").unwrap();
+    }
+    let bytes = core.checkpoint(u64::MAX).unwrap();
+    let restore = |image: &[u8]| Core::restore(core.applied, image);
+    let restored = restore(&bytes).unwrap();
+    for db in 0..3 {
+        assert_eq!(rows(&restored, &Session::new(DatabaseId(db))), [db as i32]);
+    }
+    for end in [0, 27, 28 + SIZE, bytes.len() - 1] {
+        assert!(restore(&bytes[..end]).is_err());
+    }
+    // Damage the version, first page ID, and each field of the final owner record.
+    for offset in [
+        3,
+        28 + 10,
+        bytes.len() - 24,
+        bytes.len() - 16,
+        bytes.len() - 8,
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = 255;
+        assert!(restore(&bad).is_err());
     }
 }

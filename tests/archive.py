@@ -143,7 +143,14 @@ def spanning_backup(outcome, history):
                 wrapper = Path("curl")
                 wrapper.write_text(f"""#!/bin/sh
 case "$*" in
-    *"$STOP"*PUT*) cat >/dev/null; exit 1 ;;
+    *"$STOP"*PUT*)
+        if [ "$LOSE_REPLY" = 1 ]; then
+            {shutil.which("curl")} "$@" >/dev/null
+        else
+            cat >/dev/null
+        fi
+        exit 1 ;;
+
 esac
 exec {shutil.which("curl")} "$@"
 """)
@@ -152,10 +159,24 @@ exec {shutil.which("curl")} "$@"
                     inspect(*backup, PATH=str(Path.cwd()) + ":" + env["PATH"],
                             STOP=f"3.{suffix}", error="transport failed")
                     inspect(*replay, error="missing 3.manifest")
-                assert s3("GET", prefix + "3.base")
-                with subprocess.Popen([binary, *backup], env=env) as builder:
+                key = prefix + "3.base"
+                image = s3("GET", key)
+                s3("PUT", key, b"conflict")
+                inspect(*backup, error="backup readback mismatch")
+                assert s3("GET", key) == b"conflict"
+                inspect(*replay, error="missing 3.manifest")
+                s3("PUT", key, image)
+                fault = dict(env, PATH=str(Path.cwd()) + ":" + env["PATH"],
+                             STOP="3.manifest", LOSE_REPLY="1")
+                with subprocess.Popen([binary, *backup], env=fault,
+                                      stderr=subprocess.PIPE) as builder:
                     execute("INSERT INTO numbers VALUES (20)")
-                    assert builder.wait(timeout=30) == 0
+                    _, errors = builder.communicate(timeout=30)
+                    assert builder.returncode and b"transport failed" in errors
+                assert inspect(*replay).endswith("position=3 open=1\n")
+                manifest = s3("GET", prefix + "3.manifest")
+                inspect(*backup)
+                assert s3("GET", prefix + "3.manifest") == manifest
                 execute(outcome)
                 client.stdin.close()
                 wait_for(5)
