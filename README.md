@@ -575,29 +575,20 @@ export VEDB_ARCHIVE_REGION=us-east-1
 Use a DNS name or IPv4 address with an optional port. Set `AWS_CA_BUNDLE`
 for a private CA or unset it for the system trust store. The AWS SDK for Rust
 uses certificate and hostname verification, SigV4, and no redirects or
-proxy. Keep the credential directory under administrative control.
+proxy for S3 requests.
 
-Give each process only its own absolute credential file path and use a
-separate principal for each role.
+The AWS SDK for Rust resolves credentials through its default provider chain
+and manages their refresh. Give each process a separate IAM principal using
+its workload role, AWS environment variables or a shared profile selected by
+`AWS_PROFILE`. Before upgrading, migrate each `VEDB_ARCHIVE_*_NETRC` setting
+to an SDK credential source. The server and offline tools ignore those legacy
+settings.
 
-| Process | Variable | Object permissions |
-| --- | --- | --- |
-| Voter | `VEDB_ARCHIVE_UPLOAD_NETRC` | Read and conditionally create WAL, read the configured retained base |
-| Offline backup | `VEDB_ARCHIVE_BACKUP_NETRC` | Read history, conditionally create bases and manifests |
-| Inspection and restore | `VEDB_ARCHIVE_RESTORE_NETRC` | Read history and list the dedicated bucket to distinguish absent keys |
-
-Protect each netrc file with mode 0600. Write one entry in this form,
-substituting the endpoint hostname without its port and the access key pair.
-
-```text
-machine s3.us-east-1.amazonaws.com login ACCESSKEYID password SECRETACCESSKEY
-```
-
-Use alphanumeric access IDs and base64-character secrets. Session tokens
-are unsupported. To rotate, atomically rename a complete replacement over
-the file. Each transfer loads the current key. Confirm successful readback
-with the replacement before revoking the old key. Missing or invalid keys
-block archival and trigger retries in the background.
+| Process | Object permissions |
+| --- | --- |
+| Voter | Read and conditionally create WAL, read the configured retained base |
+| Offline backup | Read history, conditionally create bases and manifests |
+| Inspection and restore | Read history and list the dedicated bucket to distinguish absent keys |
 
 Adapt the [IAM identity policy examples](tests/fixtures/archive-policies.json)
 to the dedicated bucket and history. Apply one policy per role without

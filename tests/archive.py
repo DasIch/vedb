@@ -33,6 +33,8 @@ class ArchiveProxy(BaseHTTPRequestHandler):
             assert self.headers["If-None-Match"] == "*"
         if self.server.record:
             login = re.search(r"Credential=([a-zA-Z0-9]+)/", self.headers["Authorization"])[1]
+            if login != "Reader":
+                assert self.headers["X-Amz-Security-Token"] == "archive-test-session"
             with open("signed", "a") as log:
                 print(login, self.command, file=log)
             if not put and key in ("2.base", "2.manifest"):
@@ -126,8 +128,8 @@ def wait_for(n):
     raise AssertionError(f"archive stalled before {n}")
 
 
-def serve(insert, expected):
-    server = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, text=True)
+def serve(insert, expected, **settings):
+    server = subprocess.Popen([binary], env=env | settings, stdout=subprocess.PIPE, text=True)
     try:
         port = server.stdout.readline().strip().split(":")[-1]
         if insert:
@@ -743,28 +745,30 @@ def check_policies():
             assert not allows(role, "PutObject", f"17/10/5.{suffix}")
 
 
-def credential_rotation():
+def sdk_credentials():
     secret = uuid.uuid4().hex
-    env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="rotating")
+    env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="sdk-credentials")
     inspect("archive-position", VEDB_ARCHIVE_REGION="us-east-1", error="missing VEDB_ARCHIVE_ENDPOINT")
     for value in ("http://127.0.0.1", "https://host:0", f"https://{secret}@host", "https://a/b"):
         inspect("archive-position", VEDB_ARCHIVE_ENDPOINT=value, error="invalid HTTPS")
     env.update(VEDB_ARCHIVE_ENDPOINT=endpoint)
     inspect("archive-position", error="invalid VEDB_ARCHIVE_REGION")
     env.update(VEDB_ARCHIVE_REGION="us-east-1")
-    inspect("archive-position", error="expected absolute VEDB_ARCHIVE_RESTORE_NETRC")
+    # Isolate the default chain from the developer's credentials and IMDS.
+    for name in list(env):
+        if name.startswith("AWS_") and name != "AWS_CA_BUNDLE":
+            del env[name]
+    profiles = Path("credentials").resolve()
+    env.update(AWS_SHARED_CREDENTIALS_FILE=str(profiles), AWS_CONFIG_FILE=os.devnull,
+               AWS_EC2_METADATA_DISABLED="true", AWS_PROFILE="reader")
+    inspect("archive-position", error="transport failed")
+    profiles.write_text(f"[reader]\naws_access_key_id=Reader\naws_secret_access_key={secret}\n")
+    profiles.chmod(0o600)
 
-    def rotate(role, login):
-        path = Path(role).resolve()
-        replacement = path.with_suffix(".new")
-        replacement.write_text(f"machine 127.0.0.1 login {login} password {secret}\n")
-        replacement.chmod(0o600)
-        replacement.replace(path)
-        env[f"VEDB_ARCHIVE_{role.upper()}_NETRC"] = str(path)
+    def identity(login):
+        return dict(AWS_ACCESS_KEY_ID=login, AWS_SECRET_ACCESS_KEY=secret,
+                    AWS_SESSION_TOKEN="archive-test-session")
 
-    rotate("restore", "Reader")
-    rotate("backup", "Builder")
-    rotate("upload", "First")
     inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
     proxy, settings = archive_proxy(record=True)
     env.update(VEDB_ARCHIVE_ENDPOINT=f"https://127.0.0.1:{proxy.server_port}", **settings)
@@ -773,7 +777,7 @@ def credential_rotation():
     ca.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
     log = Path("errors")
     with log.open("w") as errors, subprocess.Popen(
-            [binary], env=env, stdout=subprocess.PIPE, stderr=errors, text=True) as server:
+            [binary], env=env | identity("First"), stdout=subprocess.PIPE, stderr=errors, text=True) as server:
         try:
             port = server.stdout.readline().strip().split(":")[-1]
             args = ["psql", "-XqAt", "-h", "127.0.0.1", "-p", port, "-U", "postgres",
@@ -787,19 +791,10 @@ def credential_rotation():
                 raise AssertionError("uploader failed to report invalid CA")
             ca.write_bytes(valid_ca)
             wait_for(2)
-            Path("upload").write_text(f"machine wrong login Invalid password {secret}")
             subprocess.run(args + ["INSERT INTO numbers VALUES (37)"], check=True, timeout=10)
-            for _ in range(100):
-                if "invalid archive credential file" in log.read_text():
-                    break
-                time.sleep(0.1)
-            else:
-                raise AssertionError("uploader accepted invalid credentials")
-            assert secret not in log.read_text()
-            rotate("upload", "Second")
             wait_for(3)
-            inspect("archive-backup", "2", "8388608")
-            inspect("archive-backup", "2", "8388608")
+            inspect("archive-backup", "2", "8388608", **identity("Builder"))
+            inspect("archive-backup", "2", "8388608", **identity("Builder"))
             inspect("archive-restore", "2", "3", "copy", "6201,6202,6203")
         finally:
             server.terminate()
@@ -809,7 +804,7 @@ def credential_rotation():
     for index in (1, 2):
         s3("DELETE", f"/17/20/{index}.wal")
     Path("base-reads").write_text("")
-    serve(False, 4)
+    serve(False, 4, **identity("Second"))
     proxy.shutdown()
     proxy.server_close()
     assert set(Path("base-reads").read_text().splitlines()) == {
@@ -823,4 +818,4 @@ def credential_rotation():
 check_policies()
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
-    credential_rotation()
+    sdk_credentials()

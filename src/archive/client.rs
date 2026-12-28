@@ -1,4 +1,5 @@
-//! Path-style S3. Reload the role's credentials before each transfer.
+//! Path-style S3 with SDK-managed credentials for configured endpoints.
+use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_sdk_s3::config::{
     Intercept, RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextMut,
 };
@@ -14,11 +15,10 @@ use aws_smithy_types::{body::SdkBody, config_bag::ConfigBag};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{
     env, io,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     time::Duration,
 };
+use tokio::sync::OnceCell;
 
 #[derive(Clone, Copy)]
 pub(super) enum Role {
@@ -28,14 +28,6 @@ pub(super) enum Role {
 }
 
 impl Role {
-    fn file(self) -> &'static str {
-        match self {
-            Self::Upload { .. } => "VEDB_ARCHIVE_UPLOAD_NETRC",
-            Self::Backup => "VEDB_ARCHIVE_BACKUP_NETRC",
-            Self::Restore => "VEDB_ARCHIVE_RESTORE_NETRC",
-        }
-    }
-
     fn allows_put(self, key: &str) -> bool {
         let Some((index, suffix)) = key.split_once('.') else {
             return false;
@@ -48,9 +40,11 @@ impl Role {
     }
 }
 
-pub(super) struct Client {
+pub(super) struct Client(Arc<Connection>);
+
+struct Connection {
     target: Target,
-    cached: Mutex<Option<(Credentials, aws_sdk_s3::Client)>>,
+    cached: OnceCell<aws_sdk_s3::Client>,
 }
 
 enum Target {
@@ -58,7 +52,6 @@ enum Target {
     Signed {
         endpoint: String,
         region: String,
-        file: PathBuf,
         role: Role,
     },
 }
@@ -83,50 +76,16 @@ fn valid_endpoint(endpoint: &str) -> bool {
     })
 }
 
-fn credentials(file: &Path, endpoint: &str) -> io::Result<Credentials> {
-    let invalid = || io::Error::other("invalid archive credential file");
-    let mut entry = String::new();
-    std::fs::File::open(file)
-        .map_err(|_| invalid())?
-        .take(4097)
-        .read_to_string(&mut entry)
-        .map_err(|_| invalid())?;
-    let host = endpoint
-        .trim_start_matches("https://")
-        .split(':')
-        .next()
-        .unwrap();
-    let mut words = entry.split_ascii_whitespace();
-    let [machine, name, login, id, password, secret] =
-        std::array::from_fn(|_| words.next().unwrap_or(""));
-    if entry.len() > 4096
-        || machine != "machine"
-        || name != host
-        || login != "login"
-        || id.is_empty()
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-        || password != "password"
-        || secret.is_empty()
-        || !secret
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-        || words.next().is_some()
-    {
-        return Err(invalid());
-    }
-    Ok(Credentials::new(id, secret, None, None, "archive"))
-}
-
 fn transport() -> io::Error {
     io::Error::other("archive transport failed")
 }
 
 impl Client {
     fn new(target: Target) -> Self {
-        Self {
+        Self(Arc::new(Connection {
             target,
-            cached: Mutex::new(None),
-        }
+            cached: OnceCell::new(),
+        }))
     }
 
     pub(super) fn emulator() -> Self {
@@ -135,11 +94,7 @@ impl Client {
 
     pub(super) fn configured(role: Role) -> io::Result<Self> {
         let Some(endpoint) = env::var_os("VEDB_ARCHIVE_ENDPOINT") else {
-            if [Role::Upload { seed: None }, Role::Backup, Role::Restore]
-                .iter()
-                .any(|r| env::var_os(r.file()).is_some())
-                || env::var_os("VEDB_ARCHIVE_REGION").is_some()
-            {
+            if env::var_os("VEDB_ARCHIVE_REGION").is_some() {
                 return Err(io::Error::other("missing VEDB_ARCHIVE_ENDPOINT"));
             }
             return Ok(Self::emulator());
@@ -156,21 +111,21 @@ impl Client {
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
             .ok_or_else(|| io::Error::other("invalid VEDB_ARCHIVE_REGION"))?;
-        let file = env::var_os(role.file())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::other(format!("expected absolute {}", role.file())))?;
         Ok(Self::new(Target::Signed {
             endpoint: endpoint.into(),
             region,
-            file,
             role,
         }))
     }
+}
 
-    fn sdk(&self, key: &str, put: bool) -> io::Result<aws_sdk_s3::Client> {
-        let emulator;
-        let (endpoint, region, identity) = match &self.target {
+impl Connection {
+    async fn connect(&self) -> io::Result<aws_sdk_s3::Client> {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .force_path_style(true)
+            .retry_config(RetryConfig::disabled());
+        let mut config = match &self.target {
             Target::Emulator => {
                 let port = match env::var("VEDB_TEST_EMULATOR_PORT") {
                     Err(env::VarError::NotPresent) => 9297,
@@ -180,42 +135,25 @@ impl Client {
                         .filter(|&port| port != 0)
                         .ok_or_else(|| io::Error::other("invalid VEDB_TEST_EMULATOR_PORT"))?,
                 };
-                emulator = format!("https://127.0.0.1:{port}");
-                (
-                    emulator.as_str(),
-                    "us-east-1",
-                    Credentials::new("test", "test", None, None, "emulator"),
-                )
+                config
+                    .endpoint_url(format!("https://127.0.0.1:{port}"))
+                    .region(Region::new("us-east-1"))
+                    .credentials_provider(Credentials::new("test", "test", None, None, "emulator"))
             }
             Target::Signed {
-                endpoint,
-                region,
-                file,
-                role,
+                endpoint, region, ..
             } => {
-                if put && !role.allows_put(key) {
-                    return Err(io::Error::other("archive role cannot publish object"));
-                }
-                (
-                    endpoint.as_str(),
-                    region.as_str(),
-                    credentials(file, endpoint)?,
-                )
+                let region = Region::new(region.clone());
+                let provider = DefaultCredentialsChain::builder()
+                    .region(region.clone())
+                    .build()
+                    .await;
+                config
+                    .endpoint_url(endpoint)
+                    .region(region)
+                    .credentials_provider(provider)
             }
         };
-        let mut cached = self.cached.lock().unwrap();
-        if let Some((previous, client)) = &*cached
-            && previous == &identity
-        {
-            return Ok(client.clone());
-        }
-        let mut config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new(region.to_owned()))
-            .endpoint_url(endpoint)
-            .force_path_style(true)
-            .retry_config(RetryConfig::disabled())
-            .credentials_provider(identity.clone());
         if let Some(path) = env::var_os("AWS_CA_BUNDLE") {
             let pem = std::fs::read(path).map_err(|_| transport())?;
             // Smithy expects every custom root to parse and panics on invalid DER.
@@ -240,11 +178,11 @@ impl Client {
         } else if matches!(self.target, Target::Emulator) {
             return Err(io::Error::other("missing AWS_CA_BUNDLE"));
         }
-        let client = aws_sdk_s3::Client::from_conf(config.build());
-        *cached = Some((identity, client.clone()));
-        Ok(client)
+        Ok(aws_sdk_s3::Client::from_conf(config.build()))
     }
+}
 
+impl Client {
     pub(super) fn object(
         &self,
         bucket: &str,
@@ -262,13 +200,25 @@ impl Client {
                 .build()
                 .expect("archive runtime")
         });
-        let client = self.sdk(key, put.is_some())?;
+        if put.is_some()
+            && let Target::Signed { role, .. } = &self.0.target
+            && !role.allows_put(key)
+        {
+            return Err(io::Error::other("archive role cannot publish object"));
+        }
+        let connection = Arc::clone(&self.0);
         let bucket = bucket.to_owned();
         let key = format!("{prefix}/{key}");
         let body = put.map(|bytes| ByteStream::from(bytes.to_vec()));
         let (send, receive) = mpsc::channel();
         runtime.spawn(async move {
-            let request = exchange(client, bucket, key, body, limit);
+            let request = async {
+                let client = connection
+                    .cached
+                    .get_or_try_init(|| connection.connect())
+                    .await?;
+                exchange(client, bucket, key, body, limit).await
+            };
             let result = tokio::time::timeout(Duration::from_secs(10), request).await;
             let _ = send.send(result.unwrap_or_else(|_| Err(transport())));
         });
@@ -313,7 +263,7 @@ impl Intercept for ResponseLimit {
 }
 
 async fn exchange(
-    client: aws_sdk_s3::Client,
+    client: &aws_sdk_s3::Client,
     bucket: String,
     key: String,
     put: Option<ByteStream>,
@@ -410,37 +360,14 @@ fn roles_are_scoped_to_their_own_objects() {
 }
 
 #[test]
-fn signed_client_checks_role_and_exact_identity_before_request() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("restore");
-    let endpoint = "https://s3.us-east-1.amazonaws.com";
-    assert!(valid_endpoint(endpoint));
+fn restore_cannot_publish() {
     let client = Client::new(Target::Signed {
         role: Role::Restore,
-        file: file.clone(),
         region: "us-east-1".into(),
-        endpoint: endpoint.into(),
+        endpoint: "https://s3.us-east-1.amazonaws.com".into(),
     });
-    assert!(client.sdk("3.wal", true).is_err());
-    assert!(client.sdk("3.wal", false).is_err());
-    for text in [
-        "machine s3.us-east-1.amazonaws.com login LOGIN password BAD!",
-        "machine s3.us-east-1.amazonaws.com login LOGIN password VALUE default login OTHER password VALUE",
-        "machine s3.us-east-1.amazonaws.com login LOGIN password",
-        "machine s3.us-east-1.amazonaws.com login BAD! password VALUE",
-        &"a".repeat(4097),
-    ] {
-        std::fs::write(&file, text).unwrap();
-        assert!(credentials(&file, endpoint).is_err());
-    }
-    std::fs::write(
-        &file,
-        "machine s3.us-east-1.amazonaws.com login LOGIN password VALUE+123/=",
-    )
-    .unwrap();
-    assert_eq!(
-        credentials(&file, endpoint).unwrap().access_key_id(),
-        "LOGIN"
-    );
-    assert!(client.sdk("3.wal", true).is_err());
+    let error = client
+        .object("bucket", "1/1", "3.wal", Some(&[]), 4096)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "archive role cannot publish object");
 }
