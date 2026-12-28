@@ -1,74 +1,138 @@
-# Migrating from PostgreSQL 18
+# Using PostgreSQL clients with VEDB
 
-## VEDB 0.1.0 development build ae8011e
+Start with the [psql example](../README.md#quick-start). VEDB implements a
+small part of PostgreSQL 18. Check the queries your driver sends on startup
+as well as your application SQL. Clients that inspect PostgreSQL catalogs
+may fail before they run your first query.
 
-Use this snapshot for trusted local workloads only. Block migration if your
-application needs authenticated connections, prepared statements, multiple
-columns or SERIALIZABLE isolation. Treat any unverified requirement as a
-blocker until you reproduce it on the target build.
+## What works in this checkout
 
-The checks used PostgreSQL, psql and libpq **18.7** with psycopg **3.3.11**.
-Only visibility compares both servers. Other checks exercise VEDB directly.
-
-| Area | Observations and limits | Evidence |
+| Feature | Supported behavior | Tests |
 | --- | --- | --- |
-| Startup | Primary and follower accept protocol 3.0 startup for `postgres` even with another user. Omitting the database uses the user name. A missing database gives `3D000` and disconnects. Accepted cases check the first response only. | [Election, check_database](../tests/election.py) |
-| Protocol | Single statements work through simple query. Two SELECTs in one request give `0A000`. Extended queries, binary parameters, authentication and TLS are outside this verified subset. | [psql](../tests/psql.sh), [probe](#probe) |
-| Types and SQL | `SELECT 42` reports int4 (OID 23). CREATE TABLE, INSERT, named and star scans work with one integer column. Its name and value survive a killed server. NULL and text literal probes give `0A000`. | [psql](../tests/psql.sh), [probe](#probe) |
-| Errors | `SELECT 1 + 1` gives `0A000`, then the same session returns 42. Missing relation and column cases match PostgreSQL for SQLSTATE and cursor position. General expressions and catalog discovery remain unverified. | [psql](../tests/psql.sh), [visibility, check_relation_errors](../tests/visibility.py) |
-| READ COMMITTED | Two sessions see their own inserts and subsequent statements see intervening commits. Row multisets, command tags, errors and transaction state match across commits, rollbacks and failed transactions. No ordering guarantee or coverage of conflicting updates. | [Visibility, seeds 0–31](../tests/visibility.py) |
-| Other isolation | Explicit REPEATABLE READ and SERIALIZABLE give `0A000`. Block migration until each required level passes differential tests. Savepoint recovery remains unverified. | [Probe](#probe) |
-| Extensions | Both tested CREATE EXTENSION forms give `0A000`. Extension dependencies are [excluded](adr/003-extension-boundary.md). Catalog state after rollback remains unverified. | [Probe](#probe) |
-| Replica reads | A paused follower returns older results. A write there gives `25006`, then a read gives `25P02` until rollback. Use the primary for fresh reads. | [Election, lagging_replica](../tests/election.py) |
-| Reconnect | A new connection to the elected primary sees an acknowledged insert. Cutting the COMMIT reply allows either both subsequent inserts or neither, including after restart. Reconnect and reconcile before retrying. Blind replay can duplicate writes. Session resumption is unverified. | [Election, cut_commit and failover sequence](../tests/election.py) |
+| Connection | Protocol 3.0, database `postgres`, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
+| Tables | Create a table with one `integer` column, insert a row, select the column by name or with `*` | [psql](../tests/psql.sh) |
+| Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
+| Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
+| Extended protocol | Prepared reads, inserts, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
+| Replicas | Read-only sessions that may see older data | [Elections](../tests/election.py) |
 
-## Reproduce
+Specify `dbname=postgres`. If the name is empty or missing, VEDB uses the
+login name. Any other database name fails with `3D000` on either listener.
 
-Check out the revision above. Follow the [build prerequisites](../README.md)
-and run as a non-root user with the PostgreSQL 18 tools on PATH and
-`psycopg[binary]==3.3.11` in the active Python environment.
+Send one statement per simple query. Create tables outside transactions
+using this protocol. Table and column names are unquoted ASCII identifiers
+of up to 63 bytes starting with a letter. Requests allow 256 tokens and
+expressions allow 32 levels of nesting. Applications that need multiple
+columns, updates, deletes, stronger isolation or
+[PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
 
-```sh
-git rev-parse HEAD
-psql --version
-initdb --version
-python -c 'import psycopg as p; print(p.__version__, p.pq.version())'
-cargo build --locked
-bash tests/psql.sh
-python tests/visibility.py
-python tests/election.py
+## Expressions and transactions
+
+Scalar queries accept unary signs, parentheses, `+`, `-`, `*`, `/` and `%`.
+Quoted aliases preserve case. Text can use single quotes or dollar quotes.
+The server uses UTF8 and `standard_conforming_strings=on`. You can inspect
+these settings with `SHOW` but cannot change them.
+
+```sql
+SELECT 2 + 3 * 4 AS "MixedCase";
+SELECT $tag$a;b$tag$;
 ```
 
-All three suites passed. The psql script deliberately triggers an error and
-kills a process. Visibility completed seeds 0 through 31. Replay one with
-`python tests/visibility.py 7`. Election ran once on loopback with three
-voters. It checks the allowed outcomes without forcing both to occur.
+Writes outside a transaction commit automatically. In the table from the
+quick start, the first query below sees 42 and 7. The second sees only 42
+if no other session has written to the table. Row order is unspecified.
 
-### Probe
-
-Run from the same directory. The first query printed 23 and every
-remaining query printed `b'0A000'`.
-
-```sh
-PYTHONPATH=tests python -B <<'PY'
-from visibility import servers, pq
-with servers() as (_, target):
-    conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
-    for sql in ("SELECT 42", "SELECT 1; SELECT 2", "BEGIN ISOLATION LEVEL SERIALIZABLE",
-                "BEGIN ISOLATION LEVEL REPEATABLE READ", "CREATE EXTENSION hstore",
-                "CREATE EXTENSION IF NOT EXISTS hstore", "SELECT NULL", "SELECT 'text'"):
-        result = conn.exec_(sql.encode())
-        print(sql, result.error_field(pq.DiagnosticField.SQLSTATE) or result.ftype(0))
-    conn.finish()
-PY
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+INSERT INTO numbers VALUES (7);
+SELECT * FROM numbers;
+ROLLBACK;
+SELECT * FROM numbers;
 ```
 
-## Updating for a release
+Plain `BEGIN` uses the same isolation level. Each statement sees earlier
+inserts in its transaction and other sessions' commits as of statement
+start. Use `COMMIT` to keep changes. After an error, use `ROLLBACK` before
+continuing. Disconnecting rolls back open work. VEDB retains aborted rows
+and transaction metadata. If the connection drops during a commit,
+[check the outcome before retrying](cluster.md#failover).
 
-1. Preserve the previous snapshot and record the candidate tag or commit,
-   package version, PostgreSQL tools, libpq and psycopg versions.
-2. Run the suites and probe on that revision. Record failures, skipped
-   checks and failing seeds. Link each new claim to a reproducible case.
-3. Reassess blockers under the [compatibility contract](adr/001-compatibility-boundary.md)
-   and [SQL front end decision](adr/002-sql-front-end.md). Keep exclusions
-   separate from untested cases. Update the README link for the release.
+## Table locks
+
+Use either query protocol to lock one existing table per statement in an
+explicit transaction. All eight PostgreSQL table lock modes are supported.
+Omitting the mode requests ACCESS EXCLUSIVE. Add NOWAIT to return
+`55P03` immediately on conflict.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '500ms';
+LOCK TABLE numbers IN SHARE MODE;
+SELECT * FROM numbers;
+COMMIT;
+```
+
+Scans request ACCESS SHARE and inserts request ROW EXCLUSIVE. In the example
+other sessions can read while their inserts wait. Locks last until transaction
+end, failure or disconnect. A session can hold locks on up to 128 distinct
+tables. During a wait, the server buffers up to 4 KiB of subsequent frontend
+messages to detect disconnects. Exceeding that limit cancels the wait with
+`53300`. Lock waits consume no database execution slot.
+
+`SHOW lock_timeout` reports the current setting. Zero disables the timeout
+and is the default. Use `SET lock_timeout = 100` for milliseconds or quote a
+whole number with a unit (`ms`, `s`, `min`, `h`, `d`). SET LOCAL expires at
+transaction end. RESET restores zero. A timeout reports `55P03`, cancellation
+reports `57014`, and a cycle aborts one transaction with `40P01`. Use ROLLBACK
+before retrying a failed transaction.
+
+From another session on the same listener and database, replace 123 with the
+waiting libpq connection's backend PID in `SELECT vedb_blocking_pids(123)`.
+The result is a comma-separated text list of backend PIDs holding or queued
+ahead for conflicting locks, or empty text if unblocked. Locks are local to
+the listener and primary admission epoch. Replica sessions can explicitly
+request only ACCESS SHARE or ROW SHARE. After failover, reconnect and restart
+the transaction.
+
+## Prepared statements
+
+Parse one statement at a time. Bind one non-NULL `int4` as decimal text
+or four big-endian bytes. Use `SELECT $1::int4`, `SELECT $1` with parameter
+OID 23, or `INSERT INTO numbers VALUES ($1)`. Result descriptions include
+names, types and formats. Relation and attribute IDs are zero.
+
+Prepared statements last for the connection. A portal holds a bound query
+and keeps its read snapshot across fetches.
+
+- Inside a transaction, a portal can survive Sync until Close, an error or transaction end.
+- Outside a transaction, Sync commits pending inserts and drops portals.
+- After an error, VEDB skips messages through Sync and rolls back implicit work. Roll back an explicit transaction yourself.
+
+## Cancel a query
+
+Use libpq cancellation for the active session on either listener. TLS
+servers ignore plaintext requests. Use encrypted cancellation such as
+libpq 18's `PQcancelBlocking`. Keep reading results so the current message
+can finish. Wait for cancellation and drain the query before sending
+another statement. A late cancellation can affect the next query on that
+connection. Idle sessions ignore cancellation and disconnect invalidates the key.
+
+Cancellation can interrupt a wait or a scan between messages. A write
+already sent for persistence can still succeed. Error `57014` means the
+statement was cancelled. Roll back any open transaction.
+
+## Verify compatibility
+
+Run the [PostgreSQL comparison tests](testing.md#compare-with-postgresql-18)
+on the revision you plan to use. For a release, record the commit, package
+and client versions, failures, skipped checks and seeds. Link results to
+reproducible tests and distinguish untested cases from
+[deliberate exclusions](adr/001-compatibility-boundary.md).
+
+### Historical results for ae8011e
+
+VEDB 0.1.0 at `ae8011e` passed the psql and election suites and visibility
+seeds 0–31 with PostgreSQL, psql and libpq 18.7 and psycopg 3.3.11.
+Only visibility compared both servers then. That build rejected arithmetic
+and text literals and did not verify TLS or prepared statements.
+See the [original report and probe](https://github.com/DasIch/vedb/blob/c4f4f1fa26f96530a1fb2d46a593223dde70f74e/docs/postgresql-18.md) for reproduction steps.

@@ -10,7 +10,7 @@ it can replace an empty volume.
 Use three nodes in three zones within one region, IPv4, a CSI default
 StorageClass with delayed binding, POSIX semantics and ReadWriteOncePod
 support, and a Kubernetes version supporting minDomains. Reserve 10 GiB
-per volume and verify the [admission limits](../../README.md#admission-limits)
+per volume and verify the [admission limits](../../docs/server.md#memory-and-disk-limits)
 against the workload. Restrict peer traffic on TCP 5600 to the three Pods
 and SQL traffic on 5432 and 5433 to the router and authorized clients.
 
@@ -32,12 +32,12 @@ in the dedicated namespace. Keep private keys and passwords outside Git.
 
 * Create one Secret per ordinal (`vedb-0`, `vedb-1`, `vedb-2`) with files
   `peer-ca.pem`, `peer.pem`, `peer.key`, `sql.pem` and `sql.key`. Use the
-  [peer CA and certificate names](../../README.md#raft-peers-on-separate-hosts)
+  [peer CA and certificate names](../../docs/cluster.md#run-on-separate-hosts)
   for that full member ID. Each Pod mounts only its own subdirectory.
   Use a separate SQL CA. Each SQL leaf must cover both `vedb` and
   `vedb-repl` plus any longer names used by clients.
 * Create the **immutable** Secret `vedb-registry` with key `roles` in the
-  [SQL login registry format](../../README.md#sql-authentication). Include
+  [SQL login registry format](../../docs/server.md#create-the-login-registry). Include
   an independent login named `router`. Currently all logins have full SQL
   privileges. Protect the router like a database administrator. Never rely
   on eventual Secret projection for revocation. To change the registry,
@@ -115,7 +115,7 @@ to the Pod template before startup. Touch that file on both followers,
 commit another row and watch the replica EndpointSlices drain. Delete
 the pause files promptly, then check replay and reconnection. Stop the
 router temporarily to delay label changes, hold one session through each
-Service and [transfer leadership](../../README.md#planned-leadership-transfer)
+Service and [transfer leadership](../../docs/cluster.md#move-leadership-for-maintenance)
 to a caught-up replica. For example, on leader Pod 0 targeting member 2:
 
 ```sh
