@@ -100,6 +100,8 @@ or append a case-sensitive unit. Binary units are `KiB`, `MiB`, `GiB` and
 | --- | ---: | --- |
 | `VEDB_FOREGROUND_BYTES` | `64MiB` | SQL requests across both listeners, including queued work and streaming results |
 | `VEDB_ENGINE_BYTES` | `512MiB` | Growth watermark for the in-memory log and heap |
+| `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
+| `VEDB_DIRTY_BYTES` | Half the heap cache, rounded down to at least one page | Maximum dirty frames before synchronous writeback |
 | `VEDB_WAL_BYTES` | `1GiB` | Retained journal watermark, including prior segments |
 | `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
 
@@ -108,8 +110,10 @@ production. If the pool is full the server sends fatal SQLSTATE `53300`
 and closes the connection before buffering the body. Retry with backoff.
 Allow extra memory above both memory settings for connections, runtime,
 kernel, recovery and Raft. Engine admission estimates four times projected
-journal bytes plus 512 bytes per log entry. This heuristic does not cap RSS
-or prevent replay of a journal larger than the configured watermark.
+journal bytes plus 512 bytes per log entry and reserves the configured
+heap cache. Disk admission also allows for the dirty budget and one new
+page. This heuristic does not cap RSS or prevent replay of a journal
+larger than the configured watermark.
 
 SQLSTATE `53100` stops growth before a page proposal. Roll back an affected
 transaction. Clustered primary reads also append barriers and can stop.
@@ -126,6 +130,29 @@ it stops accepting data because of resource pressure or a backlog exceeding
 healthy voters can proceed. Without a writable quorum requests may wait.
 Free space or add storage to resume, or raise the relevant watermark and
 restart after checking available resources. Never delete journal segments.
+
+### Shared heap cache
+
+Use positive multiples of 4096 bytes for both heap settings. The dirty
+budget must fit in the heap cache. All SQL sessions share one pool.
+Multi-page scans recycle cold frames first. A pin protects an image while
+the server inspects it and is released before waiting on a client.
+
+On startup each voter creates an anonymous buffered file in its data
+directory and rebuilds the heap from its seed and committed journal.
+Writeback can include provisional rows whose redo has committed to Raft.
+SQL visibility still depends on the transaction outcome. A failed
+writeback leaves the dirty frame resident. An I/O error during apply
+stops the voter and requires restart. A failed scan never completes
+successfully with truncated results. The cache bounds resident heap
+images only. The log, catalog, page directory, slot ownership, kernel
+file cache and offline archive replay consume additional memory.
+
+`SHOW vedb_heap` reports local page counts, current and peak resident
+and dirty frames, current pins, evictions, reads and writes since startup.
+After building, run `python3 tests/heap.py` with the visibility test
+dependencies. It compares all acknowledged inserts across a process kill
+with a two-frame cache and prints dirty debt and hot-read p99 during scans.
 
 ## Three local voters
 
@@ -219,7 +246,8 @@ before either follower receives the commit notification.
 
 `Core::decide` takes an immutable view of the applied database, a session,
 SQL text and the next log index. It returns a candidate session, reply and
-optional redo proposal. Discarding a decision has no effect. Only
+optional redo proposal. A decision can warm the cache, but discarding it
+leaves logical data and session state unchanged. Only
 `Core::apply_committed` advances the database, one contiguous entry at a
 time. The same transition runs during recovery.
 
