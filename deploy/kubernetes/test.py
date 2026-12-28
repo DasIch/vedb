@@ -1,8 +1,11 @@
 """Deployment invariants and bootstrap guard checks. Run with PyYAML."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from unittest.mock import patch
 
 import yaml
 
@@ -54,3 +57,23 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "member").unlink()
     env["ID_1"] = "5"
     launch(5, 0)
+
+# A failed first probe has no label changes to log. Keep the error visible
+# until recovery without logging libpq output or repeating it every round.
+def pod(name, patch=None):
+    return {"metadata": {"labels": {}, "uid": name, "resourceVersion": "1"},
+            "status": {"podIP": name, "conditions": [{"type": "Ready", "status": "True"}]}}
+
+
+errors = StringIO()
+with redirect_stderr(errors), redirect_stdout(StringIO()):
+    status = None
+    failure = subprocess.CompletedProcess("psql", 1, "", "sensitive details")
+    with patch.object(routes.subprocess, "run", return_value=failure):
+        for _ in range(3):
+            status = routes.report(status, routes.reconcile(pod))
+    routes.report(status, routes.reconcile(
+        pod, lambda name, port: 8 if (name == "vedb-0") == (port == 5432) else None))
+assert errors.getvalue().count("no unique primary") == 1
+assert "sensitive details" not in errors.getvalue()
+assert "probes healthy" in errors.getvalue()

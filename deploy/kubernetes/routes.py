@@ -94,8 +94,23 @@ def reconcile(request=api, check=probe):
         except OSError as error:
             print(name, "cannot update route", error, file=sys.stderr)
 
+    if not addresses:
+        return "no ready Pods"
+    if not desired:
+        return "no unique primary barrier, check quorum, SQL credentials and TLS"
+    if len(desired) == 1:
+        return "primary available, no fresh replica"
+    return "primary and replica probes healthy"
+
+
+def report(previous, current):
+    if current != previous:
+        print("SQL routing probes:", current, file=sys.stderr)
+    return current
+
 
 if __name__ == "__main__":
+    status = None
     while True:
-        reconcile()
+        status = report(status, reconcile())
         time.sleep(5)

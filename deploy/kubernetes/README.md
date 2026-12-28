@@ -16,8 +16,9 @@ and SQL traffic on 5432 and 5433 to the router and authorized clients.
 
 This example uses a builder with 6 GiB of RAM. Build at a recorded Git
 revision from a clean repository root. The build
-pins both base image digests and uses Cargo.lock. Debian package updates
-can change the resulting digest. Publish once to your registry, then
+pins both base image digests, signed Debian snapshots and Cargo.lock.
+Update the snapshots and base digests together for security updates.
+Publish once to your registry, then
 replace both `localhost/vedb:issue64` references with that image by digest.
 
 ```sh
@@ -119,12 +120,13 @@ to a caught-up replica. For example, on leader Pod 0 targeting member 2:
 
 ```sh
 kubectl scale deployment/vedb-router --replicas=0
+kubectl wait --for=delete pod -l app=vedb-router --timeout=90s
 kubectl exec vedb-0 -- vedb transfer-leadership /data/db 2
-kubectl scale deployment/vedb-router --replicas=1
 ```
 
-Before restarting the router verify a fresh query on the former primary
-fails and replica sessions still reject writes. After reconciliation
+Verify a fresh query on the former primary fails and replica sessions
+still reject writes. Restart routing with
+`kubectl scale deployment/vedb-router --replicas=1`. After reconciliation
 verify fresh primary queries and restart one Pod with its retained claim.
 Repeat the read after catch-up. Do not retry an ambiguous commit blindly.
 

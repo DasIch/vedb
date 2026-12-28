@@ -7,3 +7,4 @@
 !deploy/kubernetes
 !deploy/kubernetes/start.sh
 !deploy/kubernetes/routes.py
+!deploy/kubernetes/packages.sh
