@@ -260,9 +260,15 @@ def disaster_recovery():
         return subprocess.check_output(client + [a for q in queries for a in ("-c", q)],
                                        text=True, timeout=10)
 
+    show = "SHOW vedb_last_commit"
+
+    def identified(line, cluster, history):
+        fields = dict(pair.split("=") for pair in line.split())
+        assert fields["cluster"] == cluster and fields["history"] == history, fields
+        return int(fields["position"])
+
     def cut(*queries):
-        # No concurrent statements. SHOW itself appends one quorum barrier.
-        index = int(sql(*queries, "SHOW vedb_applied_index")) - 1
+        index = identified(sql(*queries, show), "17", env["VEDB_ARCHIVE_HISTORY"])
         for _ in range(100):
             if int(inspect("archive-position").split()[2].split("=")[1]) >= index:
                 return str(index)
@@ -288,6 +294,7 @@ def disaster_recovery():
         leader.wait()
         clock.write_text(str(t - 100))
         client = primary()
+        assert sql(show) == "none\n"
         cut("BEGIN", "INSERT INTO numbers VALUES (2)", "COMMIT")
         target = f"utc-us:{t}"
         inspect("archive-restore", base, target, "unverified", peers,
@@ -372,9 +379,21 @@ exec {shutil.which("curl")} "$@"
             writer.stdin.write("BEGIN; INSERT INTO numbers VALUES (99);\n\\echo ready\n")
             writer.stdin.flush()
             assert writer.stdout.readline() == "ready\n"
-            good = cut("INSERT INTO numbers VALUES (1)")
+            assert sql(show) == "none\n"
+            assert sql("BEGIN", "INSERT INTO numbers VALUES (88)", show,
+                       "ROLLBACK", show) == "none\nnone\n"
+            # Delay the first lookup until a different session commits a batch.
+            first = stack.enter_context(subprocess.Popen(client, stdin=subprocess.PIPE,
+                                                         stdout=subprocess.PIPE, text=True))
+            first.stdin.write("INSERT INTO numbers VALUES (1); SELECT 1;\n")
+            first.stdin.flush()
+            assert first.stdout.readline() == "1\n"
             bad = cut("BEGIN", "INSERT INTO numbers VALUES (2)",
                       "INSERT INTO numbers VALUES (3)", "COMMIT")
+            first.stdin.write(f"{show};\n")
+            first.stdin.flush()
+            good = str(identified(first.stdout.readline(), "17", "14"))
+            assert int(good) < int(bad)
             print(f"base={base} good={good} batch={bad}", flush=True)
     shutil.rmtree("original")
     objects = source()
@@ -421,7 +440,7 @@ exec {shutil.which("curl")} "$@"
         seed.write_bytes(image)
         with quorum(root, cluster, history) as client:
             assert sql("SELECT answer FROM numbers") == rows
-            new = int(sql("INSERT INTO numbers VALUES (4)", "SHOW vedb_applied_index")) - 1
+            new = identified(sql("INSERT INTO numbers VALUES (4)", show), cluster, history)
             prefix = f"{cluster}/{history}/"
             for _ in range(100):
                 if f"{prefix}{new}.wal".encode() in s3("GET", "?prefix=" + prefix):
