@@ -1,4 +1,6 @@
 use std::ops::Range;
+pub(crate) mod locking;
+pub use locking::{Action, Mode};
 mod query;
 mod result;
 pub(crate) use query::Phase;
@@ -57,6 +59,11 @@ mod scan;
 pub(crate) use expression::Value;
 
 pub(crate) enum Statement {
+    Lock(Span, Mode, bool),
+    Blockers(u32),
+    Timeout(u32, bool),
+    ResetTimeout,
+    ShowTimeout,
     HeapStats,
     AppliedIndex,
     LastCommit,
@@ -95,6 +102,39 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let name = |s: &str| s.len() <= 63 && s.is_ascii() && s.as_bytes()[0].is_ascii_alphabetic();
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
     let statement = match tokens.as_slice() {
+        ["lock", "table", table, tail @ ..] if name(table) => {
+            let mode = tail.strip_suffix(&["nowait"]).unwrap_or(tail);
+            Statement::Lock(
+                at(2),
+                Mode::parse(mode).ok_or_else(|| unsupported(&span))?,
+                tail.len() != mode.len(),
+            )
+        }
+        ["select", "vedb_blocking_pids", "(", pid, ")"] => {
+            Statement::Blockers(pid.parse().map_err(|_| unsupported(&span))?)
+        }
+        ["show", "lock_timeout"] => Statement::ShowTimeout,
+        ["reset", "lock_timeout"] => Statement::ResetTimeout,
+        ["set", "lock_timeout", "=" | "to", "-", _] => {
+            return Err(diagnostic(
+                sql,
+                &span,
+                "22023",
+                "invalid value for lock_timeout",
+            ));
+        }
+        ["set", "lock_timeout", "=" | "to", value]
+        | [
+            "set",
+            "local" | "session",
+            "lock_timeout",
+            "=" | "to",
+            value,
+        ] => {
+            let ms = locking::timeout(value)
+                .ok_or_else(|| diagnostic(sql, &span, "22023", "invalid value for lock_timeout"))?;
+            Statement::Timeout(ms, tokens[1] == "local")
+        }
         ["show", "vedb_heap"] => Statement::HeapStats,
         ["show", "vedb_last_commit"] => Statement::LastCommit,
         [] => Statement::Empty,

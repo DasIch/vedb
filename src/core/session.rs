@@ -1,6 +1,9 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(super) timeout: u32,
+    pub(super) pending_timeout: Option<u32>,
+    pub(super) local_timeout: Option<u32>,
     pub(super) role: Option<RoleId>,
     pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     pub(super) database: DatabaseId,
@@ -19,6 +22,20 @@ pub(super) enum State {
 }
 
 impl Session {
+    pub fn lock_timeout(&self) -> u32 {
+        self.local_timeout
+            .or(self.pending_timeout)
+            .unwrap_or(self.timeout)
+    }
+
+    pub fn permits_table_lock(&self, mode: sql::Mode) -> bool {
+        !self.replica || matches!(mode, sql::Mode::AccessShare | sql::Mode::RowShare)
+    }
+
+    pub fn lock_scope(&self) -> (DatabaseId, Option<(u64, u64)>) {
+        (self.database, self.admission)
+    }
+
     pub fn authenticated(mut self, role: RoleId) -> Self {
         self.role = Some(role);
         self

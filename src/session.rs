@@ -6,6 +6,7 @@ pub(super) async fn session(
     pool: Arc<tokio::sync::Semaphore>,
     logins: Arc<tokio::sync::Semaphore>,
     auth: Option<Arc<auth::Auth>>,
+    locks: locks::Manager,
 ) -> io::Result<()> {
     let Some((mut conn, database, role)) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -35,7 +36,7 @@ pub(super) async fn session(
     if let Some(role) = role {
         state = state.authenticated(role);
     }
-    let result = serve(conn, &db, &mut state, pool).await;
+    let result = serve(conn, &db, &mut state, pool, locks).await;
     if state.status() != b'I' {
         let _ = db.execute_in(&mut state, "ROLLBACK").await;
     }
@@ -47,11 +48,12 @@ async fn serve(
     db: &Shared,
     state: &mut Session,
     pool: Arc<tokio::sync::Semaphore>,
+    locks: locks::Manager,
 ) -> io::Result<()> {
     let (backend, key) = cancel::Backend::register()?;
     startup(&mut conn).await?;
     send(&mut conn, b'K', &key).await?;
-    let mut extended = extended::Extended::default();
+    let mut extended = extended::Extended::new(locks::Locks::new(locks, backend.pid()));
     let mut ready = true;
     loop {
         if ready {
@@ -59,8 +61,9 @@ async fn serve(
             conn.flush().await?;
             ready = false;
         }
-        let tag = conn.read_u8().await?;
-        let length = conn.read_u32().await?;
+        let mut input = (&mut extended.locks.pending).chain(&mut conn);
+        let tag = input.read_u8().await?;
+        let length = input.read_u32().await?;
         if tag == b'X' && length == 4 {
             return Ok(());
         }
@@ -81,7 +84,13 @@ async fn serve(
             return conn.flush().await;
         };
         let mut body = vec![0; len as usize];
-        conn.read_exact(&mut body).await?;
+        input.read_exact(&mut body).await?;
+        let pending = &mut extended.locks.pending;
+        if pending.position() != 0 {
+            let read = pending.position() as usize;
+            pending.get_mut().drain(..read);
+            pending.set_position(0);
+        }
         if extended.skipping && tag != b'S' {
             continue;
         }
@@ -94,7 +103,15 @@ async fn serve(
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
                 extended.simple();
-                query(&mut conn, sql, db.clone(), state, &backend).await?;
+                query(
+                    &mut conn,
+                    sql,
+                    db.clone(),
+                    state,
+                    &backend,
+                    &mut extended.locks,
+                )
+                .await?;
                 ready = true;
                 extended
                     .sync(db, state)
@@ -135,6 +152,7 @@ async fn serve(
             Err(extended::Failure::Io(error)) => return Err(error),
             Err(extended::Failure::Sql(error)) => {
                 state.fail();
+                extended.locks.release();
                 extended.cleanup(state);
                 extended.skipping = !ready;
                 let fatal = error.code == "08006";
@@ -170,6 +188,7 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
                 &db,
                 &mut Session::default(),
                 pool,
+                locks::Manager::default(),
             )
             .await
         });

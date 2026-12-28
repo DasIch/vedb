@@ -34,6 +34,10 @@ impl Heap {
                     result.text = Some(String::new());
                 }
             }
+            Bound::ShowTimeout => {
+                result.column = Some("lock_timeout".into());
+                result.text = Some(sql::locking::display(current.lock_timeout()));
+            }
             Bound::HeapStats => {
                 result.column = Some("vedb_heap".into());
                 result.text = Some(self.pages.stats());
@@ -67,10 +71,45 @@ impl Heap {
                 let commit = !failed && matches!(statement, Bound::Commit);
                 let proposal = session.writer().map(|id| outcome(id, commit));
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
-                return success(State::Idle, result, proposal);
+                let mut end = success(State::Idle, result, proposal);
+                if commit && let Some(ms) = current.pending_timeout {
+                    end.session.timeout = ms;
+                }
+                end.session.local_timeout = None;
+                end.session.pending_timeout = None;
+                return end;
             }
             Bound::Empty => return success(session, result, None),
-            Bound::Setting(..) | Bound::HeapStats | Bound::LastCommit | Bound::AppliedIndex => {
+            Bound::Lock => {
+                result.tag = "LOCK TABLE".into();
+                return success(session, result, None);
+            }
+            Bound::Timeout(..) | Bound::ResetTimeout => {
+                let (ms, local) = if let Bound::Timeout(ms, local) = statement {
+                    result.tag = "SET".into();
+                    (ms, local)
+                } else {
+                    result.tag = "RESET".into();
+                    (0, false)
+                };
+                let mut change = success(session, result, None);
+                if matches!(session, State::Idle) {
+                    if !local {
+                        change.session.timeout = ms;
+                    }
+                } else if local {
+                    change.session.local_timeout = Some(ms);
+                } else {
+                    change.session.pending_timeout = Some(ms);
+                    change.session.local_timeout = None;
+                }
+                return change;
+            }
+            Bound::ShowTimeout
+            | Bound::Setting(..)
+            | Bound::HeapStats
+            | Bound::LastCommit
+            | Bound::AppliedIndex => {
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Query {
     pub(crate) sql: Arc<str>,
+    pub(crate) granted: bool,
     pub(crate) phase: Phase,
 }
 
@@ -19,6 +20,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
     fn from(sql: &T) -> Self {
         Self {
             sql: sql.as_ref().into(),
+            granted: false,
             phase: Phase::Simple,
         }
     }
@@ -26,6 +28,8 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Lock,
+    Setting,
     Read,
     Insert,
     Begin,
@@ -45,7 +49,11 @@ impl Query {
         let (kind, slot) = match syntax.statement {
             Statement::Begin => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
-            Statement::Scan(..)
+            Statement::Lock(..) => (Kind::Lock, None),
+            Statement::ResetTimeout | Statement::Timeout(..) => (Kind::Setting, None),
+            Statement::ShowTimeout
+            | Statement::Blockers(_)
+            | Statement::Scan(..)
             | Statement::HeapStats
             | Statement::LastCommit
             | Statement::AppliedIndex => (Kind::Read, None),
@@ -71,6 +79,7 @@ impl Query {
         Ok((
             Self {
                 sql: sql.into(),
+                granted: false,
                 phase: Phase::Describe,
             },
             kind,
@@ -81,6 +90,7 @@ impl Query {
     pub fn bind(&self, value: Option<i32>) -> Self {
         Self {
             sql: self.sql.clone(),
+            granted: false,
             phase: Phase::Execute(value),
         }
     }

@@ -1,0 +1,174 @@
+//! Wait before entering either the local database mutex or the Raft gate.
+mod graph;
+#[cfg(test)]
+mod tests;
+use graph::{Graph, Key, Outcome, Owner, Scope};
+use std::{
+    io::Cursor,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::watch,
+};
+use vedb::{
+    Session,
+    sql::{Action, Diagnostic, Mode, Query, ResultSet},
+};
+
+#[derive(Clone)]
+pub struct Manager {
+    graph: Arc<Mutex<Graph>>,
+    changes: watch::Sender<()>,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            graph: Arc::default(),
+            changes: watch::channel(()).0,
+        }
+    }
+}
+
+pub struct Locks {
+    manager: Manager,
+    owner: Owner,
+    pub pending: Cursor<Vec<u8>>,
+}
+
+impl Locks {
+    pub fn new(manager: Manager, pid: u32) -> Self {
+        Self {
+            manager,
+            owner: Owner(pid),
+            pending: Cursor::default(),
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.manager.graph.lock().unwrap().release(self.owner) {
+            self.manager.changes.send_replace(());
+        }
+    }
+
+    async fn acquire(
+        &mut self,
+        conn: &mut (impl AsyncRead + Unpin),
+        key: Key,
+        mode: Mode,
+        nowait: bool,
+        timeout: u32,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<(), Diagnostic> {
+        let mut changed = self.manager.changes.subscribe();
+        let deadline = tokio::time::sleep(Duration::from_millis(timeout.into()));
+        tokio::pin!(deadline);
+        let error = |code, message| Diagnostic {
+            code,
+            message,
+            position: 0,
+        };
+        loop {
+            let outcome = self
+                .manager
+                .graph
+                .lock()
+                .unwrap()
+                .acquire(self.owner, &key, mode);
+            match outcome {
+                Outcome::Granted => return Ok(()),
+                Outcome::Full => return Err(error("53200", "too many locked tables")),
+                Outcome::Waiting | Outcome::Deadlock if nowait => {
+                    return Err(error("55P03", "could not obtain lock on relation"));
+                }
+                Outcome::Deadlock => return Err(error("40P01", "deadlock detected")),
+                Outcome::Waiting => {}
+            }
+            // Probe the same stream (including TLS) for EOF. Preserve pipelined
+            // bytes, e.g. Sync following Execute, for the regular frame decoder.
+            let mut buf = [0; 512];
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|v| *v) => return Err(error("57014", "canceling statement due to user request")),
+                _ = &mut deadline, if timeout != 0 => return Err(error("55P03", "canceling statement due to lock timeout")),
+                _ = changed.changed() => (),
+                read = conn.read(&mut buf) => {
+                    match read {
+                        Ok(0) | Err(_) => return Err(error("08006", "disconnected while waiting for lock")),
+                        Ok(n) => {
+                            self.pending.get_mut().extend(&buf[..n]);
+                            if self.pending.get_ref().len() > 4096 {
+                                return Err(error("53300", "lock wait pipeline exhausted"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn execute(
+        &mut self,
+        conn: &mut (impl AsyncRead + Unpin),
+        db: &crate::Server,
+        state: &mut Session,
+        mut query: Query,
+        cancel: watch::Receiver<bool>,
+        implicit: bool,
+    ) -> Result<ResultSet, Diagnostic> {
+        let (database, epoch) = state.lock_scope();
+        let scope = Scope(database, epoch);
+        let mut inspect = None;
+        if state.status() != b'E' {
+            match query.lock_action(state.status() == b'T' && !implicit) {
+                // Let the binder reject forbidden replica modes without
+                // queuing behind readers on the standby.
+                Some(Action::Acquire(_, mode, _)) if !state.permits_table_lock(mode) => {}
+                Some(Action::Acquire(table, mode, nowait)) => {
+                    if let Err(error) = self
+                        .acquire(
+                            conn,
+                            Key(scope, table),
+                            mode,
+                            nowait,
+                            state.lock_timeout(),
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        state.fail();
+                        self.release();
+                        return Err(error);
+                    }
+                    query = query.with_lock_grant();
+                }
+                Some(Action::Blockers(pid)) => inspect = Some(Owner(pid)),
+                None => (),
+            }
+        }
+        let result = db.execute_cancellable(state, query, cancel).await;
+        if result.is_err() {
+            self.release();
+        }
+        let mut set = result?;
+        if let Some(pid) = inspect {
+            let blockers = self.manager.graph.lock().unwrap().blockers(scope, pid);
+            set.text = Some(
+                blockers
+                    .iter()
+                    .map(|id| id.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        Ok(set)
+    }
+}
+
+impl Drop for Locks {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
