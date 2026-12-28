@@ -32,7 +32,6 @@ fn malformed_messages() {
         (&b"\0\x01\0\x02"[..], "22023"),
         (b"\0\x02", "08P01"),
         (b"\0\0\0\0", "08P01"),
-        (b"\0\0\0\x01\xff\xff\xff\xff", "0A000"),
         (b"\0\0\0\x01\0\0\0\x01\xff", "22021"),
         (b"\0\0\0\x01\0\0\0\x0a2147483648", "22003"),
         (b"\0\x01\0\x01\0\x01\0\0\0\x01a", "08P01"),
@@ -113,6 +112,12 @@ async fn simple_batches_have_one_ready_and_stop_at_first_error() {
             "I",
         ),
         ("SELECT * FROM t", "EZ", "I"),
+        (
+            "CREATE TABLE u(v text); INSERT INTO u VALUES('bad'); SELECT v::int FROM u; COMMIT",
+            "CCTEZ",
+            "I",
+        ),
+        ("SELECT * FROM u", "EZ", "I"),
         (
             "CREATE TABLE t(v int); INSERT INTO t VALUES(2); SELECT * FROM t",
             "CCTDCZ",
@@ -292,6 +297,63 @@ async fn exercise() {
         .await
         .unwrap();
     assert_eq!(rows.pull(&mut [0; 16]).unwrap(), 2);
+}
+
+#[tokio::test]
+async fn typed_portal_formats_resume_and_runtime_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut local = vedb::Database::open(dir.path()).unwrap();
+    for sql in [
+        "create table t(a smallint,b text,c bytea,d bool)",
+        r"insert into t values(3,'1','\x00ff',null)",
+        "insert into t values(null,'bad','',true)",
+    ] {
+        local.execute(sql).unwrap();
+    }
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(local))));
+    let (mut client, task) = connect(db.clone(), Arc::new(Semaphore::new(1 << 20))).await;
+    write(
+        &mut client,
+        &[
+            (b'P', b"typed\0select * from t\0\0\0"),
+            (b'B', b"p\0typed\0\0\0\0\0\0\x04\0\x01\0\0\0\x01\0\x01"),
+            (b'D', b"Pp\0"),
+            (b'E', b"p\0\0\0\0\x01"),
+            (b'H', b""),
+        ],
+    )
+    .await;
+    assert_eq!(
+        read(&mut client, b"12TD").await,
+        b"\0\x04\0\0\0\x02\0\x03\0\0\0\x011\0\0\0\x02\0\xff\xff\xff\xff\xff"
+    );
+    read(&mut client, b"s").await;
+    db.execute_in(&mut Session::default(), "insert into t values(4)")
+        .await
+        .unwrap();
+    write(&mut client, &[(b'E', b"p\0\0\0\0\0"), (b'S', b"")]).await;
+    assert_eq!(
+        read(&mut client, b"D").await,
+        b"\0\x04\xff\xff\xff\xff\0\0\0\x03bad\0\0\0\0\0\0\0\x01\x01"
+    );
+    assert_eq!(read(&mut client, b"C").await, b"SELECT 1\0");
+    read(&mut client, b"Z").await;
+    write(
+        &mut client,
+        &[(b'Q', b"begin\0"), (b'Q', b"select b::int from t\0")],
+    )
+    .await;
+    let err = read(&mut client, b"CZT").await;
+    assert_eq!(&err[..2], b"\0\x01");
+    assert!(
+        read(&mut client, b"E")
+            .await
+            .windows(6)
+            .any(|s| s == b"C22P02")
+    );
+    assert_eq!(read(&mut client, b"Z").await, b"E");
+    drop(client);
+    assert!(task.await.unwrap().is_err());
 }
 
 #[tokio::test]

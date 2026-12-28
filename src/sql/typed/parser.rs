@@ -1,0 +1,298 @@
+use super::*;
+
+struct Parser<'a> {
+    sql: &'a str,
+    words: &'a [&'a str],
+    spans: &'a [Span],
+    at: usize,
+    end: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> &str {
+        self.words.get(self.at).copied().unwrap_or("")
+    }
+    fn span(&self) -> Span {
+        self.spans
+            .get(self.at)
+            .cloned()
+            .unwrap_or(self.end..self.end)
+    }
+    fn take(&mut self, word: &str) -> bool {
+        if self.peek() != word {
+            return false;
+        }
+        self.at += 1;
+        true
+    }
+    fn adjacent(&mut self, word: &str) -> bool {
+        self.spans[self.at - 1].end == self.span().start && self.take(word)
+    }
+    fn syntax(&self) -> Diagnostic {
+        diagnostic(self.sql, &self.span(), "42601", "syntax error")
+    }
+    fn require(&mut self, word: &str) -> Result<(), Diagnostic> {
+        self.take(word).then_some(()).ok_or_else(|| self.syntax())
+    }
+    fn ident(&mut self) -> Result<Span, Diagnostic> {
+        let span = self.span();
+        if !identifier(self.peek()) {
+            return Err(self.syntax());
+        }
+        self.at += 1;
+        Ok(span)
+    }
+    fn ty(&mut self) -> Result<Type, Diagnostic> {
+        let ty = Type::parse(self.peek())
+            .ok_or_else(|| diagnostic(self.sql, &self.span(), "42704", "unknown type"))?;
+        self.at += 1;
+        Ok(ty)
+    }
+    fn expr(&mut self, min: u8, depth: u8) -> Result<Expr, Diagnostic> {
+        if depth >= 32 {
+            return Err(error("54001", "expression nested too deeply"));
+        }
+        let span = self.span();
+        let mut lhs = if self.take("(") {
+            let inner = self.expr(0, depth + 1)?;
+            self.require(")")?;
+            inner
+        } else if self.take("cast") {
+            self.require("(")?;
+            let inner = self.expr(0, depth + 1)?;
+            self.require("as")?;
+            let ty = self.ty()?;
+            self.require(")")?;
+            Expr::Cast(Box::new(inner), ty)
+        } else if self.take("not") {
+            Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.take("null") {
+            Expr::Literal(Scalar::Null, None)
+        } else if self.take("true") {
+            Expr::Literal(Scalar::Bool(true), Some(Type::Bool))
+        } else if self.take("false") {
+            Expr::Literal(Scalar::Bool(false), Some(Type::Bool))
+        } else if self.take("$1") {
+            Expr::Parameter(span)
+        } else if self.peek().starts_with('\'')
+            || (self.peek().starts_with('$') && self.peek().ends_with('$') && self.peek().len() > 1)
+        {
+            self.at += 1;
+            Expr::Literal(Scalar::Text(scan::text(&self.sql[span])), None)
+        } else if matches!(self.peek(), "+" | "-") && self.words.get(self.at + 2) == Some(&":") {
+            // PostgreSQL applies a postfix cast before the leading sign.
+            let negative = self.take("-");
+            if !negative {
+                self.require("+")?;
+            }
+            Expr::Sign(Box::new(self.expr(6, depth + 1)?), negative)
+        } else if self
+            .peek()
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+            || matches!(self.peek(), "+" | "-")
+        {
+            let negative = self.take("-");
+            if !negative {
+                self.take("+");
+            }
+            if !self
+                .peek()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            {
+                return Err(self.syntax());
+            }
+            let magnitude = self
+                .peek()
+                .parse::<i128>()
+                .map_err(|_| error("22003", "integer out of range"))?;
+            self.at += 1;
+            let n = i64::try_from(if negative { -magnitude } else { magnitude })
+                .map_err(|_| error("22003", "integer out of range"))?;
+            Expr::Literal(
+                Scalar::Integer(n),
+                Some(if i32::try_from(n).is_ok() {
+                    Type::Int4
+                } else {
+                    Type::Int8
+                }),
+            )
+        } else {
+            Expr::Column(self.ident()?)
+        };
+        let mut compared = false;
+        loop {
+            if self.take(":") {
+                if self.spans[self.at - 1].end != self.span().start {
+                    return Err(self.syntax());
+                }
+                self.require(":")?;
+                lhs = Expr::Cast(Box::new(lhs), self.ty()?);
+                continue;
+            }
+            if min <= 4 && self.take("is") {
+                let not = self.take("not");
+                let target = if self.take("null") {
+                    Scalar::Null
+                } else if self.take("unknown") {
+                    lhs = Expr::Boolean(Box::new(lhs));
+                    Scalar::Null
+                } else if self.take("true") {
+                    Scalar::Bool(true)
+                } else if self.take("false") {
+                    Scalar::Bool(false)
+                } else {
+                    return Err(self.syntax());
+                };
+                lhs = Expr::Is(Box::new(lhs), target, not);
+                continue;
+            }
+            let prec = match self.peek() {
+                "or" => 1,
+                "and" => 2,
+                "=" | "<" | ">" | "!" => 5,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            if prec == 5 && compared {
+                return Err(self.syntax());
+            }
+            compared = prec == 5;
+            let op = if self.take("or") {
+                Op::Or
+            } else if self.take("and") {
+                Op::And
+            } else if self.take("=") {
+                Op::Eq
+            } else if self.take("<") {
+                if self.adjacent(">") {
+                    Op::Ne
+                } else if self.adjacent("=") {
+                    Op::Le
+                } else {
+                    Op::Lt
+                }
+            } else if self.take(">") {
+                if self.adjacent("=") { Op::Ge } else { Op::Gt }
+            } else {
+                self.require("!")?;
+                if !self.adjacent("=") {
+                    return Err(self.syntax());
+                }
+                Op::Ne
+            };
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.expr(prec + 1, depth + 1)?));
+        }
+        Ok(lhs)
+    }
+    fn list<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<Vec<T>, Diagnostic> {
+        let mut out = vec![];
+        loop {
+            out.push(item(self)?);
+            if !self.take(",") {
+                return Ok(out);
+            }
+        }
+    }
+    fn select(&mut self) -> Result<Statement, Diagnostic> {
+        let projection = self.list(|p| {
+            if p.take("*") {
+                return Ok(None);
+            }
+            let expr = p.expr(0, 0)?;
+            let alias = if p.take("as") {
+                if p.peek().starts_with('"') {
+                    let r = p.span();
+                    p.at += 1;
+                    let raw = &p.sql[r];
+                    let mut name = raw[1..raw.len() - 1].replace("\"\"", "\"");
+                    name.truncate(name.floor_char_boundary(63));
+                    Some(name)
+                } else {
+                    Some(p.sql[p.ident()?].to_ascii_lowercase())
+                }
+            } else {
+                None
+            };
+            Ok(Some((expr, alias)))
+        })?;
+        let table = if self.take("from") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        let filter = if self.take("where") {
+            Some(self.expr(0, 0)?)
+        } else {
+            None
+        };
+        Ok(Statement::Scan(table, Select { projection, filter }))
+    }
+}
+
+pub(crate) fn parse(
+    sql: &str,
+    words: &[&str],
+    spans: &[Span],
+    end: usize,
+) -> Result<Statement, Diagnostic> {
+    let mut p = Parser {
+        sql,
+        words,
+        spans,
+        at: 1,
+        end,
+    };
+    let stmt = match words[0] {
+        "create" => {
+            p.require("table")?;
+            let t = p.ident()?;
+            p.require("(")?;
+            let fields = p.list(|p| {
+                if matches!(p.peek(), "true" | "false" | "null") {
+                    return Err(p.syntax());
+                }
+                Ok(Field {
+                    name: sql[p.ident()?].to_ascii_lowercase(),
+                    ty: p.ty()?,
+                })
+            })?;
+            p.require(")")?;
+            Statement::Create(t, fields)
+        }
+        "insert" => {
+            p.require("into")?;
+            let t = p.ident()?;
+            let cols = if p.take("(") {
+                let cols = p.list(|p| p.ident())?;
+                p.require(")")?;
+                cols
+            } else {
+                vec![]
+            };
+            p.require("values")?;
+            p.require("(")?;
+            let values = p.list(|p| p.expr(0, 0))?;
+            p.require(")")?;
+            Statement::Insert(t, cols, values)
+        }
+        _ => p.select()?,
+    };
+    if !p.peek().is_empty() {
+        return Err(diagnostic(
+            sql,
+            &p.span(),
+            "0A000",
+            "unsupported SQL clause",
+        ));
+    }
+    Ok(stmt)
+}

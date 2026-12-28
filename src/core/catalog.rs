@@ -10,7 +10,7 @@ pub(super) struct Binding {
     pub owner: Option<RoleId>,
     pub relation: Relation,
     pub version: u64,
-    pub column: String,
+    pub descriptor: String,
 }
 
 pub(crate) struct Change {
@@ -19,7 +19,7 @@ pub(crate) struct Change {
     pub(super) expected_version: u64,
     pub(super) before: String,
     pub(super) after: String,
-    pub(super) column: String,
+    pub(super) descriptor: String,
 }
 
 impl Change {
@@ -37,7 +37,7 @@ impl Change {
         if self.has_access() {
             out.push(0x80);
         }
-        for s in [&self.before, &self.after, &self.column] {
+        for s in [&self.before, &self.after, &self.descriptor] {
             out.push(s.len() as u8);
             out.extend(s.as_bytes());
         }
@@ -51,16 +51,11 @@ impl Change {
         let (header, rest) = bytes.split_at_checked(24).ok_or(invalid)?;
         let access = rest.starts_with(&[0x80]);
         bytes = if access { &rest[1..] } else { rest };
-        let mut identifier = || {
+        let mut read = || {
             let (&len, rest) = bytes.split_first().ok_or(invalid)?;
             let (s, tail) = rest.split_at_checked(len as usize).ok_or(invalid)?;
             bytes = tail;
-            if len > 63
-                || s.first().is_some_and(|c| !c.is_ascii_lowercase())
-                || !s.iter().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'$')
-                })
-            {
+            if len > 63 {
                 return Err(invalid);
             }
             Ok(std::str::from_utf8(s).map_err(|_| invalid)?.to_owned())
@@ -71,11 +66,18 @@ impl Change {
                 redo::word(&header[8..]).try_into().map_err(|_| invalid)?,
             ),
             expected_version: redo::word(&header[16..]),
-            before: identifier()?,
-            after: identifier()?,
-            column: identifier()?,
+            before: read()?,
+            after: read()?,
+            descriptor: read()?,
             edit: Edit::decode(bytes)?,
         };
+        tuple::fields(&row.descriptor)?;
+        if [&row.before, &row.after]
+            .iter()
+            .any(|name| !name.is_empty() && !sql::typed::identifier(name))
+        {
+            return Err(invalid);
+        }
         let valid_edit = match row.edit {
             None => row.before != row.after,
             Some(Edit::Owner(_)) if row.before.is_empty() => !row.after.is_empty(),
@@ -84,7 +86,6 @@ impl Change {
         if access != row.has_access()
             || !valid_edit
             || row.before.is_empty() != (row.expected_version == 0)
-            || row.column.is_empty()
         {
             return Err(invalid);
         }
@@ -141,6 +142,34 @@ impl Heap {
             .as_ref()
     }
 
+    pub(super) fn validate_new_page(
+        &mut self,
+        db: DatabaseId,
+        id: usize,
+        page: &Page,
+    ) -> Result<(), InvalidRedo> {
+        let physical = name(page, 10)?;
+        let root = if let Some(root) = physical.strip_prefix('#') {
+            let root = root.parse().map_err(|_| "invalid relation root")?;
+            if root != id && !self.tables.contains_key(&Relation(db, root)) {
+                return Err("unknown relation root");
+            }
+            root
+        } else {
+            self.catalog
+                .legacy
+                .get(&(db, physical.into()))
+                .map_or(id, |rel| rel.1)
+        };
+        if root != id {
+            let original = self.pages.pin(db, root, true)?;
+            if original[10..HEADER] != page[10..HEADER] {
+                return Err("inconsistent table descriptor");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn register_page(
         &mut self,
         db: DatabaseId,
@@ -170,7 +199,7 @@ impl Heap {
                             owner: None,
                             relation: rel,
                             version: id as u64 + 1,
-                            column: name(page, 74)?.into(),
+                            descriptor: name(page, 74)?.into(),
                         }),
                     }],
                 );
@@ -206,7 +235,7 @@ impl Heap {
             && self.lookup(db, &change.before, writer).is_none_or(|b| {
                 b.relation != relation
                     || b.version != change.expected_version
-                    || b.column != change.column
+                    || b.descriptor != change.descriptor
             })
         {
             return Err("stale catalog change");
@@ -226,7 +255,7 @@ impl Heap {
                     return Err("missing catalog root");
                 }
                 let page = self.pages.pin(db, root, true)?;
-                if name(&page, 10)? != format!("#{root}") || name(&page, 74)? != change.column {
+                if name(&page, 10)? != format!("#{root}") || name(&page, 74)? != change.descriptor {
                     return Err("invalid catalog root");
                 }
             } else {
@@ -234,7 +263,7 @@ impl Heap {
                     return Err("invalid new relation");
                 }
                 if !validate_only {
-                    let page = empty_page(lsn, &format!("#{root}"), &change.column);
+                    let page = empty_page(lsn, &format!("#{root}"), &change.descriptor);
                     self.pages.install(db, root, page)?;
                     self.register_page(db, root, &page)?;
                 }
@@ -278,7 +307,7 @@ impl Heap {
                         owner,
                         relation,
                         version: lsn,
-                        column: change.column,
+                        descriptor: change.descriptor,
                     }),
                 });
         }
@@ -286,10 +315,13 @@ impl Heap {
     }
 }
 
-pub(super) fn empty_page(lsn: u64, table: &str, column: &str) -> Page {
+pub(super) fn empty_page(lsn: u64, table: &str, descriptor: &str) -> Page {
     let mut page = [0; SIZE];
     page[..8].copy_from_slice(&lsn.to_le_bytes());
-    for (offset, s) in [(10, table), (74, column)] {
+    if descriptor.starts_with('!') {
+        page[9] = 0x80;
+    }
+    for (offset, s) in [(10, table), (74, descriptor)] {
         page[offset] = s.len() as u8;
         page[offset + 1..offset + 1 + s.len()].copy_from_slice(s.as_bytes());
     }

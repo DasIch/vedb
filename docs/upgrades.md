@@ -90,7 +90,7 @@ Raft resolve the prefix. Never truncate the journal to downgrade.
 The first `ALTER TABLE ... RENAME TO`, `DROP TABLE`, or transactional
 `CREATE TABLE` changes the durable format. This includes CREATE over the
 extended protocol, which uses an implicit transaction. Unauthenticated simple autocommit
-CREATE retains its previous encoding until this switch. The switch is
+CREATE with a single int4 column retains its previous encoding until this switch. The switch is
 independent of format epoch 2 and applies to standalone deployments too.
 
 1. Withhold these operations while upgrading. Retain the new executable
@@ -111,6 +111,32 @@ independent of format epoch 2 and applies to standalone deployments too.
 
 See [ADR 024](adr/024-format-upgrades.md#transactional-catalog-records)
 for the peer, journal and base encodings.
+
+## Typed rows
+
+This is a rolling upgrade. Follow the [catalog procedure](#transactional-catalog)
+first. During deployment, withhold CREATE except for single int4 tables and
+keep all inserted values non-NULL. Upgrade every voter and recovery reader,
+verify an isolated restore of an older backup and allow both peers to
+acknowledge replication in the current leader term. Until then the first
+typed write may return `0A000`.
+
+**The last safe downgrade point precedes the first typed proposal.** Creating
+a table with multiple columns or a non-int4 type, or inserting NULL into a
+single int4 table, switches the format. This includes standalone servers.
+An uncommitted append can block downgrade. SQL rollback cannot restore
+compatibility. After interruption restart with upgraded binaries, retain
+the contiguous WAL and matching recovery tool and verify a new base.
+Earlier bases can cross this boundary in the same history using the new
+reader. Never truncate the journal to downgrade.
+
+Before upgrading, check for legacy columns named `true`, `false` or `null`.
+A bare projection of the matching name on these tables still reads the stored
+integer. Use `SELECT *` to export these rows and recreate the table with a
+different column name before relying on SQL literals. New tables reject these
+three names.
+
+See [ADR 024](adr/024-format-upgrades.md#typed-heap-pages) for the encodings.
 
 ## Table access
 

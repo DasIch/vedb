@@ -4,9 +4,9 @@ VEDB is an experimental SQL database written in Rust. It speaks the PostgreSQL
 wire protocol, so you can use `psql` to try it. Run one server locally or
 replicate writes across three servers with Raft.
 
-**SQL support is limited.** VEDB has one database, `postgres`. Each table
-holds one column of 32-bit integers. You can create tables, insert rows and
-read them in Read Committed transactions. Check the
+**SQL support is limited.** VEDB has one database, `postgres`. Tables can store
+nullable integer, boolean, text and bytea columns. You can create tables,
+insert rows and filter them in Read Committed transactions. Check the
 [PostgreSQL 18 compatibility guide](docs/postgresql-18.md) before trying an
 existing application.
 

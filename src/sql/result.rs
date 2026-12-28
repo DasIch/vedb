@@ -1,6 +1,10 @@
+use super::{Diagnostic, Field, Row, Scalar};
+
 pub struct ResultSet {
+    pub fields: Vec<Field>,
+    /// Empty for unordered output. Future ordered plans specify output ordinals.
+    pub ordering: Vec<usize>,
     pub(crate) relation: Option<crate::core::Relation>,
-    pub column: Option<String>,
     pub text: Option<String>,
     pub(crate) rows: crate::core::Rows,
     pub tag: String,
@@ -10,8 +14,9 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
+            fields: vec![],
+            ordering: vec![],
             relation: None,
-            column: None,
             text: None,
             rows: crate::core::Rows::Empty,
             returned: 0,
@@ -37,6 +42,21 @@ impl ResultSet {
         }
     }
 
+    /// Compatibility adapter for callers expecting one non-null int4.
+    pub fn pull_step(&mut self, buffer: &mut [i32]) -> std::io::Result<Option<usize>> {
+        let mut rows = vec![Row::new(); buffer.len().min(128)];
+        let n = self
+            .pull_rows(&mut rows)
+            .map_err(|e| std::io::Error::other(e.message))?;
+        for (slot, row) in buffer.iter_mut().zip(rows).take(n.unwrap_or(0)) {
+            let [Scalar::Integer(value)] = row.as_slice() else {
+                return Err(std::io::Error::other("expected one integer"));
+            };
+            *slot = (*value).try_into().map_err(std::io::Error::other)?;
+        }
+        Ok(n)
+    }
+
     /// Inspect at most one page. None means the page had no visible rows
     /// and the caller should yield before trying again. Some(n) reports
     /// the initialized prefix of the nonempty buffer. Some(0) is permanent EOF.
@@ -45,18 +65,33 @@ impl ResultSet {
     /// bounds. Each step may block on storage and releases its pin before
     /// returning. Check cancellation between steps and drop the result on
     /// cancellation or I/O error. An error never signals successful EOF.
-    pub fn pull_step(&mut self, buffer: &mut [i32]) -> std::io::Result<Option<usize>> {
+    pub fn pull_rows(&mut self, buffer: &mut [Row]) -> Result<Option<usize>, Diagnostic> {
         use crate::core::Rows;
         assert!(!buffer.is_empty());
+        if let Some(text) = self.text.take() {
+            buffer[0] = vec![Scalar::Text(text)];
+            return Ok(Some(1));
+        }
         Ok(Some(match &mut self.rows {
             Rows::Empty => 0,
-            Rows::Scalar(value) => {
-                buffer[0] = *value;
+            Rows::Constant(plan) => {
+                let row = plan.project(&[])?;
+                self.rows = Rows::Empty;
+                self.tag = format!("SELECT {}", usize::from(row.is_some()));
+                if let Some(row) = row {
+                    buffer[0] = row;
+                    1
+                } else {
+                    0
+                }
+            }
+            Rows::Single(value) => {
+                buffer[0] = std::mem::take(value);
                 self.rows = Rows::Empty;
                 1
             }
             Rows::Scan(scan) => {
-                let Some(n) = scan.pull_page(buffer).map_err(std::io::Error::other)? else {
+                let Some(n) = scan.pull_page(buffer)? else {
                     return Ok(None);
                 };
                 self.returned += n;

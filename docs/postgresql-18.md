@@ -10,7 +10,7 @@ may fail before they run your first query.
 | Feature | Supported behavior | Tests |
 | --- | --- | --- |
 | Connection | Protocol 3.0, database `postgres`, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
-| Tables | Create, rename or drop a table with one `integer` column, insert a row, select the column by name or with `*` | [Catalog visibility](../tests/diff_catalog.py) |
+| Tables | Create, rename and drop tables, insert one row, project nullable fields and filter rows | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
 | Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
@@ -22,9 +22,39 @@ login name. Any other database name fails with `3D000` on either listener.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 256 tokens and
-expressions allow 32 levels of nesting. Applications that need multiple
-columns, updates, deletes, stronger isolation or
+expressions allow 32 levels of nesting. Applications that need updates, deletes,
+stronger isolation or
 [PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
+
+## Typed rows
+
+Before creating a typed table or storing NULL, check the
+[upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
+`integer`, `bigint`, `boolean`, UTF8 `text` and `bytea` fields inline.
+Use one VALUES row per INSERT. Omitted columns default to NULL.
+
+```sql
+CREATE TABLE sample (id bigint, label text, data bytea, active boolean);
+INSERT INTO sample VALUES (42, 'π', '\x00ff', NULL);
+SELECT label, id::text AS key, data FROM sample
+WHERE active OR active IS NULL;
+```
+
+Project columns, `*`, literals, comparisons and explicit casts using `::`
+or `CAST(... AS ...)`. The typed subset supports decimal integers, boolean
+input, hex or escaped bytea, conversions through text and integer width
+changes. Text comparison is bytewise. Use `AND`, `OR`, `NOT`, comparisons
+and `IS [NOT] NULL` to filter rows. WHERE keeps only true results.
+Arithmetic remains limited to standalone int4 expressions.
+
+The table descriptor allows 63 bytes. For a typed table count each column
+name plus two bytes per column. A single int4 column keeps its original
+63-byte name limit. Each stored tuple has 3,956 bytes available, including
+one NULL bit per field rounded up to whole bytes, non-NULL fixed-width
+values and two length bytes for each non-NULL text or bytea value. A single
+text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
+32 output fields and 32 KiB plus twice the SQL length in variable-width
+output per row before wire formatting. Exceeding these limits raises `54000`.
 
 ## Expressions and transactions
 
@@ -161,10 +191,14 @@ the transaction.
 
 ## Prepared statements
 
-Parse one statement at a time. Bind one non-NULL `int4` as decimal text
-or four big-endian bytes. Use `SELECT $1::int4`, `SELECT $1` with parameter
-OID 23, or `INSERT INTO numbers VALUES ($1)`. Result descriptions include
-names, types and formats. Relation and attribute IDs are zero.
+Parse one statement at a time. Bind one `int4` as decimal text,
+four big-endian bytes or NULL. Use `SELECT $1::int4`, `SELECT $1` with parameter
+OID 23, or `INSERT INTO numbers VALUES ($1)`. An unspecified INSERT parameter
+requires an int4 target column or a direct int4 cast. Other inferred types
+are rejected before Bind. Result descriptions include
+names, types and formats in projection order. Bind can request one
+result format for all fields or separate text and binary formats per field.
+Relation and attribute IDs are zero.
 
 Prepared statements last for the connection. A portal holds a bound query
 and keeps its read snapshot across fetches.

@@ -74,11 +74,11 @@ pub(crate) enum Statement {
     Begin,
     Commit,
     Rollback,
-    Create(Span, Span),
+    Create(Span, Vec<Field>),
     Rename(Span, Span),
     Drop(Span),
-    Insert(Span, Option<Span>, Span),
-    Scan(Span, Span),
+    Insert(Span, Vec<Span>, Vec<typed::Expr>),
+    Scan(Option<Span>, typed::Select),
     Empty,
     Parameter(Span, bool),
     Scalar(expression::Expression),
@@ -158,15 +158,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         },
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
         ["rollback"] | ["rollback", "transaction" | "work"] => Statement::Rollback,
-        [
-            "create",
-            "table",
-            t,
-            "(",
-            c,
-            "int" | "integer" | "int4",
-            ")",
-        ] if name(t) && name(c) => Statement::Create(at(2), at(4)),
+        ["create", "table", ..] | ["insert", "into", ..] => {
+            typed::parse(sql, &tokens, &spans, boundary)?
+        }
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
             Statement::Rename(at(2), at(5))
         }
@@ -174,37 +168,34 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             access::parse(sql, &tokens, &spans).ok_or_else(|| unsupported(&span))?
         }
         ["drop", "table", t] if name(t) => Statement::Drop(at(2)),
-        ["select", c, "from", t] if name(t) && (name(c) || *c == "*") => {
-            Statement::Scan(at(3), at(1))
-        }
-        ["insert", "into", t, rest @ ..] if name(t) => {
-            let (col, rest) = match rest {
-                ["(", c, ")", tail @ ..] if name(c) => (Some(at(4)), tail),
-                _ => (None, rest),
-            };
-            let start = tokens.len() - rest.len() + 2;
-            let digits = |n: &str| n.as_bytes()[0].is_ascii_digit();
-            let literal = match rest {
-                [
-                    "values",
-                    "(",
-                    "$1",
-                    ":",
-                    ":",
-                    "int" | "integer" | "int4",
-                    ")",
-                ] if at(start + 1).end == at(start + 2).start => at(start),
-                ["values", "(", n, ")"] if digits(n) || *n == "$1" => at(start),
-                ["values", "(", "-", n, ")"] if digits(n) => at(start).start..at(start + 1).end,
-                _ => return Err(unsupported(&span)),
-            };
-            Statement::Insert(at(2), col, literal)
-        }
         ["select", "$1"] => Statement::Parameter(at(1), false),
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
             Statement::Parameter(at(1), true)
         }
-        ["select", "null" | "true" | "false", ..] => return Err(unsupported(&at(1))),
+        ["select", ..]
+            if tokens.iter().any(|t| {
+                matches!(
+                    *t,
+                    "from"
+                        | "null"
+                        | "true"
+                        | "false"
+                        | "where"
+                        | "cast"
+                        | ":"
+                        | ","
+                        | "is"
+                        | "and"
+                        | "or"
+                        | "not"
+                        | "="
+                        | "<"
+                        | ">"
+                )
+            }) =>
+        {
+            typed::parse(sql, &tokens, &spans, boundary)?
+        }
         ["select", ..] => Statement::Scalar(expression::parse(sql, &spans[1..], boundary)?),
         _ => return Err(unsupported(&span)),
     };
@@ -235,13 +226,15 @@ mod tests {
             &sql[syntax.span],
             "InSeRt INTO T (Col) VALUES (- 2147483648)"
         );
-        let Statement::Insert(table, Some(column), literal) = syntax.statement else {
+        let Statement::Insert(table, columns, values) = syntax.statement else {
             panic!()
         };
         assert_eq!(&sql[table], "T");
-        assert_eq!(&sql[column], "Col");
-        assert_eq!(&sql[literal.clone()], "- 2147483648");
-        assert_eq!(int4(sql, literal).unwrap(), i32::MIN);
+        assert_eq!(&sql[columns[0].clone()], "Col");
+        assert!(matches!(
+            values.as_slice(),
+            [typed::Expr::Literal(Scalar::Integer(-2147483648), _)]
+        ));
     }
 
     #[test]
@@ -269,7 +262,6 @@ mod tests {
     fn rejects_whole_query_before_returning_rows() {
         for (sql, position) in [
             ("select1", 1),
-            ("select 2147483648", 8),
             ("SELECT 1+)", 10),
             ("SELECT 1; SELECT 2", 11),
             ("SELECT 1;;", 10),
@@ -280,3 +272,7 @@ mod tests {
         }
     }
 }
+
+mod types;
+pub use types::{Field, Row, Scalar, Type};
+pub(crate) mod typed;

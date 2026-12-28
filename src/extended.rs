@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, io, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vedb::{
     Session,
-    sql::{Diagnostic, Kind, Query, ResultSet},
+    sql::{Diagnostic, Field, Kind, Query, ResultSet},
 };
 
 pub enum Failure {
@@ -81,7 +81,7 @@ impl<'a> Frame<'a> {
             return Ok(None);
         }
         let len = match self.int()? {
-            -1 => return Err(error("0A000", "NULL parameters unsupported")),
+            -1 => return Ok(None),
             n => usize::try_from(n).map_err(|_| malformed())?,
         };
         let bytes = self.bytes(len)?;
@@ -118,10 +118,10 @@ impl<'a> Frame<'a> {
 
 struct Prepared {
     query: Query,
+    sql_bytes: usize,
     kind: Kind,
     parameter: bool,
-    column: Option<String>,
-    text: bool,
+    fields: Vec<Field>,
     _credit: OwnedSemaphorePermit,
 }
 
@@ -139,7 +139,7 @@ impl Prepared {
         if self.query.references_relation() {
             let query = locks.resolve(self.query.clone()).await;
             let current = db.execute_cancellable(state, query, cancel.clone()).await?;
-            if self.column != current.column {
+            if self.fields != current.fields {
                 return Err(error("0A000", "cached plan must not change result type"));
             }
             if bound.is_some_and(|set| !set.same_relation(&current)) {
@@ -153,7 +153,7 @@ impl Prepared {
 struct Portal {
     statement: Arc<Prepared>,
     value: Option<i32>,
-    binary: bool,
+    binary: Vec<bool>,
     result: Option<ResultSet>,
     _credit: OwnedSemaphorePermit,
 }
@@ -170,7 +170,7 @@ pub struct Extended {
 // Closing a statement cannot release its credit while a portal references it.
 fn retain(pool: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, Diagnostic> {
     pool.clone()
-        .try_acquire_many_owned(2048 + 2 * bytes as u32)
+        .try_acquire_many_owned(16 * 1024 + 8 * bytes as u32)
         .map_err(|_| error("53300", "extended query memory exhausted"))
 }
 
@@ -249,10 +249,10 @@ impl Extended {
                     name.into(),
                     Arc::new(Prepared {
                         query,
+                        sql_bytes: sql.len(),
                         kind,
                         parameter,
-                        column: set.column,
-                        text: set.text.is_some(),
+                        fields: set.fields,
                         _credit: credit,
                     }),
                 );
@@ -273,9 +273,23 @@ impl Extended {
                     return Err(error("25P02", "current transaction is aborted").into());
                 }
                 let value = frame.parameter(statement.parameter)?;
-                let binary = frame.binary()?;
+                let count = frame.short()? as usize;
+                if count > 1 && count != statement.fields.len() {
+                    return Err(malformed().into());
+                }
+                let mut binary = Vec::with_capacity(statement.fields.len().max(1));
+                for _ in 0..count {
+                    binary.push(match frame.short()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(error("22023", "invalid format code").into()),
+                    });
+                }
+                if count == 1 {
+                    binary.resize(statement.fields.len(), binary[0]);
+                }
                 frame.finish()?;
-                let credit = retain(pool, name.len())?;
+                let credit = retain(pool, name.len() + statement.sql_bytes)?;
                 // PostgreSQL freezes a SELECT's statement snapshot at Bind.
                 let result = if statement.kind == Kind::Read {
                     Some(
@@ -297,7 +311,7 @@ impl Extended {
                     None
                 };
                 if let Some(set) = &result
-                    && set.column != statement.column
+                    && set.fields != statement.fields
                 {
                     return Err(error("0A000", "cached plan must not change result type").into());
                 }
@@ -338,17 +352,17 @@ impl Extended {
                         &[0, 0]
                     };
                     send(conn, b't', types).await?;
-                    (stmt, false)
+                    (stmt, &[][..])
                 } else {
                     let portal = self.portals.get(name).ok_or_else(missing_portal)?;
                     portal
                         .statement
                         .recheck(db, state, &self.locks, portal.result.as_ref(), cancel)
                         .await?;
-                    (&portal.statement, portal.binary)
+                    (&portal.statement, portal.binary.as_slice())
                 };
-                if let Some(column) = &statement.column {
-                    let (tag, body) = protocol::description(column, statement.text, binary);
+                if !statement.fields.is_empty() {
+                    let (tag, body) = protocol::description(&statement.fields, binary);
                     send(conn, tag, &body).await?;
                 } else {
                     send(conn, b'n', &[]).await?;
@@ -400,10 +414,10 @@ impl Extended {
                 }
                 let set = portal.result.take().unwrap();
                 let scan = set.is_scan();
-                let steps = protocol::PortalSteps::new(set, portal.binary, limit);
+                let steps = protocol::PortalSteps::new(set, portal.binary.clone(), limit);
                 let signal = (kind == Kind::Read).then_some(cancel);
                 let completed = crate::stream_steps(conn, scan, steps, signal)
-                    .await?
+                    .await??
                     .ok_or_else(|| state.cancel_statement())?;
                 portal.result = Some(completed.set);
                 if kind == Kind::End {

@@ -14,8 +14,15 @@ pub(super) enum Bound {
     Empty,
     Scalar(sql::Value, String),
     Setting(&'static str, &'static str),
-    Insert(usize, buffer::Pin, i32),
-    Scan(Binding, usize, buffer::Pin),
+    Insert(usize, buffer::Pin, tuple::Encoded),
+    Scan(
+        Relation,
+        usize,
+        buffer::Pin,
+        Vec<sql::Field>,
+        sql::typed::Plan,
+    ),
+    Single(sql::typed::Plan),
 }
 
 impl Heap {
@@ -29,7 +36,7 @@ impl Heap {
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
         let owner = session.state.writer();
-        let mut resolve = |table: sql::Span, column: Option<sql::Span>, usage: Usage| {
+        let mut resolve = |table: sql::Span, usage: Usage| {
             let binding = self
                 .lookup(database, &query[table.clone()].to_ascii_lowercase(), owner)
                 .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
@@ -43,13 +50,6 @@ impl Heap {
                 .pages
                 .pin(database, id, matches!(usage, Usage::Read) && ids.len() > 1)
                 .map_err(storage_error)?;
-            let actual = &binding.column;
-            if let Some(c) = column
-                && &query[c.clone()] != "*"
-                && !query[c.clone()].eq_ignore_ascii_case(actual)
-            {
-                return Err(sql::diagnostic(query, &c, "42703", "unknown column"));
-            }
             Ok((id, ids.len(), last, binding))
         };
         Ok(match syntax.statement {
@@ -83,7 +83,7 @@ impl Heap {
                         ));
                     }
                 }
-                resolve(table, None, Usage::Lock(mode))?;
+                resolve(table, Usage::Lock(mode))?;
                 Bound::Lock
             }
             Statement::Blockers(_) => {
@@ -96,23 +96,28 @@ impl Heap {
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
             Statement::LastCommit => Bound::LastCommit,
-            Statement::Parameter(span, cast) => Bound::Scalar(
-                sql::Value::Int(request.value(span)?),
-                if cast { "int4" } else { "?column?" }.into(),
-            ),
+            Statement::Parameter(span, cast) => {
+                Bound::Single(sql::typed::Plan::parameter(request.parameter(span)?, cast))
+            }
             Statement::Scalar(expression) => {
                 let (value, alias) =
                     expression.evaluate(query, matches!(request.phase, sql::Phase::Describe))?;
                 Bound::Scalar(value, alias)
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
-            Statement::Scan(t, c) => {
-                let (_, pages, last, binding) = resolve(t, Some(c), Usage::Read)?;
-                Bound::Scan(binding, pages, last)
+            Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
+            Statement::Scan(Some(t), select) => {
+                let (_, pages, last, binding) = resolve(t, Usage::Read)?;
+                let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
+                let plan = select.bind(request, &fields)?;
+                Bound::Scan(binding.relation, pages, last, fields, plan)
             }
-            Statement::Insert(t, c, value) => {
-                let (id, _, last, _) = resolve(t, c, Usage::Insert)?;
-                Bound::Insert(id, last, request.value(value)?)
+            Statement::Insert(t, cols, values) => {
+                let (id, _, last, binding) = resolve(t, Usage::Insert)?;
+                let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
+                let row = sql::typed::insert(request, &fields, cols, values)?;
+                let bytes = tuple::Encoded::new(&last, &fields, row)?;
+                Bound::Insert(id, last, bytes)
             }
             Statement::Create(t, c) => {
                 let after = query[t.clone()].to_ascii_lowercase();
@@ -125,7 +130,7 @@ impl Heap {
                     expected_version: 0,
                     before: String::new(),
                     after,
-                    column: query[c].to_ascii_lowercase(),
+                    descriptor: tuple::descriptor(&c)?,
                 })
             }
             Statement::Access(access) => {
@@ -138,7 +143,7 @@ impl Heap {
                     expected_version: binding.version,
                     before: table.clone(),
                     after: table,
-                    column: binding.column.clone(),
+                    descriptor: binding.descriptor.clone(),
                     edit: Some(binding.edit(session, request, access)?),
                 })
             }
@@ -166,7 +171,7 @@ impl Heap {
                     edit: None,
                     before,
                     after,
-                    column: binding.column.clone(),
+                    descriptor: binding.descriptor.clone(),
                 })
             }
         })

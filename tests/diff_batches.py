@@ -59,6 +59,8 @@ def check(target, pg):
             "COMMIT; SELECT * FROM t",
             "CREATE TABLE u(v int); INSERT INTO u VALUES (7); SELECT 1/0",
             "SELECT * FROM u",
+            "CREATE TABLE u(v text); INSERT INTO u VALUES('bad'); SELECT v::int FROM u; COMMIT",
+            "SELECT * FROM u",
             "INSERT INTO t VALUES (6); COMMIT; SELECT (",
             "SELECT * FROM t",
             "BEGIN; INSERT INTO t VALUES (8); COMMIT; INSERT INTO t VALUES (9); SELECT 1/0",

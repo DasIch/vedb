@@ -1,4 +1,10 @@
 use super::*;
+
+// Account for parser scratch, typed projections, bytea expansion and wire frames.
+fn request_bytes(length: u32) -> u32 {
+    192 * 1024 + 8 * length
+}
+
 pub(super) async fn session(
     socket: TcpStream,
     db: Shared,
@@ -80,7 +86,7 @@ async fn serve(
         // Wire body, owned dispatch copy and lowercase parser scratch,
         // plus a page image, redo and streaming response batch. Retain
         // through gate waits and slow writes. Reject before reading the body.
-        let Ok(_credit) = pool.try_acquire_many(3 * len + 32 * 1024) else {
+        let Ok(_credit) = pool.try_acquire_many(request_bytes(len)) else {
             send(
                 &mut conn,
                 b'E',
@@ -168,7 +174,7 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
     let db = Arc::new(Server::Local(Arc::new(Mutex::new(
         Database::open(dir.path()).unwrap(),
     ))));
-    let pool = Arc::new(tokio::sync::Semaphore::new(32 * 1024 + 30));
+    let pool = Arc::new(tokio::sync::Semaphore::new(request_bytes(10) as usize));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let connect = || async {
         let client = TcpStream::connect(listener.local_addr().unwrap())
@@ -203,7 +209,7 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
     t2.await.unwrap().unwrap();
     drop(first);
     assert!(t1.await.unwrap().is_err());
-    assert_eq!(pool.available_permits(), 32 * 1024 + 30);
+    assert_eq!(pool.available_permits(), request_bytes(10) as usize);
 }
 
 #[tokio::test]
@@ -213,7 +219,7 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
     let db = Arc::new(Server::Local(local.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let pool = Arc::new(tokio::sync::Semaphore::new(65536));
+    let pool = Arc::new(tokio::sync::Semaphore::new(1 << 20));
     let task = tokio::spawn(listener::listen(listener, db, false, pool.clone(), None));
     let mut conn = TcpStream::connect(addr).await.unwrap();
     let params = b"\0\x03\0\0user\0postgres\0\0";
@@ -241,7 +247,7 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
     send(&mut conn, b'Q', b"select 1\0").await.unwrap();
     conn.flush().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while pool.available_permits() == 65536 {
+        while pool.available_permits() == 1 << 20 {
             tokio::task::yield_now().await;
         }
         let mut cancel = TcpStream::connect(addr).await.unwrap();
@@ -257,7 +263,7 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(pool.available_permits(), 65536);
+    assert_eq!(pool.available_permits(), 1 << 20);
     drop(guard);
     drop(conn);
     task.abort();
@@ -285,7 +291,7 @@ async fn check_cancel(secure: bool) {
     socket.set_send_buffer_size(4096).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
-    let pool = Arc::new(tokio::sync::Semaphore::new(65536));
+    let pool = Arc::new(tokio::sync::Semaphore::new(1 << 20));
     let auth = secure.then(|| auth::tests::fixture(dir.path()));
     let task = tokio::spawn(listener::listen(
         socket.listen(16).unwrap(),
@@ -309,6 +315,6 @@ async fn check_cancel(secure: bool) {
     .await
     .unwrap();
     assert!(status.success());
-    assert_eq!(pool.available_permits(), 65536);
+    assert_eq!(pool.available_permits(), 1 << 20);
     task.abort();
 }

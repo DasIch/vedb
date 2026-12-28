@@ -1,4 +1,4 @@
-"""Run against three real executables. See ADR 024 for revisions and usage."""
+"""Exercise rolling upgrades with real binaries. See ADR 024 for revisions and usage."""
 import os
 from pathlib import Path
 import shutil
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current:
+            if binary == current and ved1 != "--typed":
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -65,6 +65,48 @@ with tempfile.TemporaryDirectory() as root:
             proc.wait()
 
     try:
+        if ved1 == "--typed":
+            for i in members:
+                start(i, current if i else previous, bootstrap=True)
+            primary = leader()
+            if primary != 0:
+                transfer(primary, 0)
+            sql(0, "create table t(v int)").check_returncode()
+            sql(0, "insert into t values(1)").check_returncode()
+            transfer(0, 1)
+            create = "create table typed(a int, b text)"
+            denied = sql(1, create)
+            assert denied.returncode and "all voters must support" in denied.stderr, denied
+            sql(1, "insert into t values(2)").check_returncode()
+            transfer(1, 0)
+            assert sql(0, "select * from t").stdout == "1\n2\n"
+            transfer(0, 1)
+            stop(0)
+            start(0, current)
+            for _ in range(100):
+                result = sql(1, create)
+                if result.returncode == 0:
+                    break
+                assert "all voters must support" in result.stderr, result
+                time.sleep(.05)
+            else:
+                raise AssertionError("typed catalog not enabled after upgrade")
+            sql(1, "insert into typed values(NULL,'new')").check_returncode()
+            transfer(1, 0)
+            assert sql(0, "select * from typed").stdout == "|new\n"
+            stop(0)
+            start(0, previous)
+            refused()
+            log = (root / "0.log").read_text()
+            assert "invalid catalog change" in log, log
+            start(0, current)
+            primary = leader()
+            if primary != 0:
+                transfer(primary, 0)
+            assert sql(0, "select * from t").stdout == "1\n2\n"
+            assert sql(0, "select * from typed").stdout == "|new\n"
+            sys.exit(0)
+
         # Interrupt after a complete source frame. Verify both histories
         # on independent copies with their corresponding recovery binaries.
         old = root / "old"

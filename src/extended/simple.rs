@@ -66,13 +66,14 @@ impl Extended {
                 self.implicit = false;
             }
             let scan = set.is_scan();
-            let signal = set.column.is_some().then_some(cancel);
+            let signal = (!set.fields.is_empty()).then_some(cancel);
             let steps = Pending {
                 steps: protocol::response(Ok(set)),
                 tag: None,
             };
             let complete = stream_steps(conn, scan, steps, signal)
                 .await?
+                .map_err(|e| command.locate(e))?
                 .ok_or_else(|| state.cancel_statement())?;
             let tag = complete
                 .tag

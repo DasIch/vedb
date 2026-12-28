@@ -21,6 +21,14 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn typed(&self) -> bool {
+        match self {
+            Self::Image(_, _, page, _) => super::tuple::typed(page),
+            Self::Catalog(change, _) => change.descriptor.starts_with('!'),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_commit(&self) -> bool {
         matches!(
             self,
@@ -55,7 +63,7 @@ impl Command<'_> {
                 let mut data = vec![VERSION, if writer.is_some() { PROVISIONAL } else { AUTO }];
                 data.extend(db.0.to_le_bytes());
                 data.extend(id.to_le_bytes());
-                data.push(PAGE_VERSION);
+                data.push(PAGE_VERSION + u8::from(super::tuple::typed(page)));
                 data.extend(page);
                 if let Some(writer) = writer {
                     data.extend(writer.to_le_bytes());
@@ -140,7 +148,9 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
             Ok(Command::Outcome(word(body), *op == COMMIT))
         }
         [VERSION, op @ (AUTO | PROVISIONAL), body @ ..] if body.len() >= 17 => {
-            if body[16] != PAGE_VERSION {
+            if body.len() < 17 + SIZE
+                || body[16] != PAGE_VERSION + u8::from(super::tuple::typed(&body[17..]))
+            {
                 return Err("unsupported heap page version");
             }
             let writer = match (*op, body.get(17 + SIZE..)) {

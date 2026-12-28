@@ -7,6 +7,7 @@ pub struct Query {
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
     pub(crate) granted: bool,
+    pub(crate) infer_insert: bool,
     pub(crate) phase: Phase,
 }
 
@@ -23,6 +24,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             sql: sql.as_ref().into(),
             granted: false,
             grantee: None,
+            infer_insert: false,
             phase: Phase::Simple,
         }
     }
@@ -63,13 +65,14 @@ impl Query {
             Statement::Parameter(v, _) => (Kind::Read, Some(v)),
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
-            Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
+            Statement::Insert(..) => (Kind::Insert, None),
             Statement::Access(..)
             | Statement::Create(..)
             | Statement::Rename(..)
             | Statement::Drop(..) => (Kind::Ddl, None),
         };
-        let parameter = slot.is_some_and(|r| sql[r].starts_with('$'));
+        let parameter =
+            slot.is_some() || scan::tokens(sql)?.iter().any(|s| &sql[s.clone()] == "$1");
         if parameter && kind == Kind::Read && oid != Some(23) && !cast {
             return Err(error("specify int4 for SELECT parameters"));
         }
@@ -86,6 +89,7 @@ impl Query {
                 sql: sql.into(),
                 granted: false,
                 grantee: None,
+                infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
                 phase: Phase::Describe,
             },
             kind,
@@ -98,7 +102,7 @@ impl Query {
             matches!(
                 s.statement,
                 Statement::Insert(..)
-                    | Statement::Scan(..)
+                    | Statement::Scan(Some(_), _)
                     | Statement::Access(..)
                     | Statement::Lock(..)
                     | Statement::Drop(..)
@@ -142,19 +146,16 @@ impl Query {
             sql: self.sql.clone(),
             granted: false,
             grantee: None,
+            infer_insert: self.infer_insert,
             phase: Phase::Execute(value),
         }
     }
 
-    pub(crate) fn value(&self, span: Span) -> Result<i32, Diagnostic> {
-        if self.sql[span.clone()].starts_with('$') {
-            match self.phase {
-                Phase::Describe => Ok(0), // Type check only. No execution or proposal.
-                Phase::Execute(Some(value)) => Ok(value),
-                _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
-            }
-        } else {
-            int4(&self.sql, span)
+    pub(crate) fn parameter(&self, span: Span) -> Result<Scalar, Diagnostic> {
+        match self.phase {
+            Phase::Describe | Phase::Execute(None) => Ok(Scalar::Null),
+            Phase::Execute(Some(value)) => Ok(Scalar::Integer(value.into())),
+            _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
         }
     }
 }

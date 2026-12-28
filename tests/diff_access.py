@@ -28,7 +28,8 @@ def wait(probe):
 def compare(pg, clients, sql, *, prepared=False):
     def execute(conn):
         result = conn.exec_prepared(b"scan", []) if prepared else conn.exec_(sql)
-        return observe(conn, result)
+        return observe(conn, result) + ([[result.get_value(i, j) for j in range(result.nfields)]
+                                       for i in range(result.ntuples)],)
 
     expected = execute(pg)
     for client in clients:
@@ -98,7 +99,7 @@ def exercise(root, postgres, connections):
         wait(lambda: position(readers[1]) >= barrier)
 
     scan = b"SELECT * FROM t"
-    for sql in [b"CREATE TABLE t(v int)", b"INSERT INTO t VALUES (1)"]:
+    for sql in [b"CREATE TABLE t(v int, data text, flag bool)", b"INSERT INTO t VALUES (1, 'hello', NULL)"]:
         assert compare(pg_owner, [owner], sql) is None
     catch_up()
     assert compare(pg_reader, readers, scan) == b"42501"
@@ -127,11 +128,11 @@ def exercise(root, postgres, connections):
         privilege = rng.choice([b"SELECT", b"INSERT", b"ALL", b"SELECT, INSERT"])
         command = rng.choice([b"GRANT %s ON t TO reader", b"REVOKE %s ON t FROM reader"])
         assert compare(pg_owner, [owner], command % privilege) is None
-        compare(pg_reader, [readers[0]], b"INSERT INTO t VALUES (3)")
+        compare(pg_reader, [readers[0]], b"INSERT INTO t VALUES (3, NULL, true)")
         catch_up()
         compare(pg_reader, readers, scan, prepared=True)
     assert compare(pg_owner, [owner], b"GRANT ALL ON t TO reader") is None
-    for sql in [b"DROP TABLE t", b"CREATE TABLE t(v int)", b"INSERT INTO t VALUES (9)"]:
+    for sql in [b"DROP TABLE t", b"CREATE TABLE t(v int, data text, flag bool)", b"INSERT INTO t VALUES (9, 'new', false)"]:
         assert compare(pg_owner, [owner], sql) is None
     catch_up()
     assert compare(pg_reader, readers, scan, prepared=True) == b"42501"

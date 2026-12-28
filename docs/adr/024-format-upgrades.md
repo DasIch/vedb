@@ -163,16 +163,48 @@ writer ID (zero for autocommit), a one-byte payload length and the catalog
 row. The base's outcome map governs both catalog and data visibility.
 An older base can cross the switch by replaying the contiguous suffix.
 
-### Table access records
+## Typed heap pages
+
+The [typed row cutover](../upgrades.md#typed-rows) uses the first typed
+catalog or image entry as the committed capability switch. Field 1003 on
+peer messages advertises a typed reader (1) or protected traffic (3).
+VED8 protects the first append and traffic after application. A switched
+member ignores peers without typed support. The catalog and checksum
+switches remain independent.
+
+Catalog opcodes 32 and 33 and VEC5 retain their framing. A bare column
+name denotes one int4. A descriptor starting with `!` lists comma-separated
+fields in ordinal order. Each field starts with a type byte followed by
+its name. The type bytes `s i l b t x` mean int2, int4, int8, bool, text
+and bytea respectively. The physical page repeats the descriptor at byte
+74. A rename preserves the root and descriptor.
+
+A version 2 image sets the high bit of the little-endian slot count.
+Slots are little-endian u16 offsets in insertion order, with tuples packed
+backwards. Each tuple starts with one NULL bit per field, least significant
+bit first. NULL occupies no payload bytes. Fixed fields use PostgreSQL
+binary network byte order. UTF8 and bytea carry a little-endian u16 byte
+length and raw bytes. The first NULL on an existing int4 table allocates
+a version 2 continuation page. Earlier pages remain version 1. Checkpoints
+retain each page version and restore the switch from the images.
+
+Run `python3 tests/upgrade.py --typed PREVIOUS CURRENT` with executable
+paths for 30901ce and the new build. This transfers leadership between
+mixed readers before activation, checks typed CREATE is blocked, upgrades
+the last voter and writes a NULL. It then verifies downgrade refusal and
+both old and typed rows after a current-binary restart.
+
+## Table access records
 
 [Table access activation](../upgrades.md#table-access) uses field 1002
 (reader 1, protected 3) and VED7 framing for the first append and
-post-activation traffic. It also requires catalog support. The first
+post-activation traffic. When typed rows are active, VED8 carries both
+capabilities. Table access also requires catalog support. The first
 access record persists this decision, including for aborted transactions.
 
 In opcodes 32 and 33 and the VEC5 catalog section, an access record adds
 byte 0x80 immediately before the old name length and ten bytes after
-the column name. These are an operation (1 owner, 2 grant, 3 revoke),
+the column descriptor. These are an operation (1 owner, 2 grant, 3 revoke),
 privilege bits (1 SELECT, 2 INSERT, 3 both, 7 ALL, 0 for owner), and a
 little-endian u64 cluster role ID. Zero denotes PUBLIC on grants and
 revocations. Authenticated CREATE includes an owner. Later access changes

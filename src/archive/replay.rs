@@ -22,17 +22,29 @@ pub fn inspect_from(base: Option<u64>, target: Option<u64>, query: Option<&str>)
     if let Some(sql) = query {
         let decision = core.decide(&Session::default(), sql, position + 1);
         let mut result = decision.reply.map_err(|e| io::Error::other(e.message))?;
-        if decision.proposal.is_some() || result.column.is_none() {
+        if decision.proposal.is_some() || result.fields.is_empty() {
             return Err(io::Error::other("expected SELECT"));
         }
-        let mut rows = [0; 128];
+        let mut rows = [vec![]];
         loop {
-            let count = result.pull(&mut rows)?;
+            let Some(count) = result
+                .pull_rows(&mut rows)
+                .map_err(|e| io::Error::other(e.message))?
+            else {
+                continue;
+            };
             if count == 0 {
                 break;
             }
             for value in &rows[..count] {
-                println!("{value}");
+                println!(
+                    "{}",
+                    value
+                        .iter()
+                        .map(crate::sql::Scalar::text)
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                );
             }
         }
     }
@@ -323,5 +335,49 @@ fn restore_catalog_from_before_and_inside_a_mixed_transaction() {
                 .code,
             "42P01"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn restore_typed_rows_across_format_boundary() {
+    let archive = Archive::for_test(68);
+    let mut core = Core::default();
+    let session = Session::default();
+    for sql in [
+        "create table old(v int)",
+        "create table t(a int,b text,c bytea,d bool)",
+        r"insert into t values(68,'π','\xff',null)",
+        "insert into t values(69)",
+    ] {
+        let index = core.applied + 1;
+        let record = core.decide(&session, sql, index).proposal.unwrap();
+        core.apply_committed(index, &record).unwrap();
+        let bytes = archive
+            .seal(&Entry {
+                index,
+                term: 1,
+                data: record.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        archive.request(index, Some(&bytes)).unwrap();
+        if matches!(index, 1 | 3) {
+            base::publish_base(&archive, index, &core.checkpoint(16384).unwrap()).unwrap();
+        }
+    }
+    for start in [1, 3] {
+        let (restored, position) =
+            replay_to(&archive, archive.load(start).unwrap(), Cut::Commit(4)).unwrap();
+        assert_eq!(position, 4);
+        assert!(restored.typed_active);
+        for (predicate, n) in [
+            (r"b='π' and c='\xff' and d is null", 68),
+            ("b is null and c is null", 69),
+        ] {
+            let result =
+                restored.decide(&session, &format!("select a from t where {predicate}"), 5);
+            assert_eq!(result.reply.unwrap().collect_rows(), [n]);
+        }
     }
 }
