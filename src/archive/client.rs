@@ -1,6 +1,9 @@
 //! S3 archive transfers with SDK defaults and explicit loopback test configuration.
 use aws_sdk_s3::config::{
-    Intercept, RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextMut,
+    Intercept, RuntimeComponents,
+    interceptors::{
+        BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextRef,
+    },
 };
 use aws_sdk_s3::{
     config::{BehaviorVersion, Credentials, Region},
@@ -236,14 +239,27 @@ fn failure(status: Option<u16>) -> io::Error {
 
 // Smithy buffers PUT and error responses before returning from send().
 #[derive(Debug)]
-struct ResponseLimit {
+struct TransferGuard {
     streaming: bool,
     bytes: usize,
 }
 
-impl Intercept for ResponseLimit {
+impl Intercept for TransferGuard {
     fn name(&self) -> &'static str {
-        "ArchiveResponseLimit"
+        "ArchiveTransferGuard"
+    }
+
+    // SDK endpoint overrides can also come from the environment or a profile.
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !context.request().uri().starts_with("https://") {
+            return Err("archive requires HTTPS".into());
+        }
+        Ok(())
     }
 
     fn modify_before_deserialization(
@@ -270,7 +286,7 @@ async fn exchange(
     put: Option<ByteStream>,
     limit: u64,
 ) -> io::Result<Option<Vec<u8>>> {
-    let bound = ResponseLimit {
+    let bound = TransferGuard {
         streaming: put.is_none(),
         bytes: limit.min(4096) as usize,
     };

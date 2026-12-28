@@ -568,7 +568,9 @@ retained base, or the full prefix for replay from bootstrap.
 For AWS, keep the bucket, cluster and history settings above and unset
 `VEDB_TEST_EMULATOR_PORT`. Configure a region using an AWS profile or
 `AWS_REGION`. The SDK can retry transient failures within the archive's
-10-second transfer deadline.
+10-second transfer deadline. All resolved S3 endpoints must use HTTPS.
+Use a positive integer for `AWS_MAX_ATTEMPTS` if overriding retries. Invalid
+values can cause the SDK configuration task to panic and the transfer to fail.
 
 For a custom path-style S3 service, `VEDB_ARCHIVE_ENDPOINT` overrides endpoint
 discovery and the emulator port. Use an HTTPS origin with a DNS name or IPv4

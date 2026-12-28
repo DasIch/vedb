@@ -756,6 +756,9 @@ def check_policies():
 
 
 def sdk_credentials():
+    import select
+    import socket
+
     secret = uuid.uuid4().hex
     env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="sdk-credentials")
     del env["VEDB_TEST_EMULATOR_PORT"]
@@ -779,8 +782,14 @@ def sdk_credentials():
                     AWS_SESSION_TOKEN="archive-test-session")
 
     inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
+    del env["VEDB_ARCHIVE_ENDPOINT"]
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        insecure = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"):
+            inspect("archive-position", error="transport failed", **{name: insecure})
+            assert not select.select([listener], [], [], 0)[0]
     proxy, settings = archive_proxy(record=True)
-    env.update(VEDB_ARCHIVE_ENDPOINT=f"https://127.0.0.1:{proxy.server_port}",
+    env.update(AWS_ENDPOINT_URL_S3=f"https://127.0.0.1:{proxy.server_port}",
                AWS_CA_BUNDLE=settings["AWS_CA_BUNDLE"])
     ca = Path(settings["AWS_CA_BUNDLE"])
     valid_ca = ca.read_bytes()
