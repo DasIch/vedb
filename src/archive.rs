@@ -1,8 +1,10 @@
 //! One immutable segment per Raft position gives every voter identical
 //! boundaries, independent of Ready batching, elections and restart timing.
 mod base;
+mod coverage;
 use crate::core::{Core, Session};
 pub use base::backup;
+pub use coverage::inspect_archive;
 use protobuf::Message;
 use raft::{
     GetEntriesContext, Storage,
@@ -286,29 +288,41 @@ pub(crate) fn start(
     if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
         return Ok(None);
     }
-    spawn(Archive::config(cluster)?, store.clone(), seed).map(Some)
+    spawn(
+        Archive::config(cluster)?,
+        store.clone(),
+        seed,
+        coverage::configured_base()?,
+    )
+    .map(Some)
 }
 
 fn spawn(
     archive: Archive,
     store: MemStorage,
     seed: Option<Vec<u8>>,
+    retained: Option<u64>,
 ) -> io::Result<mpsc::Sender<()>> {
-    let verified = store.first_index().map_err(io::Error::other)? - 1;
+    let origin = store.first_index().map_err(io::Error::other)? - 1;
+    let verified = retained.unwrap_or(origin);
     let (stop, rx) = mpsc::channel();
     thread::Builder::new()
         .name("archive".into())
         .spawn(move || {
-            if let Some(image) = seed {
-                while let Err(error) = base::publish_base(&archive, verified, &image) {
-                    eprintln!("archive base blocked at {verified}: {error}");
-                    if rx.recv_timeout(Duration::from_secs(2))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
-                        return;
-                    }
+            let initialize = || match (retained, &seed) {
+                (Some(index), _) => {
+                    coverage::verify_local(&archive, &store, origin, seed.as_deref(), index)
+                }
+                (None, Some(image)) => base::publish_base(&archive, origin, image),
+                (None, None) => Ok(()),
+            };
+            while let Err(error) = initialize() {
+                eprintln!("archive base blocked at {verified}: {error}");
+                if rx.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
                 }
             }
+            drop(seed);
             let mut cursor = Cursor {
                 verified,
                 ..Default::default()
@@ -346,7 +360,8 @@ pub fn restore_time(
     restore_cut(base, Cut::Time(micros), path, peers)
 }
 
-enum Cut {
+enum Cut<'a> {
+    Inspect(&'a mut Option<u64>),
     Replay(Option<u64>),
     Commit(u64),
     Time(u64),
@@ -385,10 +400,6 @@ fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: [u16; 3]) -> 
         core.open_count()
     );
     Ok(())
-}
-
-pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<()> {
-    inspect_from(None, target, query)
 }
 
 pub fn inspect_from(base: Option<u64>, target: Option<u64>, query: Option<&str>) -> io::Result<()> {
@@ -432,8 +443,17 @@ fn resume(archive: &Archive, core: Core, target: Option<u64>) -> io::Result<(Cor
     replay_to(archive, core, Cut::Replay(target))
 }
 
-fn replay_to(archive: &Archive, mut core: Core, cut: Cut) -> io::Result<(Core, u64)> {
+fn entry_redo(entry: &Entry) -> io::Result<&[u8]> {
+    match entry.get_entry_type() {
+        EntryType::EntryNormal => Ok(entry.data.as_ref()),
+        EntryType::EntryConfChangeV2 => Ok(&[]),
+        _ => Err(io::Error::other("unsupported membership entry")),
+    }
+}
+
+fn replay_to(archive: &Archive, mut core: Core, mut cut: Cut<'_>) -> io::Result<(Core, u64)> {
     let target = match cut {
+        Cut::Inspect(_) => None,
         Cut::Replay(index) => index,
         Cut::Commit(index) => Some(index),
         Cut::Time(t) if core.last_time == 0 || core.last_time > t => {
@@ -477,11 +497,7 @@ fn replay_to(archive: &Archive, mut core: Core, cut: Cut) -> io::Result<(Core, u
             break;
         };
         let entry = archive.verify(index, &bytes).map_err(checked)?;
-        let redo = match entry.get_entry_type() {
-            EntryType::EntryNormal => entry.data.as_ref(),
-            EntryType::EntryConfChangeV2 => &[],
-            _ => return Err(io::Error::other("unsupported membership entry")),
-        };
+        let redo = entry_redo(&entry)?;
         if !core
             .apply_through(index, redo, limit)
             .map_err(io::Error::other)
@@ -489,11 +505,13 @@ fn replay_to(archive: &Archive, mut core: Core, cut: Cut) -> io::Result<(Core, u
         {
             break;
         }
-        if matches!(cut, Cut::Commit(_))
-            && target == Some(index)
-            && !crate::core::redo::decode(redo).is_ok_and(|command| command.is_commit())
-        {
-            return Err(io::Error::other("target is not a SQL commit"));
+        let is_commit = || crate::core::redo::decode(redo).is_ok_and(|command| command.is_commit());
+        match &mut cut {
+            Cut::Inspect(last) if is_commit() => **last = Some(index),
+            Cut::Commit(target) if *target == index && !is_commit() => {
+                return Err(io::Error::other("target is not a SQL commit"));
+            }
+            _ => {}
         }
         position = index;
     }
@@ -546,7 +564,7 @@ fn competing_uploaders_cannot_replace_a_segment() {
     });
     store.wl().append(&entries).unwrap();
     store.wl().mut_hard_state().commit = 1;
-    let _worker = spawn(archive(), store, None).unwrap();
+    let _worker = spawn(archive(), store, None, None).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while archive().request(1, None).unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline);

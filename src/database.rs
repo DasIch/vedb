@@ -99,12 +99,12 @@ fn stopped() -> Diagnostic {
 }
 
 #[cfg(test)]
-fn utc_micros() -> u64 {
+pub(crate) fn utc_micros() -> u64 {
     1
 }
 
 #[cfg(not(test))]
-fn utc_micros() -> u64 {
+pub(crate) fn utc_micros() -> u64 {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("VEDB_TEST_CLOCK") {
         return std::fs::read_to_string(path)
