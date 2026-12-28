@@ -507,6 +507,9 @@ def disaster_recovery():
             assert sql("SELECT answer FROM numbers") == expected
 
     proxy, settings = archive_proxy()
+    import telemetry
+    env.update(settings)
+    telemetry.drill(quorum, env, ports[3:])
     budget = 6
     env.update(VEDB_ARCHIVE_HISTORY="16", VEDB_TEST_CLOCK=str(clock),
                VEDB_ARCHIVE_FRESHNESS_MS=str(budget * 1000), **settings)

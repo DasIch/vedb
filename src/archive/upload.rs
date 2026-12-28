@@ -1,4 +1,8 @@
 use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 #[derive(Default)]
 pub(crate) struct Cursor {
     pub(crate) verified: u64,
@@ -78,6 +82,7 @@ fn every_window_of_upload_outcomes_recovers() {
 
 pub(crate) struct Uploader {
     _stop: mpsc::Sender<()>,
+    pub(crate) verified: Arc<AtomicU64>,
     pub(crate) source: crate::core::ArchiveSource,
 }
 
@@ -101,9 +106,17 @@ pub(crate) fn start(
         cluster: archive.cluster,
         history: archive.history,
     };
+    let verified = Arc::new(AtomicU64::new(u64::MAX));
     Ok(Some(Uploader {
         source,
-        _stop: spawn(archive, store.clone(), seed, coverage::configured_base()?)?,
+        _stop: spawn(
+            archive,
+            store.clone(),
+            seed,
+            coverage::configured_base()?,
+            verified.clone(),
+        )?,
+        verified,
     }))
 }
 
@@ -112,6 +125,7 @@ pub(super) fn spawn(
     store: MemStorage,
     seed: Option<Vec<u8>>,
     retained: Option<u64>,
+    frontier: Arc<AtomicU64>,
 ) -> io::Result<mpsc::Sender<()>> {
     let origin = store.first_index().map_err(io::Error::other)? - 1;
     let verified = retained.unwrap_or(origin);
@@ -138,6 +152,7 @@ pub(super) fn spawn(
                 ..Default::default()
             };
             loop {
+                frontier.store(cursor.verified, Ordering::Release);
                 let delay = match cursor.step(&archive, &store, |i, put, limit| {
                     archive.bounded_request(i, put, limit)
                 }) {
@@ -169,7 +184,7 @@ fn competing_uploaders_cannot_replace_a_segment() {
     });
     store.wl().append(&entries).unwrap();
     store.wl().mut_hard_state().commit = 1;
-    let _worker = spawn(archive(), store, None, None).unwrap();
+    let _worker = spawn(archive(), store, None, None, Arc::default()).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while archive().request(1, None).unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline);
