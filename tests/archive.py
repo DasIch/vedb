@@ -41,6 +41,12 @@ class ArchiveProxy(BaseHTTPRequestHandler):
                 with open("base-reads", "a") as log:
                     print(login, key, file=log)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.server.retry == self.command:
+            self.server.retry = None
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.command == self.server.oversize:
             self.send_response(200 if put else 500)
             self.send_header("Transfer-Encoding", "chunked")
@@ -90,6 +96,7 @@ def archive_proxy(record=False):
     proxy.upstream = ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
     proxy.record = record
     proxy.oversize = None
+    proxy.retry = None
     proxy.stop = None
     proxy.lose_reply = False
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -336,6 +343,9 @@ def spanning_backup(outcome, history):
                 s3("PUT", key, original)
                 inspect(*replay, error="missing 3.manifest")
                 proxy, settings = archive_proxy()
+                proxy.retry = "GET"
+                inspect(*replay, **settings, error="missing 3.manifest")
+                assert proxy.retry is None
                 for method in ("GET", "PUT"):
                     proxy.oversize = method
                     inspect(*backup, **settings, error="transport failed")
@@ -748,19 +758,18 @@ def check_policies():
 def sdk_credentials():
     secret = uuid.uuid4().hex
     env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="sdk-credentials")
-    inspect("archive-position", VEDB_ARCHIVE_REGION="us-east-1", error="missing VEDB_ARCHIVE_ENDPOINT")
+    del env["VEDB_TEST_EMULATOR_PORT"]
     for value in ("http://127.0.0.1", "https://host:0", f"https://{secret}@host", "https://a/b"):
         inspect("archive-position", VEDB_ARCHIVE_ENDPOINT=value, error="invalid HTTPS")
     env.update(VEDB_ARCHIVE_ENDPOINT=endpoint)
-    inspect("archive-position", error="invalid VEDB_ARCHIVE_REGION")
-    env.update(VEDB_ARCHIVE_REGION="us-east-1")
+    inspect("archive-position", VEDB_ARCHIVE_REGION="!", error="invalid VEDB_ARCHIVE_REGION")
     # Isolate the default chain from the developer's credentials and IMDS.
     for name in list(env):
         if name.startswith("AWS_") and name != "AWS_CA_BUNDLE":
             del env[name]
     profiles = Path("credentials").resolve()
     env.update(AWS_SHARED_CREDENTIALS_FILE=str(profiles), AWS_CONFIG_FILE=os.devnull,
-               AWS_EC2_METADATA_DISABLED="true", AWS_PROFILE="reader")
+               AWS_EC2_METADATA_DISABLED="true", AWS_PROFILE="reader", AWS_REGION="us-east-1")
     inspect("archive-position", error="transport failed")
     profiles.write_text(f"[reader]\naws_access_key_id=Reader\naws_secret_access_key={secret}\n")
     profiles.chmod(0o600)
@@ -771,7 +780,8 @@ def sdk_credentials():
 
     inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
     proxy, settings = archive_proxy(record=True)
-    env.update(VEDB_ARCHIVE_ENDPOINT=f"https://127.0.0.1:{proxy.server_port}", **settings)
+    env.update(VEDB_ARCHIVE_ENDPOINT=f"https://127.0.0.1:{proxy.server_port}",
+               AWS_CA_BUNDLE=settings["AWS_CA_BUNDLE"])
     ca = Path(settings["AWS_CA_BUNDLE"])
     valid_ca = ca.read_bytes()
     ca.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
@@ -793,6 +803,7 @@ def sdk_credentials():
             wait_for(2)
             subprocess.run(args + ["INSERT INTO numbers VALUES (37)"], check=True, timeout=10)
             wait_for(3)
+            proxy.retry = "PUT"
             inspect("archive-backup", "2", "8388608", **identity("Builder"))
             inspect("archive-backup", "2", "8388608", **identity("Builder"))
             inspect("archive-restore", "2", "3", "copy", "6201,6202,6203")
@@ -807,6 +818,7 @@ def sdk_credentials():
     serve(False, 4, **identity("Second"))
     proxy.shutdown()
     proxy.server_close()
+    assert proxy.retry is None
     assert set(Path("base-reads").read_text().splitlines()) == {
         "Second 2.base", "Second 2.manifest", "Reader 2.base", "Reader 2.manifest"}
     assert set(Path("signed").read_text().splitlines()) == {

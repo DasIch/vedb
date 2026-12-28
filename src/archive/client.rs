@@ -1,10 +1,9 @@
-//! Path-style S3 with SDK-managed credentials for configured endpoints.
-use aws_config::default_provider::credentials::DefaultCredentialsChain;
+//! S3 archive transfers with SDK defaults and explicit loopback test configuration.
 use aws_sdk_s3::config::{
     Intercept, RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextMut,
 };
 use aws_sdk_s3::{
-    config::{BehaviorVersion, Credentials, Region, retry::RetryConfig},
+    config::{BehaviorVersion, Credentials, Region},
     primitives::ByteStream,
 };
 use aws_smithy_http_client::{
@@ -50,8 +49,8 @@ struct Connection {
 enum Target {
     Emulator,
     Signed {
-        endpoint: String,
-        region: String,
+        endpoint: Option<String>,
+        region: Option<String>,
         role: Role,
     },
 }
@@ -93,26 +92,33 @@ impl Client {
     }
 
     pub(super) fn configured(role: Role) -> io::Result<Self> {
-        let Some(endpoint) = env::var_os("VEDB_ARCHIVE_ENDPOINT") else {
-            if env::var_os("VEDB_ARCHIVE_REGION").is_some() {
-                return Err(io::Error::other("missing VEDB_ARCHIVE_ENDPOINT"));
-            }
-            return Ok(Self::emulator());
-        };
-        let endpoint = endpoint
-            .to_str()
-            .filter(|s| valid_endpoint(s))
-            .ok_or_else(|| io::Error::other("invalid HTTPS archive endpoint"))?;
-        let region = env::var("VEDB_ARCHIVE_REGION")
-            .ok()
-            .filter(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        let endpoint = env::var_os("VEDB_ARCHIVE_ENDPOINT")
+            .map(|value| {
+                value
+                    .into_string()
+                    .ok()
+                    .filter(|s| valid_endpoint(s))
+                    .ok_or_else(|| io::Error::other("invalid HTTPS archive endpoint"))
             })
-            .ok_or_else(|| io::Error::other("invalid VEDB_ARCHIVE_REGION"))?;
+            .transpose()?;
+        if endpoint.is_none() && env::var_os("VEDB_TEST_EMULATOR_PORT").is_some() {
+            return Ok(Self::emulator());
+        }
+        let region = env::var_os("VEDB_ARCHIVE_REGION")
+            .map(|value| {
+                value
+                    .into_string()
+                    .ok()
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    })
+                    .ok_or_else(|| io::Error::other("invalid VEDB_ARCHIVE_REGION"))
+            })
+            .transpose()?;
         Ok(Self::new(Target::Signed {
-            endpoint: endpoint.into(),
+            endpoint,
             region,
             role,
         }))
@@ -121,39 +127,34 @@ impl Client {
 
 impl Connection {
     async fn connect(&self) -> io::Result<aws_sdk_s3::Client> {
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .force_path_style(true)
-            .retry_config(RetryConfig::disabled());
-        let mut config = match &self.target {
+        let mut loader = aws_config::defaults(BehaviorVersion::latest());
+        let endpoint = match &self.target {
             Target::Emulator => {
-                let port = match env::var("VEDB_TEST_EMULATOR_PORT") {
-                    Err(env::VarError::NotPresent) => 9297,
-                    value => value
-                        .ok()
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .filter(|&port| port != 0)
-                        .ok_or_else(|| io::Error::other("invalid VEDB_TEST_EMULATOR_PORT"))?,
-                };
-                config
-                    .endpoint_url(format!("https://127.0.0.1:{port}"))
+                let port = env::var("VEDB_TEST_EMULATOR_PORT")
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| io::Error::other("invalid VEDB_TEST_EMULATOR_PORT"))?;
+                loader = loader
                     .region(Region::new("us-east-1"))
-                    .credentials_provider(Credentials::new("test", "test", None, None, "emulator"))
+                    .credentials_provider(Credentials::new("test", "test", None, None, "emulator"));
+                Some(format!("https://127.0.0.1:{port}"))
             }
             Target::Signed {
                 endpoint, region, ..
             } => {
-                let region = Region::new(region.clone());
-                let provider = DefaultCredentialsChain::builder()
-                    .region(region.clone())
-                    .build()
-                    .await;
-                config
-                    .endpoint_url(endpoint)
-                    .region(region)
-                    .credentials_provider(provider)
+                if let Some(region) = region {
+                    loader = loader.region(Region::new(region.clone()));
+                }
+                endpoint.clone()
             }
         };
+        let shared = loader.load().await;
+        let mut config = aws_sdk_s3::config::Builder::from(&shared);
+        if let Some(endpoint) = endpoint {
+            // Preserve path-style addressing for explicit archive origins.
+            config = config.endpoint_url(endpoint).force_path_style(true);
+        }
         if let Some(path) = env::var_os("AWS_CA_BUNDLE") {
             let pem = std::fs::read(path).map_err(|_| transport())?;
             // Smithy expects every custom root to parse and panics on invalid DER.
@@ -363,8 +364,8 @@ fn roles_are_scoped_to_their_own_objects() {
 fn restore_cannot_publish() {
     let client = Client::new(Target::Signed {
         role: Role::Restore,
-        region: "us-east-1".into(),
-        endpoint: "https://s3.us-east-1.amazonaws.com".into(),
+        region: None,
+        endpoint: None,
     });
     let error = client
         .object("bucket", "1/1", "3.wal", Some(&[]), 4096)

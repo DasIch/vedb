@@ -518,14 +518,15 @@ was flushed to the single voter's durable journal.
 
 ## Verify an archive offline
 
-Archiving is opt-in. Without an explicit endpoint, the development client
-targets the local [AWS Emulator](https://github.com/aws/aws-emulator) on
-https://127.0.0.1:9297 with authentication disabled and dummy signing
-credentials. Keep it on loopback. Set `AWS_CA_BUNDLE` to the emulator's
+Archiving is opt-in. By default the AWS SDK resolves the S3 endpoint,
+region, credentials and retry policy. For local development, explicitly set
+`VEDB_TEST_EMULATOR_PORT` to select the loopback [AWS Emulator](https://github.com/aws/aws-emulator)
+with dummy signing credentials. Set `AWS_CA_BUNDLE` to the emulator's
 `ca.pem` and create an empty bucket before starting the server. For example,
 use these settings for a standalone server and for the offline commands.
 
 ```sh
+export VEDB_TEST_EMULATOR_PORT=9297
 export VEDB_ARCHIVE_BUCKET=vedb-example
 export VEDB_ARCHIVE_CLUSTER=17
 export VEDB_ARCHIVE_HISTORY=9
@@ -564,18 +565,15 @@ retained base, or the full prefix for replay from bootstrap.
 
 ### Configure S3 credentials
 
-For a path-style S3 endpoint, keep the bucket, cluster and history settings
-above. Set the regional HTTPS origin and signing region on each host.
+For AWS, keep the bucket, cluster and history settings above and unset
+`VEDB_TEST_EMULATOR_PORT`. Configure a region using an AWS profile or
+`AWS_REGION`. The SDK can retry transient failures within the archive's
+10-second transfer deadline.
 
-```sh
-export VEDB_ARCHIVE_ENDPOINT=https://s3.us-east-1.amazonaws.com
-export VEDB_ARCHIVE_REGION=us-east-1
-```
-
-Use a DNS name or IPv4 address with an optional port. Set `AWS_CA_BUNDLE`
-for a private CA or unset it for the system trust store. The AWS SDK for Rust
-uses certificate and hostname verification, SigV4, and no redirects or
-proxy for S3 requests.
+For a custom path-style S3 service, `VEDB_ARCHIVE_ENDPOINT` overrides endpoint
+discovery and the emulator port. Use an HTTPS origin with a DNS name or IPv4
+address and optional port. `VEDB_ARCHIVE_REGION` overrides the signing region.
+Set `AWS_CA_BUNDLE` for a private CA or unset it for the system trust store.
 
 The AWS SDK for Rust resolves credentials through its default provider chain
 and manages their refresh. Give each process a separate IAM principal using
