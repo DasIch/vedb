@@ -11,13 +11,21 @@ fn word(input: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+fn encoded_size(heap: &Heap) -> usize {
+    36 + heap.pages.len() * (19 + SIZE) + heap.writers.len() * 24 + heap.outcomes.len() * 16
+}
+
 impl Core {
+    // At most one new page, slot owner and transaction per Raft entry.
+    pub(crate) const MAX_CHECKPOINT_GROWTH: u64 = 19 + SIZE as u64 + 24 + 16;
+
+    pub(crate) fn checkpoint_size(&self) -> u64 {
+        encoded_size(&self.heap.lock().unwrap()) as u64
+    }
+
     pub(crate) fn checkpoint(&self, budget: u64) -> io::Result<Vec<u8>> {
         let mut heap = self.heap.lock().unwrap();
-        let size = 36
-            + heap.pages.len() * (19 + SIZE)
-            + heap.writers.len() * 24
-            + heap.outcomes.len() * 16;
+        let size = encoded_size(&heap);
         if size as u64 > budget {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }

@@ -714,6 +714,7 @@ dependencies = [
  "libc",
  "protobuf",
  "raft",
+ "serde_json",
  "slog",
  "tempfile",
  "tokio",
