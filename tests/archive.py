@@ -548,3 +548,120 @@ exec {shutil.which("curl")} "$@"
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     disaster_recovery()
+
+
+def check_policies():
+    # The emulator runs with auth off. Evaluate only the closed subset of
+    # identity policies in the fixture, rejecting unsupported constructs.
+    import fnmatch
+    import json
+    policies = json.loads((Path(__file__).parent / "fixtures/archive-policies.json").read_text())
+
+    def allows(role, action, key, conditional=True):
+        resource = f"arn:aws:s3:::vedb-example/{key}"
+        for rule in policies[role]["Statement"]:
+            assert rule["Effect"] == "Allow"
+            assert set(rule) <= {"Action", "Effect", "Resource", "Condition"}
+            if "Condition" in rule:
+                assert rule["Condition"] == {"StringEquals": {"s3:if-none-match": "*"}}
+                if not conditional:
+                    continue
+            resources = rule["Resource"]
+            if isinstance(resources, str):
+                resources = [resources]
+            if fnmatch.fnmatchcase("s3:" + action, rule["Action"]) and any(
+                    fnmatch.fnmatchcase(resource, pattern) for pattern in resources):
+                return True
+        return False
+
+    for suffix in ("wal", "base", "manifest"):
+        key = f"17/9/5.{suffix}"
+        for role in ("upload", "backup", "restore"):
+            assert allows(role, "GetObject", key) == (role != "upload" or suffix == "wal")
+            assert allows(role, "PutObject", key) == (
+                role == ("upload" if suffix == "wal" else "backup"))
+            assert not allows(role, "PutObject", key, conditional=False)
+            assert not allows(role, "DeleteObject", key)
+            assert not allows(role, "DeleteObjectVersion", key)
+            assert not allows(role, "GetObject", f"17/10/5.{suffix}")
+            assert not allows(role, "PutObject", f"17/10/5.{suffix}")
+
+
+def credential_rotation():
+    endpoint = "https://127.0.0.1:9297"
+    secret = uuid.uuid4().hex
+    env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="rotating")
+    inspect("archive-position", VEDB_ARCHIVE_REGION="us-east-1", error="missing VEDB_ARCHIVE_ENDPOINT")
+    for value in ("http://127.0.0.1", "https://host:0", f"https://{secret}@host", "https://a/b"):
+        inspect("archive-position", VEDB_ARCHIVE_ENDPOINT=value, error="invalid HTTPS")
+    env.update(VEDB_ARCHIVE_ENDPOINT=endpoint)
+    inspect("archive-position", error="invalid VEDB_ARCHIVE_REGION")
+    env.update(VEDB_ARCHIVE_REGION="us-east-1")
+    inspect("archive-position", error="expected absolute VEDB_ARCHIVE_RESTORE_NETRC")
+
+    def rotate(role, login):
+        path = Path(role).resolve()
+        replacement = path.with_suffix(".new")
+        replacement.write_text(f"machine 127.0.0.1 login {login} password {secret}\n")
+        replacement.chmod(0o600)
+        replacement.replace(path)
+        env[f"VEDB_ARCHIVE_{role.upper()}_NETRC"] = str(path)
+
+    rotate("restore", "Reader")
+    rotate("backup", "Builder")
+    rotate("upload", "First")
+    inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
+    # Capture only the test access ID from curl's actual signature. Never log
+    # the signed header, body or secret. Forward all requests to AWS Emulator.
+    wrapper = Path("curl")
+    wrapper.write_text(f"""#!/usr/bin/env python3
+import re, subprocess, sys
+args = sys.argv[1:]
+assert "--netrc-file" in args and "-u" not in args and "-k" not in args
+if "PUT" in args:
+    assert "If-None-Match: *" in args
+result = subprocess.run([{shutil.which("curl")!r}, *args, "-v"], stderr=subprocess.PIPE)
+match = re.search(rb"Credential=([a-zA-Z0-9]+)/", result.stderr)
+if not match:
+    sys.exit(1)
+with open("signed", "ab") as log:
+    log.write(match[1] + b" " + (b"PUT" if "PUT" in args else b"GET") + b"\\n")
+sys.exit(result.returncode)
+""")
+    wrapper.chmod(0o755)
+    env.update(PATH=str(Path.cwd()) + ":" + env["PATH"])
+    log = Path("errors")
+    with log.open("w") as errors, subprocess.Popen(
+            [binary], env=env, stdout=subprocess.PIPE, stderr=errors, text=True) as server:
+        try:
+            port = server.stdout.readline().strip().split(":")[-1]
+            args = ["psql", "-XqAt", "-h", "127.0.0.1", "-p", port, "-U", "postgres",
+                    "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c"]
+            subprocess.run(args + ["CREATE TABLE numbers (answer integer)"], check=True, timeout=10)
+            wait_for(2)
+            Path("upload").write_text(f"machine wrong login Invalid password {secret}")
+            subprocess.run(args + ["INSERT INTO numbers VALUES (37)"], check=True, timeout=10)
+            for _ in range(100):
+                if "invalid archive credential file" in log.read_text():
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("uploader accepted invalid credentials")
+            assert secret not in log.read_text()
+            rotate("upload", "Second")
+            wait_for(3)
+            inspect("archive-backup", "2", "8388608")
+            inspect("archive-backup", "2", "8388608")
+            inspect("archive-restore", "2", "3", "copy", "6201,6202,6203")
+        finally:
+            server.terminate()
+    assert set(Path("signed").read_text().splitlines()) == {
+        "First PUT", "First GET", "Second PUT", "Second GET",
+        "Builder GET", "Builder PUT", "Reader GET"}
+    assert secret not in log.read_text()
+
+
+check_policies()
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    credential_rotation()

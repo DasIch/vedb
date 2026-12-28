@@ -1,8 +1,10 @@
 //! One immutable segment per Raft position gives every voter identical
 //! boundaries, independent of Ready batching, elections and restart timing.
 mod base;
+mod client;
 use crate::core::{Core, Session};
 pub use base::backup;
+use client::{Client, Role};
 use protobuf::Message;
 use raft::{
     GetEntriesContext, Storage,
@@ -11,7 +13,7 @@ use raft::{
 };
 use std::{
     io::{self, Read, Write},
-    process::{Command, Stdio},
+    process::Command,
     sync::mpsc,
     thread,
     time::Duration,
@@ -20,6 +22,7 @@ use std::{
 const MAX_SEGMENT: u64 = crate::journal::SEGMENT + 28 + 4;
 
 pub(crate) struct Archive {
+    client: Client,
     bucket: String,
     cluster: u64,
     history: u64,
@@ -34,7 +37,7 @@ fn number(name: &str) -> io::Result<u64> {
 }
 
 impl Archive {
-    fn config(cluster: Option<u64>) -> io::Result<Self> {
+    fn config(cluster: Option<u64>, role: Role) -> io::Result<Self> {
         let bucket = std::env::var("VEDB_ARCHIVE_BUCKET").map_err(io::Error::other)?;
         if bucket.is_empty()
             || !bucket
@@ -44,6 +47,7 @@ impl Archive {
             return Err(io::Error::other("invalid archive bucket"));
         }
         Ok(Self {
+            client: Client::configured(role)?,
             bucket,
             cluster: match cluster {
                 Some(id) => id,
@@ -86,7 +90,6 @@ impl Archive {
         Ok(entry)
     }
 
-    // Local AWS Emulator only. Never inherit a remote endpoint or AWS credentials.
     pub(crate) fn request(&self, index: u64, put: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
         self.bounded_request(index, put, MAX_SEGMENT)
     }
@@ -101,38 +104,8 @@ impl Archive {
     }
 
     fn object(&self, key: &str, put: Option<&[u8]>, limit: u64) -> io::Result<Option<Vec<u8>>> {
-        let url = format!(
-            "https://127.0.0.1:9297/{}/{}/{}/{key}",
-            self.bucket, self.cluster, self.history
-        );
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-q",
-            "-sS",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "10",
-            "--cacert",
-        ])
-        .arg(
-            std::env::var_os("AWS_CA_BUNDLE")
-                .ok_or_else(|| io::Error::other("missing AWS_CA_BUNDLE"))?,
-        )
-        .args([
-            "--aws-sigv4",
-            "aws:amz:us-east-1:s3",
-            "-u",
-            "test:test",
-            "-w",
-            "%{http_code}",
-            &url,
-        ])
-        .stdout(Stdio::piped());
-        if put.is_some() {
-            cmd.args(["-X", "PUT", "-H", "If-None-Match: *", "--data-binary", "@-"])
-                .stdin(Stdio::piped());
-        }
+        let path = format!("{}/{}/{}", self.bucket, self.cluster, self.history);
+        let mut cmd = self.client.command(&path, key, put.is_some())?;
         let mut output = exchange(&mut cmd, put, limit)?;
         let status = output.split_off(output.len() - 3);
         match status.as_slice() {
@@ -149,6 +122,7 @@ impl Archive {
     #[cfg(test)]
     pub(crate) fn for_test(cluster: u64) -> Self {
         Self {
+            client: Client::Emulator,
             bucket: std::env::var("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
             cluster,
             history: 1,
@@ -293,7 +267,14 @@ pub(crate) fn start(
     if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
         return Ok(None);
     }
-    let archive = Archive::config(cluster)?;
+    let role = Role::Upload {
+        seed: seed
+            .as_ref()
+            .map(|_| store.first_index().map(|i| i - 1))
+            .transpose()
+            .map_err(io::Error::other)?,
+    };
+    let archive = Archive::config(cluster, role)?;
     let source = crate::core::ArchiveSource {
         cluster: archive.cluster,
         history: archive.history,
@@ -368,7 +349,7 @@ enum Cut {
 }
 
 fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: [u16; 3]) -> io::Result<()> {
-    let archive = Archive::config(None)?;
+    let archive = Archive::config(None, Role::Restore)?;
     if matches!(cut, Cut::Commit(target) if target <= base) {
         return Err(io::Error::other("SQL commit must follow base"));
     }
@@ -407,7 +388,7 @@ pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<(
 }
 
 pub fn inspect_from(base: Option<u64>, target: Option<u64>, query: Option<&str>) -> io::Result<()> {
-    let archive = Archive::config(None)?;
+    let archive = Archive::config(None, Role::Restore)?;
     let (core, position) = match base {
         None => replay(&archive, target)?,
         Some(b) => resume(&archive, archive.load(b)?, target)?,
@@ -542,6 +523,7 @@ fn archive_stops_at_commit_and_checks_coordinates() {
     assert_eq!(first, entries[0]);
     assert!(committed(&store, 2).unwrap().is_none());
     let mut archive = Archive {
+        client: Client::Emulator,
         bucket: "test".into(),
         cluster: 17,
         history: 9,
@@ -632,7 +614,8 @@ fn oversized_conflict_preserves_object_and_frontier() {
 fn archive_reaps_early_exits() {
     for _ in 0..4 {
         let mut cmd = Command::new("false");
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
         assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
     }
 }
