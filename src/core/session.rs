@@ -1,0 +1,83 @@
+use super::*;
+#[derive(Default)]
+pub struct Session {
+    pub(super) role: Option<RoleId>,
+    pub(crate) last_commit: Option<(ArchiveSource, u64)>,
+    pub(super) database: DatabaseId,
+    pub(super) state: State,
+    pub(crate) replica: bool,
+    pub(crate) term: u64,
+    pub(crate) admission: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum State {
+    #[default]
+    Idle,
+    Active(Option<u64>),
+    Failed(Option<u64>),
+}
+
+impl Session {
+    pub fn authenticated(mut self, role: RoleId) -> Self {
+        self.role = Some(role);
+        self
+    }
+    pub fn role(&self) -> Option<RoleId> {
+        self.role
+    }
+
+    pub fn new(database: DatabaseId) -> Self {
+        Self {
+            database,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replica() -> Self {
+        Self {
+            replica: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn cancel_statement(&mut self) -> Diagnostic {
+        self.fail();
+        Diagnostic {
+            code: "57014",
+            message: "canceling statement due to user request",
+            position: 1,
+        }
+    }
+
+    pub fn fail(&mut self) {
+        self.last_commit = None;
+        if let State::Active(writer) = self.state {
+            self.state = State::Failed(writer);
+        }
+    }
+
+    pub(crate) fn finishing(&self, sql: &str) -> bool {
+        self.status() != b'I'
+            && sql::parse(sql)
+                .is_ok_and(|s| matches!(s.statement, Statement::Commit | Statement::Rollback))
+    }
+
+    pub fn status(&self) -> u8 {
+        match self.state {
+            State::Idle => b'I',
+            State::Active(_) => b'T',
+            State::Failed(_) => b'E',
+        }
+    }
+}
+
+impl State {
+    pub(super) fn writer(&self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Active(id) | Self::Failed(id) => *id,
+        }
+    }
+}
