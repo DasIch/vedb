@@ -56,14 +56,17 @@ individual seed with `python tests/visibility.py 7`.
 
 ## Admission limits
 
-Set these per process as unsigned decimal byte counts before starting VEDB.
+Set these per process before starting VEDB. Use a whole number of bytes
+or append a case-sensitive unit. Binary units are `KiB`, `MiB`, `GiB` and
+`TiB`. Decimal units are `kB`, `MB`, `GB` and `TB`. For example,
+`VEDB_FOREGROUND_BYTES=64MiB` is equivalent to `67108864` or `67108864B`.
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
-| `VEDB_FOREGROUND_BYTES` | 67108864 | SQL requests across both listeners, including queued work and streaming results |
-| `VEDB_ENGINE_BYTES` | 536870912 | Growth watermark for the in-memory log and heap |
-| `VEDB_WAL_BYTES` | 1073741824 | Retained journal watermark, including prior segments |
-| `VEDB_DISK_RESERVE_BYTES` | 67108864 | Filesystem space withheld from ordinary writes |
+| `VEDB_FOREGROUND_BYTES` | `64MiB` | SQL requests across both listeners, including queued work and streaming results |
+| `VEDB_ENGINE_BYTES` | `512MiB` | Growth watermark for the in-memory log and heap |
+| `VEDB_WAL_BYTES` | `1GiB` | Retained journal watermark, including prior segments |
+| `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
 
 Each query holds 32 KiB plus three times its body length through response
 production. If the pool is full the server sends fatal SQLSTATE `53300`

@@ -1,3 +1,4 @@
+use crate::config::byte_setting;
 use crate::voter::replay;
 use raft::storage::MemStorage;
 use std::{
@@ -96,24 +97,14 @@ impl Journal {
         dir.sync_all()?;
         Ok(Self {
             used,
-            limit: setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
-            reserve: setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?,
-            engine: setting("VEDB_ENGINE_BYTES", 512 * 1024 * 1024)?,
+            limit: byte_setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
+            reserve: byte_setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?,
+            engine: byte_setting("VEDB_ENGINE_BYTES", 512 * 1024 * 1024)?,
             dir,
             path: path.into(),
             number,
             file,
         })
-    }
-}
-
-fn setting(name: &str, default: u64) -> io::Result<u64> {
-    match std::env::var_os(name) {
-        None => Ok(default),
-        Some(value) => value
-            .to_string_lossy()
-            .parse()
-            .map_err(|_| io::Error::other(format!("invalid {name}"))),
     }
 }
 

@@ -106,11 +106,7 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
-    let bytes = std::env::var_os("VEDB_FOREGROUND_BYTES")
-        .map_or(Ok(64 * 1024 * 1024), |s| {
-            s.to_string_lossy().parse::<usize>()
-        })
-        .map_err(|_| io::Error::other("invalid VEDB_FOREGROUND_BYTES"))?;
+    let bytes = vedb::foreground_bytes()?;
     if bytes > tokio::sync::Semaphore::MAX_PERMITS {
         return Err(io::Error::other("foreground budget too large"));
     }
