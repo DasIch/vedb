@@ -58,5 +58,21 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install 'psycopg[binary]'
       - run: cargo build --locked
-      - run: .venv/bin/python tests/visibility.py
       - run: .venv/bin/python tests/extended.py
+      - run: .venv/bin/python tests/visibility.py
+        env:
+          VEDB_CLIENT_HISTORY: target/client.jsonl
+      - run: |
+          python3 tests/test_history.py
+          cargo test --locked --lib simulation::commit -- --test-threads=1
+          python3 tests/history.py target/client.jsonl target/sim.jsonl
+        env:
+          HEGEL_SEED: ${{ github.run_id }}
+          HEGEL_TEST_CASES: "1000"
+          VEDB_BUILD: ${{ github.sha }}
+          VEDB_SIM_HISTORY: target/sim.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: client-histories
+          path: target/*.jsonl

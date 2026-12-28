@@ -141,6 +141,7 @@ fn replay_commit() {
         eprintln!("VEDB_COMMIT_SEED={} {schedule:?}", schedule.seed);
         let history = play(&schedule);
         assert_eq!(play(&schedule), history);
+        export(&schedule, &history);
         assert!(legal(schedule.writes, &history), "{history:?}");
         // The disk oracle knows more than the disconnected client.
         assert_eq!(
@@ -176,4 +177,54 @@ fn history_rejects_partial_or_changing_outcomes() {
             reads: vec![vec![42]; 2]
         }
     ));
+}
+
+// The independent client checker consumes observations, never log state.
+fn export(schedule: &Schedule, history: &History) {
+    use serde_json::json;
+    use std::io::Write;
+    let Some(path) = std::env::var_os("VEDB_SIM_HISTORY") else {
+        return;
+    };
+    let mut events = Vec::new();
+    let mut record = |session: usize, sql: &str, rows: &[i32], reply: Option<&Reply>| {
+        let start = 2 * events.len();
+        let code = match reply {
+            Some(Reply::SqlState(code)) => Some(*code),
+            _ => None,
+        };
+        events.push(json!({
+            "session": session, "sql": sql, "rows": rows,
+            "invoke": start, "complete": start + 1,
+            "sqlstate": code, "ambiguous": matches!(reply, Some(Reply::Disconnected))
+        }));
+    };
+    record(0, "INSERT INTO t VALUES (42)", &[], None);
+    record(0, "BEGIN", &[], None);
+    for value in schedule.writes {
+        record(0, &format!("INSERT INTO t VALUES ({value})"), &[], None);
+    }
+    record(0, "COMMIT", &[], Some(&history.commit));
+    for (i, rows) in history.reads.iter().enumerate() {
+        record(i + 1, "SELECT * FROM t", rows, None);
+    }
+    let entry = json!({
+        "build": std::env::var("VEDB_BUILD").expect("set VEDB_BUILD to the tested revision"),
+        "target": "simulator", "isolation": "READ COMMITTED", "seed": schedule.seed,
+        "faults": format!("{:?}", schedule.events), "events": events
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(format!("{entry}\n").as_bytes()).unwrap();
+}
+
+#[hegel::test]
+fn generated_client_histories(tc: TestCase) {
+    let schedule = Schedule::new(tc.draw(gs::integers::<u64>()));
+    let history = play(&schedule);
+    export(&schedule, &history);
+    assert!(legal(schedule.writes, &history), "{schedule:?} {history:?}");
 }

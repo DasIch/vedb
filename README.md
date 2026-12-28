@@ -1,5 +1,7 @@
 # VEDB
 
+Before migrating, check the [PostgreSQL 18 compatibility matrix](docs/postgresql-18.md).
+
 On Apple Silicon, put `protoc` 3.x on PATH for the Raft build (tested with 3.21.12).
 Run `cargo run` and connect from another terminal with stock PostgreSQL tools.
 
@@ -71,6 +73,38 @@ It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 individual seed with `python tests/visibility.py 7`. In the same environment,
 run `python tests/extended.py` to compare libpq bindings, portal fetches and
 pipeline recovery with PostgreSQL 18.
+
+### Checking client histories
+
+Run from a clean checkout after the build above. Use fresh output paths
+for each campaign as the writers append one JSON object per schedule.
+
+```sh
+VEDB_CLIENT_HISTORY=target/client.jsonl python tests/visibility.py
+VEDB_BUILD=$(git rev-parse HEAD) VEDB_SIM_HISTORY=target/sim.jsonl \
+  HEGEL_SEED=42 HEGEL_TEST_CASES=1000 cargo test --locked --lib simulation::commit -- --test-threads=1
+python tests/test_history.py
+python tests/history.py target/client.jsonl target/sim.jsonl
+```
+
+Each history identifies the target, VEDB checkout, seed and isolation.
+Events use logical invocation and completion ticks, session numbers,
+normalized SQL on one initially empty table, integer rows, SQLSTATE
+(null on success or disconnect) and an ambiguous COMMIT flag. Statements
+run one at a time even when transaction lifetimes overlap. The independent
+checker keeps every possible committed multiset until observations exclude
+it. PostgreSQL supplies the error and protocol oracle.
+
+CI uploads both traces. The client suite exhausts all 20 merges of two
+BEGIN, INSERT, COMMIT sequences with a peer read after every step, then
+also checks random schedules. It deletes commands to shrink a mismatch.
+Replay a numbered seed as above or rerun the suite for the fixed reverse
+commit and small cases. Replay simulator seed 7 with
+`VEDB_COMMIT_SEED=7 cargo test --locked --lib replay_commit`. The low
+two bits select a crash after append, flush, apply or reply delivery.
+The simulator runs 16 fixed schedules plus Hegel cases (2,000 random
+cases nightly). These bounds exclude overlapping calls, follower reads
+and stronger isolation levels.
 
 ## Admission limits
 
@@ -341,9 +375,31 @@ vedb archive-replay 3 3 'SELECT answer FROM numbers'
 vedb archive-replay 3 5 'SELECT answer FROM numbers'
 ```
 
-The builder verifies WAL from bootstrap through the requested entry. It
-joins no cluster and reads no voter files. The byte limit covers the serialized
-image and manifest in memory, excluding the replay heap and transfer buffers.
+The two-argument form verifies WAL from bootstrap through the requested
+entry. To start from a retained base, supply its position first. For example,
+after building base 3, publish a full backup at 5 using only base 3 and
+segments 4 and 5.
+
+```sh
+vedb archive-backup 3 5 8388608
+vedb archive-replay 5 5 'SELECT answer FROM numbers'
+```
+
+For a restored history, use the new cluster and history settings and the
+published seed position as the first argument. The offline builder joins no
+cluster and reads no voter files. Keep the source base and WAL until the new
+base has passed verification and retention allows removal.
+
+The byte budget now includes replay and transfer staging. Increase previous
+image-only budgets before upgrading. The builder charges 128 KiB for scratch
+and small responses, 36 bytes per encoded checkpoint byte for decoded state
+and image copies, and 256 bytes per WAL byte for transfer and protobuf
+decoding. Replay allows for one entry's maximum checkpoint growth before
+fetching each segment. Only one segment is in flight. Success reports
+`peak_staging_bytes`, the high-water mark of these conservative charges.
+Allow extra process memory for runtime, allocator, stacks and curl overhead.
+An exhausted budget fails the build. Retry with a larger budget.
+
 VEC2 stores the last commit time, current pages, slot owners and transaction
 outcomes. VEC3 uses the same layout with a fence time in place of the
 commit time. Page headers rebuild the catalog. The builder conditionally creates
