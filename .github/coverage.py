@@ -67,7 +67,7 @@ if __name__ == "__main__":
         lines = production_lines(report)
     if not lines:
         sys.exit("Missing production coverage")
-    passed = check("Production", lines, 80)
+    passed = check("Production", lines, 85)
     if len(sys.argv) > 2 and sys.argv[2]:
         changed = {(p, n) for p in {p for p, _ in lines} for n in added_lines(sys.argv[2], p)}
         patch = {key: lines[key] for key in changed & lines.keys()}

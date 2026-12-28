@@ -448,7 +448,7 @@ them in the coverage job using the command below.
 
 ## Coverage
 
-CI requires 80% line coverage across production Rust code. Pull requests also
+CI requires 85% line coverage across production Rust code. Pull requests also
 require 90% coverage of executable lines added or modified since the merge base.
 Changes with no executable production lines only need the overall check.
 
