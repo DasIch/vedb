@@ -126,6 +126,7 @@ enum Outcome {
 #[derive(Default)]
 pub(crate) struct Core {
     pub(crate) applied: u64,
+    pub(crate) last_commit: u64,
     heap: Arc<RwLock<Heap>>,
 }
 
@@ -172,12 +173,38 @@ impl Core {
     }
 
     pub fn apply_committed(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
+        self.apply_through(lsn, data, None).map(|_| ())
+    }
+
+    // Validate the first commit beyond the inclusive limit too, but leave
+    // the heap and applied frontier at its predecessor.
+    pub(crate) fn apply_through(
+        &mut self,
+        lsn: u64,
+        data: &[u8],
+        limit: Option<u64>,
+    ) -> Result<bool, InvalidRedo> {
         if lsn != self.applied + 1 {
             return Err("noncontiguous apply");
         }
-        self.heap.write().unwrap().apply(lsn, data)?;
+        let (time, inner) = redo::split(data)?;
+        if time.is_some_and(|t| t < self.last_commit) {
+            return Err("decreasing commit time");
+        }
+        let command = redo::decode_inner(inner)?;
+        if time.is_none() && self.last_commit != 0 && command.is_commit() {
+            return Err("untimed SQL commit after timed commit");
+        }
+        let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        self.heap.write().unwrap().apply(lsn, command, beyond)?;
+        if beyond {
+            return Ok(false);
+        }
+        if let Some(time) = time {
+            self.last_commit = time;
+        }
         self.applied = lsn;
-        Ok(())
+        Ok(true)
     }
 
     pub fn decide(&self, current: &Session, query: &str, index: u64) -> Decision {
@@ -189,13 +216,21 @@ impl Core {
 }
 
 impl Heap {
-    fn apply(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
-        let (database, id, page, writer) = match redo::decode(data)? {
+    fn apply(
+        &mut self,
+        lsn: u64,
+        command: Command<'_>,
+        validate_only: bool,
+    ) -> Result<(), InvalidRedo> {
+        let (database, id, page, writer) = match command {
             Command::Noop => return Ok(()),
             Command::Outcome(writer, commit) => {
                 let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
                     return Err("invalid transaction outcome");
                 };
+                if validate_only {
+                    return Ok(());
+                }
                 self.open.remove(&writer);
                 *status = if commit {
                     Outcome::Committed(lsn)
@@ -231,6 +266,10 @@ impl Heap {
             if page[slot(i)..slot(i + 1)] != (tuple(i) as u16).to_le_bytes() {
                 return Err("invalid heap slot");
             }
+        }
+        if validate_only {
+            debug_assert!(writer.is_none());
+            return Ok(());
         }
         if let Some(writer) = writer {
             if count(&page) != self.pages.get(&key).map_or(0, count) + 1 {

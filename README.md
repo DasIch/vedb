@@ -297,9 +297,10 @@ vedb archive-replay 3 5 'SELECT answer FROM numbers'
 The builder verifies WAL from bootstrap through the requested entry. It
 joins no cluster and reads no voter files. The byte limit covers the serialized
 image and manifest in memory, excluding the replay heap and transfer buffers.
-VEC1 stores current pages, slot owners and transaction outcomes. Page headers
-rebuild the catalog. The builder conditionally creates `3.base`, verifies it
-by readback, then publishes `3.manifest` (VEM1) and reloads the backup.
+VEC2 stores the last commit time, current pages, slot owners and transaction
+outcomes. Page headers rebuild the catalog. The builder conditionally creates
+`3.base`, verifies it by readback, then publishes `3.manifest` (VEM1) and
+reloads the backup.
 Retry the same command after interruption. Conflicting objects are never
 overwritten.
 
@@ -325,6 +326,27 @@ and an empty or absent destination directory.
 ```sh
 vedb archive-restore 4 10 recovered 6201,6202,6203
 ```
+
+To include every commit through a UTC instant, replace the position with
+`utc-us:` followed by microseconds since the Unix epoch. For example, to
+include all commits tied at 2023-11-14 22:13:20 UTC, run
+
+```sh
+vedb archive-restore 4 utc-us:1700000000000000 recovered 6201,6202,6203
+```
+
+Choose a base whose last timestamped commit is at or before the target.
+Older VEC1 bases still support position restores. Each leader records the
+greater of its clock reading and the last applied commit time in WAL.
+These labels can repeat across elections and can differ from wall time.
+Use a commit position to separate ties.
+
+Time restore verifies contiguous WAL through the first strictly later
+SQL commit and excludes that commit. The printed position is its immediate
+predecessor, which can be a barrier or provisional write. If the archive
+ends at a commit stamped T, it proves coverage only through T minus one
+microsecond. The command reports that limit and refuses an unproven target.
+Idle time alone never advances coverage.
 
 Record the printed `cluster` and `history` values. Each run generates a fresh
 pair. After success, set `VEDB_CLUSTER_ID` and `VEDB_ARCHIVE_HISTORY` to those

@@ -1,4 +1,4 @@
-//! VEC1 stores one current image per page in allocation order. Page headers
+//! VEC2 stores one current image per page in allocation order. Page headers
 //! rebuild the catalog. For append-only inserts the slot owner and outcome
 //! are the undo information: an aborted slot stays physically present.
 use super::*;
@@ -13,7 +13,7 @@ fn word(input: &mut &[u8]) -> io::Result<u64> {
 impl Core {
     pub(crate) fn checkpoint(&self, budget: u64) -> io::Result<Vec<u8>> {
         let heap = self.heap.read().unwrap();
-        let size = 28
+        let size = 36
             + heap.pages.len() * (19 + SIZE)
             + heap.writers.len() * 24
             + heap.outcomes.len() * 16;
@@ -21,7 +21,8 @@ impl Core {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
-        bytes.extend(b"VEC1");
+        bytes.extend(b"VEC2");
+        bytes.extend(self.last_commit.to_le_bytes());
         bytes.extend(self.applied.to_le_bytes());
         bytes.extend((heap.pages.len() as u64).to_le_bytes());
         bytes.extend((heap.outcomes.len() as u64).to_le_bytes());
@@ -52,7 +53,11 @@ impl Core {
 
     pub(crate) fn restore(position: u64, bytes: &[u8]) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
-        let mut input = bytes.strip_prefix(b"VEC1").ok_or_else(invalid)?;
+        let (last_commit, mut input) = if let Some(mut input) = bytes.strip_prefix(b"VEC2") {
+            (word(&mut input)?, input)
+        } else {
+            (0, bytes.strip_prefix(b"VEC1").ok_or_else(invalid)?)
+        };
         if word(&mut input)? != position {
             return Err(invalid());
         }
@@ -63,16 +68,15 @@ impl Core {
         for expected in 0..pages {
             let (image, rest) = input.split_at_checked(19 + SIZE).ok_or_else(invalid)?;
             input = rest;
-            let Command::Image(db, id, mut page, None) =
-                redo::decode(image).map_err(io::Error::other)?
-            else {
+            let command = redo::decode(image).map_err(io::Error::other)?;
+            let Command::Image(db, id, mut page, None) = command else {
                 return Err(invalid());
             };
             let lsn = word(&mut page)?;
             if id != expected || !(1..=position).contains(&lsn) {
                 return Err(invalid());
             }
-            heap.apply(lsn, image).map_err(io::Error::other)?;
+            heap.apply(lsn, command, false).map_err(io::Error::other)?;
             databases.push(db);
         }
         for _ in 0..outcomes {
@@ -104,6 +108,7 @@ impl Core {
         }
         Ok(Self {
             applied: position,
+            last_commit,
             heap: Arc::new(RwLock::new(heap)),
         })
     }

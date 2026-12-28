@@ -140,7 +140,7 @@ impl<W: Wal> Node<W> {
         result
     }
 
-    // A provisional writer needs exactly one ten-byte outcome, independent
+    // A provisional writer needs exactly one bounded outcome, independent
     // of insert count. Allow a block for each of append and commit Ready.
     fn admit(&self, redo: &[u8]) -> bool {
         use crate::core::redo::{Command, decode};
@@ -155,6 +155,14 @@ impl<W: Wal> Node<W> {
             .permits(redo.len() as u64 + OVERHEAD, writers * OVERHEAD, index)
     }
 
+    fn decide(&self, session: &Session, query: &str) -> crate::core::Decision {
+        let mut decision = self.core.decide(session, query, self.voter.next_index());
+        decision.proposal = decision
+            .proposal
+            .map(|redo| crate::core::redo::stamp(redo, self.core.last_commit));
+        decision
+    }
+
     fn execute(&mut self, session: &mut Session, query: &str) -> Result<ResultSet, Diagnostic> {
         let unavailable = |message| Diagnostic {
             code: "58030",
@@ -164,7 +172,7 @@ impl<W: Wal> Node<W> {
         if self.failed {
             return Err(unavailable("storage unavailable"));
         }
-        let decision = self.core.decide(session, query, self.voter.next_index());
+        let decision = self.decide(session, query);
         if let Some(redo) = decision.proposal {
             if !self.admit(&redo) {
                 session.fail();

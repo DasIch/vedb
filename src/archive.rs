@@ -334,13 +334,32 @@ fn spawn(
 
 /// Bootstrap three new voters from an inclusive SQL commit.
 pub fn restore(base: u64, target: u64, path: &std::path::Path, peers: [u16; 3]) -> io::Result<()> {
+    restore_cut(base, Cut::Commit(target), path, peers)
+}
+
+pub fn restore_time(
+    base: u64,
+    micros: u64,
+    path: &std::path::Path,
+    peers: [u16; 3],
+) -> io::Result<()> {
+    restore_cut(base, Cut::Time(micros), path, peers)
+}
+
+enum Cut {
+    Replay(Option<u64>),
+    Commit(u64),
+    Time(u64),
+}
+
+fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: [u16; 3]) -> io::Result<()> {
     let archive = Archive::config(None)?;
-    if target <= base {
+    if matches!(cut, Cut::Commit(target) if target <= base) {
         return Err(io::Error::other("SQL commit must follow base"));
     }
     let budget = crate::config::restore_bytes()?;
     let initial = archive.load_bounded(base, budget)?;
-    let (mut core, _) = replay_to(&archive, initial, Some(target), true)?;
+    let (mut core, target) = replay_to(&archive, initial, cut)?;
     core.abort_open();
     let mut random = std::fs::File::open("/dev/urandom")?;
     let mut fresh = |old| loop {
@@ -410,40 +429,63 @@ pub(crate) fn replay(archive: &Archive, target: Option<u64>) -> io::Result<(Core
 }
 
 fn resume(archive: &Archive, core: Core, target: Option<u64>) -> io::Result<(Core, u64)> {
-    replay_to(archive, core, target, false)
+    replay_to(archive, core, Cut::Replay(target))
 }
 
-fn replay_to(
-    archive: &Archive,
-    mut core: Core,
-    target: Option<u64>,
-    require_commit: bool,
-) -> io::Result<(Core, u64)> {
+fn replay_to(archive: &Archive, mut core: Core, cut: Cut) -> io::Result<(Core, u64)> {
+    let target = match cut {
+        Cut::Replay(index) => index,
+        Cut::Commit(index) => Some(index),
+        Cut::Time(t) if core.last_commit == 0 || core.last_commit > t => {
+            return Err(io::Error::other(
+                "no coverage from this base, need a timestamped base at or before target",
+            ));
+        }
+        Cut::Time(_) => None,
+    };
+    let limit = match cut {
+        Cut::Time(t) => Some(t),
+        _ => None,
+    };
     let mut position = core.applied;
     if target.is_some_and(|t| t < position) {
         return Err(io::Error::other("target precedes base"));
     }
     while target != Some(position) {
         let index = position + 1;
-        let Some(bytes) = archive.request(index, None)? else {
+        let floor = core.last_commit;
+        let coverage = || format!("unverified target, covered through utc-us:{}", floor - 1);
+        let checked = |error: io::Error| match cut {
+            Cut::Time(_) => io::Error::other(format!("{}: {error}", coverage())),
+            _ => error,
+        };
+        let Some(bytes) = archive.request(index, None).map_err(checked)? else {
+            if matches!(cut, Cut::Time(_)) {
+                return Err(io::Error::other(coverage()));
+            }
             if target.is_some() {
                 return Err(io::Error::other(format!("missing segment {index}")));
             }
             break;
         };
-        let entry = archive.verify(index, &bytes)?;
+        let entry = archive.verify(index, &bytes).map_err(checked)?;
         let redo = match entry.get_entry_type() {
             EntryType::EntryNormal => entry.data.as_ref(),
             EntryType::EntryConfChangeV2 => &[],
             _ => return Err(io::Error::other("unsupported membership entry")),
         };
-        core.apply_committed(index, redo)
-            .map_err(io::Error::other)?;
-        if require_commit && target == Some(index) {
-            use crate::core::redo::{Command::*, decode};
-            if !matches!(decode(redo), Ok(Outcome(_, true) | Image(_, _, _, None))) {
-                return Err(io::Error::other("target is not a SQL commit"));
-            }
+        if !core
+            .apply_through(index, redo, limit)
+            .map_err(io::Error::other)
+            .map_err(checked)?
+        {
+            break;
+        }
+        if matches!(cut, Cut::Commit(_))
+            && target == Some(index)
+            && !crate::core::redo::decode(redo).is_ok_and(|command| command.is_commit())
+        {
+            return Err(io::Error::other("target is not a SQL commit"));
         }
         position = index;
     }

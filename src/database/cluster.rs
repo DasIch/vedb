@@ -174,10 +174,9 @@ impl<W: Wal> Replica<W> {
                         request.target = self.node.voter.next_index() - 1;
                         request.stage = Stage::Barrier(session, sql);
                     } else {
-                        let mut decision =
-                            self.node
-                                .core
-                                .decide(&session, &sql, self.node.voter.next_index());
+                        // The barrier has applied the authoritative prefix. The
+                        // request gate stays held through apply of this proposal.
+                        let mut decision = self.node.decide(&session, &sql);
                         decision.session.term = request.term;
                         let Some(redo) = decision.proposal.take() else {
                             return Ok(Some(Ok(decision)));
