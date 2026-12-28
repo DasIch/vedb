@@ -397,3 +397,107 @@ fn reject_invalid_fence_labels_and_lengths() {
     record.push(0);
     assert!(core.apply_committed(1, &record).is_err());
 }
+
+#[test]
+fn rejected_extensions_leave_the_catalog_unchanged() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "CREATE TABLE t(v int)").unwrap();
+    let before = core.heap.lock().unwrap().tables.clone();
+    for sql in [
+        "CREATE EXTENSION hstore",
+        "CREATE EXTENSION IF NOT EXISTS hstore",
+    ] {
+        step(&mut core, &mut session, "BEGIN").unwrap();
+        let decision = core.decide(&session, sql, core.applied + 1);
+        assert!(decision.proposal.is_none());
+        assert_eq!(decision.reply.err().unwrap().code, "0A000");
+        session = decision.session;
+        assert_eq!(session.status(), b'E');
+        step(&mut core, &mut session, "ROLLBACK").unwrap();
+        assert!(core.heap.lock().unwrap().tables == before);
+    }
+}
+
+#[hegel::test]
+fn scalar_precedence_and_utf8_errors(tc: TestCase) {
+    let [a, b, c] = std::array::from_fn(|_| i32::from(tc.draw(gs::integers::<i16>())));
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (expr, value) in [
+        (format!("{a} + {b} * {c}"), a + b * c),
+        (format!("({a} - {b}) * {c}"), (a - b) * c),
+        (format!("- ({a} / 2) % 7"), -(a / 2) % 7),
+        (format!("{a} - {b} - {c}"), a - b - c),
+    ] {
+        let sql = format!("SELECT {expr} AS \"π\"\";界\"");
+        let result = step(&mut core, &mut session, &sql).unwrap();
+        assert_eq!(result.column.as_deref(), Some("π\";界"));
+        assert_eq!(result.collect_rows(), [value]);
+        let error = step(&mut core, &mut session, &format!("{sql} )"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.code, error.position),
+            ("42601", sql.chars().count() + 2)
+        );
+    }
+}
+
+#[test]
+fn quoted_text_and_lexical_settings() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (sql, expected, name) in [
+        ("SELECT $$a;π$$;", "a;π", "?column?"),
+        ("SELECT $π_1$a;$$--$π_1$ AS Foo", "a;$$--", "foo"),
+        (
+            "SELECT 'can''t;\\n' \"X\" /* comment /* nested */ ; */ -- ;",
+            "can't;\\n",
+            "X",
+        ),
+        (
+            "SHOW standard_conforming_strings",
+            "on",
+            "standard_conforming_strings",
+        ),
+        ("SHOW client_encoding", "UTF8", "client_encoding"),
+        ("SHOW server_encoding", "UTF8", "server_encoding"),
+    ] {
+        let result = step(&mut core, &mut session, sql).unwrap();
+        assert_eq!(result.text.as_deref(), Some(expected));
+        assert_eq!(result.column.as_deref(), Some(name));
+    }
+    let alias = "π".repeat(34);
+    let result = step(&mut core, &mut session, &format!("select 1 as \"{alias}\"")).unwrap();
+    assert_eq!(result.column.unwrap(), "π".repeat(31));
+}
+
+#[test]
+fn scalar_failures_and_limits() {
+    let core = Core::default();
+    let session = Session::default();
+    for (sql, code) in [
+        ("SELECT 1 / 0", "22012"),
+        ("SELECT 2147483647 + 1", "22003"),
+        ("SELECT -2147483648 / -1", "22003"),
+        ("SELECT 1 + ;", "42601"),
+        ("SELECT (1 + 2", "42601"),
+        ("SELECT 42foo", "42601"),
+        ("SELECT $tag$unterminated", "42601"),
+        ("SELECT 1 AS \"a", "42601"),
+        ("SELECT 1 AS \"\"", "42601"),
+        ("SELECT 1 AS", "42601"),
+        ("SELECT 1 /*", "42601"),
+        ("SELECT 1 + π", "42703"),
+        ("SELECT $$a;b$$; SELECT 2", "0A000"),
+        ("SELECT NULL", "0A000"),
+        ("SET standard_conforming_strings = off", "0A000"),
+        (&format!("SELECT {}1", "(".repeat(40)), "54001"),
+        (&format!("SELECT {}1", "1 + ".repeat(128)), "54000"),
+    ] {
+        let decision = core.decide(&session, sql, 1);
+        assert!(decision.proposal.is_none());
+        assert_eq!(decision.reply.err().unwrap().code, code, "{sql}");
+    }
+}

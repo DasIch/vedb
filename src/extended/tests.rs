@@ -79,12 +79,19 @@ async fn connect(
             .unwrap(),
     ));
     let (socket, _) = listener.accept().await.unwrap();
-    let task = tokio::spawn(session(socket, db, false, pool, None));
+    let task = tokio::spawn(session(
+        socket,
+        db,
+        false,
+        pool,
+        Arc::new(Semaphore::new(1)),
+        None,
+    ));
     conn.write_all(b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0")
         .await
         .unwrap();
     conn.flush().await.unwrap();
-    read(&mut conn, b"RSSSSZ").await;
+    read(&mut conn, b"RSSSSKZ").await;
     (conn, task)
 }
 

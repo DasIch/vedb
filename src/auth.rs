@@ -265,28 +265,32 @@ impl Auth {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
     mod fixtures {
         include!("../tests/fixtures/sql_auth.rs");
     }
+    pub(crate) fn fixture(root: &Path) -> Arc<Auth> {
+        fixtures::certificate(root);
+        fixtures::registry(root, "valid", 0);
+        Auth::from_files(
+            root,
+            0,
+            root.join("server.crt"),
+            root.join("server.key"),
+            root.join("roles"),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn standalone_handshake() {
         use crate::{Server, listen};
         use fixtures::{client, sql};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
-        fixtures::certificate(&root);
-        fixtures::registry(&root, "valid", 0);
-        let auth = Auth::from_files(
-            &root,
-            0,
-            root.join("server.crt"),
-            root.join("server.key"),
-            root.join("roles"),
-        )
-        .unwrap();
+        let auth = fixture(&root);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let db = Server::Local(Arc::new(tokio::sync::Mutex::new(
@@ -299,6 +303,17 @@ mod tests {
             Arc::new(Semaphore::new(1 << 20)),
             Some(auth),
         ));
+        // Even a valid backend key must travel over TLS on this listener.
+        let (backend, key) = crate::cancel::Backend::register().unwrap();
+        let signal = backend.begin();
+        let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        plain.write_u32(16).await.unwrap();
+        plain.write_u32(80877102).await.unwrap();
+        plain.write_all(&key).await.unwrap();
+        assert_eq!(plain.read(&mut [0]).await.unwrap(), 0);
+        assert!(!*signal.borrow());
         tokio::task::spawn_blocking(move || {
             let command = || client(&root, port, "valid");
             assert!(sql(&mut command(), "SELECT 42").status.success());

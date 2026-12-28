@@ -19,6 +19,12 @@ def observe(conn, result):
 def libpq(conn, seed):
     rng = random.Random(seed)
     yield observe(conn, conn.exec_(b"CREATE TABLE t(v int)"))
+    for name, query in [(b"expr", b'SELECT 2+3*4 AS "MixedCase"'),
+                        (b"quoted", b'SELECT $q$a;$1$q$ AS "Text"'),
+                        (b"runtime", b"SELECT 1 / 0")]:
+        yield observe(conn, conn.prepare(name, query))
+        yield observe(conn, conn.describe_prepared(name))
+        yield observe(conn, conn.exec_prepared(name, []))
     yield observe(conn, conn.prepare(b"put", b"INSERT INTO t VALUES ($1)"))
     yield observe(conn, conn.describe_prepared(b"put"))
     yield observe(conn, conn.prepare(b"echo", b"SELECT $1", [23]))
