@@ -8,9 +8,19 @@ struct Disk {
     bytes: BTreeMap<usize, Page>,
     short: Option<usize>,
     writes: Vec<u64>,
+    fail_sync: bool,
 }
 
 impl Backing for Arc<Mutex<Disk>> {
+    fn sync(&self) -> Result<(), &'static str> {
+        if self.lock().unwrap().fail_sync {
+            return Err("sync failed");
+        }
+        Ok(())
+    }
+    fn matches(&self, id: usize, image: &Page) -> Result<bool, InvalidRedo> {
+        Ok(self.lock().unwrap().bytes.get(&id) == Some(image))
+    }
     fn read(&self, id: usize, page: &mut Page) -> Result<(), InvalidRedo> {
         *page = self.lock().unwrap().bytes[&id];
         Ok(())
@@ -76,7 +86,7 @@ fn scan_recycles_cold_frames_and_rejects_bad_reads() {
     let db = DatabaseId::default();
     let (mut pages, disk) = cache(2, 1);
     for id in 0..10 {
-        pages.install(db, id, [id as u8; SIZE]).unwrap();
+        pages.install(db, id, [id as u8 + 1; SIZE]).unwrap();
     }
     pages.pin(db, 9, false).unwrap();
     for id in 0..9 {
@@ -125,4 +135,126 @@ fn only_applied_images_are_flushed_even_after_short_write() {
             .unwrap()
             .contains("peak=1 ")
     );
+}
+
+#[test]
+fn writeback_requires_the_committed_lsn_and_a_covering_image() {
+    let (mut pages, disk) = cache(1, 1);
+    let db = DatabaseId::default();
+    pages.install(db, 0, [1; SIZE]).unwrap();
+    let position = pages.directory[0].lsn;
+    pages.directory[0].first_image = position + 1;
+    assert_eq!(
+        pages.sync(position, SyncPoint::EndOfRecovery),
+        Err("missing first-dirty image")
+    );
+    pages.directory[0].first_image = position;
+    pages.directory[0].lsn += 1;
+    assert_eq!(
+        pages.sync(position, SyncPoint::EndOfRecovery),
+        Err("uncommitted heap page")
+    );
+    assert!(disk.lock().unwrap().writes.is_empty());
+}
+
+#[test]
+fn first_dirty_survives_eviction_until_the_covering_sync() {
+    let (mut pages, disk) = cache(1, 1);
+    let db = DatabaseId::default();
+    let page = |position: u64| {
+        let mut bytes = [0; SIZE];
+        bytes[..8].copy_from_slice(&position.to_le_bytes());
+        bytes
+    };
+    pages.install(db, 0, page(1)).unwrap();
+    pages.install(db, 1, page(2)).unwrap();
+    pages.install(db, 0, page(3)).unwrap();
+    assert_eq!(pages.directory[0].first_image, 1);
+    assert_eq!(pages.pool.first_images, 2);
+    disk.lock().unwrap().fail_sync = true;
+    assert_eq!(pages.sync(3, SyncPoint::EndOfRecovery), Err("sync failed"));
+    assert_eq!(pages.pool.synced_through, 0);
+    disk.lock().unwrap().fail_sync = false;
+    pages.sync(3, SyncPoint::EndOfRecovery).unwrap();
+    assert_eq!(pages.pool.synced_through, 3);
+    assert!(pages.install(db, 0, page(3)).is_err());
+    pages.install(db, 0, page(4)).unwrap();
+    assert_eq!(pages.directory[0].first_image, 4);
+    assert_eq!(pages.pool.first_images, 3);
+    disk.lock().unwrap().bytes.insert(1, page(99));
+    assert_eq!(
+        pages.pin(db, 1, true).unwrap_err(),
+        "heap page LSN mismatch"
+    );
+}
+
+#[hegel::test]
+fn torn_page_and_second_crash_during_repair(tc: TestCase) {
+    let cut = tc.draw(gs::integers::<usize>().max_value(SIZE - 1));
+    let second_cut = tc.draw(gs::integers::<usize>().max_value(SIZE - 1));
+    let mut clean = Core::default();
+    let mut writer = Session::default();
+    let mut other = Session::default();
+    let apply = |core: &mut Core, session: &mut Session, sql: &str| {
+        let index = core.applied + 1;
+        let decision = core.decide(session, sql, index);
+        decision.reply.unwrap();
+        *session = decision.session;
+        if let Some(data) = &decision.proposal {
+            core.apply_committed(index, data).unwrap();
+        }
+        decision.proposal
+    };
+    apply(&mut clean, &mut writer, "create table t(v int)");
+    apply(&mut clean, &mut writer, "begin");
+    apply(&mut clean, &mut writer, "insert into t values(10)");
+    let base = clean.checkpoint(8192).unwrap();
+    let suffix = [
+        apply(&mut clean, &mut other, "insert into t values(20)").unwrap(),
+        apply(&mut clean, &mut writer, "insert into t values(30)").unwrap(),
+    ];
+    let (pages, disk) = cache(1, 1);
+    let replay = |pages| {
+        let mut core = Core::restore_into(2, &base, pages).unwrap();
+        for data in &suffix {
+            core.apply_committed(core.applied + 1, data).unwrap();
+        }
+        assert_eq!(core.heap.lock().unwrap().pages.directory[0].first_image, 3);
+        core
+    };
+    let first = replay(pages);
+    disk.lock().unwrap().short = Some(cut);
+    assert!(first.sync_heap(SyncPoint::EndOfRecovery).is_err());
+    drop(first);
+
+    let reopen = || Pages::buffered(1, 1, Box::new(disk.clone()));
+    // Tear the repair itself, either at seed writeback or on the suffix
+    // if the first write happened to leave the complete seed intact.
+    disk.lock().unwrap().short = Some(second_cut);
+    if let Ok(mut second) = Core::restore_into(2, &base, reopen()) {
+        for data in &suffix {
+            second.apply_committed(second.applied + 1, data).unwrap();
+        }
+        assert!(second.sync_heap(SyncPoint::EndOfRecovery).is_err());
+    }
+    assert!(disk.lock().unwrap().short.is_none());
+    let mut repaired = replay(reopen());
+    repaired.sync_heap(SyncPoint::EndOfRecovery).unwrap();
+    assert_eq!(
+        repaired.checkpoint(8192).unwrap(),
+        clean.checkpoint(8192).unwrap()
+    );
+    assert_eq!(repaired.unfinished(), [2]);
+    let read = |core: &Core| {
+        core.decide(&other, "select * from t", core.applied + 1)
+            .reply
+            .unwrap()
+            .collect_rows()
+    };
+    assert_eq!(read(&repaired), [20]);
+    // The healthy leader may still commit a writer after follower recovery.
+    repaired
+        .apply_committed(5, &crate::core::outcome(2, true))
+        .unwrap();
+    assert_eq!(read(&repaired), [10, 20, 30]);
 }

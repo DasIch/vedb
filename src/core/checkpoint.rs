@@ -129,6 +129,9 @@ impl Core {
                 return Err(invalid());
             }
         }
+        heap.pages
+            .sync(position, buffer::SyncPoint::RestoredSeed)
+            .map_err(io::Error::other)?;
         Ok(Self {
             applied: position,
             last_time,

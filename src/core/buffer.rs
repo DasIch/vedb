@@ -7,6 +7,18 @@ use std::sync::Arc;
 pub(crate) trait Backing: Send + Sync {
     fn read(&self, id: usize, page: &mut Page) -> Result<(), InvalidRedo>;
     fn write(&self, id: usize, page: &Page) -> Result<(), InvalidRedo>;
+    fn sync(&self) -> Result<(), InvalidRedo>;
+    // Only during replay. Missing or partial pages can always be rebuilt.
+    fn matches(&self, _id: usize, _image: &Page) -> Result<bool, InvalidRedo> {
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SyncPoint {
+    RestoredSeed,
+    EndOfRecovery,
+    AppliedBatch,
 }
 
 pub(super) type Pin = Arc<Page>;
@@ -34,19 +46,38 @@ struct Pool {
     evictions: u64,
     reads: u64,
     writes: u64,
+    reused: u64,
+    syncs: u64,
+    first_images: u64,
+    pending: usize,
+    synced_through: u64,
 }
 
 struct Limits {
     capacity: usize,
     dirty: usize,
     backing: Box<dyn Backing>,
+    recovering: bool,
+}
+
+fn lsn(page: &Page) -> u64 {
+    u64::from_le_bytes(page[..8].try_into().unwrap())
+}
+
+struct Meta {
+    owner: DatabaseId,
+    checksum: u32,
+    lsn: u64,
+    // The full image that starts redo for this page after the last sync.
+    // Eviction does not advance this boundary.
+    first_image: u64,
 }
 
 // Page numbers are allocated globally. Keep identity and checksum outside
 // replaceable frames, so a stale, torn or misdirected read cannot be used.
 #[derive(Default)]
 pub(crate) struct Pages {
-    directory: Vec<(DatabaseId, u32)>,
+    directory: Vec<Meta>,
     pool: Pool,
     // Offline archive replay has its own staging policy and no data file.
     limits: Option<Limits>,
@@ -60,6 +91,7 @@ impl Pages {
                 capacity,
                 dirty,
                 backing,
+                recovering: true,
             }),
             ..Self::default()
         }
@@ -70,7 +102,7 @@ impl Pages {
     }
 
     pub(super) fn database(&self, id: usize) -> DatabaseId {
-        self.directory[id].0
+        self.directory[id].owner
     }
 
     pub(super) fn stats(&self) -> String {
@@ -81,7 +113,7 @@ impl Pages {
             .map(|f| Arc::strong_count(&f.page) - 1)
             .sum();
         format!(
-            "pages={} resident={} peak={} dirty={} peak_dirty={} pins={} evictions={} reads={} writes={}",
+            "pages={} resident={} peak={} dirty={} peak_dirty={} pins={} evictions={} reads={} writes={} reused={} syncs={} first_images={}",
             self.len(),
             pool.frames.len(),
             pool.peak,
@@ -90,7 +122,10 @@ impl Pages {
             pins,
             pool.evictions,
             pool.reads,
-            pool.writes
+            pool.writes,
+            pool.reused,
+            pool.syncs,
+            pool.first_images
         )
     }
 
@@ -100,17 +135,20 @@ impl Pages {
         id: usize,
         scan: bool,
     ) -> Result<Pin, InvalidRedo> {
-        let &(owner, checksum) = self.directory.get(id).ok_or("missing page")?;
-        if owner != db {
+        let meta = self.directory.get(id).ok_or("missing page")?;
+        if meta.owner != db {
             return Err("wrong database for page");
         }
         let pool = &mut self.pool;
         if !pool.frames.contains_key(&id) {
             let limits = self.limits.as_ref().expect("only buffered pages evict");
-            pool.make_room(limits)?;
+            pool.make_room(limits, &self.directory)?;
             let mut page = [0; super::SIZE];
             limits.backing.read(id, &mut page)?;
-            if crc32fast::hash(&page) != checksum {
+            if lsn(&page) != meta.lsn {
+                return Err("heap page LSN mismatch");
+            }
+            if crc32fast::hash(&page) != meta.checksum {
                 return Err("heap page checksum mismatch");
             }
             pool.reads += 1;
@@ -132,6 +170,38 @@ impl Pages {
         Ok(frame.page.clone())
     }
 
+    // A data flush is not permission to discard journal history. On
+    // restart the complete committed prefix still supplies page identities,
+    // checksums, first images and transaction outcomes.
+    pub(super) fn sync(&mut self, applied: u64, point: SyncPoint) -> Result<(), InvalidRedo> {
+        const GROUP: usize = 256;
+        let Some(limits) = &mut self.limits else {
+            return Ok(());
+        };
+        let pool = &mut self.pool;
+        if point == SyncPoint::AppliedBatch && (limits.recovering || pool.pending < GROUP) {
+            return Ok(());
+        }
+        if pool.pending != 0 {
+            let dirty: Vec<_> = pool
+                .frames
+                .iter()
+                .filter_map(|(&id, frame)| frame.dirty.then_some(id))
+                .collect();
+            for id in dirty {
+                pool.flush(limits, id, &self.directory[id])?;
+            }
+            limits.backing.sync()?;
+            pool.syncs += 1;
+            pool.synced_through = applied;
+            pool.pending = 0;
+        }
+        if point == SyncPoint::EndOfRecovery {
+            limits.recovering = false;
+        }
+        Ok(())
+    }
+
     // Only called by committed replay (including validated seeds). Proposed
     // images are private copies and never enter the writeback set.
     pub(super) fn install(
@@ -141,6 +211,11 @@ impl Pages {
         page: Page,
     ) -> Result<(), InvalidRedo> {
         let pool = &mut self.pool;
+        let position = lsn(&page);
+        let old = self.directory.get(id);
+        if old.is_some_and(|meta| position <= meta.lsn) {
+            return Err("non-increasing heap page LSN");
+        }
         let previous = pool.frames.get(&id);
         if previous.is_some_and(Frame::pinned) {
             return Err("cannot replace pinned page");
@@ -149,14 +224,29 @@ impl Pages {
         let clean = previous.is_none_or(|f| !f.dirty);
         if let Some(limits) = &self.limits {
             if new {
-                pool.make_room(limits)?;
+                pool.make_room(limits, &self.directory)?;
             }
             if clean && pool.dirty == limits.dirty {
                 let victim = pool.victim(true)?;
-                pool.flush(limits, victim)?;
+                pool.flush(limits, victim, &self.directory[victim])?;
             }
         }
-        let meta = (db, crc32fast::hash(&page));
+        // VED2 uses complete images for subsequent appends too. Only the
+        // first committed one in a generation is the repair anchor.
+        let first_image = match old {
+            Some(meta) if meta.lsn > pool.synced_through => meta.first_image,
+            _ => {
+                pool.first_images += 1;
+                position
+            }
+        };
+        let meta = Meta {
+            owner: db,
+            checksum: crc32fast::hash(&page),
+            lsn: position,
+            first_image,
+        };
+        pool.pending += 1;
         if id == self.directory.len() {
             self.directory.push(meta);
         } else {
@@ -198,21 +288,31 @@ impl Pool {
             .ok_or("all eligible frames pinned")
     }
 
-    fn flush(&mut self, limits: &Limits, id: usize) -> Result<(), InvalidRedo> {
+    fn flush(&mut self, limits: &Limits, id: usize, meta: &Meta) -> Result<(), InvalidRedo> {
         let frame = self.frames.get_mut(&id).unwrap();
         if frame.dirty {
-            limits.backing.write(id, &frame.page)?;
+            if meta.first_image <= self.synced_through || meta.first_image > meta.lsn {
+                return Err("missing first-dirty image");
+            }
+            if lsn(&frame.page) != meta.lsn {
+                return Err("uncommitted heap page");
+            }
+            if limits.recovering && limits.backing.matches(id, &frame.page)? {
+                self.reused += 1;
+            } else {
+                limits.backing.write(id, &frame.page)?;
+                self.writes += 1;
+            }
             frame.dirty = false;
             self.dirty -= 1;
-            self.writes += 1;
         }
         Ok(())
     }
 
-    fn make_room(&mut self, limits: &Limits) -> Result<(), InvalidRedo> {
+    fn make_room(&mut self, limits: &Limits, directory: &[Meta]) -> Result<(), InvalidRedo> {
         if self.frames.len() == limits.capacity {
             let id = self.victim(false)?;
-            self.flush(limits, id)?;
+            self.flush(limits, id, &directory[id])?;
             self.frames.remove(&id);
             self.evictions += 1;
         }

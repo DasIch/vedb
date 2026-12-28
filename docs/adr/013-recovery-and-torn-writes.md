@@ -24,3 +24,35 @@ Tear a data-page write with its WAL intact, then crash again during repair. Veri
 - <https://www.postgresql.org/docs/18/wal-configuration.html>
 - <https://sqlite.org/wal.html>
 - <https://dev.mysql.com/doc/refman/8.4/en/innodb-doublewrite-buffer.html>
+
+## Local heap repair
+
+The rebuildable `heap.v1` file stores version 1 heap images at 4096-byte
+offsets indexed by global page number. On restart, the verified seed and
+committed Raft prefix reconstruct the database ID, page LSN and CRC32 for
+each page. Before skipping a recovery write, compare all 4096 bytes with
+the committed image. This also handles a valid but unrelated page at the
+same LSN. A crash during repair can leave any prefix of a page written.
+The next restart repeats the same verification from authoritative inputs.
+An unreadable file or failed write or sync stops recovery.
+
+A validated seed establishes a checkpoint boundary. Track the first
+committed full image for each page after that boundary and after each
+successful heap sync. Keep that LSN across eviction and subsequent dirtying
+until sync succeeds. Writeback checks the frame LSN against the committed
+page directory and requires a covering first image. VED2 continues to log
+full physical images for later appends too, so replay can coalesce repairs
+to the latest resident image. WAL volume per insert is unchanged. The
+heap sync boundary alone cannot advance the journal retention watermark
+or replace full replay. Durable local checkpoint publication is separate
+work under [ADR 014](014-checkpoint-and-log-truncation.md).
+
+Each nonempty Raft Ready batch requires one journal sync before releasing
+committed entries for application. Heap writes can follow on eviction.
+Group the remaining writes and synchronize the heap at seed restore, at
+the end of recovery and after batches covering at least 256 new images.
+SQL durability depends on committed redo, so a group can remain partially
+filled across a crash. This introduces no new WAL, peer, seed or archive
+encoding under [ADR 024](024-format-upgrades.md). Earlier binaries ignore
+the local data file. Newer binaries replay and validate it after downgrade
+or upgrade, with no change to the recovery chain.

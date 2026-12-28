@@ -124,6 +124,15 @@ impl Core {
         }
     }
 
+    pub(crate) fn sync_heap(&self, point: buffer::SyncPoint) -> std::io::Result<()> {
+        self.heap
+            .lock()
+            .unwrap()
+            .pages
+            .sync(self.applied, point)
+            .map_err(std::io::Error::other)
+    }
+
     pub(crate) fn commit_floor(&self) -> u64 {
         self.last_time + u64::from(self.fenced)
     }

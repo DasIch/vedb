@@ -137,8 +137,9 @@ fn restored_voters_start_at_the_sql_cut_with_fresh_membership() {
         let path = root.join(id.to_string());
         let (_, mut identity) = membership::identity(&path, id, ports, 17, false).unwrap();
         let store = MemStorage::new();
-        let (restored, seed) = Cluster::load_seed(&path, &mut identity, &store).unwrap();
+        let (index, seed) = Cluster::load_seed(&path, &mut identity, &store).unwrap();
         assert_eq!(seed.as_deref(), Some(image.as_slice()));
+        let restored = Core::restore(index, seed.as_ref().unwrap()).unwrap();
         assert_eq!(restored.applied, cut);
         assert_eq!(store.rl().hard_state().commit, cut);
         assert_eq!(store.first_index().unwrap(), cut + 1);
@@ -1277,4 +1278,48 @@ fn cancel_quorum_wait_keeps_writer_for_rollback() {
     assert_eq!(session.status(), b'E');
     sim.sql(leader, &mut session, "rollback");
     assert!(sim.sql(leader, &mut session, "select * from t").is_empty());
+}
+
+#[test]
+fn restarted_follower_keeps_the_writer_until_commit_or_promotion() {
+    for promote in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut writer = Session::default();
+        sim.sql(leader, &mut writer, "create table t(v int)");
+        sim.sql(leader, &mut writer, "begin");
+        sim.sql(leader, &mut writer, "insert into t values(19)");
+        sim.tick();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("heap.v1"), [0xff; 2048]).unwrap();
+        let disk = std::mem::take(&mut sim.members[1].node.journal);
+        let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
+        replay_segment(&disk.durable, true, &store).unwrap();
+        let mut follower = Replica::recover(2, store, disk).unwrap();
+        follower.node.core = Core::with_pages(heap_file::open(path).unwrap());
+        follower.drive(|_| {}).unwrap();
+        follower
+            .node
+            .core
+            .sync_heap(SyncPoint::EndOfRecovery)
+            .unwrap();
+        assert_eq!(follower.node.core.open_count(), 1);
+        assert_eq!(std::fs::metadata(path.join("heap.v1")).unwrap().len(), 4096);
+        sim.members[1] = follower;
+        if promote {
+            sim.crash(leader);
+            assert_eq!(sim.elect(), 1);
+            assert!(
+                sim.sql(1, &mut Session::default(), "select * from t")
+                    .is_empty()
+            );
+        } else {
+            sim.sql(leader, &mut writer, "commit");
+            sim.tick();
+            assert_eq!(sim.sql(1, &mut Session::replica(), "select * from t"), [19]);
+        }
+        assert_eq!(sim.members[1].node.core.open_count(), 0);
+    }
 }
