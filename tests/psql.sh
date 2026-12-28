@@ -39,6 +39,13 @@ INSERT INTO numbers VALUES (42);
 SQL
 printf 'CREATE TABLE\nINSERT 0 1\n' | diff -u - "$tmp/result"
 
+# A single -c argument is one Query message. Only the first block may
+# survive a process kill after the second block fails.
+if psql -XAt -c 'CREATE TABLE batched(v int); INSERT INTO batched VALUES (1); COMMIT; INSERT INTO batched VALUES (2); SELECT 1/0'; then
+    echo "expected division by zero" >&2
+    exit 1
+fi
+
 kill -KILL "$pid"
 wait "$pid" || true
 start_server
@@ -47,3 +54,6 @@ SELECT * FROM numbers;
 SELECT answer FROM numbers;
 SQL
 printf 'answer\n42\nanswer\n42\n' | diff -u - "$tmp/result"
+
+psql -XAt -v ON_ERROR_STOP=1 -c 'SELECT * FROM batched' >"$tmp/result"
+printf '1\n' | diff -u - "$tmp/result"

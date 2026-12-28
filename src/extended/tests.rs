@@ -96,6 +96,59 @@ async fn connect(
 }
 
 #[tokio::test]
+async fn simple_batches_have_one_ready_and_stop_at_first_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = vedb::Database::open(dir.path()).unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(local))));
+    let pool = Arc::new(Semaphore::new(1 << 20));
+    let (mut c, task) = connect(db.clone(), pool.clone()).await;
+    for (sql, tags, status) in [
+        (";;", "IZ", "I"),
+        ("; SELECT 1;;", "TDCZ", "I"),
+        ("SELECT 'π'; SELECT * FROM absent", "TDCEZ", "I"),
+        ("SELECT 1; SET lock_timeout = -1", "TDCEZ", "I"),
+        (
+            "CREATE TABLE t(v int); INSERT INTO t VALUES(1); SELECT 1/0; COMMIT",
+            "CCEZ",
+            "I",
+        ),
+        ("SELECT * FROM t", "EZ", "I"),
+        (
+            "CREATE TABLE t(v int); INSERT INTO t VALUES(2); SELECT * FROM t",
+            "CCTDCZ",
+            "I",
+        ),
+        ("INSERT INTO t VALUES(3); BEGIN; SELECT 1/0", "CCEZ", "E"),
+        ("SELECT 2; COMMIT", "EZ", "E"),
+        ("COMMIT; SELECT * FROM t", "CTDCZ", "I"),
+        ("INSERT INTO t VALUES(4); COMMIT; SELECT (", "EZ", "I"),
+        (
+            "SET LOCAL lock_timeout = '2ms'; SHOW lock_timeout",
+            "CTDCZ",
+            "I",
+        ),
+        ("BEGIN; INSERT INTO t VALUES(5)", "CCZ", "T"),
+    ] {
+        write(&mut c, &[(b'Q', format!("{sql}\0").as_bytes())]).await;
+        assert_eq!(
+            read(&mut c, tags.as_bytes()).await,
+            status.as_bytes(),
+            "{sql}"
+        );
+    }
+    drop(c);
+    assert_eq!(
+        task.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    let (mut c, task) = connect(db, pool).await;
+    write(&mut c, &[(b'Q', b"SELECT * FROM t\0"), (b'X', b"")]).await;
+    assert_eq!(read(&mut c, b"TDC").await, b"SELECT 1\0");
+    read(&mut c, b"Z").await;
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn pipeline_portals_and_disconnect() {
     tokio::time::timeout(std::time::Duration::from_secs(10), exercise())
         .await

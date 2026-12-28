@@ -102,21 +102,10 @@ async fn serve(
                     .ok_or_else(|| {
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
-                extended.simple();
-                query(
-                    &mut conn,
-                    sql,
-                    db.clone(),
-                    state,
-                    &backend,
-                    &mut extended.locks,
-                )
-                .await?;
                 ready = true;
                 extended
-                    .sync(db, state)
+                    .simple_query(&mut conn, sql, db, state, &backend)
                     .await
-                    .map_err(extended::Failure::Sql)
             }
             b'S' if body.is_empty() => {
                 ready = true;

@@ -56,6 +56,7 @@ pub(crate) fn diagnostic(
 
 mod expression;
 mod scan;
+pub mod simple;
 pub(crate) use expression::Value;
 
 pub(crate) enum Statement {
