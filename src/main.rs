@@ -124,6 +124,29 @@ async fn main() -> io::Result<()> {
     }
 }
 
+// Retry aborted connections and temporary OS resource exhaustion only.
+fn accept_delay(error: &io::Error, failures: u32) -> Option<std::time::Duration> {
+    match (error.kind(), error.raw_os_error()) {
+        (ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset, _)
+        | (_, Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)) => {
+            Some(std::time::Duration::from_millis(10 << failures.min(7)))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn accept_retry_is_bounded_and_selective() {
+    let exhausted = io::Error::from_raw_os_error(libc::EMFILE);
+    assert_eq!(accept_delay(&exhausted, 0).unwrap().as_millis(), 10);
+    assert_eq!(
+        accept_delay(&exhausted, u32::MAX).unwrap().as_millis(),
+        1280
+    );
+    assert!(accept_delay(&ErrorKind::ConnectionAborted.into(), 0).is_some());
+    assert!(accept_delay(&ErrorKind::InvalidInput.into(), 0).is_none());
+}
+
 async fn listen(
     listener: TcpListener,
     db: Shared,
@@ -132,9 +155,23 @@ async fn listen(
 ) -> io::Result<()> {
     // Each connection can retain one query while waiting for the FIFO gate.
     let sessions = Arc::new(tokio::sync::Semaphore::new(128));
+    let mut failures = 0u32;
     loop {
         let permit = sessions.clone().acquire_owned().await.unwrap();
-        let (socket, _) = listener.accept().await?;
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(error) => {
+                let Some(delay) = accept_delay(&error, failures) else {
+                    return Err(error);
+                };
+                drop(permit);
+                eprintln!("SQL accept failed, retrying in {delay:?}: {error}");
+                failures = failures.saturating_add(1);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        };
+        failures = 0;
         let db = db.clone();
         let pool = pool.clone();
         tokio::spawn(async move {
