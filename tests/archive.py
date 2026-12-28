@@ -221,14 +221,14 @@ def disaster_recovery():
             "-U", "postgres", "-d", "postgres", "-p"]
 
     @contextmanager
-    def quorum(root, cluster, history, bootstrap=False):
+    def quorum(root, cluster, history, bootstrap=False, errors=None):
         with ExitStack() as stack:
             for i in range(1, 4):
                 settings = dict(env, VEDB_CLUSTER_ID=cluster, VEDB_NODE_ID=str(i),
                                 VEDB_ARCHIVE_HISTORY=history, VEDB_PORT=ports[i + 2],
                                 VEDB_PEERS=peers, VEDB_DATA_DIR=f"{root}/{i}",
                                 VEDB_BOOTSTRAP=str(int(bootstrap)))
-                server = stack.enter_context(subprocess.Popen([binary], env=settings))
+                server = stack.enter_context(subprocess.Popen([binary], env=settings, stderr=errors))
                 stack.callback(server.terminate)
             for _ in range(100):
                 for port in ports[3:]:
@@ -275,6 +275,9 @@ def disaster_recovery():
     objects = source()
     restore = ("archive-restore", base)
     Path("reject").mkdir()
+    inspect(*restore, good, "reject", peers, VEDB_RESTORE_BYTES="1", error="staging budget")
+    inspect(*restore, bad, "reject", peers, VEDB_RESTORE_BYTES=str(len(objects[f"17/14/{base}.base"])),
+            error="checkpoint exceeds staging budget")
     inspect(*restore, base, "reject", peers, error="must follow base")
     inspect(*restore, str(int(bad) + 100), "reject", peers, error="missing segment")
     inspect(*restore, str(int(bad) - 1), "reject", peers, error="not a SQL commit")
@@ -303,6 +306,8 @@ def disaster_recovery():
         inspect(*restore, target, root, peers, error="must be empty")
         settings = dict(VEDB_CLUSTER_ID=cluster, VEDB_NODE_ID="1",
                         VEDB_PEERS=peers, VEDB_DATA_DIR=f"{root}/1")
+        inspect(**settings, VEDB_ARCHIVE_HISTORY=history, VEDB_RESTORE_BYTES="1",
+                error="seed exceeds restore staging budget")
         inspect(**settings, error="restored archive history mismatch")
         seed = Path(root) / "1" / "seed"
         image = seed.read_bytes()
@@ -322,6 +327,18 @@ def disaster_recovery():
                 f"cluster={cluster} history={history} position={new} open=0\n" + rows + "4\n")
         with quorum(root, cluster, history) as client:
             assert sql("SELECT answer FROM numbers") == rows + "4\n"
+        # A fresh learner has no checkpoint. Even after restart it must stay
+        # outside the quorum while the two intact voters continue serving.
+        shutil.rmtree(Path(root) / "3")
+        for _ in range(2):
+            with tempfile.TemporaryFile() as log, quorum(root, cluster, history, errors=log) as client:
+                for _ in range(100):
+                    if b"cannot admit empty learner" in os.pread(log.fileno(), 8192, 0):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("missing learner rejection")
+                assert sql("SELECT answer FROM numbers") == rows + "4\n"
         assert source() == objects
 
 

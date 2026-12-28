@@ -118,7 +118,8 @@ against the durable `member` file and replays the journal. Earlier cluster
 directories without a cluster ID are incompatible. Keep the identity and
 journal together and never copy or roll back an individual voter.
 
-If one volume is permanently lost, stop the old process and start its slot
+For clusters bootstrapped from an empty database, if one volume is
+permanently lost, stop the old process and start its slot
 with an empty directory and bootstrap disabled. It saves a fresh member ID
 and requests admission. The surviving majority commits learner admission,
 replicates the retained log and replaces the old ID through joint consensus.
@@ -339,6 +340,15 @@ for i in 1 2 3; do
 done
 wait
 ```
+
+`VEDB_RESTORE_BYTES` defaults to 64 MiB. It limits each serialized input base
+and output checkpoint during restore and the local seed on startup. Allow
+additional memory for the replay heap, archive readback and transfer buffers.
+
+Restored clusters cannot admit an empty replacement learner because the WAL
+starts after the seed. If a volume is lost, the surviving majority can still
+serve SQL. Verify archive coverage and restore a fresh cluster from the new
+history to regain three voters.
 
 Keep each member's `seed` file alongside its journal across restarts. If the
 offline command was interrupted, retry into another empty directory. With

@@ -74,6 +74,11 @@ impl<W: Wal> Replica<W> {
                 && v.leader_term().is_some()
                 && v.membership().voters.iter().all(|&id| id != msg.from)
             {
+                // Empty learners cannot reconstruct the compacted prefix from WAL.
+                if self.restored {
+                    eprintln!("Restored cluster cannot admit empty learner {}", msg.from);
+                    return Ok(());
+                }
                 self.join = Some(msg.from);
             }
             return Ok(());

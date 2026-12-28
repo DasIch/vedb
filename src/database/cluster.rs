@@ -22,6 +22,7 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 
 struct Replica<W> {
     node: Node<W>,
+    restored: bool,
     join: Option<u64>,
     pause_file: Option<std::path::PathBuf>,
     replication_stopped: bool,
@@ -60,6 +61,7 @@ impl<W: Wal> Replica<W> {
                 core: Core::default(),
                 failed: false,
             },
+            restored: false,
             join: None,
             pause_file: None,
             replication_stopped: false,
@@ -241,13 +243,13 @@ impl Cluster {
         ports: [u16; 3],
         cluster: u64,
         history: u64,
-        core: &Core,
+        image: &[u8],
+        index: u64,
     ) -> io::Result<()> {
         use std::fs::{self, File};
         if ports.contains(&0) || (0..3).any(|i| ports[..i].contains(&ports[i])) {
             return Err(io::Error::other("expected three distinct nonzero ports"));
         }
-        let image = core.checkpoint(u64::MAX)?;
         if !path.try_exists()? {
             fs::create_dir(path)?;
         }
@@ -262,10 +264,10 @@ impl Cluster {
             let (_, identity) = membership::identity(&dir, id, ports, cluster, true)?;
             let member = format!(
                 "{identity} seed {history} {} {}",
-                core.applied,
-                crc32fast::hash(&image)
+                index,
+                crc32fast::hash(image)
             );
-            for (name, data) in [("seed", image.as_slice()), ("member", member.as_bytes())] {
+            for (name, data) in [("seed", image), ("member", member.as_bytes())] {
                 let mut file = File::create_new(dir.join(name))?;
                 file.write_all(data)?;
                 file.sync_all()?;
@@ -285,7 +287,13 @@ impl Cluster {
         if !seed.try_exists()? {
             return Ok((Core::default(), None));
         }
-        let image = std::fs::read(seed)?;
+        let file = std::fs::File::open(seed)?;
+        let len = file.metadata()?.len();
+        if len > crate::config::restore_bytes()? || len > isize::MAX as u64 {
+            return Err(io::Error::other("seed exceeds restore staging budget"));
+        }
+        let mut image = Vec::new();
+        file.take(len).read_to_end(&mut image)?;
         let member = std::fs::read_to_string(path.join("member"))?;
         let invalid = || io::Error::other("invalid restore seed");
         let (_, fields) = member.split_once(" seed ").ok_or_else(invalid)?;
@@ -349,6 +357,7 @@ impl Cluster {
         let journal = Journal::open_member(path, &store, Some(&identity))?;
         let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
+        replica.restored = core.applied != 0;
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
         replica.drive(|_| {})?;

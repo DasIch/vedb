@@ -20,7 +20,7 @@ pub(super) fn publish_base(archive: &Archive, index: u64, image: &[u8]) -> io::R
     manifest.extend(crc32fast::hash(&manifest).to_le_bytes());
     archive.publish(&format!("{index}.base"), image)?;
     archive.publish(&format!("{index}.manifest"), &manifest)?;
-    archive.load(index)?;
+    archive.load_bounded(index, image.len() as u64)?;
     Ok(())
 }
 
@@ -40,6 +40,10 @@ impl Archive {
     }
 
     pub(super) fn load(&self, index: u64) -> io::Result<Core> {
+        self.load_bounded(index, isize::MAX as u64)
+    }
+
+    pub(super) fn load_bounded(&self, index: u64, limit: u64) -> io::Result<Core> {
         let m = self.required(&format!("{index}.manifest"), MANIFEST as u64)?;
         if m.len() != MANIFEST
             || &m[..4] != b"VEM1"
@@ -51,6 +55,9 @@ impl Archive {
         let length = u64::from_le_bytes(m[28..36].try_into().unwrap());
         if length > isize::MAX as u64 {
             return Err(io::Error::other("invalid backup length"));
+        }
+        if length > limit {
+            return Err(io::Error::other("backup exceeds restore staging budget"));
         }
         let image = self.required(&format!("{index}.base"), length)?;
         if image.len() as u64 != length || crc32fast::hash(&image).to_le_bytes() != m[36..40] {

@@ -338,7 +338,9 @@ pub fn restore(base: u64, target: u64, path: &std::path::Path, peers: [u16; 3]) 
     if target <= base {
         return Err(io::Error::other("SQL commit must follow base"));
     }
-    let (mut core, _) = replay_to(&archive, archive.load(base)?, Some(target), true)?;
+    let budget = crate::config::restore_bytes()?;
+    let initial = archive.load_bounded(base, budget)?;
+    let (mut core, _) = replay_to(&archive, initial, Some(target), true)?;
     core.abort_open();
     let mut random = std::fs::File::open("/dev/urandom")?;
     let mut fresh = |old| loop {
@@ -351,7 +353,14 @@ pub fn restore(base: u64, target: u64, path: &std::path::Path, peers: [u16; 3]) 
     };
     let cluster = fresh(archive.cluster)?;
     let history = fresh(archive.history)?;
-    crate::database::Cluster::seed(path, peers, cluster, history, &core)?;
+    crate::database::Cluster::seed(
+        path,
+        peers,
+        cluster,
+        history,
+        &core.checkpoint(budget)?,
+        target,
+    )?;
     println!(
         "cluster={cluster} history={history} position={target} open={}",
         core.open_count()
