@@ -94,6 +94,15 @@ impl Session {
         }
     }
 
+    pub fn cancel_statement(&mut self) -> Diagnostic {
+        self.fail();
+        Diagnostic {
+            code: "57014",
+            message: "canceling statement due to user request",
+            position: 1,
+        }
+    }
+
     pub fn fail(&mut self) {
         self.last_commit = None;
         if let State::Active(writer) = self.state {
