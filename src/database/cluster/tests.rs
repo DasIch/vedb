@@ -428,7 +428,7 @@ fn suspended_scan_allows_heartbeats_and_new_quorum_reads() {
         .reply
         .unwrap();
     let mut batch = [0; 128];
-    assert_eq!(scan.pull_step(&mut batch), None);
+    assert_eq!(scan.pull_step(&mut batch).unwrap(), None);
     let term = sim.members[leader].node.voter.leader_term().unwrap();
     sim.sql(leader, &mut writer, "commit");
     for i in 0..40 {
@@ -438,7 +438,7 @@ fn suspended_scan_allows_heartbeats_and_new_quorum_reads() {
         }
     }
     assert_eq!(sim.members[leader].node.voter.leader_term(), Some(term));
-    assert_eq!(scan.pull_step(&mut batch), Some(0));
+    assert_eq!(scan.pull_step(&mut batch).unwrap(), Some(0));
     assert_eq!(scan.tag, "SELECT 0");
 }
 
@@ -486,12 +486,7 @@ fn cancelled_client_retains_gate_until_driver_finishes() {
             panic!()
         };
         assert!(rx.try_recv().is_err());
-        assert!(
-            client
-                .reply
-                .send(Ok(core.decide(&session, &sql, 1)))
-                .is_ok()
-        );
+        assert!(client.reply.send(Ok(core.decide(&session, sql, 1))).is_ok());
         assert!(query.as_mut().poll(&mut cx).is_ready());
     }
 }

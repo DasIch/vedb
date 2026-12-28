@@ -58,6 +58,7 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install 'psycopg[binary]'
       - run: cargo build --locked
+      - run: .venv/bin/python tests/extended.py
       - run: .venv/bin/python tests/visibility.py
         env:
           VEDB_CLIENT_HISTORY: target/client.jsonl
@@ -75,3 +76,4 @@ jobs:
         with:
           name: client-histories
           path: target/*.jsonl
+      - run: .venv/bin/python tests/heap.py

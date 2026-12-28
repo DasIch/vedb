@@ -3,10 +3,11 @@
 use crate::{
     core::{Core, Session, outcome},
     journal::{Journal, Wal, encode},
-    sql::{Diagnostic, ResultSet},
+    sql::{Diagnostic, Query, ResultSet},
     voter::{Output, Voter},
 };
 mod cluster;
+mod heap_file;
 pub use cluster::Cluster;
 use raft::storage::MemStorage;
 use std::{
@@ -39,7 +40,8 @@ impl Database {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let journal = Journal::open(path, &store)?;
         let archive = crate::archive::start(&store, None, None)?;
-        let mut recovered = Node::recover(store, journal)?;
+        let mut recovered =
+            Node::recover(store, journal, Core::with_pages(heap_file::open(path)?))?;
         recovered.archive_source = archive.as_ref().map(|a| a.source);
         let node = Arc::new(Mutex::new(recovered));
         let fences = if archive.is_some() {
@@ -74,7 +76,7 @@ impl Database {
         })
     }
 
-    pub fn execute(&mut self, query: &str) -> Result<ResultSet, Diagnostic> {
+    pub fn execute(&mut self, query: impl Into<Query>) -> Result<ResultSet, Diagnostic> {
         self.node
             .lock()
             .unwrap()
@@ -84,7 +86,7 @@ impl Database {
     pub fn execute_in(
         &mut self,
         session: &mut Session,
-        query: &str,
+        query: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
         self.node.lock().unwrap().execute(session, query)
     }
@@ -101,12 +103,12 @@ fn stopped() -> Diagnostic {
 }
 
 #[cfg(test)]
-fn utc_micros() -> u64 {
+pub(crate) fn utc_micros() -> u64 {
     1
 }
 
 #[cfg(not(test))]
-fn utc_micros() -> u64 {
+pub(crate) fn utc_micros() -> u64 {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("VEDB_TEST_CLOCK") {
         return std::fs::read_to_string(path)
@@ -185,13 +187,13 @@ struct Node<W> {
 }
 
 impl<W: Wal> Node<W> {
-    fn recover(store: MemStorage, journal: W) -> io::Result<Self> {
-        let mut node = Self::campaign(store, journal)?;
+    fn recover(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
+        let mut node = Self::campaign(store, journal, core)?;
         node.abort_unfinished()?;
         Ok(node)
     }
 
-    fn campaign(store: MemStorage, journal: W) -> io::Result<Self> {
+    fn campaign(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
         let mut voter = Voter::recover(1, store)?;
         voter.campaign()?;
         let barrier = voter.next_index() - 1;
@@ -199,7 +201,7 @@ impl<W: Wal> Node<W> {
             clock: utc_micros,
             voter,
             journal,
-            core: Core::default(),
+            core,
             failed: false,
             archive_source: None,
         };
@@ -282,7 +284,7 @@ impl<W: Wal> Node<W> {
             .permits(redo.len() as u64 + OVERHEAD, writers * OVERHEAD, index)
     }
 
-    fn decide(&self, session: &Session, query: &str) -> crate::core::Decision {
+    fn decide(&self, session: &Session, query: impl Into<Query>) -> crate::core::Decision {
         let index = self.voter.next_index();
         let mut decision = self.core.decide(session, query, index);
         // A proposal's session only reaches the client after application.
@@ -298,7 +300,11 @@ impl<W: Wal> Node<W> {
         decision
     }
 
-    fn execute(&mut self, session: &mut Session, query: &str) -> Result<ResultSet, Diagnostic> {
+    fn execute(
+        &mut self,
+        session: &mut Session,
+        query: impl Into<Query>,
+    ) -> Result<ResultSet, Diagnostic> {
         let unavailable = |message| Diagnostic {
             code: "58030",
             message,

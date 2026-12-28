@@ -107,7 +107,7 @@ fn rows(mut result: vedb::sql::ResultSet) -> Vec<i32> {
     let mut batch = [0; 2];
     let mut values = Vec::new();
     loop {
-        let n = result.pull(&mut batch);
+        let n = result.pull(&mut batch).unwrap();
         if n == 0 {
             return values;
         }

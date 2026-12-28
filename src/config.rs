@@ -21,6 +21,30 @@ pub(crate) fn restore_bytes() -> io::Result<u64> {
     byte_setting("VEDB_RESTORE_BYTES", 64 * 1024 * 1024)
 }
 
+pub(crate) struct HeapBudget {
+    pub capacity: u64,
+    pub dirty: u64,
+}
+
+impl HeapBudget {
+    pub fn configured() -> io::Result<Self> {
+        let capacity = byte_setting("VEDB_HEAP_BYTES", 8 << 20)?;
+        let page = crate::core::SIZE as u64;
+        let dirty = byte_setting("VEDB_DIRTY_BYTES", (capacity / page / 2).max(1) * page)?;
+        if capacity > isize::MAX as u64
+            || !capacity.is_multiple_of(page)
+            || dirty == 0
+            || !dirty.is_multiple_of(page)
+            || dirty > capacity
+        {
+            return Err(io::Error::other(
+                "expected page multiples with 4096 <= VEDB_DIRTY_BYTES <= VEDB_HEAP_BYTES",
+            ));
+        }
+        Ok(Self { capacity, dirty })
+    }
+}
+
 fn parse_bytes(value: &str) -> Option<u64> {
     let value = value.trim();
     let end = value.bytes().take_while(u8::is_ascii_digit).count();

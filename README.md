@@ -44,6 +44,21 @@ as of statement start. Disconnecting rolls back open work. Create tables
 outside transaction blocks. Aborted rows and transaction metadata are
 retained until a future reclamation mechanism is implemented.
 
+The extended query protocol supports prepared reads, inserts and transaction
+commands. Bind one non-NULL int4 as decimal text or four big-endian bytes.
+Use `SELECT $1::int4`, `SELECT $1` with parameter OID 23, or
+`INSERT INTO numbers VALUES ($1)`. Parse takes one statement. Use the
+simple query protocol for DDL until transactional DDL is available.
+Row descriptions report column names, types and formats. Relation and
+attribute IDs remain zero until catalog identity is available.
+
+Prepared statements belong to the connection. A SELECT portal keeps its
+Bind snapshot across fetches. Within an explicit transaction, a portal can
+survive Sync until Close, error or transaction end. Outside a transaction,
+Sync commits pending inserts and drops portals. After an extended protocol
+error, the server skips messages through Sync and rolls back implicit work.
+Use ROLLBACK to recover a failed explicit transaction.
+
 Run `cargo test --locked` for unit tests. With `psql` on PATH, run
 `cargo build --locked && bash tests/psql.sh` for the acceptance test.
 It starts a temporary server on an available port and deliberately issues
@@ -55,7 +70,9 @@ For the two-session differential test, put PostgreSQL 18's `initdb` and
 Run `cargo build --locked && python tests/visibility.py` as a non-root user.
 It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
-individual seed with `python tests/visibility.py 7`.
+individual seed with `python tests/visibility.py 7`. In the same environment,
+run `python tests/extended.py` to compare libpq bindings, portal fetches and
+pipeline recovery with PostgreSQL 18.
 
 ### Checking client histories
 
@@ -100,16 +117,23 @@ or append a case-sensitive unit. Binary units are `KiB`, `MiB`, `GiB` and
 | --- | ---: | --- |
 | `VEDB_FOREGROUND_BYTES` | `64MiB` | SQL requests across both listeners, including queued work and streaming results |
 | `VEDB_ENGINE_BYTES` | `512MiB` | Growth watermark for the in-memory log and heap |
+| `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
+| `VEDB_DIRTY_BYTES` | Half the heap cache, rounded down to at least one page | Maximum dirty frames before synchronous writeback |
 | `VEDB_WAL_BYTES` | `1GiB` | Retained journal watermark, including prior segments |
 | `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
 
 Each query holds 32 KiB plus three times its body length through response
-production. If the pool is full the server sends fatal SQLSTATE `53300`
+production. Prepared statements additionally reserve 2 KiB plus twice the
+Parse body size, portals reserve 2 KiB plus twice their name length.
+A bound portal retains its statement credit even after statement Close.
+If the request pool is full the server sends fatal SQLSTATE `53300`
 and closes the connection before buffering the body. Retry with backoff.
 Allow extra memory above both memory settings for connections, runtime,
 kernel, recovery and Raft. Engine admission estimates four times projected
-journal bytes plus 512 bytes per log entry. This heuristic does not cap RSS
-or prevent replay of a journal larger than the configured watermark.
+journal bytes plus 512 bytes per log entry and reserves the configured
+heap cache. Disk admission also allows for the dirty budget and one new
+page. This heuristic does not cap RSS or prevent replay of a journal
+larger than the configured watermark.
 
 SQLSTATE `53100` stops growth before a page proposal. Roll back an affected
 transaction. Clustered primary reads also append barriers and can stop.
@@ -126,6 +150,29 @@ it stops accepting data because of resource pressure or a backlog exceeding
 healthy voters can proceed. Without a writable quorum requests may wait.
 Free space or add storage to resume, or raise the relevant watermark and
 restart after checking available resources. Never delete journal segments.
+
+### Shared heap cache
+
+Use positive multiples of 4096 bytes for both heap settings. The dirty
+budget must fit in the heap cache. All SQL sessions share one pool.
+Multi-page scans recycle cold frames first. A pin protects an image while
+the server inspects it and is released before waiting on a client.
+
+On startup each voter creates an anonymous buffered file in its data
+directory and rebuilds the heap from its seed and committed journal.
+Writeback can include provisional rows whose redo has committed to Raft.
+SQL visibility still depends on the transaction outcome. A failed
+writeback leaves the dirty frame resident. An I/O error during apply
+stops the voter and requires restart. A failed scan never completes
+successfully with truncated results. The cache bounds resident heap
+images only. The log, catalog, page directory, slot ownership, kernel
+file cache and offline archive replay consume additional memory.
+
+`SHOW vedb_heap` reports local page counts, current and peak resident
+and dirty frames, current pins, evictions, reads and writes since startup.
+After building, run `python3 tests/heap.py` with the visibility test
+dependencies. It compares all acknowledged inserts across a process kill
+with a two-frame cache and prints dirty debt and hot-read p99 during scans.
 
 ## Three local voters
 
@@ -219,7 +266,8 @@ before either follower receives the commit notification.
 
 `Core::decide` takes an immutable view of the applied database, a session,
 SQL text and the next log index. It returns a candidate session, reply and
-optional redo proposal. Discarding a decision has no effect. Only
+optional redo proposal. A decision can warm the cache, but discarding it
+leaves logical data and session state unchanged. Only
 `Core::apply_committed` advances the database, one contiguous entry at a
 time. The same transition runs during recovery.
 
@@ -295,14 +343,25 @@ magic VEA1, those three little-endian u64 values, one protobuf Raft entry and
 a little-endian CRC32 of all preceding bytes. Voters use conditional creation
 and compare the full readback. After a failed upload the worker can verify
 up to 15 later entries while retrying the gap. Only a contiguous verified
-prefix advances the archive position. Restart retries from index one.
-Conflicting bytes block the frontier and produce a diagnostic on stderr.
+prefix advances the archive position. Conflicting bytes block the frontier
+and produce a diagnostic on stderr.
+
+By default, restart retries from index one or publishes the local restore
+seed and retries from its successor. Before expiring a prefix, verify a
+retained backup and set `VEDB_ARCHIVE_BASE` to its nonzero Raft position
+on each voter. Restart the uploaders with this setting. The archive worker
+compares the verified base against the same position in local committed
+history, then resumes conditional creation and readback after the base.
+It retries failed checks asynchronously while SQL continues. A lagging
+voter must catch up before it can verify that base. Budget memory for a
+second replay heap during startup and set `VEDB_RESTORE_BYTES` high enough
+for the checkpoint. Reset the setting when switching to another history.
 
 Uploads never release local WAL space. If the retained journal reaches
 the admission watermark, increase `VEDB_WAL_BYTES` with sufficient disk
 and memory headroom and restart to resume writes.
-Keep a VEA1 reader that understands timed redo and the entire prefix from
-bootstrap for replay.
+Keep a VEA1 reader that understands timed redo and all WAL after the
+retained base, or the full prefix for replay from bootstrap.
 
 ### Configure S3 credentials
 
@@ -324,7 +383,7 @@ separate principal for each role.
 
 | Process | Variable | Object permissions |
 | --- | --- | --- |
-| Voter | `VEDB_ARCHIVE_UPLOAD_NETRC` | Read and conditionally create WAL in its own history |
+| Voter | `VEDB_ARCHIVE_UPLOAD_NETRC` | Read and conditionally create WAL, read the configured retained base |
 | Offline backup | `VEDB_ARCHIVE_BACKUP_NETRC` | Read history, conditionally create bases and manifests |
 | Inspection and restore | `VEDB_ARCHIVE_RESTORE_NETRC` | Read history and list the dedicated bucket to distinguish absent keys |
 
@@ -344,7 +403,10 @@ block archival and trigger retries in the background.
 Adapt the [IAM identity policy examples](tests/fixtures/archive-policies.json)
 to the dedicated bucket and history. Apply one policy per role without
 additional grants. The examples require [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html)
-and grant no deletes. For restored voters also allow read and conditional
+and grant no deletes. The upload example allows readback of retained base
+2 and its manifest. Replace both keys with the exact `VEDB_ARCHIVE_BASE`
+position, or remove those grants when no retained base is selected.
+For restored voters publishing a seed, also allow read and conditional
 create of the two exact seed keys, `<cluster>/<history>/<seed>.base` and
 `<cluster>/<history>/<seed>.manifest`. They republish that seed on restart.
 
@@ -382,12 +444,34 @@ vedb archive-position
 vedb archive-replay 4 'SELECT answer FROM numbers'
 ```
 
-Both commands rebuild in memory from the empty bootstrap using production
-redo. Position discovery stops at the first missing key. Targeted replay
-fails on any gap through the target. Both reject corruption or mismatched
-coordinates. The output includes the number of open writers. Their changes
+Both commands use production redo. `archive-position [BASE]` verifies the
+specified base or defaults to `VEDB_ARCHIVE_BASE`. Without either it checks
+WAL from bootstrap. It stops at the first missing segment, even when later
+objects exist. Targeted replay requires an explicit base to skip the prefix
+and fails on any gap through the target. Both reject corruption or
+mismatched coordinates. The output includes the number of open writers. Their changes
 remain invisible until the SQL commit record. Replay opens no listener and
 writes no restored files.
+
+The position report describes one offline observation, independent of Raft
+commit and local apply. For example, `vedb archive-position 3` verifies
+backup 3 before reading any suffix.
+
+- `position` is the contiguous verified Raft position within `cluster` and
+  `history`. It can include barriers and open transactions.
+- `base` is the retained backup position. `restorable_commit` is the latest
+  verified SQL commit after that base usable with `archive-restore`.
+- `utc_from_us` and `utc_through_us` delimit the inclusive UTC restore
+  interval in Unix microseconds. A later commit closes the preceding
+  microsecond. A time fence closes its own label.
+- `observed_us` is the inspection clock. `base_age_us` measures elapsed
+  microseconds since the base's latest engine time label, independent of
+  object upload time. A backwards clock can make age unknown.
+
+Unavailable values print as `unknown`. Without a selected base there is no
+verified restore target. A tied commit alone cannot establish UTC coverage.
+A missing or invalid selected base or corrupt segment fails the command
+without publishing a position.
 
 ### Independent full backups
 
