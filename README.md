@@ -343,6 +343,13 @@ After building, run `python3 tests/diff_heap.py` with the visibility test
 dependencies. It compares all acknowledged inserts across a process kill
 with a two-frame cache and prints dirty debt and hot-read p99 during scans.
 
+## Kubernetes
+
+See the [three-voter deployment](deploy/kubernetes/README.md) for a
+StatefulSet with stable peer addresses and separate primary and replica
+Services. A TLS-enabled peer may use `VEDB_RAFT_HOST` to bind a local IP
+while retaining its advertised Service address on disk.
+
 ## Raft peers on separate hosts
 
 Use three ordered `ID@IP:PORT` endpoints to require mutual TLS. The ports

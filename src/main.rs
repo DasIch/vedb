@@ -78,6 +78,7 @@ impl Server {
             "VEDB_PEER_CERT",
             "VEDB_PEER_KEY",
             "VEDB_RAFT_PORT",
+            "VEDB_RAFT_HOST",
             "VEDB_CLUSTER_ID",
             "VEDB_BOOTSTRAP",
         ]

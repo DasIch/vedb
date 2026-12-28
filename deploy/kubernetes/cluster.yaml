@@ -1,0 +1,115 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: vedb}
+spec:
+  serviceName: vedb-peers
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy: {type: OnDelete}
+  selector: {matchLabels: {app: vedb}}
+  template:
+    metadata: {labels: {app: vedb}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: vedb}}
+              topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          minDomains: 3
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: vedb}}
+      containers:
+        - name: vedb
+          image: localhost/vedb:issue64
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+          ports:
+            - {name: primary, containerPort: 5432}
+            - {name: replica, containerPort: 5433}
+            - {name: raft, containerPort: 5600}
+          readinessProbe:
+            tcpSocket: {port: primary}
+            periodSeconds: 3
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: VEDB_RAFT_HOST
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: VEDB_DATA_DIR, value: /data/db}
+            - {name: VEDB_CLUSTER_ID, value: "71023"}
+            - {name: ID_0, value: "1"}
+            - {name: ID_1, value: "2"}
+            - {name: ID_2, value: "3"}
+            - {name: VEDB_PEER_CA, value: /keys/peer-ca.pem}
+            - {name: VEDB_PEER_CERT, value: /keys/peer.pem}
+            - {name: VEDB_PEER_KEY, value: /keys/peer.key}
+            - {name: VEDB_TRANSFER, value: "1"}
+            - {name: VEDB_SQL_HOST, value: "0.0.0.0"}
+            - {name: VEDB_PORT, value: "5432"}
+            - {name: VEDB_REPLICA_PORT, value: "5433"}
+            - {name: VEDB_SQL_CERT, value: /keys/sql.pem}
+            - {name: VEDB_SQL_KEY, value: /keys/sql.key}
+            - {name: VEDB_SQL_ROLES, value: /registry/roles}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: registry, mountPath: /registry, readOnly: true}
+            - {name: keys, mountPath: /keys, subPathExpr: "$(POD_NAME)", readOnly: true}
+      volumes:
+        - name: registry
+          secret: {secretName: vedb-registry, defaultMode: 288}
+        - name: keys
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: vedb-0
+                  items:
+                    - {key: peer-ca.pem, path: vedb-0/peer-ca.pem}
+                    - {key: peer.pem, path: vedb-0/peer.pem}
+                    - {key: peer.key, path: vedb-0/peer.key}
+                    - {key: sql.pem, path: vedb-0/sql.pem}
+                    - {key: sql.key, path: vedb-0/sql.key}
+              - secret:
+                  name: vedb-1
+                  items:
+                    - {key: peer-ca.pem, path: vedb-1/peer-ca.pem}
+                    - {key: peer.pem, path: vedb-1/peer.pem}
+                    - {key: peer.key, path: vedb-1/peer.key}
+                    - {key: sql.pem, path: vedb-1/sql.pem}
+                    - {key: sql.key, path: vedb-1/sql.key}
+              - secret:
+                  name: vedb-2
+                  items:
+                    - {key: peer-ca.pem, path: vedb-2/peer-ca.pem}
+                    - {key: peer.pem, path: vedb-2/peer.pem}
+                    - {key: peer.key, path: vedb-2/peer.key}
+                    - {key: sql.pem, path: vedb-2/sql.pem}
+                    - {key: sql.key, path: vedb-2/sql.key}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOncePod]
+        resources: {requests: {storage: 10Gi}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: vedb}
+spec:
+  minAvailable: 2
+  selector: {matchLabels: {app: vedb}}

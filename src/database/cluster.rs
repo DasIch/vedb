@@ -411,10 +411,7 @@ impl Cluster {
             format::check_reader(path.as_ref())?;
         }
         let tls = peers.tls(id, cluster)?;
-        let mut address = peers.addresses[slot(id)];
-        if let Some(port) = bind {
-            address.set_port(port);
-        }
+        let address = peers.listen_address(id, std::env::var_os("VEDB_RAFT_HOST"), bind)?;
         let listener = TcpListener::bind(address)?;
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
         let (id, mut identity) = peers.identity(path, id, cluster, bootstrap)?;
