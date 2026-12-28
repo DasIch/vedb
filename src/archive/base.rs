@@ -58,7 +58,7 @@ impl Staging {
 }
 
 pub fn backup(base: Option<u64>, index: u64, budget: u64) -> io::Result<()> {
-    let archive = Archive::config(None)?;
+    let archive = Archive::config(None, super::Role::Backup)?;
     let mut staging = Staging {
         limit: budget,
         peak: 0,

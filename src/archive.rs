@@ -1,8 +1,12 @@
 //! One immutable segment per Raft position gives every voter identical
 //! boundaries, independent of Ready batching, elections and restart timing.
 mod base;
+mod client;
+mod coverage;
 use crate::core::{Core, Session};
 pub use base::backup;
+use client::{Client, Role};
+pub use coverage::inspect_archive;
 use protobuf::Message;
 use raft::{
     GetEntriesContext, Storage,
@@ -11,7 +15,7 @@ use raft::{
 };
 use std::{
     io::{self, Read, Write},
-    process::{Command, Stdio},
+    process::Command,
     sync::mpsc,
     thread,
     time::Duration,
@@ -20,6 +24,7 @@ use std::{
 const MAX_SEGMENT: u64 = crate::journal::SEGMENT + 28 + 4;
 
 pub(crate) struct Archive {
+    client: Client,
     bucket: String,
     cluster: u64,
     history: u64,
@@ -34,7 +39,7 @@ fn number(name: &str) -> io::Result<u64> {
 }
 
 impl Archive {
-    fn config(cluster: Option<u64>) -> io::Result<Self> {
+    fn config(cluster: Option<u64>, role: Role) -> io::Result<Self> {
         let bucket = std::env::var("VEDB_ARCHIVE_BUCKET").map_err(io::Error::other)?;
         if bucket.is_empty()
             || !bucket
@@ -44,6 +49,7 @@ impl Archive {
             return Err(io::Error::other("invalid archive bucket"));
         }
         Ok(Self {
+            client: Client::configured(role)?,
             bucket,
             cluster: match cluster {
                 Some(id) => id,
@@ -86,7 +92,6 @@ impl Archive {
         Ok(entry)
     }
 
-    // Local AWS Emulator only. Never inherit a remote endpoint or AWS credentials.
     pub(crate) fn request(&self, index: u64, put: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
         self.bounded_request(index, put, MAX_SEGMENT)
     }
@@ -101,38 +106,8 @@ impl Archive {
     }
 
     fn object(&self, key: &str, put: Option<&[u8]>, limit: u64) -> io::Result<Option<Vec<u8>>> {
-        let url = format!(
-            "https://127.0.0.1:9297/{}/{}/{}/{key}",
-            self.bucket, self.cluster, self.history
-        );
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-q",
-            "-sS",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "10",
-            "--cacert",
-        ])
-        .arg(
-            std::env::var_os("AWS_CA_BUNDLE")
-                .ok_or_else(|| io::Error::other("missing AWS_CA_BUNDLE"))?,
-        )
-        .args([
-            "--aws-sigv4",
-            "aws:amz:us-east-1:s3",
-            "-u",
-            "test:test",
-            "-w",
-            "%{http_code}",
-            &url,
-        ])
-        .stdout(Stdio::piped());
-        if put.is_some() {
-            cmd.args(["-X", "PUT", "-H", "If-None-Match: *", "--data-binary", "@-"])
-                .stdin(Stdio::piped());
-        }
+        let path = format!("{}/{}/{}", self.bucket, self.cluster, self.history);
+        let mut cmd = self.client.command(&path, key, put.is_some())?;
         let mut output = exchange(&mut cmd, put, limit)?;
         let status = output.split_off(output.len() - 3);
         match status.as_slice() {
@@ -149,6 +124,7 @@ impl Archive {
     #[cfg(test)]
     pub(crate) fn for_test(cluster: u64) -> Self {
         Self {
+            client: Client::Emulator,
             bucket: std::env::var("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
             cluster,
             history: 1,
@@ -293,14 +269,21 @@ pub(crate) fn start(
     if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
         return Ok(None);
     }
-    let archive = Archive::config(cluster)?;
+    let role = Role::Upload {
+        seed: seed
+            .as_ref()
+            .map(|_| store.first_index().map(|i| i - 1))
+            .transpose()
+            .map_err(io::Error::other)?,
+    };
+    let archive = Archive::config(cluster, role)?;
     let source = crate::core::ArchiveSource {
         cluster: archive.cluster,
         history: archive.history,
     };
     Ok(Some(Uploader {
         source,
-        _stop: spawn(archive, store.clone(), seed)?,
+        _stop: spawn(archive, store.clone(), seed, coverage::configured_base()?)?,
     }))
 }
 
@@ -308,22 +291,28 @@ fn spawn(
     archive: Archive,
     store: MemStorage,
     seed: Option<Vec<u8>>,
+    retained: Option<u64>,
 ) -> io::Result<mpsc::Sender<()>> {
-    let verified = store.first_index().map_err(io::Error::other)? - 1;
+    let origin = store.first_index().map_err(io::Error::other)? - 1;
+    let verified = retained.unwrap_or(origin);
     let (stop, rx) = mpsc::channel();
     thread::Builder::new()
         .name("archive".into())
         .spawn(move || {
-            if let Some(image) = seed {
-                while let Err(error) = base::publish_base(&archive, verified, &image) {
-                    eprintln!("archive base blocked at {verified}: {error}");
-                    if rx.recv_timeout(Duration::from_secs(2))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
-                        return;
-                    }
+            let initialize = || match (retained, &seed) {
+                (Some(index), _) => {
+                    coverage::verify_local(&archive, &store, origin, seed.as_deref(), index)
+                }
+                (None, Some(image)) => base::publish_base(&archive, origin, image),
+                (None, None) => Ok(()),
+            };
+            while let Err(error) = initialize() {
+                eprintln!("archive base blocked at {verified}: {error}");
+                if rx.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
                 }
             }
+            drop(seed);
             let mut cursor = Cursor {
                 verified,
                 ..Default::default()
@@ -366,14 +355,15 @@ pub fn restore_time(
     restore_cut(base, Cut::Time(micros), path, peers)
 }
 
-enum Cut {
+enum Cut<'a> {
+    Inspect(&'a mut Option<u64>),
     Replay(Option<u64>),
     Commit(u64),
     Time(u64),
 }
 
 fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: crate::Peers) -> io::Result<()> {
-    let archive = Archive::config(None)?;
+    let archive = Archive::config(None, Role::Restore)?;
     if matches!(cut, Cut::Commit(target) if target <= base) {
         return Err(io::Error::other("SQL commit must follow base"));
     }
@@ -407,12 +397,8 @@ fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: crate::Peers)
     Ok(())
 }
 
-pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<()> {
-    inspect_from(None, target, query)
-}
-
 pub fn inspect_from(base: Option<u64>, target: Option<u64>, query: Option<&str>) -> io::Result<()> {
-    let archive = Archive::config(None)?;
+    let archive = Archive::config(None, Role::Restore)?;
     let (core, position) = match base {
         None => replay(&archive, target)?,
         Some(b) => resume(&archive, archive.load(b)?, target)?,
@@ -452,17 +438,26 @@ fn resume(archive: &Archive, core: Core, target: Option<u64>) -> io::Result<(Cor
     replay_to(archive, core, Cut::Replay(target))
 }
 
-fn replay_to(archive: &Archive, core: Core, cut: Cut) -> io::Result<(Core, u64)> {
+fn entry_redo(entry: &Entry) -> io::Result<&[u8]> {
+    match entry.get_entry_type() {
+        EntryType::EntryNormal => Ok(entry.data.as_ref()),
+        EntryType::EntryConfChangeV2 => Ok(&[]),
+        _ => Err(io::Error::other("unsupported membership entry")),
+    }
+}
+
+fn replay_to(archive: &Archive, core: Core, cut: Cut<'_>) -> io::Result<(Core, u64)> {
     replay_staged(archive, core, cut, None)
 }
 
 fn replay_staged(
     archive: &Archive,
     mut core: Core,
-    cut: Cut,
+    mut cut: Cut<'_>,
     mut staging: Option<&mut base::Staging>,
 ) -> io::Result<(Core, u64)> {
     let target = match cut {
+        Cut::Inspect(_) => None,
         Cut::Replay(index) => index,
         Cut::Commit(index) => Some(index),
         Cut::Time(t) if core.last_time == 0 || core.last_time > t => {
@@ -510,11 +505,7 @@ fn replay_staged(
             break;
         };
         let entry = archive.verify(index, &bytes).map_err(checked)?;
-        let redo = match entry.get_entry_type() {
-            EntryType::EntryNormal => entry.data.as_ref(),
-            EntryType::EntryConfChangeV2 => &[],
-            _ => return Err(io::Error::other("unsupported membership entry")),
-        };
+        let redo = entry_redo(&entry)?;
         if !core
             .apply_through(index, redo, limit)
             .map_err(io::Error::other)
@@ -522,11 +513,13 @@ fn replay_staged(
         {
             break;
         }
-        if matches!(cut, Cut::Commit(_))
-            && target == Some(index)
-            && !crate::core::redo::decode(redo).is_ok_and(|command| command.is_commit())
-        {
-            return Err(io::Error::other("target is not a SQL commit"));
+        let is_commit = || crate::core::redo::decode(redo).is_ok_and(|command| command.is_commit());
+        match &mut cut {
+            Cut::Inspect(last) if is_commit() => **last = Some(index),
+            Cut::Commit(target) if *target == index && !is_commit() => {
+                return Err(io::Error::other("target is not a SQL commit"));
+            }
+            _ => {}
         }
         position = index;
     }
@@ -547,6 +540,7 @@ fn archive_stops_at_commit_and_checks_coordinates() {
     assert_eq!(first, entries[0]);
     assert!(committed(&store, 2).unwrap().is_none());
     let mut archive = Archive {
+        client: Client::Emulator,
         bucket: "test".into(),
         cluster: 17,
         history: 9,
@@ -579,7 +573,7 @@ fn competing_uploaders_cannot_replace_a_segment() {
     });
     store.wl().append(&entries).unwrap();
     store.wl().mut_hard_state().commit = 1;
-    let _worker = spawn(archive(), store, None).unwrap();
+    let _worker = spawn(archive(), store, None, None).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while archive().request(1, None).unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline);
@@ -637,7 +631,8 @@ fn oversized_conflict_preserves_object_and_frontier() {
 fn archive_reaps_early_exits() {
     for _ in 0..4 {
         let mut cmd = Command::new("false");
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
         assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
     }
 }

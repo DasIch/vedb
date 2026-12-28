@@ -486,12 +486,7 @@ fn cancelled_client_retains_gate_until_driver_finishes() {
             panic!()
         };
         assert!(rx.try_recv().is_err());
-        assert!(
-            client
-                .reply
-                .send(Ok(core.decide(&session, &sql, 1)))
-                .is_ok()
-        );
+        assert!(client.reply.send(Ok(core.decide(&session, sql, 1))).is_ok());
         assert!(query.as_mut().poll(&mut cx).is_ready());
     }
 }
@@ -1061,4 +1056,21 @@ fn endpoint_identity_survives_restore_without_plaintext_fallback() {
             .validate()
             .is_err()
     );
+}
+
+#[test]
+fn cancel_quorum_wait_keeps_writer_for_rollback() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table t(v int)");
+    sim.sql(leader, &mut session, "begin");
+    sim.sql(leader, &mut session, "insert into t values(42)");
+    sim.begin_query(leader, &mut session, "select * from t");
+    let cancelled = sim.members[leader].cancel_barrier().unwrap().unwrap();
+    assert_eq!(cancelled.reply.err().unwrap().code, "57014");
+    session = cancelled.session;
+    assert_eq!(session.status(), b'E');
+    sim.sql(leader, &mut session, "rollback");
+    assert!(sim.sql(leader, &mut session, "select * from t").is_empty());
 }

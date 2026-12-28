@@ -39,7 +39,7 @@ def position(n, writers=0):
 
 def wait_for(n):
     for _ in range(100):
-        if inspect("archive-position").endswith(f"position={n} open=0\n"):
+        if f"position={n} open=0 " in inspect("archive-position"):
             return
         time.sleep(0.1)
     raise AssertionError(f"archive stalled before {n}")
@@ -71,7 +71,9 @@ with tempfile.TemporaryDirectory() as work:
     # An absent bucket is an operational error, distinct from an empty prefix.
     inspect("archive-position", error="archive HTTP 404")
     s3("PUT")
-    assert inspect("archive-position") == position(0)
+    assert inspect("archive-position").startswith(
+        position(0).strip() + " base=unknown base_age_us=unknown restorable_commit=unknown "
+        "utc_from_us=unknown utc_through_us=unknown observed_us=")
     serve(True, 4)
     serve(False, 5)  # Restart retries conditional creation from position one.
     shutil.rmtree("voter")
@@ -85,7 +87,7 @@ with tempfile.TemporaryDirectory() as work:
     inspect("archive-replay", "1", select, VEDB_ARCHIVE_HISTORY="10",
             error="wrong archive")
     s3("DELETE", key)
-    assert inspect("archive-position") == position(1)
+    assert inspect("archive-position").startswith(position(1).strip() + " ")
     inspect("archive-replay", "4", select, error="missing segment 2")
     s3("PUT", key, segment[:-1] + bytes([segment[-1] ^ 1]))
     inspect("archive-replay", "4", select, error="checksum mismatch")
@@ -120,8 +122,89 @@ with tempfile.TemporaryDirectory() as work:
                VEDB_TEST_CLOCK=str(Path("clock").resolve()))
     serve(True, 5)
     inspect("archive-backup", "5", "8388608")
+    assert "utc_from_us=42 utc_through_us=42" in inspect("archive-position", "5")
     assert "position=5 " in inspect("archive-restore", "5", "utc-us:42", "copy", "6201,6202,6203")
     del env["VEDB_TEST_CLOCK"], env["VEDB_ARCHIVE_FRESHNESS_MS"]
+
+
+def retained_base():
+    prefix = "/17/19/"
+    clock = Path("clock").resolve()
+    clock.write_text("100")
+    env.update(VEDB_ARCHIVE_HISTORY="19", VEDB_TEST_CLOCK=str(clock))
+    serve(True, 4)
+    inspect("archive-backup", "2", "8388608")
+    inspect("archive-position", VEDB_ARCHIVE_BASE="0", error="expected nonzero")
+    env["VEDB_ARCHIVE_BASE"] = "2"
+    for index in (1, 2):
+        s3("DELETE", prefix + f"{index}.wal")
+    clock.write_text("99")
+    assert "base_age_us=unknown restorable_commit=4 utc_from_us=unknown" in inspect(
+        "archive-position")
+    clock.write_text("120")
+    assert "base=2 base_age_us=20 restorable_commit=4 utc_from_us=unknown" in inspect(
+        "archive-position")
+    third = s3("GET", prefix + "3.wal")
+    s3("DELETE", prefix + "3.wal")
+    assert "position=2 open=0 base=2 base_age_us=20 restorable_commit=unknown" in inspect(
+        "archive-position")
+    s3("PUT", prefix + "3.wal", s3("GET", prefix + "4.wal"))
+    assert not inspect("archive-position", error="wrong archive")
+    s3("PUT", prefix + "3.wal", third)
+    image = s3("GET", prefix + "2.base")
+    s3("PUT", prefix + "2.base", b"corrupt")
+    assert not inspect("archive-position", error="backup checksum mismatch")
+    errors = Path("archive.log")
+    with errors.open("w") as log, subprocess.Popen(
+            [binary], env=env, stdout=subprocess.PIPE, stderr=log, text=True) as server:
+        try:
+            port = server.stdout.readline().strip().split(":")[-1]
+            for _ in range(100):
+                if "archive base blocked at 2" in errors.read_text():
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(errors.read_text())
+
+            def insert(value):
+                subprocess.run(["psql", "-XqAt", "-h", "127.0.0.1", "-p", port,
+                                "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1",
+                                "-c", f"INSERT INTO numbers VALUES ({value})"], check=True,
+                               timeout=10)
+
+            insert(43)
+            assert b"/5.wal" not in s3("GET", "?prefix=17/19/")
+            s3("PUT", prefix + "2.base", image)
+            wait_for(6)
+            assert "restorable_commit=6 utc_from_us=100 utc_through_us=119" in inspect(
+                "archive-position")
+            assert "position=6 " in inspect("archive-restore", "2", "6", "copy", "6201,6202,6203")
+            # A conflicting upload blocks the prefix even after later PUTs succeed.
+            s3("PUT", prefix + "7.wal", third)
+            insert(44)
+            insert(45)
+            for _ in range(120):
+                if b"/8.wal" in s3("GET", "?prefix=17/19/"):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(errors.read_text())
+            assert "conflicting archive segment 7" in errors.read_text()
+            assert not inspect("archive-position", error="wrong archive")
+            s3("DELETE", prefix + "7.wal")
+            wait_for(8)
+            assert "restorable_commit=8 utc_from_us=100 utc_through_us=119" in inspect(
+                "archive-position")
+        finally:
+            server.terminate()
+    keys = s3("GET", "?prefix=17/19/")
+    assert b"/1.wal" not in keys and b"/2.wal" not in keys
+    del env["VEDB_ARCHIVE_BASE"], env["VEDB_TEST_CLOCK"]
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    retained_base()
 
 
 def spanning_backup(outcome, history):
@@ -379,6 +462,8 @@ exec {shutil.which("curl")} "$@"
             inspect("archive-restore", base, target, "blocked", peers,
                     error=f"covered through utc-us:{t + 9}")
             assert not Path("blocked").exists()
+            # A stalled fence cannot extend the reported interval.
+            assert f"utc_through_us={t + 9}" in inspect("archive-position", base)
         finally:
             Path("stall").unlink()
         wait_for(last + 2)
@@ -552,3 +637,138 @@ exec {shutil.which("curl")} "$@"
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     disaster_recovery()
+
+
+def check_policies():
+    # The emulator runs with auth off. Evaluate only the closed subset of
+    # identity policies in the fixture, rejecting unsupported constructs.
+    import fnmatch
+    import json
+    policies = json.loads((Path(__file__).parent / "fixtures/archive-policies.json").read_text())
+
+    def allows(role, action, key, conditional=True):
+        resource = f"arn:aws:s3:::vedb-example/{key}"
+        for rule in policies[role]["Statement"]:
+            assert rule["Effect"] == "Allow"
+            assert set(rule) <= {"Action", "Effect", "Resource", "Condition"}
+            if "Condition" in rule:
+                assert rule["Condition"] == {"StringEquals": {"s3:if-none-match": "*"}}
+                if not conditional:
+                    continue
+            resources = rule["Resource"]
+            if isinstance(resources, str):
+                resources = [resources]
+            if fnmatch.fnmatchcase("s3:" + action, rule["Action"]) and any(
+                    fnmatch.fnmatchcase(resource, pattern) for pattern in resources):
+                return True
+        return False
+
+    for suffix in ("base", "manifest"):
+        key = f"17/9/2.{suffix}"
+        assert allows("upload", "GetObject", key)
+        assert not allows("upload", "PutObject", key)
+        assert not allows("upload", "DeleteObject", key)
+    for suffix in ("wal", "base", "manifest"):
+        key = f"17/9/5.{suffix}"
+        for role in ("upload", "backup", "restore"):
+            assert allows(role, "GetObject", key) == (role != "upload" or suffix == "wal")
+            assert allows(role, "PutObject", key) == (
+                role == ("upload" if suffix == "wal" else "backup"))
+            assert not allows(role, "PutObject", key, conditional=False)
+            assert not allows(role, "DeleteObject", key)
+            assert not allows(role, "DeleteObjectVersion", key)
+            assert not allows(role, "GetObject", f"17/10/5.{suffix}")
+            assert not allows(role, "PutObject", f"17/10/5.{suffix}")
+
+
+def credential_rotation():
+    endpoint = "https://127.0.0.1:9297"
+    secret = uuid.uuid4().hex
+    env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="rotating")
+    inspect("archive-position", VEDB_ARCHIVE_REGION="us-east-1", error="missing VEDB_ARCHIVE_ENDPOINT")
+    for value in ("http://127.0.0.1", "https://host:0", f"https://{secret}@host", "https://a/b"):
+        inspect("archive-position", VEDB_ARCHIVE_ENDPOINT=value, error="invalid HTTPS")
+    env.update(VEDB_ARCHIVE_ENDPOINT=endpoint)
+    inspect("archive-position", error="invalid VEDB_ARCHIVE_REGION")
+    env.update(VEDB_ARCHIVE_REGION="us-east-1")
+    inspect("archive-position", error="expected absolute VEDB_ARCHIVE_RESTORE_NETRC")
+
+    def rotate(role, login):
+        path = Path(role).resolve()
+        replacement = path.with_suffix(".new")
+        replacement.write_text(f"machine 127.0.0.1 login {login} password {secret}\n")
+        replacement.chmod(0o600)
+        replacement.replace(path)
+        env[f"VEDB_ARCHIVE_{role.upper()}_NETRC"] = str(path)
+
+    rotate("restore", "Reader")
+    rotate("backup", "Builder")
+    rotate("upload", "First")
+    inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
+    # Capture only the test access ID from curl's actual signature. Never log
+    # the signed header, body or secret. Forward all requests to AWS Emulator.
+    wrapper = Path("curl")
+    wrapper.write_text(f"""#!/usr/bin/env python3
+import re, subprocess, sys
+args = sys.argv[1:]
+assert "--netrc-file" in args and "-u" not in args and "-k" not in args
+if "PUT" in args:
+    assert "If-None-Match: *" in args
+result = subprocess.run([{shutil.which("curl")!r}, *args, "-v"], stderr=subprocess.PIPE)
+match = re.search(rb"Credential=([a-zA-Z0-9]+)/", result.stderr)
+if not match:
+    sys.exit(1)
+with open("signed", "ab") as log:
+    log.write(match[1] + b" " + (b"PUT" if "PUT" in args else b"GET") + b"\\n")
+for arg in args:
+    if arg.endswith(("/2.base", "/2.manifest")) and "PUT" not in args:
+        with open("base-reads", "ab") as log:
+            log.write(match[1] + b" " + arg.rsplit("/", 1)[1].encode() + b"\\n")
+sys.exit(result.returncode)
+""")
+    wrapper.chmod(0o755)
+    env.update(PATH=str(Path.cwd()) + ":" + env["PATH"])
+    log = Path("errors")
+    with log.open("w") as errors, subprocess.Popen(
+            [binary], env=env, stdout=subprocess.PIPE, stderr=errors, text=True) as server:
+        try:
+            port = server.stdout.readline().strip().split(":")[-1]
+            args = ["psql", "-XqAt", "-h", "127.0.0.1", "-p", port, "-U", "postgres",
+                    "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c"]
+            subprocess.run(args + ["CREATE TABLE numbers (answer integer)"], check=True, timeout=10)
+            wait_for(2)
+            Path("upload").write_text(f"machine wrong login Invalid password {secret}")
+            subprocess.run(args + ["INSERT INTO numbers VALUES (37)"], check=True, timeout=10)
+            for _ in range(100):
+                if "invalid archive credential file" in log.read_text():
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("uploader accepted invalid credentials")
+            assert secret not in log.read_text()
+            rotate("upload", "Second")
+            wait_for(3)
+            inspect("archive-backup", "2", "8388608")
+            inspect("archive-backup", "2", "8388608")
+            inspect("archive-restore", "2", "3", "copy", "6201,6202,6203")
+        finally:
+            server.terminate()
+    # Restart without the early prefix. The worker must read both retained
+    # objects with its upload key and archive-position must use recovery.
+    env["VEDB_ARCHIVE_BASE"] = "2"
+    for index in (1, 2):
+        s3("DELETE", f"/17/20/{index}.wal")
+    Path("base-reads").write_text("")
+    serve(False, 4)
+    assert set(Path("base-reads").read_text().splitlines()) == {
+        "Second 2.base", "Second 2.manifest", "Reader 2.base", "Reader 2.manifest"}
+    assert set(Path("signed").read_text().splitlines()) == {
+        "First PUT", "First GET", "Second PUT", "Second GET",
+        "Builder GET", "Builder PUT", "Reader GET"}
+    assert secret not in log.read_text()
+
+
+check_policies()
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    credential_rotation()

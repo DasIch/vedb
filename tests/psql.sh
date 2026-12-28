@@ -25,11 +25,13 @@ printf '1\n' | diff -u - "$tmp/result"
 
 # One psql session. Check the error before the next query resets SQLSTATE.
 psql -XAt >"$tmp/result" <<'SQL'
-SELECT 1 + 1;
+SELECT 2 + 3 * 4 AS "MixedCase";
+SELECT $$inside;literal$$;
+CREATE EXTENSION IF NOT EXISTS vedb;
 \echo :SQLSTATE
 SELECT 42;
 SQL
-printf '0A000\n42\n' | diff -u - "$tmp/result"
+printf '14\ninside;literal\n0A000\n42\n' | diff -u - "$tmp/result"
 
 psql -XAt -v ON_ERROR_STOP=1 >"$tmp/result" <<'SQL'
 CREATE TABLE numbers (answer integer);
