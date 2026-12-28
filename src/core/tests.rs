@@ -75,6 +75,7 @@ fn two_session_histories(tc: TestCase) {
             "select missing from t",
             "select v from t",
         ][usize::from(code / 2)];
+        let previous = core.checkpoint_size();
         let reply = step(&mut core, &mut client.session, sql);
         match sql {
             "commit" | "rollback" => {
@@ -113,6 +114,8 @@ fn two_session_histories(tc: TestCase) {
         }
         // Check the independent visibility model after recovering every prefix.
         let image = core.checkpoint(u64::MAX).unwrap();
+        assert_eq!(core.checkpoint_size(), image.len() as u64);
+        assert!(core.checkpoint_size() <= previous + Core::MAX_CHECKPOINT_GROWTH);
         core = Core::restore(core.applied, &image).unwrap();
         for client in &clients {
             if client.failed {

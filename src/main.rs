@@ -149,8 +149,12 @@ async fn main() -> io::Result<()> {
                 ),
             };
         }
-        [cmd, index, budget] if cmd == "archive-backup" => {
+        [cmd, base @ .., index, budget] if cmd == "archive-backup" && base.len() <= 1 => {
             return vedb::backup(
+                base.first()
+                    .map(|b| b.to_string_lossy().parse())
+                    .transpose()
+                    .map_err(io::Error::other)?,
                 index.to_string_lossy().parse().map_err(io::Error::other)?,
                 budget.to_string_lossy().parse().map_err(io::Error::other)?,
             );
@@ -173,7 +177,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+                "usage: vedb [upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }

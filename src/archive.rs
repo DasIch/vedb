@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+const MAX_SEGMENT: u64 = crate::journal::SEGMENT + 28 + 4;
+
 pub(crate) struct Archive {
     bucket: String,
     cluster: u64,
@@ -88,7 +90,7 @@ impl Archive {
 
     // Local AWS Emulator only. Never inherit a remote endpoint or AWS credentials.
     pub(crate) fn request(&self, index: u64, put: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
-        self.bounded_request(index, put, crate::journal::SEGMENT + 28 + 4)
+        self.bounded_request(index, put, MAX_SEGMENT)
     }
 
     fn bounded_request(
@@ -451,7 +453,16 @@ fn entry_redo(entry: &Entry) -> io::Result<&[u8]> {
     }
 }
 
-fn replay_to(archive: &Archive, mut core: Core, mut cut: Cut<'_>) -> io::Result<(Core, u64)> {
+fn replay_to(archive: &Archive, core: Core, cut: Cut<'_>) -> io::Result<(Core, u64)> {
+    replay_staged(archive, core, cut, None)
+}
+
+fn replay_staged(
+    archive: &Archive,
+    mut core: Core,
+    mut cut: Cut<'_>,
+    mut staging: Option<&mut base::Staging>,
+) -> io::Result<(Core, u64)> {
     let target = match cut {
         Cut::Inspect(_) => None,
         Cut::Replay(index) => index,
@@ -487,7 +498,11 @@ fn replay_to(archive: &Archive, mut core: Core, mut cut: Cut<'_>) -> io::Result<
             Cut::Time(_) => io::Error::other(format!("{}: {error}", coverage())),
             _ => error,
         };
-        let Some(bytes) = archive.request(index, None).map_err(checked)? else {
+        let request = match &mut staging {
+            Some(budget) => budget.segment(archive, &core, index),
+            None => archive.request(index, None),
+        };
+        let Some(bytes) = request.map_err(checked)? else {
             if matches!(cut, Cut::Time(_)) {
                 return Err(io::Error::other(coverage()));
             }
