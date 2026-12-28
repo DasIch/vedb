@@ -1,3 +1,4 @@
+use crate::config::byte_setting;
 use crate::voter::replay;
 use raft::storage::MemStorage;
 use std::{
@@ -10,11 +11,16 @@ const SEGMENT: u64 = 16 * 1024 * 1024;
 const HEADER: usize = 16;
 
 pub(crate) trait Wal {
+    fn permits(&self, forward: u64, rollback: u64, index: u64) -> bool;
     fn append(&mut self, frame: &[u8]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
 }
 
 pub struct Journal {
+    used: u64,
+    limit: u64,
+    reserve: u64,
+    engine: u64,
     dir: File,
     path: PathBuf,
     number: u64,
@@ -74,12 +80,14 @@ impl Journal {
             (Some(id), true) if fs::read_to_string(&member)? == id => {}
             _ => return Err(io::Error::other("Raft membership mismatch")),
         }
+        let mut used = 0;
         for (i, p) in names.iter().enumerate() {
             recover(
                 File::options().read(true).write(true).open(p)?,
                 i + 1 == names.len(),
                 store,
             )?;
+            used += p.metadata()?.len();
         }
         let number = names.len().saturating_sub(1) as u64;
         let file = File::options()
@@ -88,6 +96,10 @@ impl Journal {
             .open(segment(path, number))?;
         dir.sync_all()?;
         Ok(Self {
+            used,
+            limit: byte_setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
+            reserve: byte_setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?,
+            engine: byte_setting("VEDB_ENGINE_BYTES", 512 * 1024 * 1024)?,
             dir,
             path: path.into(),
             number,
@@ -96,14 +108,42 @@ impl Journal {
     }
 }
 
+#[allow(clippy::unnecessary_cast)] // statvfs field widths vary by platform
+fn available(dir: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: dir stays open and fstatvfs initializes stat on success.
+    if unsafe { libc::fstatvfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
 impl Wal for Journal {
+    fn permits(&self, forward: u64, rollback: u64, index: u64) -> bool {
+        let needed = forward.saturating_add(rollback);
+        // MemStorage retains the full log. Allow for heap images, metadata
+        // and Vec growth even for tiny entries such as read barriers.
+        let retained = self
+            .used
+            .saturating_add(needed)
+            .saturating_mul(4)
+            .saturating_add(index.saturating_mul(512));
+        retained <= self.engine
+            && needed <= self.limit.saturating_sub(self.used)
+            && available(&self.dir).is_ok_and(|free| needed <= free.saturating_sub(self.reserve))
+    }
+
     fn append(&mut self, frame: &[u8]) -> io::Result<()> {
         if self.file.metadata()?.len() >= SEGMENT {
             self.number += 1;
             self.file = File::create_new(segment(&self.path, self.number))?;
             self.dir.sync_all()?;
         }
-        self.file.write_all(frame)
+        self.file.write_all(frame)?;
+        self.used += frame.len() as u64;
+        Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -206,6 +246,10 @@ pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
         out.sync_all()?;
     }
     let mut journal = Journal {
+        used: 0,
+        limit: 0,
+        reserve: 0,
+        engine: 0,
         file: File::create_new(segment(target, 0))?,
         number: 0,
         path: target.into(),
@@ -282,4 +326,19 @@ fn unknown_versions_prevent_tail_repair_and_campaign() {
         assert!(crate::Database::open(dir.path()).is_err());
         assert_eq!(fs::read(&wal).unwrap(), bytes);
     }
+}
+
+#[test]
+fn disk_watermark_and_retained_wal_gate_growth_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = crate::Database::open(dir.path()).unwrap();
+    db.execute("create table t(v int)").unwrap();
+    drop(db);
+    let mut wal = Journal::open(dir.path(), &MemStorage::new()).unwrap();
+    assert!(wal.used > 4096);
+    wal.limit = wal.used + 100;
+    assert!(wal.permits(50, 50, 3));
+    assert!(!wal.permits(50, 51, 3));
+    wal.reserve = u64::MAX;
+    assert!(!wal.permits(1, 0, 3));
 }

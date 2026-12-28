@@ -1,3 +1,5 @@
+mod config;
+pub use config::foreground_bytes;
 mod core;
 mod database;
 mod journal;

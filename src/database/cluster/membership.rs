@@ -88,6 +88,48 @@ impl<W: Wal> Replica<W> {
         {
             return Ok(());
         }
+        if let Some(last) = msg.entries.last() {
+            // Reserve before step can produce a successful append response.
+            // Include the uncommitted suffix and paused apply backlog. A
+            // replacement suffix may shorten the log, so use its new end.
+            let pending = last.index.saturating_sub(self.node.core.applied);
+
+            // Until the prefix applies, conservatively count each earlier
+            // pending entry as a possible writer. In this batch only the
+            // first provisional image of a transaction adds an obligation.
+            let mut writers =
+                self.node.core.open_count() + msg.index.saturating_sub(self.node.core.applied);
+            let mut growth = false;
+            for entry in &msg.entries {
+                use crate::core::redo::{Command, decode};
+                growth |= entry.context.as_ref() == b"read";
+                if let Ok(Command::Image(_, _, _, writer)) = decode(&entry.data) {
+                    growth = true;
+                    writers += u64::from(writer == Some(entry.index));
+                }
+            }
+            let stopped = pending > 1024
+                || growth
+                    && !self.node.journal.permits(
+                        u64::from(msg.compute_size()) + OVERHEAD,
+                        writers.saturating_mul(OVERHEAD),
+                        last.index,
+                    );
+            if stopped && !self.replication_stopped {
+                eprintln!(
+                    "Member {} stopped accepting appends at index {} due to pending apply, WAL, disk or engine limits",
+                    v.id(),
+                    last.index
+                );
+                self.replication_stopped = true;
+            } else if !stopped && growth && self.replication_stopped {
+                eprintln!("Member {} resumed accepting appends", v.id());
+                self.replication_stopped = false;
+            }
+            if stopped {
+                return Ok(());
+            }
+        }
         v.step(msg)
     }
 

@@ -39,6 +39,16 @@ impl Database {
     }
 }
 
+const OVERHEAD: u64 = 8192;
+
+fn stopped() -> Diagnostic {
+    Diagnostic {
+        code: "53100",
+        message: "write stopped: WAL, disk or engine headroom exhausted",
+        position: 1,
+    }
+}
+
 struct Node<W> {
     voter: Voter,
     journal: W,
@@ -69,7 +79,7 @@ impl<W: Wal> Node<W> {
 
     fn abort_unfinished(&mut self) -> io::Result<()> {
         // The campaign barrier has applied the previous owner's prefix.
-        for writer in self.core.unfinished() {
+        while let Some(writer) = self.core.first_open() {
             self.persist(outcome(writer, false))?;
         }
         Ok(())
@@ -127,6 +137,21 @@ impl<W: Wal> Node<W> {
         result
     }
 
+    // A provisional writer needs exactly one ten-byte outcome, independent
+    // of insert count. Allow a block for each of append and commit Ready.
+    fn admit(&self, redo: &[u8]) -> bool {
+        use crate::core::redo::{Command, decode};
+        let writer = match decode(redo) {
+            Ok(Command::Image(_, _, _, writer)) => writer,
+            Ok(Command::Outcome(..)) => return true, // spend the existing reservation
+            _ => return false,
+        };
+        let index = self.voter.next_index();
+        let writers = self.core.open_count() + u64::from(writer == Some(index));
+        self.journal
+            .permits(redo.len() as u64 + OVERHEAD, writers * OVERHEAD, index)
+    }
+
     fn execute(&mut self, session: &mut Session, query: &str) -> Result<ResultSet, Diagnostic> {
         let unavailable = |message| Diagnostic {
             code: "58030",
@@ -138,6 +163,10 @@ impl<W: Wal> Node<W> {
         }
         let decision = self.core.decide(session, query, self.voter.next_index());
         if let Some(redo) = decision.proposal {
+            if !self.admit(&redo) {
+                session.fail();
+                return Err(stopped());
+            }
             self.persist(redo).map_err(|e| {
                 eprintln!("Storage failure {e}");
                 unavailable("commit outcome unknown")
