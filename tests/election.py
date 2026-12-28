@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 
 HOST = "127.0.0.1"
+BIN = os.environ.get("VEDB_BIN", "target/debug/vedb")
+cut_transfer = threading.Event()
 
 
 def listener():
@@ -55,6 +57,9 @@ def relay(index, proxy, target, isolated):
                 continue  # voter killed mid-frame
             message = fields(data[8:-8])
             kind, destination, origin = (next(message)[1] for _ in range(3))
+            if cut_transfer.is_set() and kind == 14:
+                isolated.add(index)
+                continue
             if hold_leave.is_set() and kind == 3 and any(
                     leaves_joint(entry) for tag, entry in message if tag == 7):
                 leaving.set()
@@ -185,17 +190,75 @@ def lagging_replica(leader, follower):
 
 
 def start(i, bootstrap=False):
-    env = dict(os.environ, VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
+    env = dict(os.environ, VEDB_TRANSFER="1", VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
                VEDB_TEST_PAUSE_APPLY_FILE=str(Path(root) / str(i) / "pause"), VEDB_PORT=str(ports[i]),
                VEDB_DATA_DIR=str(Path(root) / str(i)), VEDB_RAFT_PORT=str(targets[i]),
                VEDB_PEERS=",".join(str(port(p)) for p in proxies))
-    processes[i] = subprocess.Popen(["target/debug/vedb"], env=env)
+    processes[i] = subprocess.Popen([BIN], env=env)
 
 
 def kill(i):
     process = processes.pop(i)
     process.kill()
     process.wait()
+
+
+def transfer(leader, target):
+    return subprocess.run([BIN, "transfer-leadership", Path(root) / str(leader), str(target)],
+                          capture_output=True, text=True, timeout=7)
+
+
+def switchover(leader):
+    target = next(i for i in nodes if i != leader)
+    sql(ports[leader], "create table handoff(v int)").check_returncode()
+    assert transfer(leader, leader).returncode != 0
+    assert transfer(target, leader).returncode != 0
+
+    # Drop TimeoutNow after the target has persisted the drain barrier.
+    cut_transfer.set()
+    failed = transfer(leader, target)
+    assert target in isolated and "timed out" in failed.stderr, failed
+    assert sql(ports[leader], "insert into handoff values(0)").returncode == 0
+    isolated.clear()
+    cut_transfer.clear()
+
+    # Each successful pair produces one acknowledgement. The pending pair
+    # at disconnect may commit, but must never become partially visible.
+    args = ["psql", "-d", "postgres", "-XAtq", "-v", "ON_ERROR_STOP=1",
+            "-h", HOST, "-p", str(ports[leader])]
+    script = "".join(f"BEGIN; INSERT INTO handoff VALUES({n}); "
+                     f"INSERT INTO handoff VALUES({-n}); COMMIT;\n\\echo ack{n}\n"
+                     for n in range(1, 1001))
+    with tempfile.TemporaryFile() as commands:
+        commands.write(script.encode())
+        commands.seek(0)
+        with subprocess.Popen(args, stdin=commands, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as writer:
+            try:
+                assert select.select([writer.stdout], [], [], 5)[0]
+                assert [writer.stdout.readline() for _ in range(10)] == [f"ack{n}\n" for n in range(1, 11)]
+                transfer(leader, target).check_returncode()
+                writer.wait(timeout=5)
+                assert writer.returncode != 0
+                ack = [f"ack{n}" for n in range(1, 11)] + writer.stdout.read().splitlines()
+            finally:
+                writer.kill()
+
+    assert ack == [f"ack{n}" for n in range(1, len(ack) + 1)]
+    assert primary(nodes) == target
+    expected = [0] + [v for i in range(1, len(ack) + 1) for v in (i, -i)]
+    read = "select * from handoff"
+    rows = list(map(int, sql(ports[target], read).stdout.splitlines()))
+    assert rows in (expected, expected + [len(ack) + 1, -len(ack) - 1]), (rows, ack)
+    assert sql(ports[target], read).stdout.splitlines() == list(map(str, rows))
+    isolated.add(leader)
+    sql(ports[target], "insert into handoff values(2001)").check_returncode()
+    assert sql(ports[leader], read).returncode != 0
+    isolated.clear()
+    assert sql(ports[leader], "insert into handoff values(2002)").returncode != 0
+    assert sql(ports[target], read).stdout.splitlines() == list(map(str, rows + [2001]))
+    print(f"transfer {leader} -> {target}, {len(ack)} acknowledged pairs", flush=True)
+    return target
 
 
 def replace_volume(leader):
@@ -291,7 +354,9 @@ with tempfile.TemporaryDirectory() as root:
             threading.Thread(target=relay, args=(i, proxies[i-1], targets[i], isolated),
                              daemon=True).start()
             start(i, bootstrap=True)
-        leader = primary(nodes)
+        leader = switchover(primary(nodes))
+        if os.environ.get("VEDB_TEST_TRANSFER_ONLY"):
+            raise SystemExit(0)
         lagging_replica(leader, next(i for i in nodes if i != leader))
         read = "select * from t"
         sql(ports[leader], "create table t(v int)", "begin", "insert into t values (42)",

@@ -95,6 +95,28 @@ impl Voter {
             .is_some_and(|p| p.matched == self.next_index() - 1)
     }
 
+    pub(crate) fn changing_membership(&self) -> bool {
+        self.node.raft.has_pending_conf()
+    }
+
+    pub(crate) fn follows(&self, leader: u64, previous_term: u64) -> bool {
+        self.is_follower()
+            && self.node.raft.term > previous_term
+            && self.node.raft.leader_id == leader
+    }
+
+    pub(crate) fn current_leader(&self, from: u64, term: u64) -> bool {
+        self.is_follower() && self.node.raft.term == term && self.node.raft.leader_id == from
+    }
+
+    pub(crate) fn transfer(&mut self, target: u64) {
+        self.node.transfer_leader(target);
+    }
+
+    pub(crate) fn cancel_transfer(&mut self) {
+        self.node.raft.abort_leader_transfer();
+    }
+
     pub(crate) fn change(&mut self, change: ConfChangeV2) -> io::Result<()> {
         self.node
             .propose_conf_change(vec![], change)

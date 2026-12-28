@@ -1,4 +1,5 @@
 mod protocol;
+mod transfer;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vedb::{Database, DatabaseId, Session};
@@ -120,6 +121,10 @@ async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => (),
+        [cmd, dir, target] if cmd == "transfer-leadership" => {
+            let target = target.to_string_lossy().parse().map_err(io::Error::other)?;
+            return transfer::request(dir.as_ref(), target).await;
+        }
         [cmd] if cmd == "archive-position" => return vedb::inspect_archive(None, None),
         [cmd, base, target, path, ports] if cmd == "archive-restore" => {
             let peers = ports
@@ -175,7 +180,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+                "usage: vedb [transfer-leadership DIR MEMBER_ID | upgrade SOURCE TARGET | archive-position | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }
@@ -200,16 +205,39 @@ async fn main() -> io::Result<()> {
         return Err(io::Error::other("foreground budget too large"));
     }
     let pool = Arc::new(tokio::sync::Semaphore::new(bytes));
+    let admin = match std::env::var_os("VEDB_TRANSFER")
+        .as_deref()
+        .map(std::ffi::OsStr::to_str)
+    {
+        None | Some(Some("0")) => None,
+        Some(Some("1")) if matches!(*db, Server::Cluster(_)) => {
+            Some(transfer::bind(path.as_ref())?)
+        }
+        _ => {
+            return Err(io::Error::other(
+                "expected VEDB_TRANSFER=0 or 1 in cluster mode",
+            ));
+        }
+    };
+    let control = async {
+        if let (Some(listener), Server::Cluster(cluster)) = (admin, &*db) {
+            transfer::serve(listener, cluster).await
+        } else {
+            std::future::pending::<io::Result<()>>().await
+        }
+    };
     println!("Listening on {}", listener.local_addr()?);
     if let Some(replica) = replica {
         println!("Replica listening on {}", replica.local_addr()?);
         tokio::try_join!(
             listen(listener, db.clone(), false, pool.clone()),
-            listen(replica, db, true, pool)
+            listen(replica, db.clone(), true, pool),
+            control
         )?;
         Ok(())
     } else {
-        listen(listener, db, false, pool).await
+        tokio::try_join!(listen(listener, db.clone(), false, pool), control)?;
+        Ok(())
     }
 }
 

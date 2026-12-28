@@ -67,6 +67,7 @@ pub struct Session {
     state: State,
     pub(crate) replica: bool,
     pub(crate) term: u64,
+    pub(crate) admission: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Default)]
