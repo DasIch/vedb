@@ -111,7 +111,7 @@ def cut_commit(proxy, endpoint, forwarded):
                     request += data
                     if request.endswith(b"COMMIT\0"):
                         forwarded.set()
-                        return  # never forward the reply
+                        return
                 else:
                     client.sendall(data)
 
