@@ -1,0 +1,401 @@
+//! SQL TLS and SCRAM use a cluster-scoped external login registry. Keep
+//! credential material out of user SQL, the journal and the Raft transport.
+use crate::{Connection, payload, send};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use pgwire::api::auth::sasl::scram::{ScramSecret, ScramServerAuth};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
+use vedb::RoleId;
+
+pub struct Auth {
+    pub tls: TlsAcceptor,
+    scram: ScramServerAuth,
+    registry: PathBuf,
+    cluster: u64,
+    reads: Arc<Semaphore>,
+}
+
+#[derive(PartialEq)]
+struct Login {
+    id: RoleId,
+    salt: Vec<u8>,
+    iterations: usize,
+    stored_key: Vec<u8>,
+    server_key: Vec<u8>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::other("invalid SQL login registry")
+}
+
+fn login(id: RoleId, encoded: &str) -> io::Result<Login> {
+    let encoded = encoded.strip_prefix("SCRAM-SHA-256$").ok_or_else(invalid)?;
+    let (params, keys) = encoded.split_once('$').ok_or_else(invalid)?;
+    let (iterations, salt) = params.split_once(':').ok_or_else(invalid)?;
+    let (stored, server) = keys.split_once(':').ok_or_else(invalid)?;
+    let iterations = iterations.parse().map_err(|_| invalid())?;
+    let decode = |field: &str| STANDARD.decode(field).map_err(|_| invalid());
+    let salt = decode(salt)?;
+    let stored_key = decode(stored)?;
+    let server_key = decode(server)?;
+    if !(4096..=1_000_000).contains(&iterations)
+        || !(16..=64).contains(&salt.len())
+        || stored_key.len() != 32
+        || server_key.len() != 32
+    {
+        return Err(invalid());
+    }
+    Ok(Login {
+        id,
+        salt,
+        iterations,
+        stored_key,
+        server_key,
+    })
+}
+
+fn registry(path: &Path, cluster: u64) -> io::Result<BTreeMap<String, Login>> {
+    const LIMIT: u64 = 64 * 1024;
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let mut records = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut records)?;
+    if records.len() > LIMIT as usize {
+        return Err(invalid());
+    }
+    let mut lines = records.lines();
+    if lines.next() != Some(format!("VEDB-SQL-1 {cluster}").as_str()) {
+        return Err(invalid());
+    }
+    let mut ids = BTreeSet::new();
+    let mut users = BTreeMap::new();
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        let id = fields
+            .next()
+            .and_then(|v| v.parse().ok())
+            .and_then(RoleId::new)
+            .ok_or_else(invalid)?;
+        let name = fields.next().ok_or_else(invalid)?;
+        let verifier = fields.next().ok_or_else(invalid)?;
+        if fields.next().is_some()
+            || !ids.insert(id)
+            || name.len() > 63
+            || name.contains('\0')
+            || users.insert(name.into(), login(id, verifier)?).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    if users.is_empty() {
+        return Err(invalid());
+    }
+    Ok(users)
+}
+
+impl Auth {
+    pub fn load(data: &Path) -> io::Result<Option<Arc<Self>>> {
+        let marker = data.join("sql-auth-required");
+        let vars = ["VEDB_SQL_CERT", "VEDB_SQL_KEY", "VEDB_SQL_ROLES"].map(std::env::var_os);
+        let [Some(cert), Some(key), Some(roles)] = vars else {
+            if vars.iter().all(Option::is_none) && !marker.try_exists()? {
+                return Ok(None);
+            }
+            return Err(io::Error::other(
+                "SQL authentication requires VEDB_SQL_CERT, VEDB_SQL_KEY and VEDB_SQL_ROLES",
+            ));
+        };
+        let cluster =
+            crate::setting("VEDB_CLUSTER_ID", std::env::var_os("VEDB_CLUSTER_ID"))?.unwrap_or(0);
+        Self::from_files(data, cluster, cert.into(), key.into(), roles.into()).map(Some)
+    }
+
+    fn from_files(
+        data: &Path,
+        cluster: u64,
+        cert: PathBuf,
+        key: PathBuf,
+        registry_path: PathBuf,
+    ) -> io::Result<Arc<Self>> {
+        let marker = data.join("sql-auth-required");
+        registry(&registry_path, cluster)?;
+        let cert = fs::read(cert)?;
+        let tls_error = |_| io::Error::other("invalid SQL TLS certificate or private key");
+        let chain = CertificateDer::pem_slice_iter(&cert)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(tls_error)?;
+        let key = PrivateKeyDer::from_pem_file(key).map_err(tls_error)?;
+        let config = ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|_| io::Error::other("invalid SQL TLS provider"))?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|_| io::Error::other("invalid SQL TLS key pair"))?;
+        let mut scram = ScramServerAuth::new();
+        scram
+            .configure_certificate(&cert)
+            .map_err(|_| io::Error::other("invalid SQL channel binding certificate"))?;
+        // Never silently downgrade a configured data directory on restart.
+        if !marker.try_exists()? {
+            File::create_new(marker)?.sync_all()?;
+            File::open(data)?.sync_all()?;
+        }
+        Ok(Arc::new(Self {
+            tls: TlsAcceptor::from(Arc::new(config)),
+            scram,
+            registry: registry_path,
+            cluster,
+            reads: Arc::new(Semaphore::new(8)),
+        }))
+    }
+
+    async fn lookup(&self, user: &str) -> io::Result<Login> {
+        let permit = self.reads.clone().acquire_owned().await.unwrap();
+        let (path, cluster, user) = (self.registry.clone(), self.cluster, user.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            registry(&path, cluster)?.remove(&user).ok_or_else(invalid)
+        })
+        .await
+        .map_err(|_| invalid())?
+    }
+
+    pub async fn authenticate(&self, conn: &mut Connection, user: &str) -> io::Result<RoleId> {
+        let login = self.lookup(user).await;
+        send(
+            conn,
+            b'R',
+            b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0",
+        )
+        .await?;
+        conn.flush().await?;
+        if conn.read_u8().await? != b'p' {
+            return Err(invalid());
+        }
+        let initial = payload(conn, 8192).await?;
+        let (rest, header) = if let Some(rest) = initial.strip_prefix(b"SCRAM-SHA-256-PLUS\0") {
+            (rest, &b"p=tls-server-end-point,,"[..])
+        } else {
+            (
+                initial
+                    .strip_prefix(b"SCRAM-SHA-256\0")
+                    .ok_or_else(invalid)?,
+                &b"n,,"[..],
+            )
+        };
+        let (len, first) = rest.split_at_checked(4).ok_or_else(invalid)?;
+        if u32::from_be_bytes(len.try_into().unwrap()) as usize != first.len()
+            || !first.starts_with(header)
+        {
+            return Err(invalid());
+        }
+        // A missing user still gets a challenge. No placeholder can grant
+        // access because success requires the original lookup and a recheck.
+        let secret = if let Ok(login) = &login {
+            ScramSecret::Verifier {
+                salt: login.salt.clone(),
+                iterations: login.iterations,
+                stored_key: login.stored_key.clone(),
+                server_key: login.server_key.clone(),
+            }
+        } else {
+            let mut salt = vec![0; 16];
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .secure_random
+                .fill(&mut salt)
+                .map_err(|_| invalid())?;
+            ScramSecret::Verifier {
+                salt,
+                iterations: 4096,
+                stored_key: vec![0; 32],
+                server_key: vec![0; 32],
+            }
+        };
+        let (challenge, waiting) = self
+            .scram
+            .on_client_first_message_with_secret(first, secret)
+            .map_err(|_| invalid())?;
+        send(
+            conn,
+            b'R',
+            &[&11u32.to_be_bytes()[..], challenge.as_bytes()].concat(),
+        )
+        .await?;
+        conn.flush().await?;
+        if conn.read_u8().await? != b'p' {
+            return Err(invalid());
+        }
+        let proof = payload(conn, 8192).await?;
+        let verifier = waiting
+            .on_client_final_message(&proof)
+            .map_err(|_| invalid())?;
+        let login = login?;
+        // A rotation during a handshake must invalidate the old challenge.
+        if self.lookup(user).await? != login {
+            return Err(invalid());
+        }
+        send(
+            conn,
+            b'R',
+            &[&12u32.to_be_bytes()[..], verifier.as_bytes()].concat(),
+        )
+        .await?;
+        Ok(login.id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use hegel::{TestCase, generators as gs};
+    mod fixtures {
+        include!("../tests/fixtures/sql_auth.rs");
+    }
+    pub(crate) fn fixture(root: &Path) -> Arc<Auth> {
+        fixtures::certificate(root);
+        fixtures::registry(root, "valid", 0);
+        Auth::from_files(
+            root,
+            0,
+            root.join("server.crt"),
+            root.join("server.key"),
+            root.join("roles"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn standalone_handshake() {
+        use crate::{Server, listen};
+        use fixtures::{client, sql};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let auth = fixture(&root);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let db = Server::Local(Arc::new(tokio::sync::Mutex::new(
+            vedb::Database::open(&root.join("db")).unwrap(),
+        )));
+        let task = tokio::spawn(listen(
+            listener,
+            Arc::new(db),
+            false,
+            Arc::new(Semaphore::new(1 << 20)),
+            Some(auth),
+        ));
+        // Even a valid backend key must travel over TLS on this listener.
+        let (backend, key) = crate::cancel::Backend::register().unwrap();
+        let signal = backend.begin();
+        let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        plain.write_u32(16).await.unwrap();
+        plain.write_u32(80877102).await.unwrap();
+        plain.write_all(&key).await.unwrap();
+        assert_eq!(plain.read(&mut [0]).await.unwrap(), 0);
+        assert!(!*signal.borrow());
+        tokio::task::spawn_blocking(move || {
+            let command = || client(&root, port, "valid");
+            assert!(sql(&mut command(), "SELECT 42").status.success());
+            assert!(
+                sql(command().env("PGCHANNELBINDING", "disable"), "SELECT 42")
+                    .status
+                    .success()
+            );
+            for (key, value) in [
+                ("-U", "absent"),
+                ("-d", "missing"),
+                ("-d", "dbname=postgres replication=database"),
+            ] {
+                assert!(
+                    !sql(command().args([key, value]), "SELECT 42")
+                        .status
+                        .success()
+                );
+            }
+            assert!(
+                !sql(
+                    command()
+                        .env("PGCHANNELBINDING", "disable")
+                        .env("PGSSLMODE", "disable"),
+                    "SELECT 1"
+                )
+                .status
+                .success()
+            );
+            assert!(
+                !sql(&mut client(&root, port, "wrong"), "SELECT 1")
+                    .status
+                    .success()
+            );
+            fixtures::registry(&root, "next", 1);
+            assert!(!sql(&mut command(), "SELECT 1").status.success());
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[hegel::test]
+    fn verifier_fields_are_checked(tc: TestCase) {
+        let n = tc.draw(gs::integers::<u8>()) as usize;
+        let salt = STANDARD.encode(vec![0; n]);
+        let key = STANDARD.encode([1; 32]);
+        let verifier = format!("SCRAM-SHA-256$4096:{salt}${key}:{key}");
+        let result = login(RoleId::new(1).unwrap(), &verifier);
+        assert_eq!(result.is_ok(), (16..=64).contains(&n));
+        for n in 0..verifier.len() {
+            assert!(login(RoleId::new(1).unwrap(), &verifier[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn registry_is_validated_as_a_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roles");
+        let (salt, key) = (STANDARD.encode([1; 16]), STANDARD.encode([1; 32]));
+        let verifier = format!("SCRAM-SHA-256$4096:{salt}${key}:{key}");
+        let record = format!("7 app {verifier}");
+        for invalid in [
+            String::new(),
+            format!("0 user {verifier}"),
+            format!("{record}\n7 other {verifier}"),
+            format!("{record}\n8 app {verifier}"),
+            format!("{record} extra"),
+            format!("{record}\n8 other invalid"),
+            "x".repeat(65536),
+        ] {
+            fs::write(&path, format!("VEDB-SQL-1 42\n{invalid}")).unwrap();
+            assert!(registry(&path, 42).is_err());
+        }
+        fs::write(&path, format!("VEDB-SQL-1 42\n{record}")).unwrap();
+        let users = registry(&path, 42).unwrap();
+        let mut session = vedb::Session::default().authenticated(users["app"].id);
+        let mut db = vedb::Database::open(&dir.path().join("data")).unwrap();
+        for sql in ["BEGIN", "SELECT 1", "ROLLBACK"] {
+            db.execute_in(&mut session, sql).unwrap();
+            assert!(session.role() == RoleId::new(7));
+        }
+    }
+}

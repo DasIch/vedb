@@ -1,3 +1,4 @@
+mod auth;
 mod cancel;
 mod extended;
 mod protocol;
@@ -194,9 +195,17 @@ async fn main() -> io::Result<()> {
         }
     }
     let port: u16 = setting("VEDB_PORT", std::env::var_os("VEDB_PORT"))?.unwrap_or(55432);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
     let db = Arc::new(Server::open(std::path::Path::new(&path))?);
+    let auth = auth::Auth::load(std::path::Path::new(&path))?;
+    let address = setting("VEDB_SQL_HOST", std::env::var_os("VEDB_SQL_HOST"))?
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if auth.is_none() && !address.is_loopback() {
+        return Err(io::Error::other(
+            "insecure SQL access is limited to loopback",
+        ));
+    }
+    let listener = TcpListener::bind((address, port)).await?;
     let replica = if let Some(port) = std::env::var_os("VEDB_REPLICA_PORT") {
         if matches!(*db, Server::Local(_)) {
             return Err(io::Error::other("VEDB_REPLICA_PORT requires cluster mode"));
@@ -205,7 +214,7 @@ async fn main() -> io::Result<()> {
             .to_string_lossy()
             .parse()
             .map_err(|_| io::Error::other("invalid VEDB_REPLICA_PORT"))?;
-        Some(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?)
+        Some(TcpListener::bind((address, port)).await?)
     } else {
         None
     };
@@ -215,6 +224,7 @@ async fn main() -> io::Result<()> {
         replica,
         path.as_ref(),
         std::env::var_os("VEDB_TRANSFER"),
+        auth,
     )
     .await
 }
@@ -225,6 +235,7 @@ async fn run_listeners(
     replica: Option<TcpListener>,
     path: &std::path::Path,
     transfer_setting: Option<std::ffi::OsString>,
+    auth: Option<Arc<auth::Auth>>,
 ) -> io::Result<()> {
     let bytes = vedb::foreground_bytes()?;
     if bytes > tokio::sync::Semaphore::MAX_PERMITS {
@@ -251,13 +262,13 @@ async fn run_listeners(
     if let Some(replica) = replica {
         println!("Replica listening on {}", replica.local_addr()?);
         tokio::try_join!(
-            listen(listener, db.clone(), false, pool.clone()),
-            listen(replica, db.clone(), true, pool),
+            listen(listener, db.clone(), false, pool.clone(), auth.clone()),
+            listen(replica, db.clone(), true, pool, auth),
             control
         )?;
         Ok(())
     } else {
-        tokio::try_join!(listen(listener, db.clone(), false, pool), control)?;
+        tokio::try_join!(listen(listener, db.clone(), false, pool, auth), control)?;
         Ok(())
     }
 }
@@ -342,6 +353,7 @@ async fn listen(
     db: Shared,
     replica: bool,
     pool: Arc<tokio::sync::Semaphore>,
+    auth: Option<Arc<auth::Auth>>,
 ) -> io::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     let logins = Arc::new(tokio::sync::Semaphore::new(MAX_TASKS - 1));
@@ -363,9 +375,10 @@ async fn listen(
         failures = 0;
         let db = db.clone();
         let pool = pool.clone();
+        let auth = auth.clone();
         let logins = logins.clone();
         tasks.spawn(async move {
-            if let Err(error) = session(socket, db, replica, pool, logins).await
+            if let Err(error) = session(socket, db, replica, pool, logins, auth).await
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
@@ -377,7 +390,9 @@ async fn listen(
     }
 }
 
-type Connection = BufWriter<TcpStream>;
+trait Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Socket for T {}
+type Connection = BufWriter<Box<dyn Socket>>;
 
 async fn payload(conn: &mut Connection, max: u32) -> io::Result<Vec<u8>> {
     let length = conn.read_u32().await?;
@@ -402,11 +417,18 @@ async fn send(
     conn.write_all(body).await
 }
 
-fn startup_database(parameters: &[u8]) -> io::Result<Option<DatabaseId>> {
+struct Startup<'a> {
+    database: Option<DatabaseId>,
+    user: &'a str,
+    replication: bool,
+}
+
+fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
     let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid startup parameters");
     let mut fields = parameters.split_inclusive(|&byte| byte == 0);
     let mut user = None;
     let mut database = None;
+    let mut replication = false;
     loop {
         let key = fields.next().ok_or_else(invalid)?;
         if key == b"\0" {
@@ -418,7 +440,9 @@ fn startup_database(parameters: &[u8]) -> io::Result<Option<DatabaseId>> {
         let value = fields.next().ok_or_else(invalid)?;
         let value = value.strip_suffix(&[0]).ok_or_else(invalid)?;
         match key {
+            b"user\0" if user.is_some() => return Err(invalid()),
             b"user\0" => user = Some(value),
+            b"replication\0" => replication |= !matches!(value, b"0" | b"false" | b"off"),
             b"database\0" => database = Some(value),
             _ => {}
         }
@@ -427,43 +451,87 @@ fn startup_database(parameters: &[u8]) -> io::Result<Option<DatabaseId>> {
         .filter(|name| !name.is_empty())
         .or(user)
         .unwrap_or_default();
-    Ok(DatabaseId::resolve(name))
+    Ok(Startup {
+        database: DatabaseId::resolve(name),
+        user: std::str::from_utf8(user.unwrap_or_default()).map_err(|_| invalid())?,
+        replication,
+    })
 }
 
-enum Startup {
-    Login(Option<DatabaseId>),
-    Cancel,
+async fn reject(conn: &mut Connection, fields: &[u8]) -> io::Result<()> {
+    send(conn, b'E', fields).await?;
+    conn.flush().await
 }
 
-async fn negotiate(conn: &mut Connection) -> io::Result<Startup> {
-    loop {
-        let body = payload(conn, 10000).await?;
+async fn negotiate(
+    socket: TcpStream,
+    auth: Option<&auth::Auth>,
+) -> io::Result<Option<(Connection, DatabaseId, Option<vedb::RoleId>)>> {
+    let mut conn: Connection = BufWriter::new(Box::new(socket));
+    let mut secure = false;
+    for _ in 0..3 {
+        let body = payload(&mut conn, 10000).await?;
         let mut bytes = body.as_slice();
         match bytes.read_u32().await? {
             80877102 if bytes.len() == 8 => {
-                cancel::request(bytes.try_into().unwrap());
-                return Ok(Startup::Cancel);
+                if secure || auth.is_none() {
+                    cancel::request(bytes.try_into().unwrap());
+                }
+                // EOF acknowledges cancellation. TLS needs close_notify for
+                // libpq to distinguish that acknowledgement from truncation.
+                conn.shutdown().await?;
+                return Ok(None);
             }
-            80877103 | 80877104 if bytes.is_empty() => {
-                // Decline SSLRequest and GSSENCRequest.
+            80877103 if bytes.is_empty() && !secure && auth.is_some() => {
+                conn.write_all(b"S").await?;
+                conn.flush().await?;
+                let tls = auth.unwrap().tls.accept(conn.into_inner()).await?;
+                conn = BufWriter::new(Box::new(tls));
+                secure = true;
+            }
+            80877103 | 80877104 if bytes.is_empty() && !secure => {
                 conn.write_all(b"N").await?;
                 conn.flush().await?;
             }
             version if version >> 16 == 3 && bytes.ends_with(&[0]) => {
-                if version != 3 << 16 {
-                    // Negotiate protocol 3.0, zero unrecognized options.
-                    send(conn, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]).await?;
+                if auth.is_some() && !secure {
+                    reject(&mut conn, b"SFATAL\0C28000\0MTLS required\0\0").await?;
+                    return Ok(None);
                 }
-                return startup_database(bytes).map(Startup::Login);
+                if version != 3 << 16 {
+                    send(&mut conn, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]).await?;
+                }
+                let startup = startup_parameters(bytes)?;
+                if startup.replication {
+                    reject(
+                        &mut conn,
+                        b"SFATAL\0C28000\0Mreplication unavailable on SQL listeners\0\0",
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+                let role = if let Some(auth) = auth {
+                    let Ok(role) = auth.authenticate(&mut conn, startup.user).await else {
+                        reject(&mut conn, b"SFATAL\0C28P01\0Mauthentication failed\0\0").await?;
+                        return Ok(None);
+                    };
+                    Some(role)
+                } else {
+                    None
+                };
+                let Some(database) = startup.database else {
+                    reject(&mut conn, b"SFATAL\0C3D000\0Mdatabase does not exist\0\0").await?;
+                    return Ok(None);
+                };
+                return Ok(Some((conn, database, role)));
             }
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "invalid startup packet",
-                ));
-            }
+            _ => break,
         }
     }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        "invalid startup packet",
+    ))
 }
 
 async fn startup(conn: &mut Connection) -> io::Result<()> {
@@ -567,30 +635,19 @@ async fn session(
     replica: bool,
     pool: Arc<tokio::sync::Semaphore>,
     logins: Arc<tokio::sync::Semaphore>,
+    auth: Option<Arc<auth::Auth>>,
 ) -> io::Result<()> {
-    let mut conn = BufWriter::new(socket);
-    let Startup::Login(database) =
-        tokio::time::timeout(std::time::Duration::from_secs(30), negotiate(&mut conn)).await??
+    let Some((mut conn, database, role)) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        negotiate(socket, auth.as_deref()),
+    )
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)??
     else {
         return Ok(());
     };
     let Ok(_slot) = logins.try_acquire() else {
-        send(
-            &mut conn,
-            b'E',
-            b"SFATAL\0C53300\0Mtoo many connections\0\0",
-        )
-        .await?;
-        return conn.flush().await;
-    };
-    let Some(database) = database else {
-        send(
-            &mut conn,
-            b'E',
-            b"SFATAL\0C3D000\0Mdatabase does not exist\0\0",
-        )
-        .await?;
-        return conn.flush().await;
+        return reject(&mut conn, b"SFATAL\0C53300\0Mtoo many connections\0\0").await;
     };
     let admitted = match &*db {
         Server::Cluster(cluster) => cluster.admit_async(replica, database).await,
@@ -605,6 +662,9 @@ async fn session(
         send(&mut conn, b'E', error).await?;
         return conn.flush().await;
     };
+    if let Some(role) = role {
+        state = state.authenticated(role);
+    }
     let result = serve(conn, &db, &mut state, pool).await;
     if state.status() != b'I' {
         let _ = db.execute_in(&mut state, "ROLLBACK").await;
@@ -779,7 +839,13 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
         let db = db.clone();
         let pool = pool.clone();
         let task = tokio::spawn(async move {
-            serve(BufWriter::new(socket), &db, &mut Session::default(), pool).await
+            serve(
+                BufWriter::new(Box::new(socket)),
+                &db,
+                &mut Session::default(),
+                pool,
+            )
+            .await
         });
         (client, task)
     };
@@ -858,6 +924,7 @@ async fn operator_socket_transfers_between_live_voters() {
             Some(reader),
             &paths[old],
             Some("1".into()),
+            None,
         );
         let operator = async {
             while !paths[old].join("admin/transfer").exists() {
@@ -909,12 +976,12 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let pool = Arc::new(tokio::sync::Semaphore::new(65536));
-    let task = tokio::spawn(listen(listener, db, false, pool.clone()));
+    let task = tokio::spawn(listen(listener, db, false, pool.clone(), None));
     let mut conn = TcpStream::connect(addr).await.unwrap();
     let params = b"\0\x03\0\0user\0postgres\0\0";
     conn.write_u32(params.len() as u32 + 4).await.unwrap();
     conn.write_all(params).await.unwrap();
-    let mut conn = BufWriter::new(conn);
+    let mut conn: Connection = BufWriter::new(Box::new(conn));
     let mut key = Vec::new();
     loop {
         let tag = conn.read_u8().await.unwrap();
@@ -962,6 +1029,13 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
 // timing-dependent sleep or a production test hook.
 #[tokio::test]
 async fn cancel_with_libpq() {
+    for secure in [false, true] {
+        check_cancel(secure).await;
+    }
+}
+
+#[cfg(test)]
+async fn check_cancel(secure: bool) {
     let Some(python) = std::env::var_os("VEDB_CANCEL_PYTHON") else {
         return;
     };
@@ -974,14 +1048,25 @@ async fn cancel_with_libpq() {
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
     let pool = Arc::new(tokio::sync::Semaphore::new(65536));
-    let task = tokio::spawn(listen(socket.listen(16).unwrap(), db, false, pool.clone()));
+    let auth = secure.then(|| auth::tests::fixture(dir.path()));
+    let task = tokio::spawn(listen(
+        socket.listen(16).unwrap(),
+        db,
+        false,
+        pool.clone(),
+        auth,
+    ));
+    let certificate = dir.path().join("server.crt");
     let status = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(python)
+        let mut command = std::process::Command::new(python);
+        command
             .arg("-B")
             .arg("tests/cancel.py")
-            .arg(port.to_string())
-            .status()
-            .unwrap()
+            .arg(port.to_string());
+        if secure {
+            command.arg(certificate);
+        }
+        command.status().unwrap()
     })
     .await
     .unwrap();
@@ -1058,7 +1143,7 @@ async fn full_listener_rejects_logins_but_accepts_cancel() {
         client.write_u32(body.len() as u32 + 4).await.unwrap();
         client.write_all(body).await.unwrap();
         let empty = Arc::new(tokio::sync::Semaphore::new(0));
-        session(socket, db.clone(), false, empty.clone(), empty)
+        session(socket, db.clone(), false, empty.clone(), empty, None)
             .await
             .unwrap();
         let mut reply = vec![];

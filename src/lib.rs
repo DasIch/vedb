@@ -7,7 +7,7 @@ mod database;
 mod journal;
 pub mod sql;
 pub mod voter;
-pub use core::{DatabaseId, Session};
+pub use core::{DatabaseId, RoleId, Session};
 pub use database::Database;
 pub use database::{Cluster, Peers};
 pub use journal::upgrade;

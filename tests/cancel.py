@@ -4,11 +4,16 @@ import signal
 import socket
 import sys
 
+from psycopg.conninfo import make_conninfo
 from visibility import pq, servers
 
 
 def run(target, reference):
-    conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
+    options = dict(user="postgres", dbname="postgres", sslmode="disable")
+    if not reference and len(sys.argv) > 2:
+        options.update(user="app", password="valid", sslmode="verify-full",
+                       channel_binding="require", sslrootcert=sys.argv[2])
+    conn = pq.PGconn.connect(make_conninfo(target, **options).encode())
     assert conn.status == pq.ConnStatus.OK, conn.error_message
     assert conn.backend_pid > 0
     assert conn.exec_(b"create table t(v int)").status == pq.ExecStatus.COMMAND_OK

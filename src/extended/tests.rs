@@ -73,11 +73,11 @@ async fn connect(
     pool: Arc<Semaphore>,
 ) -> (Connection, tokio::task::JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut conn = BufWriter::new(
+    let mut conn: Connection = BufWriter::new(Box::new(
         TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap(),
-    );
+    ));
     let (socket, _) = listener.accept().await.unwrap();
     let task = tokio::spawn(session(
         socket,
@@ -85,6 +85,7 @@ async fn connect(
         false,
         pool,
         Arc::new(Semaphore::new(1)),
+        None,
     ));
     conn.write_all(b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0")
         .await
