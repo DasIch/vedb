@@ -4,11 +4,17 @@ use std::time::{Duration, Instant};
 #[test]
 fn invalid_configuration_stops_startup() {
     for (settings, expected) in [
+        (vec![], "SQL authentication requires"),
         (
             vec![("VEDB_FOREGROUND_BYTES", "1Mb")],
             "invalid VEDB_FOREGROUND_BYTES",
         ),
         (vec![("VEDB_REPLICA_PORT", "0")], "requires cluster mode"),
+        (vec![("VEDB_SQL_HOST", "0.0.0.0")], "limited to loopback"),
+        (
+            vec![("VEDB_SQL_CERT", "server.crt")],
+            "SQL authentication requires",
+        ),
         (
             vec![("VEDB_NODE_ID", "1"), ("VEDB_PEERS", "1001,1002")],
             "expected three VEDB_PEERS ports",
@@ -24,6 +30,10 @@ fn invalid_configuration_stops_startup() {
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
+        if settings.is_empty() {
+            std::fs::create_dir(dir.path().join("vedb-data")).unwrap();
+            std::fs::write(dir.path().join("vedb-data/sql-auth-required"), "").unwrap();
+        }
         let mut server = Command::new(env!("CARGO_BIN_EXE_vedb"));
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"VEDB_") {

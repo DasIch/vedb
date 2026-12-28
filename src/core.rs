@@ -60,8 +60,18 @@ pub(crate) struct ArchiveSource {
     pub(crate) history: u64,
 }
 
+/// Cluster-wide role identities do not share the database identifier space.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RoleId(std::num::NonZeroU64);
+impl RoleId {
+    pub fn new(id: u64) -> Option<Self> {
+        std::num::NonZeroU64::new(id).map(Self)
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
+    role: Option<RoleId>,
     pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     database: DatabaseId,
     state: State,
@@ -78,6 +88,14 @@ enum State {
 }
 
 impl Session {
+    pub fn authenticated(mut self, role: RoleId) -> Self {
+        self.role = Some(role);
+        self
+    }
+    pub fn role(&self) -> Option<RoleId> {
+        self.role
+    }
+
     pub fn new(database: DatabaseId) -> Self {
         Self {
             database,

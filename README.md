@@ -14,8 +14,9 @@ omits the database or supplies an empty name, VEDB uses the startup user
 name. Other database names fail with SQLSTATE `3D000`. Existing journals
 belong to `postgres`.
 
-Set `VEDB_PORT` to change the server port. The server binds only to IPv4
-loopback and accepts local connections without authentication or encryption.
+Set `VEDB_PORT` to change the server port. The default development listener
+accepts local connections without authentication or encryption. See
+[SQL authentication](#sql-authentication) for TLS and SCRAM.
 
 Set `VEDB_DATA_DIR` to choose a data directory (default `./vedb-data`).
 Use one server per directory. Startup replays the local voter's journal
@@ -88,6 +89,67 @@ two bits select a crash after append, flush, apply or reply delivery.
 The simulator runs 16 fixed schedules plus Hegel cases (2,000 random
 cases nightly). These bounds exclude overlapping calls, follower reads
 and stronger isolation levels.
+
+## SQL authentication
+
+Development mode accepts unauthenticated connections on loopback only.
+For authenticated SQL configure all three settings on every voter before
+admitting clients. Both listeners require TLS and SCRAM in this mode.
+
+| Setting | Contents |
+| --- | --- |
+| `VEDB_SQL_CERT` | Path to this server's PEM certificate chain, leaf first |
+| `VEDB_SQL_KEY` | Path to its matching PEM private key |
+| `VEDB_SQL_ROLES` | Path to the cluster's durable, shared SQL login registry |
+
+Set `VEDB_SQL_HOST` to the desired bind IP for both SQL ports. It defaults
+to `127.0.0.1`. The certificate must cover the host name or IP used by
+clients. Use `sslmode=verify-full` with the issuing CA in `sslrootcert`
+and `channel_binding=require` for SCRAM-SHA-256-PLUS. Ordinary SCRAM-SHA-256
+is available inside TLS for clients without channel binding. VEDB accepts
+the PostgreSQL SSLRequest handshake. Negotiation times out after 10 seconds.
+
+Use a separate, administrator-controlled registry for each cluster. Its first
+line is `VEDB-SQL-1` followed by one space and the decimal `VEDB_CLUSTER_ID`
+(0 for standalone). Subsequent lines contain a stable nonzero u64 role ID,
+a case-sensitive UTF-8 login name of at most 63 bytes without whitespace,
+and a PostgreSQL SCRAM verifier, separated by whitespace. For example, the
+following template uses placeholders for the base64 fields.
+
+```text
+VEDB-SQL-1 42
+7 app SCRAM-SHA-256$4096:<salt>$<stored-key>:<server-key>
+```
+
+Provision a dedicated SQL password with libpq's `PQencryptPasswordConn`
+using `scram-sha-256`. Supply the returned verifier without alteration.
+Use 4096 to 1000000 iterations and a 16 to 64 byte salt. IDs and names
+must be unique. Never reassign an ID. The registry must contain at least
+one login and fit in 64 KiB. Protect the file and TLS key as secrets.
+Do not reuse SQL credentials for peer, replication or archive access.
+SQL listeners reject replication startup requests. All logins still have
+the same SQL privileges. Object authorization remains unimplemented.
+
+Mount the same durable registry read-only on all voters with consistent
+reads of atomic replacements. Local copies or eventually consistent
+mounts can allow stale passwords after rotation or election. Write and
+sync a replacement file on the same filesystem, rename it over the
+registry and sync its parent directory. Keep role IDs unchanged when
+rotating passwords. New connections read the registry during authentication
+and recheck the selected verifier before success. Missing, malformed and
+wrong-cluster files prevent new logins. Existing sessions continue until
+disconnected. Restart each server to rotate its TLS certificate and key.
+
+The registry is external to Raft, WAL and backups. Back it up separately.
+Provision it before starting a replacement or restored voter, including
+the new cluster ID after restore. A local `sql-auth-required` marker
+prevents an authenticated data directory reopening in development mode
+if configuration is lost. Older binaries ignore this marker. Fence client
+access before a downgrade. Never mix authenticated and development
+voters in the same deployment.
+
+Run `cargo test --locked --test auth` with OpenSSL and PostgreSQL 18's
+`psql` on PATH for the three-voter rotation and failover test.
 
 ## Admission limits
 

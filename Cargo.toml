@@ -4,12 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base64 = "0.23"
 crc32fast = "1.5.6"
 libc = "0.2"
+pgwire = { version = "0.44", default-features = false, features = ["server-api-aws-lc-rs"] }
 protobuf = "2"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 slog = "2.8.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [dev-dependencies]
 serde_json = "1"
