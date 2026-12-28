@@ -1,5 +1,5 @@
-//! Reuse a local page only when it exactly matches committed redo. The journal and
-//! optional restore seed remain the only durable sources for live heap pages.
+//! Reuse a local page only when it exactly matches the committed image
+//! from a verified checkpoint, restore seed or journal entry.
 use crate::core::{
     Page, SIZE,
     buffer::{Backing, Pages},

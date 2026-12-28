@@ -6,6 +6,12 @@ use raft::{
 };
 use std::io;
 
+#[derive(Default)]
+pub(crate) struct Resume {
+    pub index: u64,
+    pub retired: std::collections::BTreeSet<u64>,
+}
+
 pub struct Voter {
     node: RawNode<MemStorage>,
     retired: std::collections::BTreeSet<u64>,
@@ -19,11 +25,16 @@ pub struct Output {
 
 impl Voter {
     pub fn new(id: u64, voters: Vec<u64>) -> io::Result<Self> {
-        Self::recover(id, MemStorage::new_with_conf_state((voters, vec![])))
+        Self::recover(
+            id,
+            MemStorage::new_with_conf_state((voters, vec![])),
+            Resume::default(),
+        )
     }
-    pub(crate) fn recover(id: u64, store: MemStorage) -> io::Result<Self> {
+    pub(crate) fn recover(id: u64, store: MemStorage, resume: Resume) -> io::Result<Self> {
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let mut config = Config::new(id);
+        config.applied = resume.index;
         config.check_quorum = true;
         config.pre_vote = true;
         // Bound catch-up bursts and the in-flight window per peer.
@@ -33,7 +44,7 @@ impl Voter {
         let node = RawNode::new(&config, store, &logger).map_err(io::Error::other)?;
         Ok(Self {
             node,
-            retired: Default::default(),
+            retired: resume.retired,
             pending: None,
         })
     }
@@ -81,6 +92,14 @@ impl Voter {
 
     pub(crate) fn membership(&self) -> ConfState {
         self.node.raft.prs().conf().to_conf_state()
+    }
+
+    pub(crate) fn retired_ids(&self) -> impl ExactSizeIterator<Item = &u64> {
+        self.retired.iter()
+    }
+
+    pub(crate) fn term_at(&self, index: u64) -> io::Result<u64> {
+        self.node.store().term(index).map_err(io::Error::other)
     }
 
     pub(crate) fn retired(&self, id: u64) -> bool {

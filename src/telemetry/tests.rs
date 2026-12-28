@@ -6,6 +6,22 @@ use std::{
     net::TcpListener,
 };
 
+#[test]
+fn replay_counts_exclude_the_restored_prefix() {
+    for (seed, origin, seeded, checkpoint, replayed) in [
+        (0, 0, false, 0, 53),
+        (42, 42, true, 0, 11),
+        (0, 42, false, 42, 11),
+        (17, 42, false, 42, 11),
+    ] {
+        let recovery = Recovery::new(seed, origin, 53, Instant::now());
+        assert_eq!(
+            (recovery.seeded, recovery.checkpoint, recovery.replayed),
+            (seeded, checkpoint, replayed)
+        );
+    }
+}
+
 fn source() -> Source {
     Source {
         cluster: Some(19),
@@ -13,7 +29,8 @@ fn source() -> Source {
         member: 2,
         instance: 73,
         recovery: Recovery {
-            seeded: true,
+            seeded: false,
+            checkpoint: 42,
             replayed: 11,
             elapsed: Duration::from_micros(1234),
         },
@@ -148,7 +165,8 @@ async fn collector_matches_in_memory_observations_and_reports_rejections() {
             Some(u64::from(sample.verified.is_some()))
         );
         assert_eq!(get("vedb.recovery.replayed"), Some(11));
-        assert_eq!(get("vedb.recovery.seeded"), Some(1));
+        assert_eq!(get("vedb.recovery.seeded"), Some(0));
+        assert_eq!(get("vedb.recovery.checkpoint"), Some(42));
         assert_eq!(get("vedb.recovery.duration"), Some(1234));
         let spans = t["resourceSpans"][0]["scopeSpans"][0]["spans"]
             .as_array()

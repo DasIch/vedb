@@ -2,7 +2,7 @@
 //! proposal has been flushed, committed and applied.
 use crate::{
     core::{Core, Session, buffer::SyncPoint, outcome},
-    journal::{Journal, Wal, encode},
+    journal::{Journal, OVERHEAD, Wal, encode},
     sql::{Diagnostic, Query, ResultSet},
     telemetry::{Monitor, Recovery},
     voter::{Output, Voter},
@@ -40,17 +40,18 @@ impl Database {
     pub fn open(path: &Path) -> io::Result<Self> {
         let started = std::time::Instant::now();
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-        let journal = Journal::open(path, &store)?;
+        let mut journal = Journal::open(path, &store)?;
         let replayed = raft::Storage::last_index(&store).map_err(io::Error::other)?;
         let archive = crate::archive::start(&store, None, None)?;
-        let mut recovered =
-            Node::recover(store, journal, Core::with_pages(heap_file::open(path)?))?;
+        let core = journal.restore(heap_file::open(path)?, None)?;
+        let origin = core.applied;
+        let mut recovered = Node::recover(store, journal, core)?;
         recovered.archive_source = archive.as_ref().map(|a| a.source);
         recovered.monitor = Monitor::start(
             None,
             1,
             archive.as_ref(),
-            Recovery::new(0, replayed, started),
+            Recovery::new(0, origin, replayed, started),
             recovered.core.applied,
         );
         let node = Arc::new(Mutex::new(recovered));
@@ -101,8 +102,6 @@ impl Database {
         self.node.lock().unwrap().execute(session, query)
     }
 }
-
-const OVERHEAD: u64 = 8192;
 
 fn stopped() -> Diagnostic {
     Diagnostic {
@@ -205,8 +204,8 @@ impl<W: Wal> Node<W> {
         Ok(node)
     }
 
-    fn campaign(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
-        let mut voter = Voter::recover(1, store)?;
+    fn campaign(store: MemStorage, mut journal: W, core: Core) -> io::Result<Self> {
+        let mut voter = Voter::recover(1, store, journal.resume())?;
         voter.campaign()?;
         let barrier = voter.next_index() - 1;
         let mut db = Self {
@@ -280,7 +279,7 @@ impl<W: Wal> Node<W> {
         }
         self.core.sync_heap(SyncPoint::AppliedBatch)?;
         self.voter.applied();
-        Ok(())
+        self.journal.checkpoint(&self.core, &self.voter)
     }
 
     fn drive(&mut self, target: u64) -> io::Result<()> {
@@ -366,6 +365,8 @@ impl<W: Wal> Node<W> {
     }
 }
 
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod simulation;
 

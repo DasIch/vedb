@@ -44,6 +44,7 @@ fn metrics(source: &Source, sample: &Sample) -> Value {
         ),
         gauge("vedb.telemetry.dropped", "{record}", sample.dropped),
         gauge("vedb.recovery.replayed", "{entry}", recovery.replayed),
+        gauge("vedb.recovery.checkpoint", "{entry}", recovery.checkpoint),
         gauge("vedb.recovery.seeded", "1", u64::from(recovery.seeded)),
         gauge(
             "vedb.recovery.duration",

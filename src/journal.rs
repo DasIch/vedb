@@ -1,5 +1,6 @@
 use crate::config::byte_setting;
-use crate::voter::replay;
+use crate::voter::{Resume, Voter, replay};
+pub(crate) mod checkpoint;
 use raft::storage::MemStorage;
 use std::{
     fs::{self, File},
@@ -7,10 +8,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const OVERHEAD: u64 = 8192;
 pub(crate) const SEGMENT: u64 = 16 * 1024 * 1024;
 const HEADER: usize = 16;
 
 pub(crate) trait Wal {
+    fn resume(&mut self) -> Resume {
+        Resume::default()
+    }
+    fn checkpoint(&mut self, _core: &crate::core::Core, _voter: &Voter) -> io::Result<()> {
+        Ok(())
+    }
     fn permits(&self, forward: u64, rollback: u64, index: u64) -> bool;
     fn append(&mut self, frame: &[u8]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
@@ -41,6 +49,7 @@ impl Drop for DirectoryLock {
 }
 
 pub struct Journal {
+    checkpoints: checkpoint::Checkpoints,
     used: u64,
     limit: u64,
     reserve: u64,
@@ -103,15 +112,18 @@ impl Journal {
             (Some(id), true) if fs::read_to_string(&member)? == id => {}
             _ => return Err(io::Error::other("Raft membership mismatch")),
         }
+        let mut checkpoints = checkpoint::Checkpoints::open(path, identity)?;
         let mut used = 0;
         for (i, p) in names.iter().enumerate() {
             recover(
                 File::options().read(true).write(true).open(p)?,
                 i + 1 == names.len(),
                 store,
+                &mut checkpoints,
             )?;
             used += p.metadata()?.len();
         }
+        checkpoints.validate(store)?;
         let number = names.len().saturating_sub(1) as u64;
         let file = File::options()
             .append(true)
@@ -120,6 +132,7 @@ impl Journal {
         dir.sync_all()?;
         let heap = crate::config::HeapBudget::configured()?;
         Ok(Self {
+            checkpoints,
             used,
             limit: byte_setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
             reserve: byte_setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?
@@ -149,6 +162,12 @@ fn available(dir: &File) -> io::Result<u64> {
 }
 
 impl Wal for Journal {
+    fn resume(&mut self) -> Resume {
+        self.take_resume()
+    }
+    fn checkpoint(&mut self, core: &crate::core::Core, voter: &Voter) -> io::Result<()> {
+        self.periodic(core, voter)
+    }
     fn permits(&self, forward: u64, rollback: u64, index: u64) -> bool {
         let needed = forward.saturating_add(rollback);
         // MemStorage retains the full log. Allow for heap images, metadata
@@ -170,6 +189,7 @@ impl Wal for Journal {
             self.dir.sync_all()?;
         }
         self.file.write_all(frame)?;
+        self.checkpoints.observe(frame)?;
         self.used += frame.len() as u64;
         Ok(())
     }
@@ -242,9 +262,15 @@ fn read_segment(mut file: &File) -> io::Result<Vec<u8>> {
     Ok(segment)
 }
 
-fn recover(file: File, last: bool, store: &MemStorage) -> io::Result<()> {
+fn recover(
+    file: File,
+    last: bool,
+    store: &MemStorage,
+    checkpoints: &mut checkpoint::Checkpoints,
+) -> io::Result<()> {
     let segment = read_segment(&file)?;
     let valid = replay_segment(&segment, last, store)?;
+    checkpoints.observe(&segment[..valid])?;
     if valid != segment.len() {
         file.set_len(valid as u64)?;
         file.sync_all()?;
@@ -272,6 +298,7 @@ pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
         out.sync_all()?;
     }
     let mut journal = Journal {
+        checkpoints: Default::default(),
         used: 0,
         limit: 0,
         reserve: 0,

@@ -39,8 +39,9 @@ positions only within a cluster and history. Treat missing samples as unknown.
 | `vedb.raft.applied` | `{entry}` | Last contiguous index applied to the local state machine |
 | `vedb.archive.known` | `1` | Zero until archive initialization and any retained base verification succeed |
 | `vedb.archive.verified` | `{entry}` | Local uploader's contiguous readback frontier from its verified anchor, omitted while unknown |
-| `vedb.recovery.replayed` | `{entry}` | Preexisting entries replayed at open, excluding the seed, fresh campaign and loser cleanup |
-| `vedb.recovery.seeded` | `1` | One for a restored cluster seed plus suffix, zero for full replay |
+| `vedb.recovery.replayed` | `{entry}` | Preexisting entries replayed at open, excluding the restored prefix, fresh campaign and loser cleanup |
+| `vedb.recovery.seeded` | `1` | One for recovery directly from a cluster seed, zero otherwise |
+| `vedb.recovery.checkpoint` | `{entry}` | Applied index restored from a local checkpoint, zero otherwise |
 | `vedb.recovery.duration` | `us` | Monotonic elapsed time from opening the member through startup replay and synchronous cleanup, before service |
 | `vedb.telemetry.dropped` | `{record}` | Cumulative rejected or unconfirmed points and spans since startup |
 
