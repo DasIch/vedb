@@ -393,6 +393,7 @@ fn suspended_scan_allows_heartbeats_and_new_quorum_reads() {
 fn cancelled_client_retains_gate_until_driver_finishes() {
     let (tx, rx) = mpsc::sync_channel(1);
     let cluster = Cluster {
+        _archive: None,
         gate: Arc::default(),
         events: Some(Arc::new(tx)),
         address: "127.0.0.1:0".parse().unwrap(),
