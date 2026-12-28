@@ -125,7 +125,17 @@ impl Auth {
         };
         let cluster =
             crate::setting("VEDB_CLUSTER_ID", std::env::var_os("VEDB_CLUSTER_ID"))?.unwrap_or(0);
-        let registry_path = PathBuf::from(roles);
+        Self::from_files(data, cluster, cert.into(), key.into(), roles.into()).map(Some)
+    }
+
+    fn from_files(
+        data: &Path,
+        cluster: u64,
+        cert: PathBuf,
+        key: PathBuf,
+        registry_path: PathBuf,
+    ) -> io::Result<Arc<Self>> {
+        let marker = data.join("sql-auth-required");
         registry(&registry_path, cluster)?;
         let cert = fs::read(cert)?;
         let tls_error = |_| io::Error::other("invalid SQL TLS certificate or private key");
@@ -150,13 +160,13 @@ impl Auth {
             File::create_new(marker)?.sync_all()?;
             File::open(data)?.sync_all()?;
         }
-        Ok(Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             tls: TlsAcceptor::from(Arc::new(config)),
             scram,
             registry: registry_path,
             cluster,
             reads: Arc::new(Semaphore::new(8)),
-        })))
+        }))
     }
 
     async fn lookup(&self, user: &str) -> io::Result<Login> {
@@ -258,6 +268,80 @@ impl Auth {
 mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
+    mod fixtures {
+        include!("../tests/fixtures/sql_auth.rs");
+    }
+    #[tokio::test]
+    async fn standalone_handshake() {
+        use crate::{Server, listen};
+        use fixtures::{client, sql};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        fixtures::certificate(&root);
+        fixtures::registry(&root, "valid", 0);
+        let auth = Auth::from_files(
+            &root,
+            0,
+            root.join("server.crt"),
+            root.join("server.key"),
+            root.join("roles"),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let db = Server::Local(Arc::new(tokio::sync::Mutex::new(
+            vedb::Database::open(&root.join("db")).unwrap(),
+        )));
+        let task = tokio::spawn(listen(
+            listener,
+            Arc::new(db),
+            false,
+            Arc::new(Semaphore::new(1 << 20)),
+            Some(auth),
+        ));
+        tokio::task::spawn_blocking(move || {
+            let command = || client(&root, port, "valid");
+            assert!(sql(&mut command(), "SELECT 42").status.success());
+            assert!(
+                sql(command().env("PGCHANNELBINDING", "disable"), "SELECT 42")
+                    .status
+                    .success()
+            );
+            for (key, value) in [
+                ("-U", "absent"),
+                ("-d", "missing"),
+                ("-d", "dbname=postgres replication=database"),
+            ] {
+                assert!(
+                    !sql(command().args([key, value]), "SELECT 42")
+                        .status
+                        .success()
+                );
+            }
+            assert!(
+                !sql(
+                    command()
+                        .env("PGCHANNELBINDING", "disable")
+                        .env("PGSSLMODE", "disable"),
+                    "SELECT 1"
+                )
+                .status
+                .success()
+            );
+            assert!(
+                !sql(&mut client(&root, port, "wrong"), "SELECT 1")
+                    .status
+                    .success()
+            );
+            fixtures::registry(&root, "next", 1);
+            assert!(!sql(&mut command(), "SELECT 1").status.success());
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
     #[hegel::test]
     fn verifier_fields_are_checked(tc: TestCase) {
         let n = tc.draw(gs::integers::<u8>()) as usize;
