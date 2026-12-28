@@ -1,23 +1,44 @@
 //! Query responses, encoded lazily so the shell can stream each row.
-use vedb::sql::{Diagnostic, ResultSet};
+use vedb::sql::{Diagnostic, Field, ResultSet, Row, Scalar};
 
 type Message = (u8, Vec<u8>);
 
-pub fn description(column: &str, text: bool, binary: bool) -> Message {
+pub fn description(fields: &[Field], formats: &[bool]) -> Message {
     let mut body = Vec::new();
-    body.extend(1u16.to_be_bytes());
-    body.extend(column.as_bytes());
-    body.push(0);
-    body.extend(0u32.to_be_bytes()); // no table
-    body.extend(0u16.to_be_bytes()); // no attribute
-    let (oid, size): (u32, i16) = if text { (25, -1) } else { (23, 4) };
-    body.extend(oid.to_be_bytes());
-    body.extend(size.to_be_bytes());
-    body.extend((-1i32).to_be_bytes()); // no type modifier
-    body.extend(u16::from(binary).to_be_bytes());
+    body.extend((fields.len() as u16).to_be_bytes());
+    for (i, field) in fields.iter().enumerate() {
+        body.extend(field.name.as_bytes());
+        body.push(0);
+        body.extend(0u32.to_be_bytes());
+        body.extend(0u16.to_be_bytes());
+        body.extend((field.ty as u32).to_be_bytes());
+        body.extend(field.ty.size().to_be_bytes());
+        body.extend((-1i32).to_be_bytes());
+        body.extend(u16::from(formats.get(i) == Some(&true)).to_be_bytes());
+    }
     (b'T', body)
 }
 
+fn data_row(fields: &[Field], row: &[Scalar], formats: &[bool]) -> Message {
+    let mut body = Vec::new();
+    body.extend((fields.len() as u16).to_be_bytes());
+    for (i, (field, v)) in fields.iter().zip(row).enumerate() {
+        if v == &Scalar::Null {
+            body.extend((-1i32).to_be_bytes());
+            continue;
+        }
+        let data = if formats.get(i) == Some(&true) {
+            v.binary(field.ty)
+        } else {
+            v.text().into_bytes()
+        };
+        body.extend((data.len() as i32).to_be_bytes());
+        body.extend(data);
+    }
+    (b'D', body)
+}
+
+#[cfg(test)]
 fn row(bytes: impl AsRef<[u8]>) -> Message {
     let text = bytes.as_ref();
     let mut body = Vec::with_capacity(6 + text.len());
@@ -31,6 +52,7 @@ pub enum Step {
     Send(Message),
     Yield,
     Failed(std::io::Error),
+    Sql(Diagnostic),
 }
 
 pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
@@ -58,14 +80,11 @@ fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iter
     let (mut set, mut first) = match result {
         Err(err) => (None, Some(error(err))),
         Ok(set) => {
-            let first = set
-                .column
-                .as_ref()
-                .map(|name| description(name, set.text.is_some(), false));
+            let first = (!set.fields.is_empty()).then(|| description(&set.fields, &[]));
             (Some(set), first)
         }
     };
-    let mut stream = Stream::<N>::new(false, 0);
+    let mut stream = Stream::<N>::new(vec![], 0);
     std::iter::from_fn(move || {
         if let Some(msg) = first.take() {
             return Some(Step::Send(msg));
@@ -80,7 +99,7 @@ pub struct PortalSteps {
 }
 
 impl PortalSteps {
-    pub fn new(set: ResultSet, binary: bool, limit: usize) -> Self {
+    pub fn new(set: ResultSet, binary: Vec<bool>, limit: usize) -> Self {
         Self {
             set,
             stream: Stream::new(binary, limit),
@@ -98,21 +117,21 @@ impl Iterator for PortalSteps {
 /// One Execute. Do not fetch beyond the requested batch, even to probe EOF.
 /// A suspended portal keeps its ResultSet, including its original snapshot.
 pub struct Stream<const N: usize> {
-    binary: bool,
+    binary: Vec<bool>,
     limit: usize,
     sent: usize,
-    batch: [i32; N],
+    batch: Vec<Row>,
     pending: std::ops::Range<usize>,
     done: bool,
 }
 
 impl<const N: usize> Stream<N> {
-    pub fn new(binary: bool, limit: usize) -> Self {
+    pub fn new(binary: Vec<bool>, limit: usize) -> Self {
         Self {
             binary,
             limit: if limit == 0 { usize::MAX } else { limit },
             sent: 0,
-            batch: [0; N],
+            batch: vec![vec![]; N],
             pending: 0..0,
             done: false,
         }
@@ -126,29 +145,35 @@ impl<const N: usize> Stream<N> {
             self.done = true;
             return Some(Step::Send((b's', vec![])));
         }
-        if let Some(text) = set.text.take() {
-            self.sent += 1;
-            return Some(Step::Send(row(text)));
-        }
         if self.pending.is_empty() {
-            let count = N.min(self.limit - self.sent);
-            self.pending = match set.pull_step(&mut self.batch[..count]) {
+            let count = (N / set.fields.len().max(1))
+                .max(1)
+                .min(self.limit - self.sent)
+                .min(if set.fields.iter().any(|f| f.ty.size() < 0) {
+                    1
+                } else {
+                    N
+                });
+            self.pending = match set.pull_rows(&mut self.batch[..count]) {
                 Ok(Some(n)) => 0..n,
                 Ok(None) => return Some(Step::Yield),
                 Err(error) => {
                     self.done = true;
-                    return Some(Step::Failed(error));
+                    return Some(if error.code == "58030" {
+                        Step::Failed(std::io::Error::other(error.message))
+                    } else {
+                        Step::Sql(error)
+                    });
                 }
             };
         }
         if let Some(i) = self.pending.next() {
             self.sent += 1;
-            let value = self.batch[i];
-            return Some(Step::Send(if self.binary {
-                row(value.to_be_bytes())
-            } else {
-                row(value.to_string())
-            }));
+            return Some(Step::Send(data_row(
+                &set.fields,
+                &self.batch[i],
+                &self.binary,
+            )));
         }
         self.done = true;
         Some(Step::Send(if set.tag.is_empty() {
@@ -169,6 +194,7 @@ mod tests {
     fn message(step: Step) -> Message {
         match step {
             Step::Send(message) => message,
+            Step::Sql(error) => panic!("{error:?}"),
             Step::Failed(error) => panic!("{error}"),
             Step::Yield => panic!("unexpected empty page"),
         }
@@ -221,7 +247,14 @@ mod tests {
     fn text_rows_preserve_values_and_lengths(tc: TestCase) {
         let values = tc.draw(gs::vecs(gs::integers::<i32>()));
         for value in &values {
-            let (tag, body) = row(value.to_string());
+            let (tag, body) = data_row(
+                &[Field {
+                    name: "v".into(),
+                    ty: vedb::sql::Type::Int4,
+                }],
+                &[Scalar::Integer((*value).into())],
+                &[],
+            );
             assert_eq!(tag, b'D');
             assert_eq!(&body[..2], &[0, 1]);
             assert_eq!(

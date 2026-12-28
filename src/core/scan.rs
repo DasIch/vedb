@@ -1,13 +1,16 @@
 use super::*;
 pub(crate) enum Rows {
     Empty,
-    Scalar(i32),
-    Scan(Scan),
+    Single(sql::Row),
+    Constant(Box<sql::typed::Plan>),
+    Scan(Box<Scan>),
 }
 
 pub(crate) struct Scan {
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) table: Relation,
+    pub(super) fields: Vec<sql::Field>,
+    pub(super) plan: sql::typed::Plan,
     pub(super) pages: usize,
     pub(super) last_count: usize,
     pub(super) frontier: u64,
@@ -17,20 +20,28 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    pub(crate) fn pull_page(&mut self, buffer: &mut [i32]) -> Result<Option<usize>, InvalidRedo> {
+    pub(crate) fn pull_page(
+        &mut self,
+        buffer: &mut [sql::Row],
+    ) -> Result<Option<usize>, Diagnostic> {
         let database = self.table.0;
         let mut written = 0;
         if self.page < self.pages {
             // Even a long run of invisible rows releases the lock between pages.
             let mut heap = self.heap.lock().unwrap();
             let id = heap.tables[&self.table][self.page];
-            let p = heap.pages.pin(database, id, self.pages > 1)?;
+            let p = heap
+                .pages
+                .pin(database, id, self.pages > 1)
+                .map_err(storage_error)?;
             let end = if self.page + 1 == self.pages {
                 self.last_count
             } else {
                 count(&p)
             };
-            while self.slot < end {
+            // Bound expensive predicates even if no row matches.
+            let mut evaluated = 0;
+            while self.slot < end && evaluated < 128 {
                 let i = self.slot;
                 self.slot += 1;
                 if let Some(&writer) = heap.writers.get(&(database, id, i))
@@ -39,15 +50,21 @@ impl Scan {
                 {
                     continue;
                 }
-                let at = tuple(i);
-                buffer[written] = i32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+                evaluated += 1;
+                let row = tuple::read(&p, i, &self.fields).map_err(storage_error)?;
+                let Some(row) = self.plan.project(&row)? else {
+                    continue;
+                };
+                buffer[written] = row;
                 written += 1;
                 if written == buffer.len() {
                     return Ok(Some(written));
                 }
             }
-            self.page += 1;
-            self.slot = 0;
+            if self.slot == end {
+                self.page += 1;
+                self.slot = 0;
+            }
         }
         Ok((written != 0 || self.page == self.pages).then_some(written))
     }

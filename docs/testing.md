@@ -38,6 +38,7 @@ after building, run one of these commands.
 | --- | --- |
 | `python tests/visibility.py 7` | Two-session visibility for seed 7. Omit the seed for the full suite. |
 | `python tests/diff_expressions.py` | Arithmetic, text, syntax errors, settings and extension rejection. Append a seed to replay it. |
+| `python tests/diff_typed.py 68` | Nullable projections, integer limits, casts, binary and text results and prepared descriptors |
 | `python tests/diff_extended.py` | Bindings, portal fetches and pipeline recovery |
 | `python tests/diff_catalog.py` | Transactional DDL, stale prepared statements and rename waits |
 | `python tests/diff_locks.py` | Table locks, waits and deadlocks |

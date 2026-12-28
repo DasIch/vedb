@@ -9,7 +9,8 @@ use std::{
 pub(crate) mod buffer;
 mod catalog;
 mod checkpoint;
-use catalog::{Binding, Catalog, Change, Relation};
+mod tuple;
+use catalog::{Catalog, Change, Relation};
 pub(crate) mod redo;
 use redo::Command;
 mod bind;
@@ -34,13 +35,13 @@ pub(crate) fn outcome(writer: u64, commit: bool) -> Vec<u8> {
     Command::Outcome(writer, commit).encode()
 }
 
-// A full image contains LSN, count, two length-prefixed identifiers,
-// then u16 slots growing toward int4 tuples packed from the end.
+// A page holds its LSN, version and count, physical name and descriptor.
+// Two-byte slots grow toward tuples packed from the end.
 pub(crate) const SIZE: usize = 4096;
 const HEADER: usize = 138;
 pub(crate) type Page = [u8; SIZE];
 fn count(page: &Page) -> usize {
-    u16::from_le_bytes(page[8..10].try_into().unwrap()) as usize
+    (u16::from_le_bytes(page[8..10].try_into().unwrap()) & 0x7fff) as usize
 }
 fn name(page: &Page, at: usize) -> Result<&str, InvalidRedo> {
     let n = page[at] as usize;
@@ -51,9 +52,6 @@ fn name(page: &Page, at: usize) -> Result<&str, InvalidRedo> {
 }
 fn slot(i: usize) -> usize {
     HEADER + 2 * i
-}
-fn tuple(i: usize) -> usize {
-    SIZE - 4 * (i + 1)
 }
 
 /// ID zero owns the original, unscoped journal records.
@@ -95,6 +93,7 @@ pub(crate) struct Core {
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
+    pub(crate) typed_active: bool,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
 }
@@ -196,6 +195,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let typed = command.typed();
         let catalog = matches!(command, Command::Catalog(..));
         self.heap.lock().unwrap().apply(lsn, command, beyond)?;
         if beyond {
@@ -206,6 +206,7 @@ impl Core {
             self.fenced = redo::is_fence(data);
         }
         self.catalog_active |= catalog;
+        self.typed_active |= typed;
         self.activated |= data == redo::ACTIVATE;
         self.applied = lsn;
         Ok(true)
@@ -261,27 +262,25 @@ impl Heap {
         let page: Page = page.try_into().unwrap();
         if page[..8] != lsn.to_le_bytes()
             || id > self.pages.len()
-            || count(&page) > (SIZE - HEADER) / 6
+            || count(&page) > (SIZE - HEADER) / if tuple::typed(&page) { 3 } else { 6 }
         {
             return Err("invalid page image");
         }
         name(&page, 10)?;
         let new = id == self.pages.len();
         let prior_count = if new {
+            self.validate_new_page(database, id, &page)?;
             0
         } else {
             let previous = self.pages.pin(database, id, false)?;
-            if previous[10..HEADER] != page[10..HEADER] {
+            if previous[10..HEADER] != page[10..HEADER]
+                || tuple::typed(&*previous) != tuple::typed(&page)
+            {
                 return Err("changed relation for page");
             }
             count(&previous)
         };
-        name(&page, 74)?;
-        for i in 0..count(&page) {
-            if page[slot(i)..slot(i + 1)] != (tuple(i) as u16).to_le_bytes() {
-                return Err("invalid heap slot");
-            }
-        }
+        tuple::validate(&page)?;
         if validate_only {
             debug_assert!(writer.is_none());
             return Ok(());

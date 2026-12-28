@@ -1,0 +1,215 @@
+//! Version one has a bare int4 column name and fixed-width slots. Version
+//! two packs a NULL bitmap and network-order fields behind the slot array.
+//! The high count bit preserves the page version in the buffer pool.
+use super::*;
+use sql::{Field, Row, Scalar, Type};
+
+pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
+    let error = |code, message| Diagnostic {
+        code,
+        message,
+        position: 0,
+    };
+    if let [
+        Field {
+            name,
+            ty: Type::Int4,
+        },
+    ] = fields
+    {
+        return Ok(name.clone());
+    }
+    let mut out = String::from("!");
+    for (i, field) in fields.iter().enumerate() {
+        if fields[..i].iter().any(|f| f.name == field.name) {
+            return Err(error("42701", "duplicate column name"));
+        }
+        if i != 0 {
+            out.push(',');
+        }
+        out.push(match field.ty {
+            Type::Int2 => 's',
+            Type::Int4 => 'i',
+            Type::Int8 => 'l',
+            Type::Bool => 'b',
+            Type::Text => 't',
+            Type::Bytea => 'x',
+        });
+        out.push_str(&field.name);
+    }
+    if out.len() > 63 {
+        return Err(error("54000", "table descriptor exceeds 63 bytes"));
+    }
+    Ok(out)
+}
+
+pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    let invalid = "invalid table descriptor";
+    if let Some(rest) = descriptor.strip_prefix('!') {
+        let mut fields = vec![];
+        for item in rest.split(',') {
+            let (code, name) = item.split_at_checked(1).ok_or(invalid)?;
+            let ty = match code {
+                "s" => Type::Int2,
+                "i" => Type::Int4,
+                "l" => Type::Int8,
+                "b" => Type::Bool,
+                "t" => Type::Text,
+                "x" => Type::Bytea,
+                _ => return Err(invalid),
+            };
+            if !sql::typed::identifier(name) || fields.iter().any(|f: &Field| f.name == name) {
+                return Err(invalid);
+            }
+            fields.push(Field {
+                name: name.into(),
+                ty,
+            });
+        }
+        Ok(fields)
+    } else if sql::typed::identifier(descriptor) {
+        Ok(vec![Field {
+            name: descriptor.into(),
+            ty: Type::Int4,
+        }])
+    } else {
+        Err(invalid)
+    }
+}
+
+pub(super) fn typed(page: &[u8]) -> bool {
+    page[9] & 0x80 != 0
+}
+
+pub(super) struct Encoded {
+    bytes: Vec<u8>,
+    typed: bool,
+}
+
+impl Encoded {
+    pub(super) fn new(page: &Page, fields: &[Field], row: Row) -> Result<Self, Diagnostic> {
+        if !typed(page)
+            && let [Scalar::Integer(n)] = row.as_slice()
+        {
+            return Ok(Self {
+                bytes: (*n as i32).to_le_bytes().to_vec(),
+                typed: false,
+            });
+        }
+        let mut bytes = vec![0; fields.len().div_ceil(8)];
+        for (i, (field, v)) in fields.iter().zip(row).enumerate() {
+            if v == Scalar::Null {
+                bytes[i / 8] |= 1 << (i % 8);
+                continue;
+            }
+            let data = v.binary(field.ty);
+            let prefix = if field.ty.size() < 0 { 2 } else { 0 };
+            if bytes.len() + data.len() + prefix > SIZE - slot(1) {
+                return Err(Diagnostic {
+                    code: "54000",
+                    message: "row exceeds inline page capacity",
+                    position: 0,
+                });
+            }
+            if field.ty.size() < 0 {
+                bytes.extend((data.len() as u16).to_le_bytes());
+            }
+            bytes.extend(data);
+        }
+        Ok(Self { bytes, typed: true })
+    }
+
+    pub(super) fn append(self, page: &mut Page) -> bool {
+        let mut n = count(page);
+        let mut end = offset(page, n);
+        let new = self.typed != typed(page) || slot(n + 1) + self.bytes.len() > end;
+        if new {
+            page[HEADER..].fill(0);
+            n = 0;
+            end = SIZE;
+        }
+        let start = end - self.bytes.len();
+        let size = (n + 1) as u16 | if self.typed { 0x8000 } else { 0 };
+        page[8..10].copy_from_slice(&size.to_le_bytes());
+        page[slot(n)..slot(n + 1)].copy_from_slice(&(start as u16).to_le_bytes());
+        page[start..end].copy_from_slice(&self.bytes);
+        new
+    }
+}
+
+fn offset(page: &Page, n: usize) -> usize {
+    if n == 0 {
+        SIZE
+    } else {
+        u16::from_le_bytes(page[slot(n - 1)..slot(n)].try_into().unwrap()) as usize
+    }
+}
+
+pub(super) fn read(page: &Page, i: usize, fields: &[Field]) -> Result<Row, InvalidRedo> {
+    let invalid = "invalid heap slot";
+    let at = offset(page, i + 1);
+    let mut bytes = page.get(at..offset(page, i)).ok_or(invalid)?;
+    if at < slot(count(page)) {
+        return Err(invalid);
+    }
+    if !typed(page) {
+        let n = i32::from_le_bytes(bytes.try_into().map_err(|_| invalid)?);
+        return Ok(vec![Scalar::Integer(n.into())]);
+    }
+    let (nulls, body) = bytes
+        .split_at_checked(fields.len().div_ceil(8))
+        .ok_or(invalid)?;
+    let used = fields.len() % 8;
+    if used != 0 && nulls[nulls.len() - 1] >> used != 0 {
+        return Err(invalid);
+    }
+    bytes = body;
+    let mut row = Row::with_capacity(fields.len());
+    for (i, field) in fields.iter().enumerate() {
+        if nulls[i / 8] & (1 << (i % 8)) != 0 {
+            row.push(Scalar::Null);
+            continue;
+        }
+        let size = if field.ty.size() < 0 {
+            let (len, rest) = bytes.split_at_checked(2).ok_or(invalid)?;
+            bytes = rest;
+            u16::from_le_bytes(len.try_into().unwrap()) as usize
+        } else {
+            field.ty.size() as usize
+        };
+        let (data, rest) = bytes.split_at_checked(size).ok_or(invalid)?;
+        bytes = rest;
+        row.push(match field.ty {
+            Type::Bool => Scalar::Bool(match data[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid),
+            }),
+            Type::Int2 => Scalar::Integer(i16::from_be_bytes(data.try_into().unwrap()).into()),
+            Type::Int4 => Scalar::Integer(i32::from_be_bytes(data.try_into().unwrap()).into()),
+            Type::Int8 => Scalar::Integer(i64::from_be_bytes(data.try_into().unwrap())),
+            Type::Text => Scalar::Text(std::str::from_utf8(data).map_err(|_| invalid)?.into()),
+            Type::Bytea => Scalar::Bytea(data.to_vec()),
+        });
+    }
+    if !bytes.is_empty() {
+        return Err(invalid);
+    }
+    Ok(row)
+}
+
+pub(super) fn validate(page: &Page) -> Result<(), InvalidRedo> {
+    let descriptor = name(page, 74)?;
+    let fields = fields(descriptor)?;
+    if descriptor.starts_with('!') && !typed(page) {
+        return Err("missing typed page flag");
+    }
+    for i in 0..count(page) {
+        if typed(page) {
+            read(page, i, &fields)?;
+        } else if offset(page, i + 1) != SIZE - 4 * (i + 1) {
+            return Err("invalid heap slot");
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,327 @@
+//! Name and type resolution for a single source. The projection preserves
+//! field order. An empty ordering key means no guaranteed output ordering.
+use super::{types::error, *};
+
+mod parser;
+pub(crate) use parser::parse;
+
+pub(crate) fn identifier(name: &str) -> bool {
+    name.len() <= 63
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'$'))
+}
+
+pub(crate) enum Op {
+    And,
+    Or,
+    Eq,
+    Ne,
+    Le,
+    Ge,
+    Lt,
+    Gt,
+}
+pub(crate) enum Expr {
+    Column(Span),
+    Parameter(Span),
+    Boolean(Box<Self>),
+    Sign(Box<Self>, bool),
+    Literal(Scalar, Option<Type>),
+    Cast(Box<Self>, Type),
+    Is(Box<Self>, Scalar, bool),
+    Not(Box<Self>),
+    Binary(Op, Box<Self>, Box<Self>),
+}
+
+pub(crate) struct Select {
+    projection: Vec<Option<(Expr, Option<String>)>>,
+    filter: Option<Expr>,
+}
+
+enum Bound {
+    Literal(Scalar),
+    Slot(usize),
+    Negate(Box<Self>, Type),
+    Cast(Box<Self>, Type),
+    Is(Box<Self>, Scalar, bool),
+    Not(Box<Self>),
+    Binary(Op, Box<Self>, Box<Self>),
+}
+
+fn slot(sql: &str, fields: &[Field], span: Span) -> Result<usize, Diagnostic> {
+    fields
+        .iter()
+        .position(|f| f.name.eq_ignore_ascii_case(&sql[span.clone()]))
+        .ok_or_else(|| diagnostic(sql, &span, "42703", "unknown column"))
+}
+
+struct Term(Bound, Option<Type>);
+impl Term {
+    fn coerce(self, ty: Type, explicit: bool) -> Result<Bound, Diagnostic> {
+        let Self(expr, from) = self;
+        if from == Some(ty) {
+            return Ok(expr);
+        }
+        if let Some(from) = from
+            && !(from.integer() && ty.integer())
+        {
+            if !explicit {
+                return Err(error("42804", "type mismatch"));
+            }
+            if !matches!(
+                (from, ty),
+                (Type::Text, _)
+                    | (_, Type::Text)
+                    | (Type::Int4, Type::Bool)
+                    | (Type::Bool, Type::Int4)
+            ) {
+                return Err(error("42846", "cannot cast type"));
+            }
+        }
+        Ok(match expr {
+            Bound::Literal(v) => Bound::Literal(v.cast(ty)?),
+            v => Bound::Cast(Box::new(v), ty),
+        })
+    }
+}
+
+impl Expr {
+    fn name(&self, sql: &str) -> String {
+        match self {
+            Self::Column(s) => sql[s.clone()].to_ascii_lowercase(),
+            Self::Cast(child, ty) => {
+                let mut expr = child.as_ref();
+                while let Self::Cast(inner, _) = expr {
+                    expr = inner;
+                }
+                if let Self::Column(s) = expr {
+                    sql[s.clone()].to_ascii_lowercase()
+                } else {
+                    ty.name().into()
+                }
+            }
+            _ => "?column?".into(),
+        }
+    }
+
+    fn bind(self, request: &Query, fields: &[Field]) -> Result<Term, Diagnostic> {
+        let boolean = Some(Type::Bool);
+        Ok(match self {
+            Self::Sign(child, negative) => {
+                let term = child.bind(request, fields)?;
+                let Some(ty) = term.1.filter(|ty| ty.integer()) else {
+                    return Err(error("42883", "operator does not exist"));
+                };
+                if negative {
+                    Term(Bound::Negate(Box::new(term.0), ty), Some(ty))
+                } else {
+                    term
+                }
+            }
+            Self::Boolean(child) => Term(
+                child.bind(request, fields)?.coerce(Type::Bool, false)?,
+                boolean,
+            ),
+            Self::Column(span) => {
+                let i = slot(&request.sql, fields, span)?;
+                Term(Bound::Slot(i), Some(fields[i].ty))
+            }
+            Self::Parameter(s) => Term(Bound::Literal(request.parameter(s)?), Some(Type::Int4)),
+            Self::Literal(v, ty) => Term(Bound::Literal(v), ty),
+            Self::Cast(expr, ty) => Term(expr.bind(request, fields)?.coerce(ty, true)?, Some(ty)),
+            Self::Not(expr) => Term(
+                Bound::Not(Box::new(
+                    expr.bind(request, fields)?.coerce(Type::Bool, false)?,
+                )),
+                boolean,
+            ),
+            Self::Is(expr, v, not) => {
+                let child = expr.bind(request, fields)?;
+                let inner = if v == Scalar::Null {
+                    child.0
+                } else {
+                    child.coerce(Type::Bool, false)?
+                };
+                Term(Bound::Is(Box::new(inner), v, not), boolean)
+            }
+            Self::Binary(op, l, r) => {
+                let a = l.bind(request, fields)?;
+                let b = r.bind(request, fields)?;
+                let ty = if matches!(op, Op::And | Op::Or) {
+                    Type::Bool
+                } else if let (Some(x), Some(y)) = (a.1, b.1)
+                    && x != y
+                {
+                    if !(x.integer() && y.integer()) {
+                        return Err(error("42883", "operator does not exist"));
+                    }
+                    Type::Int8
+                } else {
+                    a.1.or(b.1).unwrap_or(Type::Text)
+                };
+                Term(
+                    Bound::Binary(
+                        op,
+                        Box::new(a.coerce(ty, false)?),
+                        Box::new(b.coerce(ty, false)?),
+                    ),
+                    boolean,
+                )
+            }
+        })
+    }
+}
+
+impl Bound {
+    fn eval(&self, row: &[Scalar]) -> Result<Scalar, Diagnostic> {
+        use Scalar::{Bool, Null};
+        Ok(match self {
+            Self::Slot(i) => row[*i].clone(),
+            Self::Negate(child, ty) => match child.eval(row)? {
+                Scalar::Integer(n) => Scalar::Integer(
+                    n.checked_neg()
+                        .ok_or_else(|| error("22003", "integer out of range"))?,
+                )
+                .cast(*ty)?,
+                _ => Null,
+            },
+            Self::Literal(v) => v.clone(),
+            Self::Cast(child, ty) => child.eval(row)?.cast(*ty)?,
+            Self::Is(child, target, not) => Bool((child.eval(row)? == *target) != *not),
+            Self::Not(child) => match child.eval(row)? {
+                Bool(v) => Bool(!v),
+                _ => Null,
+            },
+            Self::Binary(op, l, r) => {
+                let a = l.eval(row)?;
+                if matches!((op, &a), (Op::And, Bool(false)) | (Op::Or, Bool(true))) {
+                    return Ok(a);
+                }
+                let b = r.eval(row)?;
+                match op {
+                    Op::And if b == Bool(false) => b,
+                    Op::Or if b == Bool(true) => b,
+                    _ if a == Null || b == Null => Null,
+                    Op::And | Op::Or => b,
+                    Op::Eq => Bool(a == b),
+                    Op::Ne => Bool(a != b),
+                    Op::Lt => Bool(a < b),
+                    Op::Gt => Bool(a > b),
+                    Op::Le => Bool(a <= b),
+                    Op::Ge => Bool(a >= b),
+                }
+            }
+        })
+    }
+}
+
+pub(crate) struct Plan {
+    projection_budget: usize,
+    pub output: Vec<Field>,
+    projection: Vec<Bound>,
+    filter: Option<Bound>,
+}
+
+impl Select {
+    pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
+        let mut projection = vec![];
+        let mut output = vec![];
+        for item in self.projection {
+            if let Some((expr, alias)) = item {
+                let name = alias.unwrap_or_else(|| expr.name(&request.sql));
+                let term = expr.bind(request, fields)?;
+                let ty = term.1.unwrap_or(Type::Text);
+                output.push(Field { name, ty });
+                projection.push(term.coerce(ty, false)?);
+            } else {
+                if fields.is_empty() {
+                    return Err(error("42601", "no relation for wildcard"));
+                }
+                output.extend_from_slice(fields);
+                projection.extend((0..fields.len()).map(Bound::Slot));
+            }
+            if output.len() > 32 {
+                return Err(error("54000", "too many projected fields"));
+            }
+        }
+        let filter = self
+            .filter
+            .map(|e| e.bind(request, fields)?.coerce(Type::Bool, false))
+            .transpose()?;
+        Ok(Plan {
+            projection_budget: 32 * 1024 + 2 * request.sql.len(),
+            output,
+            projection,
+            filter,
+        })
+    }
+}
+
+impl Plan {
+    pub(crate) fn parameter(value: Scalar, cast: bool) -> Self {
+        Self {
+            projection_budget: 0,
+            output: vec![Field {
+                name: if cast { "int4" } else { "?column?" }.into(),
+                ty: Type::Int4,
+            }],
+            projection: vec![Bound::Literal(value)],
+            filter: None,
+        }
+    }
+
+    pub(crate) fn project(&self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
+        if let Some(filter) = &self.filter
+            && filter.eval(row)? != Scalar::Bool(true)
+        {
+            return Ok(None);
+        }
+        // A projection may repeat one wide value many times. Stop before
+        // retaining an unbounded multiple of the page or SQL text.
+        let mut remaining = self.projection_budget;
+        let mut out = Row::with_capacity(self.projection.len());
+        for term in &self.projection {
+            let value = term.eval(row)?;
+            let bytes = match &value {
+                Scalar::Text(s) => s.len(),
+                Scalar::Bytea(b) => b.len(),
+                _ => 0,
+            };
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
+            out.push(value);
+        }
+        Ok(Some(out))
+    }
+}
+
+pub(crate) fn insert(
+    request: &Query,
+    fields: &[Field],
+    cols: Vec<Span>,
+    exprs: Vec<Expr>,
+) -> Result<Row, Diagnostic> {
+    if exprs.len() > fields.len() || !cols.is_empty() && cols.len() != exprs.len() {
+        return Err(error("42601", "INSERT column count mismatch"));
+    }
+    let mut row = vec![Scalar::Null; fields.len()];
+    let mut seen = vec![false; fields.len()];
+    for (pos, expr) in exprs.into_iter().enumerate() {
+        let i = if cols.is_empty() {
+            pos
+        } else {
+            slot(&request.sql, fields, cols[pos].clone())?
+        };
+        if seen[i] {
+            return Err(error("42701", "duplicate column"));
+        }
+        seen[i] = true;
+        let term = expr.bind(request, &[])?;
+        let ty = fields[i].ty;
+        row[i] = term.coerce(ty, ty == Type::Text)?.eval(&[])?;
+    }
+    Ok(row)
+}

@@ -61,12 +61,13 @@ impl Query {
             Statement::Parameter(v, _) => (Kind::Read, Some(v)),
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
-            Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
+            Statement::Insert(..) => (Kind::Insert, None),
             Statement::Create(..) | Statement::Rename(..) | Statement::Drop(..) => {
                 (Kind::Ddl, None)
             }
         };
-        let parameter = slot.is_some_and(|r| sql[r].starts_with('$'));
+        let parameter =
+            slot.is_some() || scan::tokens(sql)?.iter().any(|s| &sql[s.clone()] == "$1");
         if parameter && kind == Kind::Read && oid != Some(23) && !cast {
             return Err(error("specify int4 for SELECT parameters"));
         }
@@ -102,15 +103,11 @@ impl Query {
         }
     }
 
-    pub(crate) fn value(&self, span: Span) -> Result<i32, Diagnostic> {
-        if self.sql[span.clone()].starts_with('$') {
-            match self.phase {
-                Phase::Describe => Ok(0), // Type check only. No execution or proposal.
-                Phase::Execute(Some(value)) => Ok(value),
-                _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
-            }
-        } else {
-            int4(&self.sql, span)
+    pub(crate) fn parameter(&self, span: Span) -> Result<Scalar, Diagnostic> {
+        match self.phase {
+            Phase::Describe | Phase::Execute(None) => Ok(Scalar::Null),
+            Phase::Execute(Some(value)) => Ok(Scalar::Integer(value.into())),
+            _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
         }
     }
 }

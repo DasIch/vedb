@@ -166,6 +166,7 @@ impl<W: Wal> Replica<W> {
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
             let was_active = self.node.core.activated;
+            let had_typed = self.node.core.typed_active;
             let had_catalog = self.node.core.catalog_active;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
@@ -189,6 +190,7 @@ impl<W: Wal> Replica<W> {
             }
             if !was_active && self.node.core.activated
                 || !had_catalog && self.node.core.catalog_active
+                || !had_typed && self.node.core.typed_active
             {
                 // A legacy join may have arrived during the proposal.
                 // Capable learners retry discovery on every tick.
@@ -245,10 +247,12 @@ impl<W: Wal> Replica<W> {
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
-                        if format::catalog_change(&redo) && !self.catalog_ready(request.term) {
+                        if format::catalog_change(&redo) && !self.catalog_ready(request.term)
+                            || format::typed_change(&redo) && !self.typed_ready(request.term)
+                        {
                             decision.reply = Err(Diagnostic {
                                 code: "0A000",
-                                message: "transactional catalog requires all voters to support the new format",
+                                message: "all voters must support the new storage format",
                                 position: 1,
                             });
                             decision.session = session;
@@ -669,7 +673,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let magic = length;
-    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6") {
+    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6" | b"VED8") {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;

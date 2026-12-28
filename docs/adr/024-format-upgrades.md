@@ -162,3 +162,28 @@ length and ordered catalog changes. Each change includes its version and
 writer ID (zero for autocommit), a one-byte payload length and the catalog
 row. The base's outcome map governs both catalog and data visibility.
 An older base can cross the switch by replaying the contiguous suffix.
+
+## Typed heap pages
+
+The [typed row cutover](../upgrades.md#typed-rows) uses the first typed
+catalog or image entry as the committed capability switch. Field 1003 on
+peer messages advertises a typed reader (1) or protected traffic (3).
+VED8 protects the first append and traffic after application. A switched
+member ignores peers without typed support. The catalog and checksum
+switches remain independent.
+
+Catalog opcodes 32 and 33 and VEC5 retain their framing. A bare column
+name denotes one int4. A descriptor starting with `!` lists comma-separated
+fields in ordinal order. Each field starts with a type byte followed by
+its name. The type bytes `s i l b t x` mean int2, int4, int8, bool, text
+and bytea respectively. The physical page repeats the descriptor at byte
+74. A rename preserves the root and descriptor.
+
+A version 2 image sets the high bit of the little-endian slot count.
+Slots are little-endian u16 offsets in insertion order, with tuples packed
+backwards. Each tuple starts with one NULL bit per field, least significant
+bit first. NULL occupies no payload bytes. Fixed fields use PostgreSQL
+binary network byte order. UTF8 and bytea carry a little-endian u16 byte
+length and raw bytes. The first NULL on an existing int4 table allocates
+a version 2 continuation page. Earlier pages remain version 1. Checkpoints
+retain each page version and restore the switch from the images.

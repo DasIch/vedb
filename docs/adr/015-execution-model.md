@@ -26,3 +26,20 @@ Compare with tuple-at-a-time execution on identical plans, heap, indexes and mem
 - <https://www.postgresql.org/docs/18/executor.html>
 - <https://learn.microsoft.com/en-us/sql/relational-databases/query-processing-architecture-guide?view=sql-server-ver17>
 - <https://www.vldb.org/pvldb/vol4/p539-neumann.pdf>
+
+## Typed pull contract
+
+A result carries ordered fields with names and PostgreSQL type IDs.
+An empty ordering list promises no sort order. Each row has one scalar
+per field, including explicit NULLs. A scan freezes its relation, bound
+projection, writer, visibility frontier and page and slot limits at Bind.
+A portal keeps that state through suspension and never probes beyond
+the Execute limit.
+
+`ResultSet::pull_rows` fills a nonempty caller buffer in output order.
+Each step visits at most one page and evaluates at most 128 visible inputs.
+`Some(n)` reports the initialized prefix, `Some(0)` means permanent EOF
+and `None` asks the caller to yield. Drop the result on cancellation or
+error. SQL diagnostics fail the statement and storage failures terminate
+the connection. The shell checks cancellation between complete frames.
+A suspended portal retains neither a page pin nor the heap lock.

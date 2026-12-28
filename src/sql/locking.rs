@@ -66,7 +66,7 @@ impl Query {
                     self.sql[new].to_ascii_lowercase(),
                 ));
             }
-            Scan(t, _) => (t, Mode::AccessShare, false),
+            Scan(Some(t), _) => (t, Mode::AccessShare, false),
             Insert(t, ..) => (t, Mode::RowExclusive, false),
             Lock(t, m, n) if explicit_transaction => (t, m, n),
             Blockers(pid) => return Some(Action::Blockers(pid)),

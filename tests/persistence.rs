@@ -224,3 +224,64 @@ fn only_exact_committed_images_are_reused() {
             .contains("writes=0 reused=1")
     );
 }
+
+#[test]
+fn nullable_typed_rows_survive_restart_and_rollback() {
+    use vedb::sql::{Scalar::*, Type};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table t(a smallint,b int,c bigint,d text,e bytea,f boolean)")
+        .unwrap();
+    db.execute(
+        r"insert into t values(-32768,2147483647,-9223372036854775808,'π','\x00 80ff',true)",
+    )
+    .unwrap();
+    db.execute("insert into t(f,d,e) values(false,'','')")
+        .unwrap();
+    db.execute("insert into t values(NULL)").unwrap();
+    let mut session = vedb::Session::default();
+    for q in ["begin", "insert into t values(3)", "rollback"] {
+        db.execute_in(&mut session, q).unwrap();
+    }
+    drop(db);
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut set = db.execute("select a,b,c,d,e,f from t").unwrap();
+    assert_eq!(
+        set.fields.iter().map(|f| f.ty).collect::<Vec<_>>(),
+        [
+            Type::Int2,
+            Type::Int4,
+            Type::Int8,
+            Type::Text,
+            Type::Bytea,
+            Type::Bool
+        ]
+    );
+    let mut rows = vec![vec![]; 4];
+    assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(3));
+    assert_eq!(
+        rows[0],
+        [
+            Integer(-32768),
+            Integer(2147483647),
+            Integer(i64::MIN),
+            Text("π".into()),
+            Bytea(vec![0, 128, 255]),
+            Bool(true)
+        ]
+    );
+    assert_eq!(
+        rows[1],
+        [
+            Null,
+            Null,
+            Null,
+            Text("".into()),
+            Bytea(vec![]),
+            Bool(false)
+        ]
+    );
+    assert_eq!(rows[2], vec![Null; 6]);
+    assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(0));
+    assert_eq!(set.tag, "SELECT 3");
+}

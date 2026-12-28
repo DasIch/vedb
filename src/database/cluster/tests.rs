@@ -1621,3 +1621,63 @@ fn catalog_requires_capable_members_and_fences_old_peers() {
     sim.tick().unwrap().unwrap().reply.unwrap();
     assert!(!sim.members[leader].compatible(&old));
 }
+
+#[test]
+fn typed_tables_require_capable_peers_and_survive_promotion() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table old(v int)");
+    sim.sql(leader, &mut session, "insert into old values(1)");
+    sim.tick();
+    let mut old = Message {
+        from: 3,
+        to: 1,
+        term: sim.members[leader].node.voter.leader_term().unwrap(),
+        ..Default::default()
+    };
+    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+    old.mut_unknown_fields().add_varint(1001, 1);
+    sim.cut = Some(2);
+    assert!(sim.members[leader].compatible(&old));
+    assert_eq!(
+        sim.try_sql(leader, &mut session, "insert into old values(NULL)")
+            .unwrap_err()
+            .code,
+        "0A000"
+    );
+    sim.cut = None;
+    sim.sql(leader, &mut session, "select * from old");
+    sim.tick();
+    sim.begin_query(leader, &mut session, "insert into old values(NULL)");
+    while !sim.messages.iter().any(|m| format::magic(m) == b"VED8") {
+        sim.deliver();
+    }
+    let first = sim
+        .messages
+        .iter()
+        .find(|m| format::magic(m) == b"VED8")
+        .unwrap();
+    let mut bytes = vec![];
+    write_frame(&mut bytes, first, 19).unwrap();
+    assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
+    assert!(!sim.members[leader].node.core.typed_active);
+    sim.tick().unwrap().unwrap().reply.unwrap();
+    assert!(!sim.members[leader].compatible(&old));
+    sim.sql(
+        leader,
+        &mut session,
+        "create table t(a int,b text,c bytea,d boolean)",
+    );
+    sim.sql(
+        leader,
+        &mut session,
+        r"insert into t values(19,'π','\x00ff',null)",
+    );
+    sim.tick();
+    let query = r"select a from t where b='π' and c='\x00ff' and d is null";
+    assert_eq!(sim.sql(1, &mut Session::replica(), query), [19]);
+    sim.crash(leader);
+    let promoted = sim.elect();
+    assert_eq!(sim.sql(promoted, &mut Session::default(), query), [19]);
+}

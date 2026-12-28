@@ -26,24 +26,27 @@ impl Heap {
             proposal,
         };
         let mut result = ResultSet::empty();
+        let mut column = None;
         match &statement {
-            Bound::Scan(binding, ..) => result.column = Some(binding.column.clone()),
+            Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
+                result.fields = plan.output.clone();
+            }
             Bound::Scalar(value, alias) => {
-                result.column = Some(alias.clone());
+                column = Some(alias.clone());
                 if matches!(value, sql::Value::Text(_)) {
                     result.text = Some(String::new());
                 }
             }
             Bound::ShowTimeout => {
-                result.column = Some("lock_timeout".into());
+                column = Some("lock_timeout".into());
                 result.text = Some(sql::locking::display(current.lock_timeout()));
             }
             Bound::HeapStats => {
-                result.column = Some("vedb_heap".into());
+                column = Some("vedb_heap".into());
                 result.text = Some(self.pages.stats());
             }
             Bound::LastCommit => {
-                result.column = Some("vedb_last_commit".into());
+                column = Some("vedb_last_commit".into());
                 result.text = Some(match current.last_commit {
                     Some((source, index)) => format!(
                         "cluster={} history={} position={index}",
@@ -53,14 +56,24 @@ impl Heap {
                 });
             }
             Bound::Setting(name, value) => {
-                result.column = Some((*name).into());
+                column = Some((*name).into());
                 result.text = Some((*value).into());
             }
             Bound::AppliedIndex => {
-                result.column = Some("vedb_applied_index".into());
+                column = Some("vedb_applied_index".into());
                 result.text = Some(core.applied.to_string());
             }
             _ => (),
+        }
+        if let Some(name) = column {
+            result.fields.push(sql::Field {
+                name,
+                ty: if result.text.is_some() {
+                    sql::Type::Text
+                } else {
+                    sql::Type::Int4
+                },
+            });
         }
         if matches!(request.phase, sql::Phase::Describe) {
             return success(session, result, None);
@@ -122,25 +135,34 @@ impl Heap {
             }
             Bound::Scalar(value, _) => {
                 match value {
-                    sql::Value::Int(v) => result.rows = Rows::Scalar(v),
+                    sql::Value::Int(v) => {
+                        result.rows = Rows::Single(vec![sql::Scalar::Integer(v.into())])
+                    }
                     sql::Value::Text(text) => result.text = Some(text),
                 }
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }
-            Bound::Scan(binding, pages, last) => {
+            Bound::Single(plan) => {
+                result.tag = "SELECT".into();
+                result.rows = Rows::Constant(Box::new(plan));
+                return success(session, result, None);
+            }
+            Bound::Scan(table, pages, last, fields, plan) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
-                result.rows = Rows::Scan(Scan {
+                result.rows = Rows::Scan(Box::new(Scan {
                     heap: core.heap.clone(),
-                    table: binding.relation,
+                    table,
+                    fields,
+                    plan,
                     pages,
                     last_count: count(&last),
                     frontier: core.applied,
                     writer: session.writer(),
                     page: 0,
                     slot: 0,
-                });
+                }));
                 result.tag = "SELECT".into();
                 return success(session, result, None);
             }
@@ -158,9 +180,10 @@ impl Heap {
                 // until the first catalog operation switches the history.
                 let redo = if writer.is_none()
                     && change.before.is_empty()
+                    && !change.descriptor.starts_with('!')
                     && self.catalog.records.is_empty()
                 {
-                    let page = catalog::empty_page(index, &change.after, &change.column);
+                    let page = catalog::empty_page(index, &change.after, &change.descriptor);
                     Command::Image(database, change.relation.1 as u64, &page, None).encode()
                 } else {
                     Command::Catalog(change, writer).encode()
@@ -169,15 +192,9 @@ impl Heap {
             }
             Bound::Insert(mut id, last, value) => {
                 let mut page = *last;
-                let mut i = count(&page);
-                if slot(i + 1) > tuple(i) {
+                if value.append(&mut page) {
                     id = self.pages.len();
-                    page[HEADER..].fill(0);
-                    i = 0;
                 }
-                page[8..10].copy_from_slice(&((i + 1) as u16).to_le_bytes());
-                page[slot(i)..slot(i + 1)].copy_from_slice(&(tuple(i) as u16).to_le_bytes());
-                page[tuple(i)..tuple(i) + 4].copy_from_slice(&value.to_le_bytes());
                 result.tag = "INSERT 0 1".into();
                 (id, page)
             }

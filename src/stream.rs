@@ -15,22 +15,31 @@ pub(super) async fn query(
         locks.release();
     }
     // Never replace a completed write's reply with a cancellation.
-    let streaming = result.as_ref().is_ok_and(|set| set.column.is_some());
+    let streaming = result.as_ref().is_ok_and(|set| !set.fields.is_empty());
     let fatal = matches!(&result, Err(error) if error.code == "08006");
     // A scan can fault in a page or wait behind writeback. Move a bounded
     // batch off the executor and return all pins before awaiting the socket.
     let scan = result.as_ref().is_ok_and(|set| set.is_scan());
-    if stream_steps(
+    match stream_steps(
         conn,
         scan,
         protocol::response(result),
         streaming.then_some(&cancel),
     )
     .await?
-    .is_none()
     {
-        let (tag, body) = protocol::error(state.cancel_statement());
-        send(conn, tag, &body).await?;
+        Ok(Some(_)) => (),
+        outcome => {
+            let error = match outcome {
+                Err(e) => {
+                    state.fail();
+                    e
+                }
+                _ => state.cancel_statement(),
+            };
+            let (tag, body) = protocol::error(error);
+            send(conn, tag, &body).await?;
+        }
     }
     backend.finish();
     if fatal {
@@ -45,13 +54,17 @@ pub(super) async fn stream_steps<I: Iterator<Item = protocol::Step> + Send + 'st
     scan: bool,
     mut steps: I,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> io::Result<Option<I>> {
+) -> io::Result<Result<Option<I>, vedb::sql::Diagnostic>> {
     let mut batch = Vec::new();
     loop {
         if scan {
             (steps, batch) = tokio::task::spawn_blocking(move || {
+                let mut bytes = 0;
                 for step in steps.by_ref().take(128) {
-                    if matches!(step, protocol::Step::Yield) {
+                    if let protocol::Step::Send((_, body)) = &step {
+                        bytes += body.len();
+                    }
+                    if bytes >= 16 * 1024 || matches!(step, protocol::Step::Yield) {
                         batch.push(step);
                         break;
                     }
@@ -71,11 +84,12 @@ pub(super) async fn stream_steps<I: Iterator<Item = protocol::Step> + Send + 'st
             // Complete each frame before observing cancellation. Never
             // suppress a storage failure discovered while filling the batch.
             if !failed && cancel.is_some_and(|rx| *rx.borrow()) {
-                return Ok(None);
+                return Ok(Ok(None));
             }
             match step {
                 protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
                 protocol::Step::Yield => tokio::task::yield_now().await,
+                protocol::Step::Sql(error) => return Ok(Err(error)),
                 protocol::Step::Failed(error) => {
                     send(conn, b'E', b"SFATAL\0C58030\0Mheap access failed\0\0").await?;
                     conn.flush().await?;
@@ -84,7 +98,7 @@ pub(super) async fn stream_steps<I: Iterator<Item = protocol::Step> + Send + 'st
             }
         }
     }
-    Ok(Some(steps))
+    Ok(Ok(Some(steps)))
 }
 
 #[tokio::test]

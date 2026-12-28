@@ -101,10 +101,11 @@ behind. Heartbeats and retries continue.
 
 ### Estimate capacity
 
-- A query holds 32 KiB plus three times the request size until the response
-  finishes. A prepared statement holds 2 KiB plus twice the Parse size.
-  A portal adds 2 KiB plus twice its name length and keeps the statement
-  allocation even after Close.
+- Each request reserves 192 KiB plus eight times its body length through
+  the response to cover typed projections, binary and text conversion and
+  queued frames. A prepared statement holds 16 KiB plus eight times the Parse
+  size. A portal adds 16 KiB plus eight times its name and SQL lengths.
+  It keeps the statement allocation even after Close.
 - The engine estimates four times projected journal bytes plus 512 bytes
   per entry and the heap cache. Disk checks allow for dirty pages and one
   new page. Each writer reserves 8 KiB to finish its transaction. Recovery
