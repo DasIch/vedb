@@ -26,13 +26,16 @@ fn row(text: String) -> Message {
     (b'D', body)
 }
 
-pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Message> {
+pub enum Step {
+    Send(Message),
+    Yield,
+}
+
+pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
     responses::<128>(result)
 }
 
-fn responses<const N: usize>(
-    result: Result<ResultSet, Diagnostic>,
-) -> impl Iterator<Item = Message> {
+fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
     let (mut result, mut error) = match result {
         Err(error) => {
             let severity = if error.code == "08006" {
@@ -52,27 +55,30 @@ fn responses<const N: usize>(
     let mut pending = 0..0;
     std::iter::from_fn(move || {
         if error.is_some() {
-            return error.take();
+            return error.take().map(Step::Send);
         }
         let set = result.as_mut()?;
         if let Some(column) = set.column.take() {
-            return Some(description(column, set.text.is_some()));
+            return Some(Step::Send(description(column, set.text.is_some())));
         }
         if let Some(text) = set.text.take() {
-            return Some(row(text));
+            return Some(Step::Send(row(text)));
         }
         if pending.is_empty() {
-            pending = 0..set.pull(&mut batch);
+            let Some(n) = set.pull_step(&mut batch) else {
+                return Some(Step::Yield);
+            };
+            pending = 0..n;
         }
         if let Some(i) = pending.next() {
-            return Some(row(batch[i].to_string()));
+            return Some(Step::Send(row(batch[i].to_string())));
         }
         let tag = result.take()?.tag;
-        Some(if tag.is_empty() {
+        Some(Step::Send(if tag.is_empty() {
             (b'I', vec![])
         } else {
             (b'C', format!("{tag}\0").into_bytes())
-        })
+        }))
     })
 }
 
@@ -80,6 +86,13 @@ fn responses<const N: usize>(
 mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
+
+    fn message(step: Step) -> Message {
+        match step {
+            Step::Send(message) => message,
+            Step::Yield => panic!("unexpected empty page"),
+        }
+    }
 
     #[test]
     fn paused_response_resumes_in_order_and_counts_visible_rows() {
@@ -89,7 +102,7 @@ mod tests {
         for i in 0..7 {
             db.execute(&format!("insert into t values ({i})")).unwrap();
         }
-        let mut messages = responses::<2>(db.execute("select * from t"));
+        let mut messages = responses::<2>(db.execute("select * from t")).map(message);
         assert_eq!(messages.next().unwrap().0, b'T');
         for i in 0..7 {
             assert_eq!(messages.next(), Some(row(i.to_string())));
@@ -99,11 +112,11 @@ mod tests {
         }
         assert_eq!(messages.next(), Some((b'C', b"SELECT 7\0".to_vec())));
         assert_eq!(messages.next(), None);
-        let mut disconnected = responses::<2>(db.execute("select * from t"));
+        let mut disconnected = responses::<2>(db.execute("select * from t")).map(message);
         assert_eq!(disconnected.nth(1), Some(row("0".into())));
         drop(disconnected);
         assert_eq!(
-            response(db.execute("select * from t")).last(),
+            response(db.execute("select * from t")).map(message).last(),
             Some((b'C', b"SELECT 8\0".to_vec()))
         );
     }

@@ -1,6 +1,7 @@
 //! One thread owns the voter. SQL requests are serialized by the server,
 //! but replication and elections continue while a statement waits for quorum.
 use super::*;
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 mod membership;
 use crate::core::Decision;
 use membership::slot;
@@ -171,16 +172,24 @@ impl<W: Wal> Replica<W> {
     }
 }
 
+// Keep the gate until the driver finishes, even if the caller drops its
+// receiver while a barrier or proposal is outstanding.
+struct Client {
+    reply: oneshot::Sender<Reply>,
+    _gate: OwnedMutexGuard<()>,
+}
+
 enum Event {
     Admit {
         replica: bool,
-        reply: SyncSender<bool>,
+        reply: oneshot::Sender<bool>,
     },
     Peer(Message),
-    Query(Session, String, SyncSender<Reply>),
+    Query(Session, String, Client),
 }
 
 pub struct Cluster {
+    gate: Arc<Mutex<()>>,
     events: Option<Arc<SyncSender<Event>>>,
     address: SocketAddr,
     workers: Vec<thread::JoinHandle<()>>,
@@ -252,6 +261,7 @@ impl Cluster {
             }
         });
         Ok(Self {
+            gate: Arc::default(),
             events: Some(events),
             address,
             workers: vec![reader, driver],
@@ -267,16 +277,48 @@ impl Cluster {
     }
 
     pub fn admit_in(&self, replica: bool, database: crate::DatabaseId) -> Option<Session> {
-        let (tx, rx) = mpsc::sync_channel(1);
+        self.admission(replica)?
+            .blocking_recv()
+            .ok()?
+            .then(|| Self::session(replica, database))
+    }
+
+    pub async fn admit_async(&self, replica: bool, database: crate::DatabaseId) -> Option<Session> {
+        self.admission(replica)?
+            .await
+            .ok()?
+            .then(|| Self::session(replica, database))
+    }
+
+    fn session(replica: bool, database: crate::DatabaseId) -> Session {
+        let mut session = Session::new(database);
+        session.replica = replica;
+        session
+    }
+
+    fn admission(&self, replica: bool) -> Option<oneshot::Receiver<bool>> {
+        let (reply, rx) = oneshot::channel();
         self.events
             .as_ref()?
-            .send(Event::Admit { replica, reply: tx })
+            .try_send(Event::Admit { replica, reply })
             .ok()?;
-        rx.recv().ok()?.then(|| {
-            let mut session = Session::new(database);
-            session.replica = replica;
-            session
-        })
+        Some(rx)
+    }
+
+    fn submit(
+        &self,
+        gate: OwnedMutexGuard<()>,
+        session: &mut Session,
+        sql: &str,
+    ) -> Result<oneshot::Receiver<Reply>, Diagnostic> {
+        let (reply, rx) = oneshot::channel();
+        let client = Client { reply, _gate: gate };
+        self.events
+            .as_ref()
+            .unwrap()
+            .try_send(Event::Query(std::mem::take(session), sql.into(), client))
+            .map_err(|_| fenced())?;
+        Ok(rx)
     }
 
     pub fn execute_in(
@@ -284,13 +326,25 @@ impl Cluster {
         session: &mut Session,
         sql: &str,
     ) -> Result<ResultSet, Diagnostic> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.events
-            .as_ref()
-            .unwrap()
-            .send(Event::Query(std::mem::take(session), sql.into(), tx))
-            .map_err(|_| fenced())?;
-        let decision = rx.recv().map_err(|_| fenced())??;
+        let gate = self.gate.clone().blocking_lock_owned();
+        let decision = self
+            .submit(gate, session, sql)?
+            .blocking_recv()
+            .map_err(|_| fenced())??;
+        *session = decision.session;
+        decision.reply
+    }
+
+    pub async fn execute_async(
+        &self,
+        session: &mut Session,
+        sql: &str,
+    ) -> Result<ResultSet, Diagnostic> {
+        let gate = self.gate.clone().lock_owned().await;
+        let decision = self
+            .submit(gate, session, sql)?
+            .await
+            .map_err(|_| fenced())??;
         *session = decision.session;
         decision.reply
     }
@@ -341,7 +395,7 @@ impl Replica<Journal> {
                 let _ = peers[slot(msg.to)].try_send(msg);
             })?;
             if let Some(result) = reply.or(progress) {
-                let _ = client.take().unwrap().send(result);
+                let _ = client.take().unwrap().reply.send(result);
             }
         }
     }

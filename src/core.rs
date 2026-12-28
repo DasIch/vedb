@@ -454,10 +454,10 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    pub(crate) fn pull(&mut self, buffer: &mut [i32]) -> usize {
+    pub(crate) fn pull_page(&mut self, buffer: &mut [i32]) -> Option<usize> {
         let database = self.table.0;
         let mut written = 0;
-        while self.page < self.pages {
+        if self.page < self.pages {
             // Even a long run of invisible rows releases the lock between pages.
             let heap = self.heap.read().unwrap();
             let id = heap.tables[&self.table][self.page];
@@ -480,13 +480,13 @@ impl Scan {
                 buffer[written] = i32::from_le_bytes(p[at..at + 4].try_into().unwrap());
                 written += 1;
                 if written == buffer.len() {
-                    return written;
+                    return Some(written);
                 }
             }
             self.page += 1;
             self.slot = 0;
         }
-        written
+        (written != 0 || self.page == self.pages).then_some(written)
     }
 }
 

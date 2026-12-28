@@ -1,10 +1,11 @@
 mod protocol;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use vedb::{Database, DatabaseId, Session};
-type Shared = Arc<Mutex<Server>>;
+type Shared = Arc<Server>;
 
 enum Server {
-    Local(Box<Database>),
+    Local(Arc<Mutex<Database>>),
     Cluster(vedb::Cluster),
 }
 
@@ -25,7 +26,7 @@ impl Server {
         .iter()
         .all(|key| std::env::var_os(key).is_none())
         {
-            return Ok(Self::Local(Box::new(Database::open(path)?)));
+            return Ok(Self::Local(Arc::new(Mutex::new(Database::open(path)?))));
         }
         let id = number(&env("VEDB_NODE_ID")?)?;
         let ports = env("VEDB_PEERS")?
@@ -48,14 +49,26 @@ impl Server {
         )?))
     }
 
-    fn execute_in(
-        &mut self,
+    async fn execute_in(
+        &self,
         session: &mut Session,
         sql: &str,
     ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
         match self {
-            Self::Local(db) => db.execute_in(session, sql),
-            Self::Cluster(db) => db.execute_in(session, sql),
+            Self::Local(db) => {
+                let mut db = db.clone().lock_owned().await;
+                let mut state = std::mem::take(session);
+                let sql = sql.to_owned();
+                let (state, result) = tokio::task::spawn_blocking(move || {
+                    let result = db.execute_in(&mut state, &sql);
+                    (state, result)
+                })
+                .await
+                .expect("database worker panicked");
+                *session = state;
+                result
+            }
+            Self::Cluster(db) => db.execute_async(session, sql).await,
         }
     }
 }
@@ -72,9 +85,9 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid VEDB_PORT"))?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
-    let db = Arc::new(Mutex::new(Server::open(std::path::Path::new(&path))?));
+    let db = Arc::new(Server::open(std::path::Path::new(&path))?);
     let replica = if let Some(port) = std::env::var_os("VEDB_REPLICA_PORT") {
-        if matches!(*db.lock().unwrap(), Server::Local(_)) {
+        if matches!(*db, Server::Local(_)) {
             return Err(io::Error::other("VEDB_REPLICA_PORT requires cluster mode"));
         }
         let port: u16 = port
@@ -99,10 +112,14 @@ async fn main() -> io::Result<()> {
 }
 
 async fn listen(listener: TcpListener, db: Shared, replica: bool) -> io::Result<()> {
+    // Each connection can retain one query while waiting for the FIFO gate.
+    let sessions = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
+        let permit = sessions.clone().acquire_owned().await.unwrap();
         let (socket, _) = listener.accept().await?;
         let db = db.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(error) = session(socket, db, replica).await
                 && !matches!(
                     error.kind(),
@@ -214,17 +231,16 @@ async fn query(
     db: Shared,
     state: &mut Session,
 ) -> io::Result<()> {
-    let sql = sql.to_owned();
-    let mut session = std::mem::take(state);
-    let (session, result) = tokio::task::spawn_blocking(move || {
-        let result = db.lock().unwrap().execute_in(&mut session, &sql);
-        (session, result)
-    })
-    .await?;
-    *state = session;
+    let result = db.execute_in(state, sql).await;
     let fatal = matches!(&result, Err(error) if error.code == "08006");
-    for (tag, body) in protocol::response(result) {
-        send(conn, tag, &body).await?;
+    for (i, step) in protocol::response(result).enumerate() {
+        match step {
+            protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
+            protocol::Step::Yield => tokio::task::yield_now().await,
+        }
+        if i % 128 == 127 {
+            tokio::task::yield_now().await;
+        }
     }
     if fatal {
         conn.flush().await?;
@@ -244,12 +260,10 @@ async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()>
         .await?;
         return conn.flush().await;
     };
-    let server = db.clone();
-    let admitted = tokio::task::spawn_blocking(move || match &*server.lock().unwrap() {
-        Server::Cluster(cluster) => cluster.admit_in(replica, database),
+    let admitted = match &*db {
+        Server::Cluster(cluster) => cluster.admit_async(replica, database).await,
         Server::Local(_) => Some(Session::new(database)),
-    })
-    .await?;
+    };
     let Some(mut state) = admitted else {
         let error: &[u8] = if replica {
             b"SFATAL\0C57P03\0Mreplica unavailable\0\0"
@@ -261,10 +275,7 @@ async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()>
     };
     let result = serve(conn, &db, &mut state).await;
     if state.status() != b'I' {
-        tokio::task::spawn_blocking(move || {
-            let _ = db.lock().unwrap().execute_in(&mut state, "ROLLBACK");
-        })
-        .await?;
+        let _ = db.execute_in(&mut state, "ROLLBACK").await;
     }
     result
 }
@@ -310,7 +321,7 @@ async fn disconnect_while_writing_a_scan() {
             .execute(&format!("insert into t values ({i})"))
             .unwrap();
     }
-    let db = Arc::new(Mutex::new(Server::Local(Box::new(local))));
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(local))));
     let (mut writer, mut reader) = tokio::io::duplex(1);
     let mut session = Session::default();
     let read = async {
@@ -322,7 +333,9 @@ async fn disconnect_while_writing_a_scan() {
             .unwrap();
         assert_eq!(reader.read_u8().await.unwrap(), b'D');
         // With only one byte of capacity the writer is blocked mid-row.
-        assert!(db.try_lock().is_ok());
+        db.execute_in(&mut Session::default(), "select 1")
+            .await
+            .unwrap();
         drop(reader);
     };
     let (result, ()) = tokio::join!(
@@ -330,8 +343,7 @@ async fn disconnect_while_writing_a_scan() {
         read
     );
     assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
-    db.lock()
-        .unwrap()
-        .execute_in(&mut session, "insert into t values (4)")
+    db.execute_in(&mut session, "insert into t values (4)")
+        .await
         .unwrap();
 }

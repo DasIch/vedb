@@ -355,3 +355,89 @@ fn three_empty_slots_never_bootstrap_by_timeout() {
         ));
     }
 }
+
+#[test]
+fn suspended_scan_allows_heartbeats_and_new_quorum_reads() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut writer = Session::default();
+    sim.sql(leader, &mut writer, "create table t(v int)");
+    sim.sql(leader, &mut writer, "begin");
+    for _ in 0..700 {
+        sim.sql(leader, &mut writer, "insert into t values(42)");
+    }
+    let mut reader = Session::default();
+    sim.begin_query(leader, &mut reader, "select * from t");
+    let mut scan = (0..20)
+        .find_map(|_| sim.tick())
+        .unwrap()
+        .unwrap()
+        .reply
+        .unwrap();
+    let mut batch = [0; 128];
+    assert_eq!(scan.pull_step(&mut batch), None);
+    let term = sim.members[leader].node.voter.leader_term().unwrap();
+    sim.sql(leader, &mut writer, "commit");
+    for i in 0..40 {
+        sim.tick();
+        if i % 10 == 0 {
+            assert_eq!(sim.sql(leader, &mut writer, &format!("select {i}")), [i]);
+        }
+    }
+    assert_eq!(sim.members[leader].node.voter.leader_term(), Some(term));
+    assert_eq!(scan.pull_step(&mut batch), Some(0));
+    assert_eq!(scan.tag, "SELECT 0");
+}
+
+#[test]
+fn cancelled_client_retains_gate_until_driver_finishes() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let cluster = Cluster {
+        gate: Arc::default(),
+        events: Some(Arc::new(tx)),
+        address: "127.0.0.1:0".parse().unwrap(),
+        workers: vec![],
+    };
+    // Poll explicitly so cancellation lands between dispatch and completion.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut queries: VecDeque<_> = (0..16)
+        .map(|i| {
+            let cluster = &cluster;
+            Box::pin(async move {
+                let mut session = Session::default();
+                let rows = cluster
+                    .execute_async(&mut session, &format!("select {i}"))
+                    .await
+                    .unwrap();
+                assert_eq!(rows.collect_rows(), [i]);
+            })
+        })
+        .collect();
+    for query in &mut queries {
+        assert!(query.as_mut().poll(&mut cx).is_pending());
+    }
+    let Event::Query(_, _, cancelled) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    drop(queries.pop_front());
+    assert!(cancelled.reply.is_closed());
+    assert!(cluster.gate.try_lock().is_err());
+    assert!(rx.try_recv().is_err());
+    drop(cancelled);
+
+    let core = Core::default();
+    for mut query in queries {
+        assert!(query.as_mut().poll(&mut cx).is_pending());
+        let Event::Query(session, sql, client) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(rx.try_recv().is_err());
+        assert!(
+            client
+                .reply
+                .send(Ok(core.decide(&session, &sql, 1)))
+                .is_ok()
+        );
+        assert!(query.as_mut().poll(&mut cx).is_ready());
+    }
+}
