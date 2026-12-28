@@ -236,6 +236,94 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
+    pub(crate) fn seed(
+        path: &Path,
+        ports: [u16; 3],
+        cluster: u64,
+        history: u64,
+        core: &Core,
+    ) -> io::Result<()> {
+        use std::fs::{self, File};
+        if ports.contains(&0) || (0..3).any(|i| ports[..i].contains(&ports[i])) {
+            return Err(io::Error::other("expected three distinct nonzero ports"));
+        }
+        let image = core.checkpoint(u64::MAX)?;
+        if !path.try_exists()? {
+            fs::create_dir(path)?;
+        }
+        let root = File::open(path)?;
+        root.try_lock()?;
+        if fs::read_dir(path)?.next().is_some() {
+            return Err(io::Error::other("restore directory must be empty"));
+        }
+        for id in VOTERS {
+            let dir = path.join(id.to_string());
+            fs::create_dir(&dir)?;
+            let (_, identity) = membership::identity(&dir, id, ports, cluster, true)?;
+            let member = format!(
+                "{identity} seed {history} {} {}",
+                core.applied,
+                crc32fast::hash(&image)
+            );
+            for (name, data) in [("seed", image.as_slice()), ("member", member.as_bytes())] {
+                let mut file = File::create_new(dir.join(name))?;
+                file.write_all(data)?;
+                file.sync_all()?;
+            }
+            File::open(dir)?.sync_all()?;
+        }
+        root.sync_all()?;
+        File::open(path.canonicalize()?.parent().unwrap())?.sync_all()
+    }
+
+    fn load_seed(
+        path: &Path,
+        identity: &mut String,
+        store: &MemStorage,
+    ) -> io::Result<(Core, Option<Vec<u8>>)> {
+        let seed = path.join("seed");
+        if !seed.try_exists()? {
+            return Ok((Core::default(), None));
+        }
+        let image = std::fs::read(seed)?;
+        let member = std::fs::read_to_string(path.join("member"))?;
+        let invalid = || io::Error::other("invalid restore seed");
+        let (_, fields) = member.split_once(" seed ").ok_or_else(invalid)?;
+        let mut fields = fields.split_whitespace();
+        let history: u64 = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        let index: u64 = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        identity.push_str(&format!(
+            " seed {history} {index} {}",
+            crc32fast::hash(&image)
+        ));
+        if *identity != member || index == 0 || history == 0 {
+            return Err(invalid());
+        }
+        if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_some()
+            && std::env::var("VEDB_ARCHIVE_HISTORY").ok() != Some(history.to_string())
+        {
+            return Err(io::Error::other("restored archive history mismatch"));
+        }
+        let core = Core::restore(index, &image)?;
+        // Preserve page LSNs and writer IDs, but discard all source Raft membership.
+        let mut snapshot = raft::eraftpb::Snapshot::default();
+        let meta = snapshot.mut_metadata();
+        meta.index = index;
+        meta.term = 1;
+        meta.mut_conf_state().voters = VOTERS.to_vec();
+        store
+            .wl()
+            .apply_snapshot(snapshot)
+            .map_err(io::Error::other)?;
+        Ok((core, Some(image)))
+    }
+
     pub fn open(
         path: &Path,
         id: u64,
@@ -256,10 +344,12 @@ impl Cluster {
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, bind.unwrap_or(ports[id as usize - 1])))?;
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
-        let (id, identity) = membership::identity(path, id, ports, cluster, bootstrap)?;
+        let (id, mut identity) = membership::identity(path, id, ports, cluster, bootstrap)?;
+        let (core, seed) = Self::load_seed(path, &mut identity, &store)?;
         let journal = Journal::open_member(path, &store, Some(&identity))?;
-        let archive = crate::archive::start(&store, Some(cluster))?;
+        let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
+        replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
         replica.drive(|_| {})?;
         if replica.joining() {

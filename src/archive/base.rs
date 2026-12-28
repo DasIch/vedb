@@ -8,13 +8,17 @@ pub fn backup(index: u64, budget: u64) -> io::Result<()> {
     let archive = Archive::config(None)?;
     let (core, _) = replay(&archive, Some(index))?;
     let image = core.checkpoint(budget.saturating_sub(MANIFEST as u64))?;
+    publish_base(&archive, index, &image)
+}
+
+pub(super) fn publish_base(archive: &Archive, index: u64, image: &[u8]) -> io::Result<()> {
     let mut manifest = b"VEM1".to_vec();
     for n in [archive.cluster, archive.history, index, image.len() as u64] {
         manifest.extend(n.to_le_bytes());
     }
-    manifest.extend(crc32fast::hash(&image).to_le_bytes());
+    manifest.extend(crc32fast::hash(image).to_le_bytes());
     manifest.extend(crc32fast::hash(&manifest).to_le_bytes());
-    archive.publish(&format!("{index}.base"), &image)?;
+    archive.publish(&format!("{index}.base"), image)?;
     archive.publish(&format!("{index}.manifest"), &manifest)?;
     archive.load(index)?;
     Ok(())

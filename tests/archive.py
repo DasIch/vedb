@@ -14,10 +14,10 @@ env = dict(os.environ, VEDB_ARCHIVE_BUCKET=bucket, VEDB_ARCHIVE_CLUSTER="17",
            VEDB_ARCHIVE_HISTORY="9", VEDB_PORT="0", VEDB_DATA_DIR="voter")
 
 
-def s3(method, key="", data=None):
+def s3(method, key="", data=None, endpoint=url):
     cmd = ["curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "10",
            "--cacert", env["AWS_CA_BUNDLE"], "--aws-sigv4", "aws:amz:us-east-1:s3",
-           "-u", "test:test", "-X", method, url + key]
+           "-u", "test:test", "-X", method, endpoint + key]
     if data is not None:
         cmd.extend(["--data-binary", "@-"])
     return subprocess.check_output(cmd, input=data)
@@ -204,3 +204,127 @@ with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     spanning_backup("COMMIT", "12")
     spanning_backup("ROLLBACK", "13")
+
+
+def disaster_recovery():
+    from contextlib import contextmanager, ExitStack
+    import socket
+    import xml.etree.ElementTree as ET
+
+    env.update(VEDB_ARCHIVE_HISTORY="14")
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+                   for _ in range(6)]
+        ports = [str(sock.getsockname()[1]) for sock in sockets]
+    peers = ",".join(ports[:3])
+    psql = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+            "-U", "postgres", "-d", "postgres", "-p"]
+
+    @contextmanager
+    def quorum(root, cluster, history, bootstrap=False):
+        with ExitStack() as stack:
+            for i in range(1, 4):
+                settings = dict(env, VEDB_CLUSTER_ID=cluster, VEDB_NODE_ID=str(i),
+                                VEDB_ARCHIVE_HISTORY=history, VEDB_PORT=ports[i + 2],
+                                VEDB_PEERS=peers, VEDB_DATA_DIR=f"{root}/{i}",
+                                VEDB_BOOTSTRAP=str(int(bootstrap)))
+                server = stack.enter_context(subprocess.Popen([binary], env=settings))
+                stack.callback(server.terminate)
+            for _ in range(100):
+                for port in ports[3:]:
+                    result = subprocess.run(psql + [port, "-c", "select 1"],
+                                            capture_output=True, timeout=5)
+                    if result.stdout == b"1\n":
+                        yield psql + [port]
+                        return
+                time.sleep(0.1)
+            raise AssertionError("no primary")
+
+    def sql(*queries):
+        return subprocess.check_output(client + [a for q in queries for a in ("-c", q)],
+                                       text=True, timeout=10)
+
+    def cut(*queries):
+        # No concurrent statements. SHOW itself appends one quorum barrier.
+        index = int(sql(*queries, "SHOW vedb_applied_index")) - 1
+        for _ in range(100):
+            if int(inspect("archive-position").split()[2].split("=")[1]) >= index:
+                return str(index)
+            time.sleep(0.1)
+        raise AssertionError("archive stalled")
+
+    def source():
+        listing = ET.fromstring(s3("GET", "?prefix=17/14/"))
+        return {key.text: s3("GET", "/" + key.text) for key in listing.iterfind(".//{*}Key")}
+
+    Path("original").mkdir()
+    with ExitStack() as stack:
+        with quorum("original", "17", "14", True) as client:
+            base = cut("CREATE TABLE numbers (answer integer)")
+            inspect("archive-backup", base, "8388608")
+            writer = stack.enter_context(subprocess.Popen(client, stdin=subprocess.PIPE,
+                                                          stdout=subprocess.PIPE, text=True))
+            writer.stdin.write("BEGIN; INSERT INTO numbers VALUES (99);\n\\echo ready\n")
+            writer.stdin.flush()
+            assert writer.stdout.readline() == "ready\n"
+            good = cut("INSERT INTO numbers VALUES (1)")
+            bad = cut("BEGIN", "INSERT INTO numbers VALUES (2)",
+                      "INSERT INTO numbers VALUES (3)", "COMMIT")
+            print(f"base={base} good={good} batch={bad}", flush=True)
+    shutil.rmtree("original")
+    objects = source()
+    restore = ("archive-restore", base)
+    Path("reject").mkdir()
+    inspect(*restore, base, "reject", peers, error="must follow base")
+    inspect(*restore, str(int(bad) + 100), "reject", peers, error="missing segment")
+    inspect(*restore, str(int(bad) - 1), "reject", peers, error="not a SQL commit")
+    key = f"17/14/{good}.wal"
+    damaged = bucket + "-gap"
+    endpoint = url + "-gap"
+    s3("PUT", endpoint=endpoint)
+    for name, data in objects.items():
+        if name != key:
+            s3("PUT", "/" + name, data, endpoint=endpoint)
+    inspect(*restore, bad, "reject", peers, VEDB_ARCHIVE_BUCKET=damaged,
+            error=f"missing segment {good}")
+    assert not list(Path("reject").iterdir())
+    clusters, histories = {"17"}, {"14"}
+    for target, rows in [(good, "1\n"), (bad, "1\n2\n3\n")]:
+        assert inspect("archive-replay", base, target, "SELECT answer FROM numbers") == (
+            f"cluster=17 history=14 position={target} open=1\n" + rows)
+        root = "restore-" + target
+        Path(root).mkdir()
+        info = dict(field.split("=") for field in inspect(*restore, target, root, peers).split())
+        cluster, history = info["cluster"], info["history"]
+        assert info["open"] == "0" and info["position"] == target
+        assert cluster not in clusters and history not in histories
+        clusters.add(cluster)
+        histories.add(history)
+        inspect(*restore, target, root, peers, error="must be empty")
+        settings = dict(VEDB_CLUSTER_ID=cluster, VEDB_NODE_ID="1",
+                        VEDB_PEERS=peers, VEDB_DATA_DIR=f"{root}/1")
+        inspect(**settings, error="restored archive history mismatch")
+        seed = Path(root) / "1" / "seed"
+        image = seed.read_bytes()
+        seed.write_bytes(image[:-1])
+        inspect(**settings, VEDB_ARCHIVE_HISTORY=history, error="invalid restore seed")
+        seed.write_bytes(image)
+        with quorum(root, cluster, history) as client:
+            assert sql("SELECT answer FROM numbers") == rows
+            new = int(sql("INSERT INTO numbers VALUES (4)", "SHOW vedb_applied_index")) - 1
+            prefix = f"{cluster}/{history}/"
+            for _ in range(100):
+                if f"{prefix}{new}.wal".encode() in s3("GET", "?prefix=" + prefix):
+                    break
+                time.sleep(0.1)
+            assert inspect("archive-replay", target, str(new), "SELECT answer FROM numbers",
+                           VEDB_ARCHIVE_CLUSTER=cluster, VEDB_ARCHIVE_HISTORY=history) == (
+                f"cluster={cluster} history={history} position={new} open=0\n" + rows + "4\n")
+        with quorum(root, cluster, history) as client:
+            assert sql("SELECT answer FROM numbers") == rows + "4\n"
+        assert source() == objects
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    disaster_recovery()

@@ -121,6 +121,22 @@ async fn main() -> io::Result<()> {
     match args.as_slice() {
         [] => (),
         [cmd] if cmd == "archive-position" => return vedb::inspect_archive(None, None),
+        [cmd, base, target, path, ports] if cmd == "archive-restore" => {
+            let peers = ports
+                .to_string_lossy()
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?
+                .try_into()
+                .map_err(|_| io::Error::other("expected three ports"))?;
+            return vedb::restore(
+                base.to_string_lossy().parse().map_err(io::Error::other)?,
+                target.to_string_lossy().parse().map_err(io::Error::other)?,
+                path.as_ref(),
+                peers,
+            );
+        }
         [cmd, index, budget] if cmd == "archive-backup" => {
             return vedb::backup(
                 index.to_string_lossy().parse().map_err(io::Error::other)?,
@@ -145,7 +161,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-backup INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-restore BASE COMMIT DIR PORTS | archive-backup INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }
