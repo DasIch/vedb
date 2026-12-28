@@ -313,3 +313,42 @@ impl<W: Wal> Node<W> {
 
 #[cfg(test)]
 mod simulation;
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn standalone_archive_fence_survives_close_and_reopen() {
+    // Isolate archive configuration from other tests in this process.
+    if std::env::var_os("VEDB_TEST_FENCE_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "database::standalone_archive_fence_survives_close_and_reopen",
+            ])
+            .env("VEDB_TEST_FENCE_CHILD", "1")
+            .env(
+                "VEDB_ARCHIVE_BUCKET",
+                std::env::var_os("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
+            )
+            .env("VEDB_ARCHIVE_CLUSTER", "40")
+            .env("VEDB_ARCHIVE_HISTORY", "1")
+            .env("VEDB_ARCHIVE_FRESHNESS_MS", "1000")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table t(v int)").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while db.node.lock().unwrap().core.coverage() != Some(1) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(db);
+    let mut reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.node.lock().unwrap().core.commit_floor(), 2);
+    reopened.execute("insert into t values(1)").unwrap();
+    assert_eq!(reopened.node.lock().unwrap().core.last_time, 2);
+}
