@@ -337,7 +337,12 @@ fn spawn(
 }
 
 /// Bootstrap three new voters from an inclusive SQL commit.
-pub fn restore(base: u64, target: u64, path: &std::path::Path, peers: [u16; 3]) -> io::Result<()> {
+pub fn restore(
+    base: u64,
+    target: u64,
+    path: &std::path::Path,
+    peers: crate::Peers,
+) -> io::Result<()> {
     restore_cut(base, Cut::Commit(target), path, peers)
 }
 
@@ -345,7 +350,7 @@ pub fn restore_time(
     base: u64,
     micros: u64,
     path: &std::path::Path,
-    peers: [u16; 3],
+    peers: crate::Peers,
 ) -> io::Result<()> {
     restore_cut(base, Cut::Time(micros), path, peers)
 }
@@ -357,7 +362,7 @@ enum Cut<'a> {
     Time(u64),
 }
 
-fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: [u16; 3]) -> io::Result<()> {
+fn restore_cut(base: u64, cut: Cut, path: &std::path::Path, peers: crate::Peers) -> io::Result<()> {
     let archive = Archive::config(None, Role::Restore)?;
     if matches!(cut, Cut::Commit(target) if target <= base) {
         return Err(io::Error::other("SQL commit must follow base"));

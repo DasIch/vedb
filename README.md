@@ -14,7 +14,7 @@ omits the database or supplies an empty name, VEDB uses the startup user
 name. Other database names fail with SQLSTATE `3D000`. Existing journals
 belong to `postgres`.
 
-Set `VEDB_PORT` to change the server port. The server binds only to IPv4
+Set `VEDB_PORT` to change the server port. The SQL server binds only to IPv4
 loopback and accepts local connections without authentication or encryption.
 
 Set `VEDB_DATA_DIR` to choose a data directory (default `./vedb-data`).
@@ -206,6 +206,54 @@ and dirty frames, current pins, evictions, reads and writes since startup.
 After building, run `python3 tests/heap.py` with the visibility test
 dependencies. It compares all acknowledged inserts across a process kill
 with a two-frame cache and prints dirty debt and hot-read p99 during scans.
+
+## Raft peers on separate hosts
+
+Use three ordered `ID@IP:PORT` endpoints to require mutual TLS. The ports
+may repeat on different hosts. Use a dedicated peer CA and a distinct PEM
+certificate and private key per member. For example, on the first host in
+a new cluster, set the following variables before starting the server.
+
+```sh
+export VEDB_CLUSTER_ID=71023 VEDB_NODE_ID=1 VEDB_BOOTSTRAP=1
+export VEDB_PEERS=1@192.0.2.1:5600,2@192.0.2.2:5600,3@192.0.2.3:5600
+export VEDB_PEER_CA=/run/vedb/peer-ca.pem
+export VEDB_PEER_CERT=/run/vedb/peer-chain.pem
+export VEDB_PEER_KEY=/run/vedb/peer-key.pem
+```
+
+Substitute reachable IPv4 or bracketed IPv6 addresses. Set the other hosts'
+`VEDB_NODE_ID` to 2 and 3. Issue the leaf for both TLS client and server
+use, with the single DNS subject alternative name
+`peer.<full-member-ID>.cluster-<cluster-ID>.vedb`. For the example it is
+`peer.1.cluster-71023.vedb`. Protect the key file and limit network access
+to the peer hosts. The peer CA must be separate from SQL credentials.
+
+Remove `VEDB_BOOTSTRAP` after the initial launch. The journal binds the
+local ID, cluster, transport and endpoint addresses to the volume. The
+existing VED4 frame runs inside TLS. A plaintext voter cannot join a TLS
+cluster. Use `archive-restore` with the endpoint list as its final argument
+for a new TLS cluster from a retained backup. Issue certificates for its
+new cluster ID before startup. Keep the old quorum fenced during cutover.
+Old binaries cannot open the TLS member file or interoperate on this
+transport. Rolling back to the original volumes loses later writes.
+
+To rotate keys, replace the local PEM files, restart one voter and wait for
+quorum and catch-up before rotating the next. For CA rotation, first roll
+out a trust bundle containing both roots, then roll out new leaves, then
+remove the old root in a final pass. Credentials load on process startup.
+
+When replacing a permanently lost volume in a cluster with complete WAL,
+choose an unused full member ID above 3 congruent to the original slot
+modulo 3. For example, replace `2@` with `5@` while retaining slot 2 and
+its address. Issue a certificate for 5 and restart surviving voters with
+the updated list. The replacement starts with bootstrap disabled and
+`VEDB_NODE_ID=2`. Plan for a write outage during survivor restarts. The
+surviving majority must admit and promote the learner through Raft.
+Reusing a retired identity cannot restore its vote.
+
+Run `cargo test --locked --test peer_tls` with Python 3, OpenSSL and psql
+to exercise three voter processes, key rotation and retired volume fencing.
 
 ## Three local voters
 
