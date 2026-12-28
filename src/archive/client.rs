@@ -1,4 +1,7 @@
 //! Path-style S3. Reload the role's credentials before each transfer.
+use aws_sdk_s3::config::{
+    Intercept, RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextMut,
+};
 use aws_sdk_s3::{
     config::{BehaviorVersion, Credentials, Region, retry::RetryConfig},
     primitives::ByteStream,
@@ -7,6 +10,8 @@ use aws_smithy_http_client::{
     Builder,
     tls::{Provider, TlsContext, TrustStore, rustls_provider::CryptoMode},
 };
+use aws_smithy_types::{body::SdkBody, config_bag::ConfigBag};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{
     env, io,
     io::Read,
@@ -213,6 +218,16 @@ impl Client {
             .credentials_provider(identity.clone());
         if let Some(path) = env::var_os("AWS_CA_BUNDLE") {
             let pem = std::fs::read(path).map_err(|_| transport())?;
+            // Smithy expects every custom root to parse and panics on invalid DER.
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in CertificateDer::pem_slice_iter(&pem) {
+                roots
+                    .add(cert.map_err(|_| transport())?)
+                    .map_err(|_| transport())?;
+            }
+            if roots.is_empty() {
+                return Err(transport());
+            }
             let context = TlsContext::builder()
                 .with_trust_store(TrustStore::empty().with_pem_certificate(pem))
                 .build()
@@ -268,6 +283,35 @@ fn failure(status: Option<u16>) -> io::Error {
     }
 }
 
+// Smithy buffers PUT and error responses before returning from send().
+#[derive(Debug)]
+struct ResponseLimit {
+    streaming: bool,
+    bytes: usize,
+}
+
+impl Intercept for ResponseLimit {
+    fn name(&self) -> &'static str {
+        "ArchiveResponseLimit"
+    }
+
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let response = context.response_mut();
+        if self.streaming && response.status().is_success() {
+            return Ok(());
+        }
+        let body = std::mem::replace(response.body_mut(), SdkBody::taken());
+        *response.body_mut() =
+            SdkBody::from_body_1_x(http_body_util::Limited::new(body, self.bytes));
+        Ok(())
+    }
+}
+
 async fn exchange(
     client: aws_sdk_s3::Client,
     bucket: String,
@@ -275,6 +319,10 @@ async fn exchange(
     put: Option<ByteStream>,
     limit: u64,
 ) -> io::Result<Option<Vec<u8>>> {
+    let bound = ResponseLimit {
+        streaming: put.is_none(),
+        bytes: limit.min(4096) as usize,
+    };
     if let Some(body) = put {
         return match client
             .put_object()
@@ -282,11 +330,16 @@ async fn exchange(
             .key(key)
             .if_none_match("*")
             .body(body)
+            .customize()
+            .interceptor(bound)
             .send()
             .await
         {
             Ok(_) => Ok(Some(Vec::new())),
             Err(error) => {
+                if error.as_service_error().is_none() {
+                    return Err(transport());
+                }
                 let status = error.raw_response().map(|r| r.status().as_u16());
                 if status == Some(412) {
                     Ok(None)
@@ -296,9 +349,20 @@ async fn exchange(
             }
         };
     }
-    let mut body = match client.get_object().bucket(bucket).key(key).send().await {
+    let mut body = match client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .customize()
+        .interceptor(bound)
+        .send()
+        .await
+    {
         Ok(response) => response.body,
         Err(error) => {
+            if error.as_service_error().is_none() {
+                return Err(transport());
+            }
             let status = error.raw_response().map(|r| r.status().as_u16());
             if status == Some(404) && error.as_service_error().is_some_and(|e| e.is_no_such_key()) {
                 return Ok(None);

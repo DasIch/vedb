@@ -39,6 +39,12 @@ class ArchiveProxy(BaseHTTPRequestHandler):
                 with open("base-reads", "a") as log:
                     print(login, key, file=log)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.command == self.server.oversize:
+            self.send_response(200 if put else 500)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"1001\r\n" + b"x" * 4097 + b"\r\n0\r\n\r\n")
+            return
         if put and key == self.server.stop and not self.server.lose_reply:
             return
         stall = Path("stall")
@@ -81,6 +87,7 @@ def archive_proxy(record=False):
     proxy.socket = tls.wrap_socket(proxy.socket, server_side=True)
     proxy.upstream = ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
     proxy.record = record
+    proxy.oversize = None
     proxy.stop = None
     proxy.lose_reply = False
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -327,6 +334,10 @@ def spanning_backup(outcome, history):
                 s3("PUT", key, original)
                 inspect(*replay, error="missing 3.manifest")
                 proxy, settings = archive_proxy()
+                for method in ("GET", "PUT"):
+                    proxy.oversize = method
+                    inspect(*backup, **settings, error="transport failed")
+                proxy.oversize = None
                 for suffix in ("base", "manifest"):
                     proxy.stop = f"3.{suffix}"
                     inspect(*backup, **settings, error="transport failed")
@@ -757,6 +768,9 @@ def credential_rotation():
     inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
     proxy, settings = archive_proxy(record=True)
     env.update(VEDB_ARCHIVE_ENDPOINT=f"https://127.0.0.1:{proxy.server_port}", **settings)
+    ca = Path(settings["AWS_CA_BUNDLE"])
+    valid_ca = ca.read_bytes()
+    ca.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
     log = Path("errors")
     with log.open("w") as errors, subprocess.Popen(
             [binary], env=env, stdout=subprocess.PIPE, stderr=errors, text=True) as server:
@@ -765,6 +779,13 @@ def credential_rotation():
             args = ["psql", "-XqAt", "-h", "127.0.0.1", "-p", port, "-U", "postgres",
                     "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c"]
             subprocess.run(args + ["CREATE TABLE numbers (answer integer)"], check=True, timeout=10)
+            for _ in range(100):
+                if "archive transport failed" in log.read_text():
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("uploader failed to report invalid CA")
+            ca.write_bytes(valid_ca)
             wait_for(2)
             Path("upload").write_text(f"machine wrong login Invalid password {secret}")
             subprocess.run(args + ["INSERT INTO numbers VALUES (37)"], check=True, timeout=10)

@@ -2477,10 +2477,12 @@ version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
+ "aws-smithy-types",
  "base64",
  "crc32fast",
  "getrandom 0.4.4",
  "hegeltest",
+ "http-body-util",
  "libc",
  "pgwire",
  "protobuf",
