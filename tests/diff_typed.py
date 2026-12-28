@@ -23,6 +23,8 @@ def run(target, seed, postgres):
             return query, observe(conn.exec_(query.encode()))
 
         yield sql("create table t(a smallint,b int,c bigint,d text,e bytea,f bool)")
+        yield sql("select 32768::int2 from t")
+        yield sql("select 32768::int2 where false")
         for row in [
                 r"-32768,-2147483648,-9223372036854775808,'Καλημέρα','\x00abff',true",
                 "32767,2147483647,9223372036854775807,'','',false",
@@ -40,6 +42,8 @@ def run(target, seed, postgres):
                   "select a,b,c from t where (a > 0 and b is null) or c < 0",
                   "select f, a = null as x from t where a <> 0",
                   "select -2::int4, +3::int8, null::boolean is unknown, false is not unknown",
+                  'select -2147483648 "Min"', "select -(2147483648) as x",
+                  'select -(2147483649) "Big"', "select -9223372036854775808",
                   "select 2147483648 as big", "select (2147483648)",
                   "select false and (32768::int2 = 1)", "select true or (32768::int2 = 1)",
                   "select 1 where true or 'bad'::text::bool",

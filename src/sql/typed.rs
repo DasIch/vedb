@@ -191,6 +191,35 @@ impl Expr {
 }
 
 impl Bound {
+    // Fold constants before opening a scan, even for empty tables. Dead
+    // AND/OR arms are skipped in the same order as during row evaluation.
+    fn fold(&mut self) -> Result<bool, Diagnostic> {
+        let constant = match self {
+            Self::Literal(_) => return Ok(true),
+            Self::Slot(_) => return Ok(false),
+            Self::Negate(child, _)
+            | Self::Cast(child, _)
+            | Self::Is(child, ..)
+            | Self::Not(child) => child.fold()?,
+            Self::Binary(op, left, right) => {
+                let known = left.fold()?;
+                if matches!(
+                    (op, &**left),
+                    (Op::And, Self::Literal(Scalar::Bool(false)))
+                        | (Op::Or, Self::Literal(Scalar::Bool(true)))
+                ) {
+                    true
+                } else {
+                    right.fold()? && known
+                }
+            }
+        };
+        if constant {
+            *self = Self::Literal(self.eval(&[])?);
+        }
+        Ok(constant)
+    }
+
     fn eval(&self, row: &[Scalar]) -> Result<Scalar, Diagnostic> {
         use Scalar::{Bool, Null};
         Ok(match self {
@@ -280,10 +309,15 @@ impl Select {
                 return Err(error("54000", "too many projected fields"));
             }
         }
-        let filter = self
+        let mut filter = self
             .filter
             .map(|e| e.bind(request, fields)?.coerce(Type::Bool, false))
             .transpose()?;
+        if !matches!(request.phase, Phase::Describe) {
+            for expr in projection.iter_mut().chain(&mut filter) {
+                expr.fold()?;
+            }
+        }
         Ok(Plan {
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output,

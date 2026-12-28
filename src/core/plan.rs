@@ -34,6 +34,12 @@ impl Heap {
                     result.relation = Some(*table);
                 }
             }
+            Bound::Scalar(sql::Value::Bigint(_), alias) => {
+                result.fields.push(sql::Field {
+                    name: alias.clone(),
+                    ty: sql::Type::Int8,
+                });
+            }
             Bound::Scalar(value, alias) => {
                 column = Some(alias.clone());
                 if matches!(value, sql::Value::Text(_)) {
@@ -140,6 +146,9 @@ impl Heap {
                 match value {
                     sql::Value::Int(v) => {
                         result.rows = Rows::Single(vec![sql::Scalar::Integer(v.into())])
+                    }
+                    sql::Value::Bigint(v) => {
+                        result.rows = Rows::Single(vec![sql::Scalar::Integer(v)])
                     }
                     sql::Value::Text(text) => result.text = Some(text),
                 }

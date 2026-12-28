@@ -905,10 +905,6 @@ fn typed_projections_and_predicates() {
         assert_eq!(set.pull_rows(&mut batch).unwrap(), Some(1), "{q}");
         assert_eq!(batch[0], expected);
     }
-    for q in ["select 32768::int2", "select 2147483648::int4"] {
-        let mut set = step(&mut core, &mut session, q).unwrap();
-        assert_eq!(set.pull_rows(&mut [vec![]]).unwrap_err().code, "22003");
-    }
     for (q, code) in [
         ("insert into t(a,a) values(1,2)", "42701"),
         ("create table u(a int,a text)", "42701"),
@@ -917,6 +913,8 @@ fn typed_projections_and_predicates() {
         ("select 'yes'::int", "22P02"),
         ("select 'o'::bool", "22P02"),
         ("select '99999999999999999999'::int8", "22003"),
+        ("select 32768::int2", "22003"),
+        ("select 2147483648::int4", "22003"),
         ("select 1::bytea", "42846"),
         ("select 1::xyz", "42704"),
         ("select b from t where a", "42804"),

@@ -195,14 +195,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         {
             typed::parse(sql, &tokens, &spans, boundary)?
         }
-        ["select", ..] => {
-            let expr = expression::parse(sql, &spans[1..], boundary)?;
-            if expr.wide_literal(sql) {
-                typed::parse(sql, &tokens, &spans, boundary)?
-            } else {
-                Statement::Scalar(expr)
-            }
-        }
+        ["select", ..] => Statement::Scalar(expression::parse(sql, &spans[1..], boundary)?),
         _ => return Err(unsupported(&span)),
     };
     Ok(Syntax { span, statement })

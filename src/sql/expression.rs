@@ -4,6 +4,7 @@ use super::{Diagnostic, Span, diagnostic};
 
 pub(crate) enum Value {
     Int(i32),
+    Bigint(i64),
     Text(String),
 }
 
@@ -149,12 +150,6 @@ fn overflow() -> Diagnostic {
 }
 
 impl Expression {
-    // Parentheses and aliases do not change a literal's integer width.
-    // Keep arithmetic on its existing int4 path.
-    pub(super) fn wide_literal(&self, sql: &str) -> bool {
-        matches!(&self.operations[..], [Operation::Number(span)] | [Operation::Number(span), Operation::Negate] if sql[span.clone()].parse::<i32>().is_err())
-    }
-
     pub(crate) fn evaluate(self, sql: &str, describe: bool) -> Result<(Value, String), Diagnostic> {
         let alias = match self.alias {
             Some(span) => {
@@ -169,6 +164,19 @@ impl Expression {
             }
             None => "?column?".into(),
         };
+        // Parentheses and aliases do not change literal width. Fold a
+        // leading minus before selecting int4 or bigint, including i64::MIN.
+        // Arithmetic retains its existing checked int4 evaluation.
+        if let [Operation::Number(span)] | [Operation::Number(span), Operation::Negate] =
+            &self.operations[..]
+            && sql[span.clone()].parse::<i32>().is_err()
+        {
+            let n = sql[span.clone()].parse::<i128>().map_err(|_| overflow())?;
+            let n = if self.operations.len() == 2 { -n } else { n };
+            let n = i64::try_from(n).map_err(|_| overflow())?;
+            let value = i32::try_from(n).map_or(Value::Bigint(n), Value::Int);
+            return Ok((value, alias));
+        }
         let mut stack: Vec<i32> = Vec::new();
         let mut ops = self.operations.into_iter().peekable();
         while let Some(op) = ops.next() {
