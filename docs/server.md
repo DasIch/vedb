@@ -1,0 +1,156 @@
+# Server settings
+
+Set environment variables before starting each server.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `VEDB_DATA_DIR` | `./vedb-data` | Private directory for one server |
+| `VEDB_SQL_HOST` | `127.0.0.1` | Bind address for both SQL listeners |
+| `VEDB_PORT` | `55432` | Standalone or primary SQL port |
+| `VEDB_REPLICA_PORT` | Disabled | Read-only port for [followers](cluster.md) |
+
+## Require TLS and passwords
+
+By default anyone on the local host can connect without authentication.
+To accept remote connections, configure all three settings below on every
+voter before opening access. Both SQL ports then require TLS and SCRAM.
+All logins have the same privileges. SQL ports reject replication requests.
+
+| Setting | Contents |
+| --- | --- |
+| `VEDB_SQL_CERT` | Path to this server's PEM certificate chain, leaf first |
+| `VEDB_SQL_KEY` | Path to its matching PEM private key |
+| `VEDB_SQL_ROLES` | Path to the cluster's durable, shared SQL login registry |
+
+Use a certificate that covers the address clients use. Connect with
+`sslmode=verify-full`, the issuing CA in `sslrootcert` and
+`channel_binding=require` for SCRAM-SHA-256-PLUS. Clients without channel
+binding can use SCRAM-SHA-256 inside TLS. VEDB accepts PostgreSQL SSLRequest.
+
+### Create the login registry
+
+Use one administrator-controlled file per cluster. The header contains
+the decimal cluster ID (0 for standalone). Each following line contains a
+permanent role ID, login name and PostgreSQL SCRAM verifier separated by
+whitespace. Replace the placeholders in this example for cluster 42.
+
+```text
+VEDB-SQL-1 42
+7 app SCRAM-SHA-256$4096:<salt>$<stored-key>:<server-key>
+```
+
+- Use unique nonzero unsigned 64-bit IDs. Never reuse an ID.
+- Use unique case-sensitive UTF-8 names up to 63 bytes without whitespace.
+- Generate each verifier with libpq's `PQencryptPasswordConn` and
+  `scram-sha-256`. Keep its output intact. Use 4,096 to 1,000,000 iterations
+  and a salt of 16 to 64 bytes.
+- Include at least one login. Keep the file within 64 KiB. Protect it and
+  the TLS key as secrets. Use separate credentials for peers and archives.
+
+Back up the registry separately. Raft and archive backups do not include
+it. Provision it before starting replacement voters. After a restore,
+update the header for the new cluster.
+
+### Rotate credentials
+
+1. Mount the same file read-only on every voter. Independent copies or
+   delayed updates can leave old passwords valid after failover.
+2. Keep role IDs stable. Write and sync the replacement on the same
+   filesystem, rename it over the registry and sync the parent directory.
+3. Test a new connection. VEDB checks the verifier again before login
+   succeeds. Missing, invalid or wrong-cluster files block new logins.
+   Disconnect existing sessions to revoke their access.
+4. For a certificate or key change, restart each server.
+
+Never mix authenticated and development voters. The `sql-auth-required`
+file prevents a directory from reopening without authentication. Older
+versions ignore it, so block client access before a downgrade.
+
+## Memory and disk limits
+
+Use whole bytes or append a case-sensitive unit. For example, `64MiB`,
+`67108864` and `67108864B` are equivalent. Binary units are `KiB`, `MiB`,
+`GiB` and `TiB`. Decimal units are `kB`, `MB`, `GB` and `TB`.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `VEDB_FOREGROUND_BYTES` | `64MiB` | SQL requests across both listeners, including queued work and streaming results |
+| `VEDB_ENGINE_BYTES` | `512MiB` | Growth threshold for the in-memory log and heap |
+| `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
+| `VEDB_DIRTY_BYTES` | Half the heap cache, rounded down to at least one page | Maximum dirty frames before synchronous writeback |
+| `VEDB_WAL_BYTES` | `1GiB` | Retained journal threshold, including prior segments |
+| `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
+
+These thresholds control new work. Leave room for connections, recovery,
+Raft, the runtime and the operating system. Replay can exceed the thresholds.
+
+## When the server runs out of space
+
+| Symptom | Action |
+| --- | --- |
+| `53300` at login or during a request | Close idle sessions and retry with backoff. Reconnect if the request exhausted the shared memory budget. |
+| `53100` | Roll back. Free space, add storage or raise the relevant limit and restart after checking capacity. **Never delete journal segments.** |
+| Cluster requests stall | Check for a writable majority. Even primary reads write to the journal. Elections and cleanup need durable writes and may exceed the limits. |
+
+Each listener allows 128 sessions and one extra startup task for cancellation.
+Negotiation times out after 30 seconds. Raft reserves room for control
+messages within 1 MiB inbound and 128 KiB per outbound peer. A voter logs
+when it stops accepting data under pressure or falls over 1,024 entries
+behind. Heartbeats and retries continue.
+
+### Estimate capacity
+
+- A query holds 32 KiB plus three times the request size until the response
+  finishes. A prepared statement holds 2 KiB plus twice the Parse size.
+  A portal adds 2 KiB plus twice its name length and keeps the statement
+  allocation even after Close.
+- The engine estimates four times projected journal bytes plus 512 bytes
+  per entry and the heap cache. Disk checks allow for dirty pages and one
+  new page. Each writer reserves 8 KiB to finish its transaction. Recovery
+  rebuilds this list and resolves writers one at a time. A full disk or
+  sync failure can still block rollback or restart.
+
+### Inspect the heap cache
+
+Run `SHOW vedb_heap` to see page counts, current and peak resident and dirty
+pages, pins, evictions, reads and writes since startup. Set both heap and
+dirty limits in positive multiples of 4,096 bytes. The dirty limit cannot
+exceed the heap limit.
+
+Sessions share the cache. Scans reuse cold pages first and release pins
+before waiting on clients. Each voter keeps a private `heap.v1` file.
+Protect it like the journal. Embedded callers must release streaming
+results before reopening the directory.
+
+At startup, VEDB replays the seed and committed journal, reuses matching
+pages and repairs missing, stale or torn pages. Keep the seed and **all**
+journal segments even after a heap sync. Reloads check the page's log
+position and checksum. Only committed Raft entries change pages. They
+can include inserts awaiting SQL commit. Followers preserve open writers
+across restarts. A new leader aborts unresolved writers before serving SQL.
+
+A failed write leaves the page in memory. An I/O error during apply stops
+the voter. Restart it to recover. A failed scan returns an error even if
+the client received some rows. The cache limit excludes the log, catalog,
+page metadata, kernel cache and offline replay.
+
+For [heap recovery](adr/013-recovery-and-torn-writes.md#local-heap-repair),
+`reused` counts matching pages and `syncs` counts successful heap syncs.
+VEDB syncs after seed restore, after recovery and after an apply batch
+brings pending images to at least 256. `first_images` counts each page's
+first committed image per group, even across evictions.
+
+## Observe replication and recovery
+
+VEDB sends OTLP/HTTP JSON to a local collector by default. Configure
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` or another HTTP
+loopback IP and port. The exporter appends `/v1/metrics` and `/v1/traces`.
+Use a local sidecar for authenticated remote forwarding. An invalid endpoint
+disables export with a diagnostic. Set `OTEL_SDK_DISABLED=true` to opt out.
+
+Compare `vedb.raft.committed` with `vedb.raft.applied` to diagnose delayed
+replay. A lower `vedb.archive.verified` indicates archive lag. Check
+`vedb.archive.known` and observation timestamps first. Export overload or
+a disconnected collector increments `vedb.telemetry.dropped` and reports
+the first loss and subsequent doublings to stderr. See the [v1 metrics
+and spans](adr/023-observability.md#vedb-telemetry-vocabulary-v1).
