@@ -86,6 +86,7 @@ async fn connect(
         pool,
         Arc::new(Semaphore::new(1)),
         None,
+        crate::locks::Manager::default(),
     ));
     conn.write_all(b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0")
         .await

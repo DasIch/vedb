@@ -1,13 +1,19 @@
 use super::*;
 pub(super) async fn query(
-    conn: &mut (impl tokio::io::AsyncWrite + Unpin),
+    conn: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     sql: &str,
     db: Shared,
     state: &mut Session,
     backend: &cancel::Backend,
+    locks: &mut locks::Locks,
 ) -> io::Result<()> {
     let cancel = backend.begin();
-    let result = db.execute_cancellable(state, sql, cancel.clone()).await;
+    let result = locks
+        .execute(conn, &db, state, sql.into(), cancel.clone(), false)
+        .await;
+    if state.status() == b'I' && !result.as_ref().is_ok_and(|set| set.is_scan()) {
+        locks.release();
+    }
     // Never replace a completed write's reply with a cancellation.
     let streaming = result.as_ref().is_ok_and(|set| set.column.is_some());
     let fatal = matches!(&result, Err(error) if error.code == "08006");
@@ -109,13 +115,15 @@ async fn disconnect_while_writing_a_scan() {
         drop(reader);
     };
     let (backend, _) = cancel::Backend::register().unwrap();
+    let mut locks = locks::Locks::new(locks::Manager::default(), backend.pid());
     let (result, ()) = tokio::join!(
         query(
             &mut writer,
             "select * from t",
             db.clone(),
             &mut session,
-            &backend
+            &backend,
+            &mut locks
         ),
         read
     );
@@ -146,12 +154,20 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             db.clone(),
             &mut state,
             &backend,
+            &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
         )
         .await
         .unwrap();
-        query(&mut writer, "select 2", db, &mut state, &backend)
-            .await
-            .unwrap();
+        query(
+            &mut writer,
+            "select 2",
+            db,
+            &mut state,
+            &backend,
+            &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
+        )
+        .await
+        .unwrap();
     };
     let read = async {
         for (i, tag) in b"TDETDC".iter().enumerate() {

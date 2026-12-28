@@ -132,8 +132,8 @@ struct Portal {
     _credit: OwnedSemaphorePermit,
 }
 
-#[derive(Default)]
 pub struct Extended {
+    pub locks: crate::locks::Locks,
     statements: BTreeMap<String, Arc<Prepared>>,
     portals: BTreeMap<String, Portal>,
     implicit: bool,
@@ -149,6 +149,15 @@ fn retain(pool: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, D
 }
 
 impl Extended {
+    pub fn new(locks: crate::locks::Locks) -> Self {
+        Self {
+            locks,
+            statements: BTreeMap::new(),
+            portals: BTreeMap::new(),
+            implicit: false,
+            skipping: false,
+        }
+    }
     pub fn simple(&mut self) {
         self.statements.remove("");
         self.portals.remove("");
@@ -157,6 +166,7 @@ impl Extended {
     pub fn cleanup(&mut self, state: &Session) {
         if state.status() != b'T' {
             self.portals.clear();
+            self.locks.release();
         }
     }
 
@@ -239,7 +249,15 @@ impl Extended {
                 // PostgreSQL freezes a SELECT's statement snapshot at Bind.
                 let result = if statement.kind == Kind::Read {
                     Some(
-                        db.execute_cancellable(state, statement.query.bind(value), cancel.clone())
+                        self.locks
+                            .execute(
+                                conn,
+                                db,
+                                state,
+                                statement.query.bind(value),
+                                cancel.clone(),
+                                self.implicit,
+                            )
                             .await?,
                     )
                 } else {
@@ -299,23 +317,32 @@ impl Extended {
                 frame.finish()?;
                 let portal = self.portals.get_mut(name).ok_or_else(missing_portal)?;
                 let kind = portal.statement.kind;
-                if portal.result.is_some() && matches!(kind, Kind::Insert | Kind::Begin) {
+                if portal.result.is_some()
+                    && matches!(
+                        kind,
+                        Kind::Insert | Kind::Begin | Kind::Lock | Kind::Setting
+                    )
+                {
                     return Err(error("55000", "portal cannot be run again").into());
                 }
                 if portal.result.is_none() {
                     // Hold pipeline writes until Sync so later errors roll back the group.
-                    if kind == Kind::Insert && state.status() == b'I' {
+                    if matches!(kind, Kind::Insert | Kind::Setting) && state.status() == b'I' {
                         db.execute_cancellable(state, "BEGIN", cancel.clone())
                             .await?;
                         self.implicit = true;
                     }
                     portal.result = Some(
-                        db.execute_cancellable(
-                            state,
-                            portal.statement.query.bind(portal.value),
-                            cancel.clone(),
-                        )
-                        .await?,
+                        self.locks
+                            .execute(
+                                conn,
+                                db,
+                                state,
+                                portal.statement.query.bind(portal.value),
+                                cancel.clone(),
+                                self.implicit,
+                            )
+                            .await?,
                     );
                     if matches!(kind, Kind::Begin | Kind::End) {
                         self.implicit = false;
@@ -330,6 +357,7 @@ impl Extended {
                     .ok_or_else(|| state.cancel_statement())?;
                 portal.result = Some(completed.set);
                 if kind == Kind::End {
+                    self.locks.release();
                     self.portals.clear();
                 }
             }

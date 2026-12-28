@@ -1,0 +1,155 @@
+use super::{Query, Statement, parse};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    AccessShare,
+    RowShare,
+    RowExclusive,
+    ShareUpdateExclusive,
+    Share,
+    ShareRowExclusive,
+    Exclusive,
+    AccessExclusive,
+}
+
+impl Mode {
+    pub(super) fn parse(words: &[&str]) -> Option<Self> {
+        use Mode::*;
+        Some(match words {
+            [] | ["in", "access", "exclusive", "mode"] => AccessExclusive,
+            ["in", "access", "share", "mode"] => AccessShare,
+            ["in", "row", "share", "mode"] => RowShare,
+            ["in", "row", "exclusive", "mode"] => RowExclusive,
+            ["in", "share", "update", "exclusive", "mode"] => ShareUpdateExclusive,
+            ["in", "share", "mode"] => Share,
+            ["in", "share", "row", "exclusive", "mode"] => ShareRowExclusive,
+            ["in", "exclusive", "mode"] => Exclusive,
+            _ => return None,
+        })
+    }
+
+    pub fn conflicts(self, other: Self) -> bool {
+        use Mode::*;
+        match (self, other) {
+            (AccessExclusive, _) | (_, AccessExclusive) => true,
+            (AccessShare, _) | (_, AccessShare) => false,
+            (Exclusive, _) | (_, Exclusive) => true,
+            (RowShare, _) | (_, RowShare) => false,
+            (ShareRowExclusive, _) | (_, ShareRowExclusive) => true,
+            (Share, Share) => false,
+            (Share, _) | (_, Share) => true,
+            (ShareUpdateExclusive, ShareUpdateExclusive) => true,
+            _ => false,
+        }
+    }
+}
+
+pub enum Action {
+    Acquire(String, Mode, bool),
+    Blockers(u32),
+}
+
+impl Query {
+    /// Admission precedes snapshot selection. Catalog validation still runs
+    /// through the ordinary statement gate after any wait.
+    pub fn lock_action(&self, explicit_transaction: bool) -> Option<Action> {
+        use Statement::*;
+        let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
+            Scan(t, _) => (t, Mode::AccessShare, false),
+            Insert(t, ..) => (t, Mode::RowExclusive, false),
+            Lock(t, m, n) if explicit_transaction => (t, m, n),
+            Blockers(pid) => return Some(Action::Blockers(pid)),
+            _ => return None,
+        };
+        Some(Action::Acquire(
+            self.sql[table].to_ascii_lowercase(),
+            mode,
+            nowait,
+        ))
+    }
+
+    pub fn with_lock_grant(mut self) -> Self {
+        self.granted = true;
+        self
+    }
+}
+
+pub(super) fn timeout(value: &str) -> Option<u32> {
+    let value = value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .unwrap_or(value)
+        .trim();
+    if value == "default" {
+        return Some(0);
+    }
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let multiplier = match value[split..].trim_start() {
+        "" | "ms" => 1,
+        "s" => 1000,
+        "min" => 60000,
+        "h" => 3600000,
+        "d" => 86400000,
+        _ => return None,
+    };
+    value[..split]
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(multiplier)
+        .filter(|n| *n <= i32::MAX as u32)
+}
+
+pub(crate) fn display(ms: u32) -> String {
+    if ms == 0 {
+        return "0".into();
+    }
+    for (unit, suffix) in [(86400000, "d"), (3600000, "h"), (60000, "min"), (1000, "s")] {
+        if ms.is_multiple_of(unit) {
+            return format!("{}{suffix}", ms / unit);
+        }
+    }
+    format!("{ms}ms")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn units_and_range() {
+        for unit in ["1d", "1h", "1min", "1s", "1ms", "0"] {
+            assert_eq!(display(timeout(unit).unwrap()), unit);
+        }
+        for value in ["2147483648", "-1", "25d", "1year", ""] {
+            assert_eq!(timeout(value), None);
+        }
+        assert_eq!(timeout("default"), Some(0));
+    }
+    #[test]
+    fn symmetric_modes() {
+        let modes = [
+            "access share",
+            "row share",
+            "row exclusive",
+            "share update exclusive",
+            "share",
+            "share row exclusive",
+            "exclusive",
+            "access exclusive",
+        ]
+        .map(|m| {
+            let query = Query::from(&format!("LOCK TABLE a IN {m} MODE"));
+            let Some(Action::Acquire(_, mode, false)) = query.lock_action(true) else {
+                panic!()
+            };
+            mode
+        });
+        for left in modes {
+            for right in modes {
+                assert_eq!(left.conflicts(right), right.conflicts(left));
+            }
+        }
+        assert!(parse("LOCK TABLE a IN made_up MODE").is_err());
+    }
+}

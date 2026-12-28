@@ -1,0 +1,269 @@
+use super::*;
+use crate::{Connection, Database, Server, listener, payload, send};
+use hegel::{TestCase, generators as gs};
+use tokio::{
+    io::{AsyncWriteExt, BufWriter},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
+use vedb::DatabaseId;
+
+#[hegel::test]
+fn wait_chain(tc: TestCase) {
+    use Mode::*;
+    use Outcome::*;
+    let n = tc.draw(gs::integers::<u32>().min_value(2).max_value(16));
+    let victim = tc.draw(gs::integers::<u32>().max_value(n - 1));
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let key = |i| Key(scope, format!("t{i}"));
+    let mut graph = Graph::default();
+    for i in 0..n {
+        assert_eq!(graph.acquire(Owner(i), &key(i), AccessExclusive), Granted);
+    }
+    for j in 1..n {
+        let i = (victim + j) % n;
+        let next = (i + 1) % n;
+        assert_eq!(graph.acquire(Owner(i), &key(next), AccessShare), Waiting);
+        assert_eq!(graph.blockers(scope, Owner(i)), [Owner(next)].into());
+    }
+    assert_eq!(
+        graph.acquire(Owner(victim), &key((victim + 1) % n), AccessShare),
+        Deadlock
+    );
+    assert!(graph.release(Owner(victim)));
+    for j in 1..n {
+        let i = (victim + n - j) % n;
+        assert_eq!(
+            graph.acquire(Owner(i), &key((i + 1) % n), AccessShare),
+            Granted
+        );
+        assert!(graph.release(Owner(i)));
+    }
+}
+
+#[test]
+fn queue_upgrades_and_fencing() {
+    use Mode::*;
+    use Outcome::*;
+    let mut graph = Graph::default();
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let table = Key(scope, "a".into());
+    let new_term = Key(Scope(DatabaseId::default(), Some((2, 0))), "a".into());
+    assert_eq!(graph.acquire(Owner(1), &table, AccessShare), Granted);
+    assert_eq!(graph.acquire(Owner(2), &table, AccessExclusive), Waiting);
+    assert_eq!(graph.acquire(Owner(3), &table, AccessShare), Waiting);
+    assert_eq!(graph.blockers(scope, Owner(3)), [Owner(2)].into());
+    assert_eq!(graph.acquire(Owner(4), &new_term, AccessExclusive), Granted);
+    assert_eq!(graph.acquire(Owner(1), &table, RowExclusive), Granted);
+    assert_eq!(graph.acquire(Owner(1), &table, RowExclusive), Granted);
+    for i in 1..128 {
+        assert_eq!(
+            graph.acquire(Owner(1), &Key(scope, i.to_string()), Share),
+            Granted
+        );
+    }
+    assert_eq!(
+        graph.acquire(Owner(1), &Key(scope, "more".into()), Share),
+        Full
+    );
+}
+
+struct Client {
+    conn: Connection,
+    pid: u32,
+    extended: bool,
+}
+
+impl Client {
+    async fn connect(addr: std::net::SocketAddr, extended: bool) -> Self {
+        let socket = TcpStream::connect(addr).await.unwrap();
+        socket.set_nodelay(true).unwrap();
+        let mut conn: Connection = BufWriter::new(Box::new(socket));
+        conn.write_all(b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0")
+            .await
+            .unwrap();
+        conn.flush().await.unwrap();
+        let mut pid = 0;
+        loop {
+            let tag = conn.read_u8().await.unwrap();
+            let bytes = payload(&mut conn, 1024).await.unwrap();
+            if tag == b'K' {
+                pid = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+            }
+            if tag == b'Z' {
+                break;
+            }
+        }
+        Self {
+            conn,
+            pid,
+            extended,
+        }
+    }
+
+    async fn start(&mut self, sql: &str) {
+        if self.extended {
+            send(&mut self.conn, b'P', format!("\0{sql}\0\0\0").as_bytes())
+                .await
+                .unwrap();
+            send(&mut self.conn, b'B', &[0; 8]).await.unwrap();
+            send(&mut self.conn, b'E', &[0; 5]).await.unwrap();
+            send(&mut self.conn, b'S', &[]).await.unwrap();
+        } else {
+            send(&mut self.conn, b'Q', format!("{sql}\0").as_bytes())
+                .await
+                .unwrap();
+        }
+        self.conn.flush().await.unwrap();
+    }
+
+    async fn finish(&mut self) -> String {
+        let mut result = None;
+        loop {
+            let tag = self.conn.read_u8().await.unwrap();
+            let bytes = payload(&mut self.conn, 4096).await.unwrap();
+            match tag {
+                b'E' => {
+                    result = Some(
+                        bytes
+                            .split(|b| *b == 0)
+                            .find(|s| s.starts_with(b"C"))
+                            .unwrap()[1..]
+                            .to_vec(),
+                    )
+                }
+                b'D' => result = Some(bytes[6..].to_vec()),
+                b'C' if result.is_none() => result = Some(bytes[..bytes.len() - 1].to_vec()),
+                b'Z' => return String::from_utf8(result.unwrap()).unwrap(),
+                _ => {}
+            }
+        }
+    }
+
+    async fn query(&mut self, sql: &str) -> String {
+        self.start(sql).await;
+        self.finish().await
+    }
+
+    async fn wait_for(&mut self, pid: u32, blocker: &str) {
+        while self
+            .query(&format!("SELECT vedb_blocking_pids({pid})"))
+            .await
+            != blocker
+        {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_waits() {
+    for extended in [false, true] {
+        tokio::time::timeout(Duration::from_secs(10), schedule(extended))
+            .await
+            .unwrap();
+    }
+}
+
+async fn schedule(extended: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for table in ["a", "b"] {
+        db.execute(&format!("create table {table}(v int)")).unwrap();
+    }
+    let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
+    let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listen.local_addr().unwrap();
+    let task = tokio::spawn(listener::listen(
+        listen,
+        db,
+        false,
+        Arc::new(Semaphore::new(1 << 20)),
+        None,
+    ));
+    let mut a = Client::connect(addr, extended).await;
+    let mut b = Client::connect(addr, extended).await;
+    let mut observer = Client::connect(addr, extended).await;
+    assert_eq!(a.query("LOCK TABLE a").await, "25P01");
+    assert_eq!(a.query("SHOW lock_timeout").await, "0");
+    assert_eq!(a.query("SET lock_timeout = '1s'").await, "SET");
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("SET LOCAL lock_timeout TO '2ms'").await, "SET");
+    assert_eq!(a.query("SHOW lock_timeout").await, "2ms");
+    assert_eq!(b.query("BEGIN").await, "BEGIN");
+    assert_eq!(b.query("LOCK TABLE b").await, "LOCK TABLE");
+    assert_eq!(a.query("SELECT * FROM b").await, "55P03");
+    assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
+    assert_eq!(a.query("SHOW lock_timeout").await, "1s");
+    assert_eq!(a.query("RESET lock_timeout").await, "RESET");
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("LOCK TABLE b NOWAIT").await, "55P03");
+    assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(
+        a.query("LOCK TABLE a IN EXCLUSIVE MODE").await,
+        "LOCK TABLE"
+    );
+    assert_eq!(b.query("SELECT * FROM a").await, "SELECT 0");
+    a.start("LOCK TABLE b").await;
+    observer.wait_for(a.pid, &b.pid.to_string()).await;
+    assert_eq!(b.query("INSERT INTO a VALUES (1)").await, "40P01");
+    assert_eq!(a.finish().await, "LOCK TABLE");
+    assert_eq!(b.query("ROLLBACK").await, "ROLLBACK");
+    b.start("SELECT * FROM b").await;
+    observer.wait_for(b.pid, &a.pid.to_string()).await;
+    let pid = b.pid;
+    drop(b);
+    observer.wait_for(pid, "").await;
+    assert_eq!(a.query("COMMIT").await, "COMMIT");
+    task.abort();
+}
+
+#[tokio::test]
+async fn cancel_and_pipeline_limit_remove_waiters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut local = Database::open(dir.path()).unwrap();
+    local.execute("create table a(v int)").unwrap();
+    let db = Server::Local(Arc::new(tokio::sync::Mutex::new(local)));
+    let manager = Manager::default();
+    let scope = Scope(DatabaseId::default(), None);
+    let key = Key(scope, "a".into());
+    let mut waiter = Locks::new(manager.clone(), 2);
+    let mut state = Session::default();
+    manager
+        .graph
+        .lock()
+        .unwrap()
+        .acquire(Owner(1), &key, Mode::AccessExclusive);
+    for overflow in [false, true] {
+        let (cancel, rx) = watch::channel(false);
+        let (mut client, mut conn) = tokio::io::duplex(8192);
+        if overflow {
+            client.write_all(&[0; 4097]).await.unwrap();
+        } else {
+            cancel.send_replace(true);
+        }
+        let result = waiter
+            .execute(
+                &mut conn,
+                &db,
+                &mut state,
+                "select * from a".into(),
+                rx,
+                false,
+            )
+            .await;
+        assert_eq!(
+            result.err().unwrap().code,
+            if overflow { "53300" } else { "57014" }
+        );
+        assert!(
+            manager
+                .graph
+                .lock()
+                .unwrap()
+                .blockers(scope, Owner(2))
+                .is_empty()
+        );
+    }
+}

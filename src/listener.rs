@@ -125,6 +125,7 @@ pub(super) async fn listen(
     pool: Arc<tokio::sync::Semaphore>,
     auth: Option<Arc<auth::Auth>>,
 ) -> io::Result<()> {
+    let locks = locks::Manager::default();
     let mut tasks = tokio::task::JoinSet::new();
     let logins = Arc::new(tokio::sync::Semaphore::new(MAX_TASKS - 1));
     let mut failures = 0u32;
@@ -147,8 +148,9 @@ pub(super) async fn listen(
         let pool = pool.clone();
         let auth = auth.clone();
         let logins = logins.clone();
+        let locks = locks.clone();
         tasks.spawn(async move {
-            if let Err(error) = session(socket, db, replica, pool, logins, auth).await
+            if let Err(error) = session(socket, db, replica, pool, logins, auth, locks).await
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
@@ -179,9 +181,17 @@ async fn full_listener_rejects_logins_but_accepts_cancel() {
         client.write_u32(body.len() as u32 + 4).await.unwrap();
         client.write_all(body).await.unwrap();
         let empty = Arc::new(tokio::sync::Semaphore::new(0));
-        session(socket, db.clone(), false, empty.clone(), empty, None)
-            .await
-            .unwrap();
+        session(
+            socket,
+            db.clone(),
+            false,
+            empty.clone(),
+            empty,
+            None,
+            locks::Manager::default(),
+        )
+        .await
+        .unwrap();
         let mut reply = vec![];
         client.read_to_end(&mut reply).await.unwrap();
         if body == login {

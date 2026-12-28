@@ -67,6 +67,44 @@ Sync commits pending inserts and drops portals. After an extended protocol
 error, the server skips messages through Sync and rolls back implicit work.
 Use ROLLBACK to recover a failed explicit transaction.
 
+## Table locks
+
+Use either query protocol to lock one existing table per statement in an
+explicit transaction. All eight PostgreSQL table lock modes are supported.
+Omitting the mode requests ACCESS EXCLUSIVE. Add NOWAIT to return
+`55P03` immediately on conflict.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '500ms';
+LOCK TABLE numbers IN SHARE MODE;
+SELECT * FROM numbers;
+COMMIT;
+```
+
+Scans request ACCESS SHARE and inserts request ROW EXCLUSIVE. In the example
+other sessions can read while their inserts wait. Locks last until transaction
+end, failure or disconnect. A session can hold locks on up to 128 distinct
+tables. During a wait, the server buffers up to 4 KiB of subsequent frontend
+messages to detect disconnects. Exceeding that limit cancels the wait with
+`53300`. Lock waits consume no database execution slot.
+
+`SHOW lock_timeout` reports the current setting. Zero disables the timeout
+and is the default. Use `SET lock_timeout = 100` for milliseconds or quote a
+whole number with a unit (`ms`, `s`, `min`, `h`, `d`). SET LOCAL expires at
+transaction end. RESET restores zero. A timeout reports `55P03`, cancellation
+reports `57014`, and a cycle aborts one transaction with `40P01`. Use ROLLBACK
+before retrying a failed transaction.
+
+From another session on the same listener and database, replace 123 with the
+waiting libpq connection's backend PID in `SELECT vedb_blocking_pids(123)`.
+The result is a comma-separated text list of backend PIDs holding or queued
+ahead for conflicting locks, or empty text if unblocked. Locks are local to
+the listener and primary admission epoch. Replica sessions can explicitly
+request only ACCESS SHARE or ROW SHARE. After failover, reconnect and restart
+the transaction. For the PostgreSQL 18 comparison, run `python tests/diff_locks.py`
+with the prerequisites below.
+
 ## Running checks
 
 Run `./scripts/check` for formatting, Clippy, the parallel Rust suite and

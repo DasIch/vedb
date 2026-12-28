@@ -9,6 +9,10 @@ static BACKENDS: Mutex<BTreeMap<u32, Slot>> = Mutex::new(BTreeMap::new());
 pub struct Backend(u32);
 
 impl Backend {
+    pub fn pid(&self) -> u32 {
+        self.0
+    }
+
     pub fn register() -> io::Result<(Self, Key)> {
         loop {
             let mut key = [0; 8];

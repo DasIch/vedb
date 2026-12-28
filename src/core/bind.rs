@@ -1,5 +1,9 @@
 use super::*;
 pub(super) enum Bound {
+    Lock,
+    Timeout(u32, bool),
+    ResetTimeout,
+    ShowTimeout,
     HeapStats,
     AppliedIndex,
     LastCommit,
@@ -54,6 +58,32 @@ impl Heap {
             Statement::Create(..) | Statement::Insert(..) if session.replica => {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
+            Statement::Lock(table, mode, _) => {
+                if !matches!(request.phase, sql::Phase::Describe) {
+                    if session.status() != b'T' || !request.granted {
+                        return Err(error(
+                            "25P01",
+                            "LOCK TABLE can only be used in transaction blocks",
+                        ));
+                    }
+                    if session.replica
+                        && !matches!(mode, sql::Mode::AccessShare | sql::Mode::RowShare)
+                    {
+                        return Err(error(
+                            "25006",
+                            "cannot acquire this lock in a read-only transaction",
+                        ));
+                    }
+                }
+                resolve(table, None, false)?;
+                Bound::Lock
+            }
+            Statement::Blockers(_) => {
+                Bound::Scalar(sql::Value::Text(String::new()), "vedb_blocking_pids".into())
+            }
+            Statement::ResetTimeout => Bound::ResetTimeout,
+            Statement::Timeout(ms, local) => Bound::Timeout(ms, local),
+            Statement::ShowTimeout => Bound::ShowTimeout,
             Statement::Begin => Bound::Begin,
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
