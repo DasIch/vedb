@@ -377,7 +377,9 @@ def disaster_recovery():
         return int(fields["position"])
 
     def cut(*queries):
-        index = identified(sql(*queries, show), "17", env["VEDB_ARCHIVE_HISTORY"])
+        return archived(identified(sql(*queries, show), "17", env["VEDB_ARCHIVE_HISTORY"]))
+
+    def archived(index):
         for _ in range(100):
             if int(inspect("archive-position").split()[2].split("=")[1]) >= index:
                 return str(index)
@@ -492,11 +494,13 @@ exec {shutil.which("curl")} "$@"
             writer.stdin.write("BEGIN; INSERT INTO numbers VALUES (10);\n\\echo ready\n")
             writer.stdin.flush()
             assert writer.stdout.readline() == "ready\n"
-            frozen = cut()
+            # A backup may freeze on a barrier with an open writer.
+            frozen = archived(int(sql("SHOW vedb_applied_index")))
             before = cut("INSERT INTO numbers VALUES (1)")
-            writer.communicate("INSERT INTO numbers VALUES (20); COMMIT;\n", timeout=10)
+            result, _ = writer.communicate(
+                f"INSERT INTO numbers VALUES (20); COMMIT; {show};\n", timeout=10)
             assert writer.returncode == 0
-            after = cut()
+            after = archived(identified(result, "17", "18"))
         for n in range(1, int(base) + 1):
             s3("DELETE", f"/17/18/{n}.wal")
 
