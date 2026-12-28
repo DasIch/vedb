@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+mod checkpoint;
 pub(crate) mod redo;
 use redo::Command;
 

@@ -1,0 +1,110 @@
+//! VEC1 stores one current image per page in allocation order. Page headers
+//! rebuild the catalog. For append-only inserts the slot owner and outcome
+//! are the undo information: an aborted slot stays physically present.
+use super::*;
+use std::io::{self, Read};
+
+fn word(input: &mut &[u8]) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    input.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+impl Core {
+    pub(crate) fn checkpoint(&self, budget: u64) -> io::Result<Vec<u8>> {
+        let heap = self.heap.read().unwrap();
+        let size = 28
+            + heap.pages.len() * (19 + SIZE)
+            + heap.writers.len() * 24
+            + heap.outcomes.len() * 16;
+        if size as u64 > budget {
+            return Err(io::Error::other("checkpoint exceeds staging budget"));
+        }
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend(b"VEC1");
+        bytes.extend(self.applied.to_le_bytes());
+        bytes.extend((heap.pages.len() as u64).to_le_bytes());
+        bytes.extend((heap.outcomes.len() as u64).to_le_bytes());
+        let mut pages: Vec<_> = heap.pages.iter().collect();
+        pages.sort_unstable_by_key(|((_, id), _)| *id);
+        for (&(db, id), page) in pages {
+            bytes.extend(Command::Image(db, id as u64, page, None).encode());
+        }
+        for (&writer, status) in &heap.outcomes {
+            bytes.extend(writer.to_le_bytes());
+            bytes.extend(
+                match status {
+                    Outcome::Open => 0,
+                    Outcome::Aborted => u64::MAX,
+                    Outcome::Committed(lsn) => *lsn,
+                }
+                .to_le_bytes(),
+            );
+        }
+        for (&(_, id, slot), &writer) in &heap.writers {
+            for n in [id as u64, slot as u64, writer] {
+                bytes.extend(n.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(size, bytes.len());
+        Ok(bytes)
+    }
+
+    pub(crate) fn restore(position: u64, bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || io::Error::other("invalid checkpoint");
+        let mut input = bytes.strip_prefix(b"VEC1").ok_or_else(invalid)?;
+        if word(&mut input)? != position {
+            return Err(invalid());
+        }
+        let pages = word(&mut input)?;
+        let outcomes = word(&mut input)?;
+        let mut heap = Heap::default();
+        let mut databases = Vec::new();
+        for expected in 0..pages {
+            let (image, rest) = input.split_at_checked(19 + SIZE).ok_or_else(invalid)?;
+            input = rest;
+            let Command::Image(db, id, mut page, None) =
+                redo::decode(image).map_err(io::Error::other)?
+            else {
+                return Err(invalid());
+            };
+            let lsn = word(&mut page)?;
+            if id != expected || !(1..=position).contains(&lsn) {
+                return Err(invalid());
+            }
+            heap.apply(lsn, image).map_err(io::Error::other)?;
+            databases.push(db);
+        }
+        for _ in 0..outcomes {
+            let writer = word(&mut input)?;
+            let status = match word(&mut input)? {
+                0 => {
+                    heap.open.insert(writer);
+                    Outcome::Open
+                }
+                u64::MAX => Outcome::Aborted,
+                n if n > writer && n <= position => Outcome::Committed(n),
+                _ => return Err(invalid()),
+            };
+            if !(1..=position).contains(&writer) || heap.outcomes.insert(writer, status).is_some() {
+                return Err(invalid());
+            }
+        }
+        while !input.is_empty() {
+            let id = word(&mut input)? as usize;
+            let slot = word(&mut input)? as usize;
+            let writer = word(&mut input)?;
+            let db = *databases.get(id).ok_or_else(invalid)?;
+            if slot >= count(&heap.pages[&(db, id)])
+                || !heap.outcomes.contains_key(&writer)
+                || heap.writers.insert((db, id, slot), writer).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Self {
+            applied: position,
+            heap: Arc::new(RwLock::new(heap)),
+        })
+    }
+}

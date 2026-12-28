@@ -1,6 +1,8 @@
 //! One immutable segment per Raft position gives every voter identical
 //! boundaries, independent of Ready batching, elections and restart timing.
+mod base;
 use crate::core::{Core, Session};
+pub use base::backup;
 use protobuf::Message;
 use raft::{
     GetEntriesContext, Storage,
@@ -93,9 +95,13 @@ impl Archive {
         put: Option<&[u8]>,
         limit: u64,
     ) -> io::Result<Option<Vec<u8>>> {
+        self.object(&format!("{index}.wal"), put, limit)
+    }
+
+    fn object(&self, key: &str, put: Option<&[u8]>, limit: u64) -> io::Result<Option<Vec<u8>>> {
         let url = format!(
-            "https://127.0.0.1:9297/{}/{}/{}/{}.wal",
-            self.bucket, self.cluster, self.history, index
+            "https://127.0.0.1:9297/{}/{}/{}/{key}",
+            self.bucket, self.cluster, self.history
         );
         let mut cmd = Command::new("curl");
         cmd.args([
@@ -310,8 +316,15 @@ fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
 /// Replay from bootstrap through the requested position, or stop at the
 /// first absent object when discovering the contiguous frontier.
 pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<()> {
+    inspect_from(None, target, query)
+}
+
+pub fn inspect_from(base: Option<u64>, target: Option<u64>, query: Option<&str>) -> io::Result<()> {
     let archive = Archive::config(None)?;
-    let (core, position) = replay(&archive, target)?;
+    let (core, position) = match base {
+        None => replay(&archive, target)?,
+        Some(b) => resume(&archive, archive.load(b)?, target)?,
+    };
     println!(
         "cluster={} history={} position={} open={}",
         archive.cluster,
@@ -340,8 +353,14 @@ pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<(
 }
 
 pub(crate) fn replay(archive: &Archive, target: Option<u64>) -> io::Result<(Core, u64)> {
-    let mut core = Core::default();
-    let mut position = 0;
+    resume(archive, Core::default(), target)
+}
+
+fn resume(archive: &Archive, mut core: Core, target: Option<u64>) -> io::Result<(Core, u64)> {
+    let mut position = core.applied;
+    if target.is_some_and(|t| t < position) {
+        return Err(io::Error::other("target precedes base"));
+    }
     while target != Some(position) {
         let index = position + 1;
         let Some(bytes) = archive.request(index, None)? else {

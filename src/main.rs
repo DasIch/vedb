@@ -121,8 +121,18 @@ async fn main() -> io::Result<()> {
     match args.as_slice() {
         [] => (),
         [cmd] if cmd == "archive-position" => return vedb::inspect_archive(None, None),
-        [cmd, index, sql] if cmd == "archive-replay" => {
-            return vedb::inspect_archive(
+        [cmd, index, budget] if cmd == "archive-backup" => {
+            return vedb::backup(
+                index.to_string_lossy().parse().map_err(io::Error::other)?,
+                budget.to_string_lossy().parse().map_err(io::Error::other)?,
+            );
+        }
+        [cmd, base @ .., index, sql] if cmd == "archive-replay" && base.len() <= 1 => {
+            return vedb::inspect_from(
+                base.first()
+                    .map(|b| b.to_string_lossy().parse())
+                    .transpose()
+                    .map_err(io::Error::other)?,
                 Some(index.to_string_lossy().parse().map_err(io::Error::other)?),
                 Some(
                     sql.to_str()
@@ -135,7 +145,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-replay INDEX SELECT]",
+                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-backup INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }

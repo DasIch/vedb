@@ -246,3 +246,43 @@ fn tiny_pulls_keep_one_snapshot_and_release_the_heap() {
     drop(interrupted);
     assert_eq!(Arc::strong_count(&core.heap), 1);
 }
+
+#[test]
+fn checkpoint_preserves_mixed_slot_owners() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table t (v int)").unwrap();
+    for (value, outcome) in [(1, "commit"), (2, "rollback"), (10, "")] {
+        step(&mut core, &mut session, "begin").unwrap();
+        step(
+            &mut core,
+            &mut session,
+            &format!("insert into t values ({value})"),
+        )
+        .unwrap();
+        if !outcome.is_empty() {
+            step(&mut core, &mut session, outcome).unwrap();
+        }
+    }
+    let bytes = core.checkpoint(u64::MAX).unwrap();
+    assert!(core.checkpoint(bytes.len() as u64 - 1).is_err());
+    let position = core.applied;
+    drop(core);
+    for outcome in ["commit", "rollback"] {
+        let mut restored = Core::restore(position, &bytes).unwrap();
+        assert_eq!(restored.checkpoint(bytes.len() as u64).unwrap(), bytes);
+        let mut writer = Session {
+            state: State::Active(restored.first_open()),
+            ..Session::default()
+        };
+        step(&mut restored, &mut writer, "insert into t values (20)").unwrap();
+        assert_eq!(rows(&restored, &Session::default()), [1]);
+        step(&mut restored, &mut writer, outcome).unwrap();
+        let expected = if outcome == "commit" {
+            vec![1, 10, 20]
+        } else {
+            vec![1]
+        };
+        assert_eq!(rows(&restored, &Session::default()), expected);
+    }
+}

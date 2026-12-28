@@ -282,6 +282,32 @@ coordinates. The output includes the number of open writers. Their changes
 remain invisible until the SQL commit record. Replay opens no listener and
 writes no restored files.
 
+### Independent full backups
+
+Use the same archive settings on an offline host. For example, freeze after
+entry 3 with an 8 MiB staging budget, then inspect entries 3 and 5.
+
+```sh
+vedb archive-backup 3 8388608
+vedb archive-replay 3 3 'SELECT answer FROM numbers'
+vedb archive-replay 3 5 'SELECT answer FROM numbers'
+```
+
+The builder verifies WAL from bootstrap through the requested entry. It
+joins no cluster and reads no voter files. The byte limit covers the serialized
+image and manifest in memory, excluding the replay heap and transfer buffers.
+VEC1 stores current pages, slot owners and transaction outcomes. Page headers
+rebuild the catalog. The builder conditionally creates `3.base`, verifies it
+by readback, then publishes `3.manifest` (VEM1) and reloads the backup.
+Retry the same command after interruption. Conflicting objects are never
+overwritten.
+
+With two positions, replay requires the exact base named first. It verifies
+the manifest checksum, identity, position, image length and checksum before
+loading the checkpoint, then reads only WAL after the base through the second
+position. Missing or corrupt objects fail recovery. Open writers remain open.
+Neither command deletes history or promotes a restored server.
+
 ### AWS Emulator tests
 
 Install Docker or Podman, Python 3, psql and curl with SigV4 support. Leave
