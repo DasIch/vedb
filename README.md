@@ -57,6 +57,38 @@ It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`.
 
+### Checking client histories
+
+Run from a clean checkout after the build above. Use fresh output paths
+for each campaign as the writers append one JSON object per schedule.
+
+```sh
+VEDB_CLIENT_HISTORY=target/client.jsonl python tests/visibility.py
+VEDB_BUILD=$(git rev-parse HEAD) VEDB_SIM_HISTORY=target/sim.jsonl \
+  HEGEL_SEED=42 HEGEL_TEST_CASES=1000 cargo test --locked --lib simulation::commit -- --test-threads=1
+python tests/test_history.py
+python tests/history.py target/client.jsonl target/sim.jsonl
+```
+
+Each history identifies the target, VEDB checkout, seed and isolation.
+Events use logical invocation and completion ticks, session numbers,
+normalized SQL on one initially empty table, integer rows, SQLSTATE
+(null on success or disconnect) and an ambiguous COMMIT flag. Statements
+run one at a time even when transaction lifetimes overlap. The independent
+checker keeps every possible committed multiset until observations exclude
+it. PostgreSQL supplies the error and protocol oracle.
+
+CI uploads both traces. The client suite exhausts all 20 merges of two
+BEGIN, INSERT, COMMIT sequences with a peer read after every step, then
+also checks random schedules. It deletes commands to shrink a mismatch.
+Replay a numbered seed as above or rerun the suite for the fixed reverse
+commit and small cases. Replay simulator seed 7 with
+`VEDB_COMMIT_SEED=7 cargo test --locked --lib replay_commit`. The low
+two bits select a crash after append, flush, apply or reply delivery.
+The simulator runs 16 fixed schedules plus Hegel cases (2,000 random
+cases nightly). These bounds exclude overlapping calls, follower reads
+and stronger isolation levels.
+
 ## Admission limits
 
 Set these per process before starting VEDB. Use a whole number of bytes
