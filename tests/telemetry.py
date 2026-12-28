@@ -38,7 +38,7 @@ def drill(quorum, env, ports):
         with collector.lock:
             received = list(collector.received)
         for path, data in received:
-            assert b"private_numbers" not in data and b"897234" not in data
+            assert b"private_numbers" not in data and b"-897234" not in data
             doc = json.loads(data)
             metrics = path == "/v1/metrics"
             group = doc["resourceMetrics" if metrics else "resourceSpans"][0]
@@ -68,7 +68,7 @@ def drill(quorum, env, ports):
             leader = ports.index(client[-1]) + 1
             sql("CREATE TABLE private_numbers(v integer)")
             pause.touch()
-            sql("INSERT INTO private_numbers VALUES (897234)")
+            sql("INSERT INTO private_numbers VALUES (-897234)")
             wait(lambda member, m: member != leader and
                  m["vedb.raft.applied"] < m["vedb.raft.committed"] == m.get("vedb.archive.verified"))
             pause.unlink()
@@ -95,7 +95,7 @@ def drill(quorum, env, ports):
             else:
                 raise AssertionError("no local telemetry loss count")
             sql("INSERT INTO private_numbers VALUES (4)")
-            assert sql("SELECT v FROM private_numbers") == "897234\n2\n3\n4\n"
+            assert sql("SELECT v FROM private_numbers") == "-897234\n2\n3\n4\n"
     finally:
         pause.unlink(missing_ok=True)
         stall.unlink(missing_ok=True)
