@@ -42,6 +42,24 @@ impl Voter {
         self.node.raft.set_randomized_election_timeout(ticks);
     }
 
+    #[cfg(test)]
+    pub(crate) fn persisted_log(&self) -> (usize, Vec<Entry>) {
+        let store = self.node.store();
+        let committed = store.rl().hard_state().commit as usize;
+        if store.last_index().unwrap() == 0 {
+            return (committed, vec![]);
+        }
+        let entries = store
+            .entries(
+                1,
+                store.last_index().unwrap() + 1,
+                None,
+                raft::GetEntriesContext::empty(false),
+            )
+            .unwrap();
+        (committed, entries)
+    }
+
     pub(crate) fn tick(&mut self) {
         self.node.tick();
     }

@@ -1,0 +1,16 @@
+name: Extended Raft schedules
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  schedules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --lib raft_schedules
+        env:
+          HEGEL_SEED: ${{ github.run_id }}
+          HEGEL_TEST_CASES: "20000"
