@@ -112,7 +112,6 @@ fn two_session_histories(tc: TestCase) {
                     .push(value);
             }
         }
-        // Check the independent visibility model after recovering every prefix.
         let image = core.checkpoint(u64::MAX).unwrap();
         assert_eq!(core.checkpoint_size(), image.len() as u64);
         assert!(core.checkpoint_size() <= previous + Core::MAX_CHECKPOINT_GROWTH);
