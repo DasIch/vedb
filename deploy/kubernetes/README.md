@@ -14,7 +14,8 @@ per volume and verify the [admission limits](../../README.md#admission-limits)
 against the workload. Restrict peer traffic on TCP 5600 to the three Pods
 and SQL traffic on 5432 and 5433 to the router and authorized clients.
 
-Build at a recorded Git revision from a clean repository root. The build
+This example uses a builder with 6 GiB of RAM. Build at a recorded Git
+revision from a clean repository root. The build
 pins both base image digests and uses Cargo.lock. Debian package updates
 can change the resulting digest. Publish once to your registry, then
 replace both `localhost/vedb:issue64` references with that image by digest.
