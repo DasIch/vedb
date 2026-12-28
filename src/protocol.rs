@@ -1,12 +1,12 @@
-//! Simple-query responses, encoded lazily so the shell can stream each row.
+//! Query responses, encoded lazily so the shell can stream each row.
 use vedb::sql::{Diagnostic, ResultSet};
 
 type Message = (u8, Vec<u8>);
 
-fn description(column: String, text: bool) -> Message {
+pub fn description(column: &str, text: bool, binary: bool) -> Message {
     let mut body = Vec::new();
     body.extend(1u16.to_be_bytes());
-    body.extend(column.into_bytes());
+    body.extend(column.as_bytes());
     body.push(0);
     body.extend(0u32.to_be_bytes()); // no table
     body.extend(0u16.to_be_bytes()); // no attribute
@@ -14,15 +14,16 @@ fn description(column: String, text: bool) -> Message {
     body.extend(oid.to_be_bytes());
     body.extend(size.to_be_bytes());
     body.extend((-1i32).to_be_bytes()); // no type modifier
-    body.extend(0u16.to_be_bytes()); // text format
+    body.extend(u16::from(binary).to_be_bytes());
     (b'T', body)
 }
 
-fn row(text: String) -> Message {
+fn row(bytes: impl AsRef<[u8]>) -> Message {
+    let text = bytes.as_ref();
     let mut body = Vec::with_capacity(6 + text.len());
     body.extend(1u16.to_be_bytes());
     body.extend((text.len() as u32).to_be_bytes());
-    body.extend(text.into_bytes());
+    body.extend(text);
     (b'D', body)
 }
 
@@ -35,51 +36,102 @@ pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = S
     responses::<128>(result)
 }
 
-fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
-    let (mut result, mut error) = match result {
-        Err(error) => {
-            let severity = if error.code == "08006" {
-                "FATAL"
-            } else {
-                "ERROR"
-            };
-            let fields = format!(
-                "S{severity}\0V{severity}\0C{}\0M{}\0P{}\0\0",
-                error.code, error.message, error.position
-            );
-            (None, Some((b'E', fields.into_bytes())))
-        }
-        Ok(result) => (Some(result), None),
+pub fn error(error: Diagnostic) -> Message {
+    let severity = if error.code == "08006" {
+        "FATAL"
+    } else {
+        "ERROR"
     };
-    let mut batch = [0; N];
-    let mut pending = 0..0;
-    std::iter::from_fn(move || {
-        if error.is_some() {
-            return error.take().map(Step::Send);
+    let mut fields = format!(
+        "S{severity}\0V{severity}\0C{}\0M{}\0",
+        error.code, error.message
+    );
+    if error.position != 0 {
+        fields.push_str(&format!("P{}\0", error.position));
+    }
+    fields.push('\0');
+    (b'E', fields.into_bytes())
+}
+
+fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
+    let (mut set, mut first) = match result {
+        Err(err) => (None, Some(error(err))),
+        Ok(set) => {
+            let first = set
+                .column
+                .as_ref()
+                .map(|name| description(name, set.text.is_some(), false));
+            (Some(set), first)
         }
-        let set = result.as_mut()?;
-        if let Some(column) = set.column.take() {
-            return Some(Step::Send(description(column, set.text.is_some())));
+    };
+    let mut stream = Stream::<N>::new(false, 0);
+    std::iter::from_fn(move || {
+        if let Some(msg) = first.take() {
+            return Some(Step::Send(msg));
+        }
+        stream.next(set.as_mut()?)
+    })
+}
+
+/// One Execute. Do not fetch beyond the requested batch, even to probe EOF.
+/// A suspended portal keeps its ResultSet, including its original snapshot.
+pub struct Stream<const N: usize> {
+    binary: bool,
+    limit: usize,
+    sent: usize,
+    batch: [i32; N],
+    pending: std::ops::Range<usize>,
+    done: bool,
+}
+
+impl<const N: usize> Stream<N> {
+    pub fn new(binary: bool, limit: usize) -> Self {
+        Self {
+            binary,
+            limit: if limit == 0 { usize::MAX } else { limit },
+            sent: 0,
+            batch: [0; N],
+            pending: 0..0,
+            done: false,
+        }
+    }
+
+    pub fn next(&mut self, set: &mut ResultSet) -> Option<Step> {
+        if self.done {
+            return None;
+        }
+        if self.sent == self.limit {
+            self.done = true;
+            return Some(Step::Send((b's', vec![])));
         }
         if let Some(text) = set.text.take() {
             return Some(Step::Send(row(text)));
         }
-        if pending.is_empty() {
-            let Some(n) = set.pull_step(&mut batch) else {
+        if self.pending.is_empty() {
+            let count = N.min(self.limit - self.sent);
+            let Some(n) = set.pull_step(&mut self.batch[..count]) else {
                 return Some(Step::Yield);
             };
-            pending = 0..n;
+            self.pending = 0..n;
         }
-        if let Some(i) = pending.next() {
-            return Some(Step::Send(row(batch[i].to_string())));
+        if let Some(i) = self.pending.next() {
+            self.sent += 1;
+            let value = self.batch[i];
+            return Some(Step::Send(if self.binary {
+                row(value.to_be_bytes())
+            } else {
+                row(value.to_string())
+            }));
         }
-        let tag = result.take()?.tag;
-        Some(Step::Send(if tag.is_empty() {
+        self.done = true;
+        Some(Step::Send(if set.tag.is_empty() {
             (b'I', vec![])
+        } else if set.tag.starts_with("SELECT ") {
+            (b'C', format!("SELECT {}\0", self.sent).into_bytes())
         } else {
-            (b'C', format!("{tag}\0").into_bytes())
+            (b'C', format!("{}\0", set.tag).into_bytes())
         }))
-    })
+    }
 }
 
 #[cfg(test)]
@@ -113,7 +165,7 @@ mod tests {
         assert_eq!(messages.next(), Some((b'C', b"SELECT 7\0".to_vec())));
         assert_eq!(messages.next(), None);
         let mut disconnected = responses::<2>(db.execute("select * from t")).map(message);
-        assert_eq!(disconnected.nth(1), Some(row("0".into())));
+        assert_eq!(disconnected.nth(1), Some(row("0")));
         drop(disconnected);
         assert_eq!(
             response(db.execute("select * from t")).map(message).last(),

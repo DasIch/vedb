@@ -1,0 +1,334 @@
+//! Per-connection extended query protocol. Only Execute can produce SQL effects.
+#[cfg(test)]
+mod tests;
+
+use super::{Connection, Server, protocol, send};
+use std::{collections::BTreeMap, io, sync::Arc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use vedb::{
+    Session,
+    sql::{Diagnostic, Kind, Query, ResultSet},
+};
+
+pub enum Failure {
+    Sql(Diagnostic),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+impl From<Diagnostic> for Failure {
+    fn from(error: Diagnostic) -> Self {
+        Self::Sql(error)
+    }
+}
+
+fn error(code: &'static str, message: &'static str) -> Diagnostic {
+    Diagnostic {
+        code,
+        message,
+        position: 0,
+    }
+}
+fn malformed() -> Diagnostic {
+    error("08P01", "invalid extended query message")
+}
+fn missing_statement() -> Diagnostic {
+    error("26000", "prepared statement does not exist")
+}
+fn missing_portal() -> Diagnostic {
+    error("34000", "portal does not exist")
+}
+
+struct Frame<'a>(&'a [u8]);
+impl<'a> Frame<'a> {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], Diagnostic> {
+        let (bytes, rest) = self.0.split_at_checked(n).ok_or_else(malformed)?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+    fn string(&mut self) -> Result<&'a str, Diagnostic> {
+        let n = self.0.iter().position(|b| *b == 0).ok_or_else(malformed)?;
+        std::str::from_utf8(&self.bytes(n + 1)?[..n]).map_err(|_| error("22021", "invalid UTF-8"))
+    }
+    fn short(&mut self) -> Result<u16, Diagnostic> {
+        Ok(u16::from_be_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+    fn int(&mut self) -> Result<i32, Diagnostic> {
+        Ok(i32::from_be_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn binary(&mut self) -> Result<bool, Diagnostic> {
+        match self.short()? {
+            0 => Ok(false),
+            1 => match self.short()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(error("22023", "invalid format code")),
+            },
+            _ => Err(malformed()),
+        }
+    }
+    fn parameter(&mut self, expected: bool) -> Result<Option<i32>, Diagnostic> {
+        let binary = self.binary()?;
+        if self.short()? != u16::from(expected) {
+            return Err(malformed());
+        }
+        if !expected {
+            return Ok(None);
+        }
+        let len = match self.int()? {
+            -1 => return Err(error("0A000", "NULL parameters unsupported")),
+            n => usize::try_from(n).map_err(|_| malformed())?,
+        };
+        let bytes = self.bytes(len)?;
+        let value = if binary {
+            if bytes.len() < 4 {
+                return Err(malformed());
+            }
+            i32::from_be_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| error("22P03", "invalid binary int4"))?,
+            )
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|_| error("22021", "invalid UTF-8"))?;
+            text.trim_ascii()
+                .parse::<i32>()
+                .map_err(|e| match e.kind() {
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                        error("22003", "int4 out of range")
+                    }
+                    _ => error("22P02", "invalid int4"),
+                })?
+        };
+        Ok(Some(value))
+    }
+    fn finish(self) -> Result<(), Diagnostic> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(malformed())
+        }
+    }
+}
+
+struct Prepared {
+    query: Query,
+    kind: Kind,
+    parameter: bool,
+    column: Option<String>,
+    text: bool,
+    _credit: OwnedSemaphorePermit,
+}
+
+struct Portal {
+    statement: Arc<Prepared>,
+    value: Option<i32>,
+    binary: bool,
+    result: Option<ResultSet>,
+    _credit: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+pub struct Extended {
+    statements: BTreeMap<String, Arc<Prepared>>,
+    portals: BTreeMap<String, Portal>,
+    implicit: bool,
+    pub skipping: bool,
+}
+
+// Charge keys, nodes, metadata and the retained SQL plus parser scratch.
+// Closing a statement cannot release its credit while a portal references it.
+fn retain(pool: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, Diagnostic> {
+    pool.clone()
+        .try_acquire_many_owned(2048 + 2 * bytes as u32)
+        .map_err(|_| error("53300", "extended query memory exhausted"))
+}
+
+impl Extended {
+    pub fn simple(&mut self) {
+        self.statements.remove("");
+        self.portals.remove("");
+    }
+
+    pub fn cleanup(&mut self, state: &Session) {
+        if state.status() != b'T' {
+            self.portals.clear();
+        }
+    }
+
+    pub async fn sync(&mut self, db: &Server, state: &mut Session) -> Result<(), Diagnostic> {
+        self.skipping = false;
+        if self.implicit {
+            let finish = if state.status() == b'E' {
+                "ROLLBACK"
+            } else {
+                "COMMIT"
+            };
+            db.execute_in(state, finish).await?;
+            self.implicit = false;
+        }
+        self.cleanup(state);
+        Ok(())
+    }
+
+    pub async fn process(
+        &mut self,
+        conn: &mut Connection,
+        db: &Server,
+        state: &mut Session,
+        pool: &Arc<Semaphore>,
+        tag: u8,
+        body: &[u8],
+    ) -> Result<(), Failure> {
+        let mut frame = Frame(body);
+        match tag {
+            b'P' => {
+                let name = frame.string()?;
+                let sql = frame.string()?;
+                let oid = match frame.short()? {
+                    0 => None,
+                    1 => Some(frame.int()? as u32),
+                    _ => return Err(error("0A000", "only one parameter supported").into()),
+                };
+                frame.finish()?;
+                if name.is_empty() {
+                    self.statements.remove("");
+                } else if self.statements.contains_key(name) {
+                    return Err(error("42P05", "duplicate prepared statement").into());
+                }
+                let credit = retain(pool, body.len())?;
+                let (query, kind, parameter) = Query::prepare(sql, oid)?;
+                let set = db.execute_in(state, query.clone()).await?;
+                self.statements.insert(
+                    name.into(),
+                    Arc::new(Prepared {
+                        query,
+                        kind,
+                        parameter,
+                        column: set.column,
+                        text: set.text.is_some(),
+                        _credit: credit,
+                    }),
+                );
+                send(conn, b'1', &[]).await?;
+            }
+            b'B' => {
+                let name = frame.string()?;
+                let statement = self
+                    .statements
+                    .get(frame.string()?)
+                    .ok_or_else(missing_statement)?;
+                if name.is_empty() {
+                    self.portals.remove("");
+                } else if self.portals.contains_key(name) {
+                    return Err(error("42P03", "duplicate portal").into());
+                }
+                if state.status() == b'E' && statement.kind != Kind::End {
+                    return Err(error("25P02", "current transaction is aborted").into());
+                }
+                let value = frame.parameter(statement.parameter)?;
+                let binary = frame.binary()?;
+                frame.finish()?;
+                let credit = retain(pool, name.len())?;
+                // PostgreSQL freezes a SELECT's statement snapshot at Bind.
+                let result = if statement.kind == Kind::Read {
+                    Some(db.execute_in(state, statement.query.bind(value)).await?)
+                } else {
+                    None
+                };
+                self.portals.insert(
+                    name.into(),
+                    Portal {
+                        statement: statement.clone(),
+                        value,
+                        binary,
+                        result,
+                        _credit: credit,
+                    },
+                );
+                send(conn, b'2', &[]).await?;
+            }
+            b'D' | b'C' => {
+                let target = frame.bytes(1)?[0];
+                let name = frame.string()?;
+                frame.finish()?;
+                if !matches!(target, b'S' | b'P') {
+                    return Err(malformed().into());
+                }
+                if tag == b'C' {
+                    if target == b'S' {
+                        self.statements.remove(name);
+                    } else {
+                        self.portals.remove(name);
+                    }
+                    send(conn, b'3', &[]).await?;
+                    return Ok(());
+                }
+                let (statement, binary) = if target == b'S' {
+                    let stmt = self.statements.get(name).ok_or_else(missing_statement)?;
+                    let types: &[u8] = if stmt.parameter {
+                        &[0, 1, 0, 0, 0, 23]
+                    } else {
+                        &[0, 0]
+                    };
+                    send(conn, b't', types).await?;
+                    (stmt, false)
+                } else {
+                    let portal = self.portals.get(name).ok_or_else(missing_portal)?;
+                    (&portal.statement, portal.binary)
+                };
+                if let Some(column) = &statement.column {
+                    let (tag, body) = protocol::description(column, statement.text, binary);
+                    send(conn, tag, &body).await?;
+                } else {
+                    send(conn, b'n', &[]).await?;
+                }
+            }
+            b'E' => {
+                let name = frame.string()?;
+                let limit = frame.int()?.max(0) as usize;
+                frame.finish()?;
+                let portal = self.portals.get_mut(name).ok_or_else(missing_portal)?;
+                let kind = portal.statement.kind;
+                if portal.result.is_some() && matches!(kind, Kind::Insert | Kind::Begin) {
+                    return Err(error("55000", "portal cannot be run again").into());
+                }
+                if portal.result.is_none() {
+                    // Hold pipeline writes until Sync so later errors roll back the group.
+                    if kind == Kind::Insert && state.status() == b'I' {
+                        db.execute_in(state, "BEGIN").await?;
+                        self.implicit = true;
+                    }
+                    portal.result = Some(
+                        db.execute_in(state, portal.statement.query.bind(portal.value))
+                            .await?,
+                    );
+                    if matches!(kind, Kind::Begin | Kind::End) {
+                        self.implicit = false;
+                    }
+                }
+                let mut stream = protocol::Stream::<128>::new(portal.binary, limit);
+                let mut rows = 0;
+                while let Some(step) = stream.next(portal.result.as_mut().unwrap()) {
+                    match step {
+                        protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
+                        protocol::Step::Yield => tokio::task::yield_now().await,
+                    }
+                    rows += 1;
+                    if rows % 128 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                if kind == Kind::End {
+                    self.portals.clear();
+                }
+            }
+            _ => return Err(malformed().into()),
+        }
+        Ok(())
+    }
+}

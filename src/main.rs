@@ -1,3 +1,4 @@
+mod extended;
 mod protocol;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -90,15 +91,15 @@ impl Server {
     async fn execute_in(
         &self,
         session: &mut Session,
-        sql: &str,
+        sql: impl Into<vedb::sql::Query>,
     ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
         match self {
             Self::Local(db) => {
                 let mut db = db.clone().lock_owned().await;
                 let mut state = std::mem::take(session);
-                let sql = sql.to_owned();
+                let sql = sql.into();
                 let (state, result) = tokio::task::spawn_blocking(move || {
-                    let result = db.execute_in(&mut state, &sql);
+                    let result = db.execute_in(&mut state, sql);
                     (state, result)
                 })
                 .await
@@ -481,9 +482,14 @@ async fn serve(
     pool: Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
     startup(&mut conn).await?;
+    let mut extended = extended::Extended::default();
+    let mut ready = true;
     loop {
-        send(&mut conn, b'Z', &[state.status()]).await?;
-        conn.flush().await?;
+        if ready {
+            send(&mut conn, b'Z', &[state.status()]).await?;
+            conn.flush().await?;
+            ready = false;
+        }
         let tag = conn.read_u8().await?;
         let length = conn.read_u32().await?;
         if tag == b'X' && length == 4 {
@@ -507,8 +513,10 @@ async fn serve(
         };
         let mut body = vec![0; len as usize];
         conn.read_exact(&mut body).await?;
-        match tag {
-            b'X' => return Ok(()),
+        if extended.skipping && tag != b'S' {
+            continue;
+        }
+        let result = match tag {
             b'Q' => {
                 let sql = std::ffi::CStr::from_bytes_with_nul(&body)
                     .ok()
@@ -516,16 +524,54 @@ async fn serve(
                     .ok_or_else(|| {
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
+                extended.simple();
                 query(&mut conn, sql, db.clone(), state).await?;
+                ready = true;
+                extended
+                    .sync(db, state)
+                    .await
+                    .map_err(extended::Failure::Sql)
+            }
+            b'S' if body.is_empty() => {
+                ready = true;
+                extended
+                    .sync(db, state)
+                    .await
+                    .map_err(extended::Failure::Sql)
+            }
+            b'H' if body.is_empty() => {
+                conn.flush().await?;
+                Ok(())
+            }
+            b'P' | b'B' | b'D' | b'E' | b'C' => {
+                extended
+                    .process(&mut conn, db, state, &pool, tag, &body)
+                    .await
             }
             _ => {
                 send(
                     &mut conn,
                     b'E',
-                    b"SFATAL\0C08P01\0Mexpected simple query\0\0",
+                    b"SFATAL\0C08P01\0Minvalid frontend message\0\0",
                 )
                 .await?;
                 return conn.flush().await;
+            }
+        };
+        match result {
+            Ok(()) => (),
+            Err(extended::Failure::Io(error)) => return Err(error),
+            Err(extended::Failure::Sql(error)) => {
+                state.fail();
+                extended.cleanup(state);
+                extended.skipping = !ready;
+                let fatal = error.code == "08006";
+                let (_, body) = protocol::error(error);
+                send(&mut conn, b'E', &body).await?;
+                conn.flush().await?;
+                if fatal {
+                    return Ok(());
+                }
             }
         }
     }

@@ -86,7 +86,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn fail(&mut self) {
+    pub fn fail(&mut self) {
         if let State::Active(writer) = self.state {
             self.state = State::Failed(writer);
         }
@@ -218,11 +218,11 @@ impl Core {
         Ok(true)
     }
 
-    pub fn decide(&self, current: &Session, query: &str, index: u64) -> Decision {
+    pub fn decide(&self, current: &Session, query: impl Into<sql::Query>, index: u64) -> Decision {
         self.heap
             .read()
             .unwrap()
-            .decide(self, current, query, index)
+            .decide(self, current, query.into(), index)
     }
 }
 
@@ -305,7 +305,7 @@ impl Heap {
         Ok(())
     }
 
-    fn decide(&self, core: &Core, current: &Session, query: &str, index: u64) -> Decision {
+    fn decide(&self, core: &Core, current: &Session, request: sql::Query, index: u64) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
         if let Some(writer) = current.state.writer()
@@ -324,9 +324,9 @@ impl Heap {
                 proposal: None,
             };
         }
-        let result = sql::parse(query)
-            .and_then(|syntax| self.bind(current, query, syntax))
-            .map(|statement| self.plan(core, current, statement, index));
+        let result = sql::parse(&request.sql)
+            .and_then(|syntax| self.bind(current, &request, syntax))
+            .map(|statement| self.plan(core, current, statement, &request, index));
         result.unwrap_or_else(|error| {
             let state = match current.state {
                 State::Active(writer) => State::Failed(writer),
@@ -347,9 +347,10 @@ impl Heap {
     fn bind(
         &self,
         session: &Session,
-        query: &str,
+        request: &sql::Query,
         syntax: sql::Syntax,
     ) -> Result<Bound<'_>, Diagnostic> {
+        let query = &request.sql;
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
         let resolve = |table: sql::Span, column: Option<sql::Span>| {
@@ -378,14 +379,14 @@ impl Heap {
             }
             Statement::Begin => Bound::Begin,
             Statement::AppliedIndex => Bound::AppliedIndex,
-            Statement::Constant(Some(v)) => Bound::Constant(Some(sql::int4(query, v)?)),
+            Statement::Constant(Some(v)) => Bound::Constant(Some(request.value(v)?)),
             Statement::Scan(t, c) => {
                 let (ids, column) = resolve(t, Some(c))?;
                 Bound::Scan(ids, column)
             }
             Statement::Insert(t, c, value) => {
                 let (ids, _) = resolve(t, c)?;
-                Bound::Insert(*ids.last().unwrap(), sql::int4(query, value)?)
+                Bound::Insert(*ids.last().unwrap(), request.value(value)?)
             }
             Statement::Create(t, c) => {
                 if !matches!(session.state, State::Idle) {
@@ -400,7 +401,14 @@ impl Heap {
         })
     }
 
-    fn plan(&self, core: &Core, current: &Session, statement: Bound<'_>, index: u64) -> Decision {
+    fn plan(
+        &self,
+        core: &Core,
+        current: &Session,
+        statement: Bound<'_>,
+        request: &sql::Query,
+        index: u64,
+    ) -> Decision {
         let database = current.database;
         let mut session = current.state;
         let success = |state, result, proposal| Decision {
@@ -412,13 +420,28 @@ impl Heap {
             reply: Ok(result),
             proposal,
         };
-        let mut result = ResultSet {
-            column: None,
-            text: None,
-            rows: Rows::Empty,
-            returned: 0,
-            tag: String::new(),
-        };
+        let mut result = ResultSet::empty();
+        match &statement {
+            Bound::Scan(_, name) => result.column = Some((*name).into()),
+            Bound::Constant(Some(_)) => {
+                result.column = Some(
+                    if request.sql.contains("::") {
+                        "int4"
+                    } else {
+                        "?column?"
+                    }
+                    .into(),
+                )
+            }
+            Bound::AppliedIndex => {
+                result.column = Some("vedb_applied_index".into());
+                result.text = Some(core.applied.to_string());
+            }
+            _ => (),
+        }
+        if matches!(request.phase, sql::Phase::Describe) {
+            return success(session, result, None);
+        }
         let failed = matches!(session, State::Failed(_));
         let (id, mut page) = match statement {
             Bound::Commit | Bound::Rollback => {
@@ -429,8 +452,6 @@ impl Heap {
             }
             Bound::Constant(None) => return success(session, result, None),
             Bound::AppliedIndex => {
-                result.column = Some("vedb_applied_index".into());
-                result.text = Some(core.applied.to_string());
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
@@ -442,13 +463,11 @@ impl Heap {
                 return success(session, result, None);
             }
             Bound::Constant(Some(v)) => {
-                result.column = Some("?column?".into());
                 result.rows = Rows::Scalar(v);
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }
-            Bound::Scan(ids, column) => {
-                result.column = Some(column.into());
+            Bound::Scan(ids, _) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
                 let last = &self.pages[&(database, *ids.last().unwrap())];

@@ -1,0 +1,235 @@
+use super::*;
+use crate::{Shared, payload, session};
+use hegel::{TestCase, generators as gs};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufWriter},
+    net::{TcpListener, TcpStream},
+    sync::Mutex,
+};
+
+#[hegel::test]
+fn parameter_roundtrip(tc: TestCase) {
+    let n = tc.draw(gs::integers::<i32>());
+    for binary in [false, true] {
+        let bytes = if binary {
+            n.to_be_bytes().to_vec()
+        } else {
+            n.to_string().into_bytes()
+        };
+        let mut bind = vec![0, 1, 0, u8::from(binary), 0, 1];
+        bind.extend((bytes.len() as i32).to_be_bytes());
+        bind.extend(bytes);
+        for end in 0..bind.len() {
+            assert!(Frame(&bind[..end]).parameter(true).is_err());
+        }
+        assert_eq!(Frame(&bind).parameter(true).unwrap(), Some(n));
+    }
+}
+
+#[test]
+fn malformed_messages() {
+    for (bytes, code) in [
+        (&b"\0\x01\0\x02"[..], "22023"),
+        (b"\0\x02", "08P01"),
+        (b"\0\0\0\0", "08P01"),
+        (b"\0\0\0\x01\xff\xff\xff\xff", "0A000"),
+        (b"\0\0\0\x01\0\0\0\x01\xff", "22021"),
+        (b"\0\0\0\x01\0\0\0\x0a2147483648", "22003"),
+        (b"\0\x01\0\x01\0\x01\0\0\0\x01a", "08P01"),
+    ] {
+        assert_eq!(Frame(bytes).parameter(true).unwrap_err().code, code);
+    }
+    assert!(Frame(b"trailing").finish().is_err());
+    assert!(Frame(b"missing nul").string().is_err());
+    assert!(Query::prepare("INSERT INTO t(v) VALUES ($1::int4); SELECT 1", None).is_err());
+    assert!(Query::prepare("INSERT INTO t(v) VALUES ($1::int4);", None).is_ok());
+    for sql in ["SELECT $1", "CREATE TABLE t(v int)"] {
+        assert!(Query::prepare(sql, None).is_err());
+    }
+    for oid in [0, 25] {
+        assert!(Query::prepare("SELECT 1", Some(oid)).is_err());
+    }
+    assert!(retain(&Arc::new(Semaphore::new(0)), 1).is_err());
+}
+
+async fn read(conn: &mut Connection, tags: &[u8]) -> Vec<u8> {
+    let mut body = vec![];
+    for tag in tags {
+        assert_eq!(conn.read_u8().await.unwrap(), *tag);
+        body = payload(conn, 1024).await.unwrap();
+    }
+    body
+}
+
+async fn write(conn: &mut Connection, messages: &[(u8, &[u8])]) {
+    for (tag, body) in messages {
+        send(conn, *tag, body).await.unwrap();
+    }
+    conn.flush().await.unwrap();
+}
+
+async fn connect(
+    db: Shared,
+    pool: Arc<Semaphore>,
+) -> (Connection, tokio::task::JoinHandle<io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut conn = BufWriter::new(
+        TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap(),
+    );
+    let (socket, _) = listener.accept().await.unwrap();
+    let task = tokio::spawn(session(socket, db, false, pool));
+    conn.write_all(b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0")
+        .await
+        .unwrap();
+    conn.flush().await.unwrap();
+    read(&mut conn, b"RSSSSZ").await;
+    (conn, task)
+}
+
+#[tokio::test]
+async fn pipeline_portals_and_disconnect() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), exercise())
+        .await
+        .unwrap();
+}
+
+async fn exercise() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut local = vedb::Database::open(dir.path()).unwrap();
+    local.execute("CREATE TABLE t(v int)").unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(local))));
+    let budget = 1 << 20;
+    let pool = Arc::new(Semaphore::new(budget));
+    let (mut c, task) = connect(db.clone(), pool.clone()).await;
+    let bind = (b'B', &b"\0put\0\0\0\0\x01\0\0\0\x011\0\0"[..]);
+    let execute = (b'E', &b"\0\0\0\0\0"[..]);
+    let sync = (b'S', &b""[..]);
+    let unnamed = (b'B', &b"\0\0\0\0\0\0\0\0"[..]);
+    write(
+        &mut c,
+        &[
+            (b'P', b"put\0INSERT INTO t VALUES ($1)\0\0\0"),
+            (b'D', b"Sput\0"),
+            bind,
+            execute,
+            bind,
+            execute,
+            sync,
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"1tn2C2CZ").await, b"I");
+    write(
+        &mut c,
+        &[
+            bind,
+            execute,
+            (b'B', b"\0put\0\0\0\0\x01\0\0\0\x01x\0\0"),
+            bind,
+            execute,
+            sync,
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"2CEZ").await, b"I");
+    write(
+        &mut c,
+        &[
+            (b'P', b"\0BEGIN\0\0\0"),
+            unnamed,
+            execute,
+            sync,
+            (b'P', b"scan\0SELECT * FROM t\0\0\0"),
+            (b'B', b"p\0scan\0\0\0\0\0\0\x01\0\x01"),
+            (b'D', b"Pp\0"),
+            (b'E', b"p\0\0\0\0\x01"),
+            (b'H', b""),
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"12CZ").await, b"T");
+    assert_eq!(read(&mut c, b"12TD").await, b"\0\x01\0\0\0\x04\0\0\0\x01");
+    read(&mut c, b"s").await;
+    write(
+        &mut c,
+        &[
+            (b'C', b"Sscan\0"),
+            sync,
+            (b'E', b"p\0\0\0\0\0"),
+            (b'C', b"Pp\0"),
+            sync,
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"3ZDC").await, b"SELECT 1\0");
+    assert_eq!(read(&mut c, b"3Z").await, b"T");
+    write(
+        &mut c,
+        &[
+            (b'E', b"p\0\0\0\0\0"),
+            sync,
+            bind,
+            sync,
+            (b'P', b"\0ROLLBACK\0\0\0"),
+            unnamed,
+            execute,
+            sync,
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"EZ").await, b"E");
+    assert_eq!(read(&mut c, b"EZ").await, b"E");
+    assert_eq!(read(&mut c, b"12CZ").await, b"I");
+    write(&mut c, &[bind, execute, execute, sync]).await;
+    assert_eq!(read(&mut c, b"2CEZ").await, b"I");
+    for message in [
+        (b'P', &b"put\0SELECT 1\0\0\0"[..]),
+        (b'D', b"Sunknown\0"),
+        (b'D', b"Punknown\0"),
+        (b'C', b"Xbad\0"),
+        (b'B', b"missing"),
+    ] {
+        write(&mut c, &[message, sync]).await;
+        assert_eq!(read(&mut c, b"EZ").await, b"I");
+    }
+    write(
+        &mut c,
+        &[
+            (b'Q', b"SELECT 1\0"),
+            (b'P', b"\0SELECT $1::int4\0\0\x01\0\0\0\x17"),
+            (b'D', b"S\0"),
+            (b'B', b"\0\0\0\0\0\x01\0\0\0\x012\0\0"),
+            execute,
+            sync,
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"TDCZ1tT2DCZ").await, b"I");
+    write(
+        &mut c,
+        &[
+            bind,
+            execute,
+            (b'P', b"\0SELECT * FROM t\0\0\0"),
+            unnamed,
+            (b'E', b"\0\0\0\0\x01"),
+            (b'H', b""),
+        ],
+    )
+    .await;
+    read(&mut c, b"2C12Ds").await;
+    assert!(pool.available_permits() < budget);
+    drop(c);
+    assert_eq!(
+        task.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(pool.available_permits(), budget);
+    let mut rows = db
+        .execute_in(&mut Session::default(), "SELECT * FROM t")
+        .await
+        .unwrap();
+    assert_eq!(rows.pull(&mut [0; 16]), 2);
+}
