@@ -444,6 +444,9 @@ async fn negotiate(
                 if secure || auth.is_none() {
                     cancel::request(bytes.try_into().unwrap());
                 }
+                // EOF acknowledges cancellation. TLS needs close_notify for
+                // libpq to distinguish that acknowledgement from truncation.
+                conn.shutdown().await?;
                 return Ok(None);
             }
             80877103 if bytes.is_empty() && !secure && auth.is_some() => {
