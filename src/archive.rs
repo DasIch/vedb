@@ -8,14 +8,14 @@ use raft::{
     storage::MemStorage,
 };
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
 };
 
-struct Archive {
+pub(crate) struct Archive {
     bucket: String,
     cluster: u64,
     history: u64,
@@ -83,7 +83,16 @@ impl Archive {
     }
 
     // Local AWS Emulator only. Never inherit a remote endpoint or AWS credentials.
-    fn request(&self, index: u64, put: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn request(&self, index: u64, put: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+        self.bounded_request(index, put, crate::journal::SEGMENT + 28 + 4)
+    }
+
+    fn bounded_request(
+        &self,
+        index: u64,
+        put: Option<&[u8]>,
+        limit: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
         let url = format!(
             "https://127.0.0.1:9297/{}/{}/{}/{}.wal",
             self.bucket, self.cluster, self.history, index
@@ -116,21 +125,12 @@ impl Archive {
             cmd.args(["-X", "PUT", "-H", "If-None-Match: *", "--data-binary", "@-"])
                 .stdin(Stdio::piped());
         }
-        let mut child = cmd.spawn()?;
-        if let Some(bytes) = put {
-            child.stdin.take().unwrap().write_all(bytes)?;
-        }
-        let mut output = child.wait_with_output()?;
-        if !output.status.success() || output.stdout.len() < 3 {
-            return Err(io::Error::other("archive transport failed"));
-        }
-        let status = output.stdout.split_off(output.stdout.len() - 3);
+        let mut output = exchange(&mut cmd, put, limit)?;
+        let status = output.split_off(output.len() - 3);
         match status.as_slice() {
-            b"200" => Ok(Some(output.stdout)),
+            b"200" => Ok(Some(output)),
             b"412" if put.is_some() => Ok(None),
-            b"404" if put.is_none() && output.stdout.windows(9).any(|s| s == b"NoSuchKey") => {
-                Ok(None)
-            }
+            b"404" if put.is_none() && output.windows(9).any(|s| s == b"NoSuchKey") => Ok(None),
             _ => Err(io::Error::other(format!(
                 "archive HTTP {}",
                 String::from_utf8_lossy(&status)
@@ -138,15 +138,75 @@ impl Archive {
         }
     }
 
-    fn upload(&self, entry: &Entry) -> io::Result<()> {
-        let bytes = self.seal(entry)?;
-        self.request(entry.index, Some(&bytes))?;
-        // A successful PUT and a retry after a lost response both require
-        // byte-for-byte readback before advancing.
-        if self.request(entry.index, None)?.as_deref() != Some(&bytes) {
-            return Err(io::Error::other("missing or conflicting archive segment"));
+    #[cfg(test)]
+    pub(crate) fn for_test(cluster: u64) -> Self {
+        Self {
+            bucket: std::env::var("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
+            cluster,
+            history: 1,
+        }
+    }
+}
+
+// One WAL frame bounds an entry. Allow the archive header, CRC and curl status.
+// Close the pipe on overflow and reap curl even if writing its stdin failed.
+fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec<u8>> {
+    let limit = limit + 3; // curl appends a three-digit HTTP status.
+    let mut child = cmd.spawn()?;
+    let mut output = Vec::new();
+    let result = (|| {
+        if let Some(bytes) = put {
+            child.stdin.take().unwrap().write_all(bytes)?;
+        }
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(limit + 1)
+            .read_to_end(&mut output)?;
+        if output.len() as u64 > limit {
+            return Err(io::Error::other("oversize archive response"));
         }
         Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() || output.len() < 3 {
+        return Err(io::Error::other("archive transport failed"));
+    }
+    Ok(output)
+}
+
+#[derive(Default)]
+pub(crate) struct Cursor {
+    pub(crate) verified: u64,
+}
+
+impl Cursor {
+    // Completions are supplied by the shell. A failed PUT or readback leaves
+    // the same entry pending, even if the store actually accepted the PUT.
+    pub(crate) fn step(
+        &mut self,
+        archive: &Archive,
+        store: &MemStorage,
+        mut request: impl FnMut(u64, Option<&[u8]>, u64) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<bool> {
+        let index = self.verified + 1;
+        let Some(entry) = committed(store, index)? else {
+            return Ok(false);
+        };
+        let bytes = archive.seal(&entry)?;
+        // Allow small S3 error documents, but bound readback by the expected entry.
+        let limit = (bytes.len() as u64).max(4096);
+        request(index, Some(&bytes), 4096)?;
+        if request(index, None, limit)?.as_deref() != Some(&bytes) {
+            return Err(io::Error::other("missing or conflicting archive segment"));
+        }
+        self.verified = index;
+        Ok(true)
     }
 }
 
@@ -177,18 +237,15 @@ fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
     thread::Builder::new()
         .name("archive".into())
         .spawn(move || {
-            let mut next = 1;
+            let mut cursor = Cursor::default();
             loop {
-                let delay = match committed(&store, next)
-                    .and_then(|e| e.map(|entry| archive.upload(&entry)).transpose())
-                {
-                    Ok(Some(())) => {
-                        next += 1;
-                        Duration::ZERO
-                    }
-                    Ok(None) => Duration::from_millis(100),
+                let delay = match cursor.step(&archive, &store, |i, put, limit| {
+                    archive.bounded_request(i, put, limit)
+                }) {
+                    Ok(true) => Duration::ZERO,
+                    Ok(false) => Duration::from_millis(100),
                     Err(err) => {
-                        eprintln!("archive position {next}: {err}");
+                        eprintln!("archive position {}: {err}", cursor.verified + 1);
                         Duration::from_secs(2)
                     }
                 };
@@ -288,12 +345,7 @@ fn archive_stops_at_commit_and_checks_coordinates() {
 #[test]
 #[ignore = "requires tests/archive.sh"]
 fn competing_uploaders_cannot_replace_a_segment() {
-    let bucket = std::env::var("VEDB_TEST_ARCHIVE_BUCKET").unwrap();
-    let archive = || Archive {
-        bucket: bucket.clone(),
-        cluster: 7,
-        history: 1,
-    };
+    let archive = || Archive::for_test(7);
     let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
     let entries = [1, 2].map(|index| Entry {
         index,
@@ -308,19 +360,33 @@ fn competing_uploaders_cannot_replace_a_segment() {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(50));
     }
-    archive().upload(&entries[0]).unwrap();
-    let mut conflicting = entries[0].clone();
-    conflicting.term += 1;
+    let mut cursor = Cursor::default();
+    let conflicting = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let mut other = entries[0].clone();
+    other.term += 1;
+    conflicting.wl().append(&[other]).unwrap();
+    conflicting.wl().mut_hard_state().commit = 1;
     assert!(
-        archive()
-            .upload(&conflicting)
+        cursor
+            .step(&archive(), &conflicting, |i, p, limit| archive()
+                .bounded_request(i, p, limit))
             .unwrap_err()
             .to_string()
             .contains("conflicting")
     );
+    assert_eq!(cursor.verified, 0);
     assert_eq!(
         archive().request(1, None).unwrap().unwrap(),
         archive().seal(&entries[0]).unwrap()
     );
     assert!(archive().request(2, None).unwrap().is_none());
+}
+
+#[test]
+fn archive_reaps_early_exits() {
+    for _ in 0..4 {
+        let mut cmd = Command::new("false");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
+    }
 }

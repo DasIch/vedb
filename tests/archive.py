@@ -90,3 +90,24 @@ with tempfile.TemporaryDirectory() as work:
     s3("PUT", key, segment[:-1] + bytes([segment[-1] ^ 1]))
     inspect("archive-replay", "4", select, error="checksum mismatch")
     assert not Path("voter").exists()
+
+    # A hostile readback must stop archival without stopping SQL commits.
+    s3("PUT", "/17/11/1.wal", bytes(64 * 1024))
+    log = Path("oversize.log")
+    with log.open("w") as errors, subprocess.Popen(
+        [binary], env=env | {"VEDB_ARCHIVE_HISTORY": "11"},
+        stdout=subprocess.PIPE, stderr=errors, text=True
+    ) as server:
+        try:
+            port = server.stdout.readline().strip().split(":")[-1]
+            for _ in range(150):
+                if "oversize archive" in log.read_text():
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(log.read_text())
+            subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+                            "-p", port, "-U", "postgres", "-d", "postgres",
+                            "-c", "CREATE TABLE live (v integer)"], check=True, timeout=10)
+        finally:
+            server.terminate()

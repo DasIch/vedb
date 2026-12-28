@@ -288,9 +288,9 @@ bash tests/archive.sh cargo test --locked archive -- --include-ignored --test-th
 
 The wrapper builds the emulator from the AWS LTS package, starts an ephemeral
 container, copies its CA certificate, creates a random bucket for the worker
-test and removes the container on exit. The psql test creates another unique
+and failover tests and removes the container on exit. The psql test creates another unique
 bucket and deletes the voter directory before replay. All S3 operations go
-to that emulator. Ordinary Cargo runs skip the two emulator tests. CI runs
+to that emulator. Ordinary Cargo runs skip the emulator tests. CI runs
 them in the coverage job using the command below.
 
 ## Coverage
