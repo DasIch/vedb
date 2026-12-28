@@ -232,3 +232,21 @@ generate the row values. The client sees a disconnect in the first three
 cases. Its history must show either both rows or neither across two
 restarts. A separate check requires both rows exactly when the COMMIT
 was flushed to the single voter's durable journal.
+
+## Coverage
+
+CI requires 80% line coverage across production Rust code. Pull requests also
+require 90% coverage of executable lines added or modified since the merge base.
+Changes with no executable production lines only need the overall check.
+
+With cargo-llvm-cov and the Rust llvm-tools-preview component installed, run
+the following from the repository root on a committed branch.
+
+```sh
+HEGEL_SEED=12345 HEGEL_TEST_CASES=1000 cargo llvm-cov --locked --lcov --output-path /tmp/vedb.info
+python3 .github/coverage.py /tmp/vedb.info "$(git merge-base origin/main HEAD)"
+```
+
+The check uses LLVM line counts under `src/`. It excludes the test and simulation
+modules and rustfmt-formatted inline tests and helpers. The psql, election and
+PostgreSQL 18 comparison suites run separately from coverage.

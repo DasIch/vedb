@@ -24,3 +24,34 @@ jobs:
       - run: cargo build --locked
       - run: bash tests/psql.sh
       - run: python3 tests/election.py
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: cargo llvm-cov --locked --lcov --output-path coverage.info
+        env:
+          HEGEL_SEED: "12345"
+          HEGEL_TEST_CASES: "1000"
+      - run: python3 .github/coverage.py coverage.info "$BASE"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+
+  visibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-18
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+          python3 -m venv .venv
+          .venv/bin/pip install 'psycopg[binary]'
+      - run: cargo build --locked
+      - run: .venv/bin/python tests/visibility.py
