@@ -339,7 +339,7 @@ fn checkpoint_preserves_time_floor_and_later_proof_is_validated() {
         .decide(&session, "create table t (v int)", 1)
         .proposal
         .unwrap();
-    let timed = redo::stamp(create, 0, 100);
+    let timed = redo::stamp(create, 0, 100, false);
     core.apply_committed(1, &timed).unwrap();
     let floor = core.last_time;
     assert!(floor > 0);
@@ -350,10 +350,10 @@ fn checkpoint_preserves_time_floor_and_later_proof_is_validated() {
         .proposal
         .unwrap();
     assert!(restored.apply_committed(2, &insert).is_err());
-    let mut record = redo::stamp(insert, floor, 10);
+    let mut record = redo::stamp(insert, floor, 10, false);
     record[1..9].copy_from_slice(&(floor - 1).to_le_bytes());
     assert!(restored.apply_committed(2, &record).is_err());
-    let unknown = redo::stamp(outcome(1, true), floor, floor + 1);
+    let unknown = redo::stamp(outcome(1, true), floor, floor + 1, false);
     assert!(restored.apply_through(2, &unknown, Some(floor)).is_err());
     record[1..9].copy_from_slice(&(floor + 1).to_le_bytes());
     assert!(!restored.apply_through(2, &record, Some(floor)).unwrap());
@@ -376,7 +376,7 @@ fn legacy_base_accepts_first_timed_write() {
         .proposal
         .unwrap();
     restored
-        .apply_committed(2, &redo::stamp(insert, 0, 42))
+        .apply_committed(2, &redo::stamp(insert, 0, 42, false))
         .unwrap();
     assert_eq!(restored.last_time, 42);
     assert_eq!(rows(&restored, &session), [1]);
@@ -500,4 +500,41 @@ fn scalar_failures_and_limits() {
         assert!(decision.proposal.is_none());
         assert_eq!(decision.reply.err().unwrap().code, code, "{sql}");
     }
+}
+
+#[hegel::test]
+fn format_epoch_and_commit_damage(tc: TestCase) {
+    let value = tc.draw(gs::integers::<i32>());
+    let mut core = Core::default();
+    let mut s = Session::default();
+    step(&mut core, &mut s, "create table t(v int)").unwrap();
+    let insert = core
+        .decide(&s, format!("insert into t values({value})").as_str(), 3)
+        .proposal
+        .unwrap();
+    let mut checked = redo::stamp(insert.clone(), 0, 42, true);
+    assert!(core.apply_committed(2, &checked).is_err());
+    core.apply_committed(2, redo::ACTIVATE).unwrap();
+    assert!(core.apply_committed(3, redo::ACTIVATE).is_err());
+    assert!(
+        core.apply_committed(3, &redo::stamp(insert, 0, 42, false))
+            .is_err()
+    );
+    let i = tc.draw(
+        gs::integers::<usize>()
+            .min_value(9)
+            .max_value(checked.len() - 1),
+    );
+    checked[i] ^= 1;
+    assert!(core.apply_committed(3, &checked).is_err());
+    checked[i] ^= 1;
+    core.apply_committed(3, &checked).unwrap();
+    core.apply_committed(4, &redo::fence(42)).unwrap();
+    let image = core.checkpoint(core.checkpoint_size()).unwrap();
+    assert!(image.starts_with(b"VEC4VEC3"));
+    let restored = Core::restore(4, &image).unwrap();
+    assert!(restored.activated);
+    assert_eq!(restored.commit_floor(), 43);
+    assert_eq!(rows(&restored, &s), [value]);
+    assert!(Core::restore(0, b"VEC4VEC1").is_err());
 }

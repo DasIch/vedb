@@ -47,6 +47,8 @@ impl Command<'_> {
 
 const TIMED: u8 = 2;
 const FENCE: u8 = 3;
+pub(super) const CHECKED: u8 = 4;
+pub(crate) const ACTIVATE: &[u8] = &[VERSION, 30, 2];
 
 pub(crate) fn fence(time: u64) -> Vec<u8> {
     [&[FENCE][..], &time.to_le_bytes()].concat()
@@ -56,12 +58,23 @@ pub(crate) fn is_fence(data: &[u8]) -> bool {
     matches!(data, [FENCE, ..])
 }
 
-pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64) -> Vec<u8> {
+pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64, activated: bool) -> Vec<u8> {
     if !decode(&data).is_ok_and(|command| command.is_commit()) {
         return data;
     }
     let time = now.max(floor).max(1);
-    [&[TIMED][..], &time.to_le_bytes(), &data].concat()
+    if activated {
+        let sum = crc32fast::hash(&data);
+        [
+            &[CHECKED][..],
+            &time.to_le_bytes(),
+            &sum.to_le_bytes(),
+            &data,
+        ]
+        .concat()
+    } else {
+        [&[TIMED][..], &time.to_le_bytes(), &data].concat()
+    }
 }
 
 pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
@@ -71,8 +84,17 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         }
         return Ok((Some(word(body)), &[]));
     }
-    if let [TIMED, body @ ..] = data {
+    if let [tag @ (TIMED | CHECKED), body @ ..] = data {
         let (time, inner) = body.split_at_checked(8).ok_or("short commit time")?;
+        let inner = if *tag == CHECKED {
+            let (sum, body) = inner.split_at_checked(4).ok_or("short commit checksum")?;
+            if sum != crc32fast::hash(body).to_le_bytes() {
+                return Err("invalid commit checksum");
+            }
+            body
+        } else {
+            inner
+        };
         if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT, ..]) {
             return Err("invalid timed commit");
         }
@@ -87,7 +109,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
 
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
-        [] => Ok(Command::Noop),
+        [] | ACTIVATE => Ok(Command::Noop),
         [VERSION, op @ (COMMIT | ABORT), body @ ..] if body.len() == 8 => {
             Ok(Command::Outcome(word(body), *op == COMMIT))
         }

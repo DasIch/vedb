@@ -40,7 +40,9 @@ def fields(payload):
         raise AssertionError("invalid varint")
 
     for tag in stream:
-        assert tag < 128 and tag % 8 in (0, 2)
+        if tag >= 128:
+            tag = (tag & 127) | (varint() << 7)
+        assert tag % 8 in (0, 2)
         yield tag >> 3, varint() if tag % 8 == 0 else bytes(itertools.islice(stream, varint()))
 
 

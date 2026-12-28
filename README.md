@@ -23,7 +23,9 @@ Use one server per directory. Startup replays the local voter's journal
 before accepting queries. The journal grows without compaction.
 Older VED1 directories require an [offline upgrade to VED2](docs/adr/024-format-upgrades.md#ved1-to-ved2-is-migration-required)
 before startup. Stop all voters before converting any volume.
-See [timed WAL cutover](#timed-wal-cutover) before upgrading an existing VED2 cluster.
+For existing VED2 journals, check the peer generation. Follow [timed WAL
+cutover](#timed-wal-cutover) for pre-VED4 peers or [rolling format
+activation](#rolling-format-activation) for VED4 peers.
 
 The simple query protocol accepts one statement per request. Outside a transaction, each write
 autocommits after Raft persistence, commitment and local application.
@@ -314,7 +316,7 @@ to the peer hosts. The peer CA must be separate from SQL credentials.
 
 Remove `VEDB_BOOTSTRAP` after the initial launch. The journal binds the
 local ID, cluster, transport and endpoint addresses to the volume. The
-existing VED4 frame runs inside TLS. A plaintext voter cannot join a TLS
+VED4 or VED5 peer frame runs inside TLS. A plaintext voter cannot join a TLS
 cluster. Use `archive-restore` with the endpoint list as its final argument
 for a new TLS cluster from a retained backup. Issue certificates for its
 new cluster ID before startup. Keep the old quorum fenced during cutover.
@@ -624,6 +626,41 @@ voters cannot vote or replicate with upgraded voters.
    for UTC recovery. Record that position and retain the earlier base for
    pre-cutover targets.
 
+### Rolling format activation
+
+Use this procedure for a three-voter VED4 deployment. Standalone servers
+keep their existing write format. The [reader matrix and encoding](docs/adr/024-format-upgrades.md#rolling-format-epoch-2)
+describe the compatibility boundary.
+
+1. With `VEDB_ACTIVATE_FORMAT_2_READER` unset, replace one binary at a time.
+   Keep the same membership, data directories, endpoints and transport.
+   Check catch-up and transfer leadership before restarting the primary.
+   Voters keep writing the previous format. You can still roll back.
+2. Upgrade the archive, backup and restore tools. Preserve the executable
+   for the full retention window, verify a restore from a retained base
+   and record the history, base and SQL commit positions. On each host
+   stage a read-only executable copy matching its voter build.
+3. To authorize the irreversible switch, restart one voter at a time with
+   `VEDB_ACTIVATE_FORMAT_2_READER=/path/to/retained/vedb`. Each voter compares
+   the file byte for byte with its own executable at startup. A missing
+   or different reader fails startup. Keep the path immutable throughout
+   the rollout. This check covers the local copy. Operators must retain and
+   deploy that build wherever recovery runs.
+4. Let all voters catch up. Run `SELECT 1` on the primary to supply a fresh
+   barrier if needed and check each log for `applied format epoch 2 at index`.
+   If activation waits, check all three opt-ins, available journal capacity,
+   replication progress and pending membership changes. Quiesce traffic
+   briefly if the slowest voter cannot acknowledge the current prefix.
+5. Keep the same archive history and verify a restore from the old base
+   through a new SQL commit. After all voters report activation, remove
+   the setting on future restarts. Replay or a restored seed retains
+   the decision.
+
+Treat enabling the final voter as the end of safe rollback. An activation
+append can already prevent an old binary from opening its volume, even
+before commit. If interrupted, restart with compatible binaries and let
+Raft resolve the prefix. Never truncate the journal to downgrade.
+
 ### Archive inspection
 
 Run these commands without a voter directory. Substitute the desired verified
@@ -701,7 +738,8 @@ An exhausted budget fails the build. Retry with a larger budget.
 
 VEC2 stores the last commit time, current pages, slot owners and transaction
 outcomes. VEC3 uses the same layout with a fence time in place of the
-commit time. Page headers rebuild the catalog. The builder conditionally creates
+commit time. VEC4 wraps either layout to retain format epoch 2.
+Page headers rebuild the catalog. The builder conditionally creates
 `3.base`, verifies it by readback, then publishes `3.manifest` (VEM1) and
 reloads the backup.
 Retry the same command after interruption. Conflicting objects are never
