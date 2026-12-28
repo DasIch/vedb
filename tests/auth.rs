@@ -67,6 +67,7 @@ fn authenticated_cluster() {
             .env("VEDB_REPLICA_PORT", ports[i + 3].to_string())
             .env("VEDB_NODE_ID", (i + 1).to_string())
             .env("VEDB_CLUSTER_ID", "42")
+            .env("VEDB_TRANSFER", "1")
             .env("VEDB_BOOTSTRAP", u8::from(bootstrap).to_string())
             .env(
                 "VEDB_PEERS",
@@ -162,6 +163,20 @@ fn authenticated_cluster() {
     fs::remove_file(root.join("roles")).unwrap();
     assert!(!accepts(leader, "second"));
     registry(root, "second", 42);
+    // Local control stays independent of SQL authentication. The promoted
+    // voter and the old primary must both honor the rotated credential.
+    let transfer = Command::new(env!("CARGO_BIN_EXE_vedb"))
+        .arg("transfer-leadership")
+        .arg(root.join(leader.to_string()))
+        .arg((follower + 1).to_string())
+        .output()
+        .unwrap();
+    assert!(transfer.status.success(), "{:?}", transfer.stderr);
+    for i in [follower, leader + 3] {
+        wait_for(|| accepts(i, "second").then_some(()));
+        assert!(!accepts(i, "first"));
+    }
+    let leader = follower;
     drop(nodes[leader].take());
     let new = wait_for(|| (0..3).find(|&i| i != leader && accepts(i, "second")));
     assert!(!accepts(new, "first"));

@@ -2,6 +2,7 @@ mod auth;
 mod cancel;
 mod extended;
 mod protocol;
+mod transfer;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vedb::{Database, DatabaseId, Session};
@@ -137,6 +138,10 @@ async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => (),
+        [cmd, dir, target] if cmd == "transfer-leadership" => {
+            let target = target.to_string_lossy().parse().map_err(io::Error::other)?;
+            return transfer::request(dir.as_ref(), target).await;
+        }
         [cmd, base @ ..] if cmd == "archive-position" && base.len() <= 1 => {
             return vedb::inspect_archive(setting("BASE", base.first().cloned())?);
         }
@@ -194,7 +199,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+                "usage: vedb [transfer-leadership DIR MEMBER_ID | upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }
@@ -222,21 +227,58 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
+    run_listeners(
+        db,
+        listener,
+        replica,
+        path.as_ref(),
+        std::env::var_os("VEDB_TRANSFER"),
+        auth,
+    )
+    .await
+}
+
+async fn run_listeners(
+    db: Shared,
+    listener: TcpListener,
+    replica: Option<TcpListener>,
+    path: &std::path::Path,
+    transfer_setting: Option<std::ffi::OsString>,
+    auth: Option<Arc<auth::Auth>>,
+) -> io::Result<()> {
     let bytes = vedb::foreground_bytes()?;
     if bytes > tokio::sync::Semaphore::MAX_PERMITS {
         return Err(io::Error::other("foreground budget too large"));
     }
     let pool = Arc::new(tokio::sync::Semaphore::new(bytes));
+    let admin = match transfer_setting.as_deref().map(std::ffi::OsStr::to_str) {
+        None | Some(Some("0")) => None,
+        Some(Some("1")) if matches!(*db, Server::Cluster(_)) => Some(transfer::bind(path)?),
+        _ => {
+            return Err(io::Error::other(
+                "expected VEDB_TRANSFER=0 or 1 in cluster mode",
+            ));
+        }
+    };
+    let control = async {
+        if let (Some(listener), Server::Cluster(cluster)) = (admin, &*db) {
+            transfer::serve(listener, cluster).await
+        } else {
+            std::future::pending::<io::Result<()>>().await
+        }
+    };
     println!("Listening on {}", listener.local_addr()?);
     if let Some(replica) = replica {
         println!("Replica listening on {}", replica.local_addr()?);
         tokio::try_join!(
             listen(listener, db.clone(), false, pool.clone(), auth.clone()),
-            listen(replica, db, true, pool, auth)
+            listen(replica, db.clone(), true, pool, auth),
+            control
         )?;
         Ok(())
     } else {
-        listen(listener, db, false, pool, auth).await
+        tokio::try_join!(listen(listener, db.clone(), false, pool, auth), control)?;
+        Ok(())
     }
 }
 
@@ -830,6 +872,109 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
     drop(first);
     assert!(t1.await.unwrap().is_err());
     assert_eq!(pool.available_permits(), 32 * 1024 + 30);
+}
+
+#[tokio::test]
+async fn operator_socket_transfers_between_live_voters() {
+    use std::{net::Ipv4Addr, time::Duration};
+    // Keep each port reserved until its voter binds. Another process can
+    // still win the close/bind race, so retry only that setup failure.
+    let mut retries = 3;
+    let (_temp, paths, nodes) = 'setup: loop {
+        let temp = tempfile::tempdir().unwrap();
+        let reserved: [_; 3] =
+            std::array::from_fn(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let ports = reserved.each_ref().map(|l| l.local_addr().unwrap().port());
+        let paths: [_; 3] = std::array::from_fn(|i| temp.path().join(i.to_string()));
+        let mut nodes = Vec::new();
+        for (i, listener) in reserved.into_iter().enumerate() {
+            drop(listener);
+            match vedb::Cluster::open(&paths[i], i as u64 + 1, ports, None, 42, true) {
+                Ok(cluster) => nodes.push(Arc::new(Server::Cluster(cluster))),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                    continue 'setup;
+                }
+                Err(e) => panic!("starting voter {}: {e}", i + 1),
+            }
+        }
+        break (temp, paths, nodes);
+    };
+    let database = DatabaseId::default();
+    let check = async {
+        let (old, mut idle) = 'election: loop {
+            for (i, db) in nodes.iter().enumerate() {
+                let Server::Cluster(cluster) = &**db else {
+                    unreachable!()
+                };
+                if let Some(mut session) = cluster.admit_async(false, database).await
+                    && db.execute_in(&mut session, "select 1").await.is_ok()
+                {
+                    break 'election (i, session);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let next = (old + 1) % 3;
+        let Server::Cluster(target) = &*nodes[next] else {
+            unreachable!()
+        };
+        let mut replica = loop {
+            if let Some(session) = target.admit_async(true, database).await {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let reader = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let control = run_listeners(
+            nodes[old].clone(),
+            listener,
+            Some(reader),
+            &paths[old],
+            Some("1".into()),
+            None,
+        );
+        let operator = async {
+            while !paths[old].join("admin/transfer").exists() {
+                tokio::task::yield_now().await;
+            }
+            assert!(transfer::request(&paths[old], 0).await.is_err());
+            transfer::request(&paths[old], next as u64 + 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                nodes[old]
+                    .execute_in(&mut idle, "select 1")
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "08006"
+            );
+            let mut primary = target.admit_async(false, database).await.unwrap();
+            nodes[next]
+                .execute_in(&mut primary, "create table t(v int)")
+                .await
+                .unwrap();
+            assert_eq!(
+                nodes[next]
+                    .execute_in(&mut replica, "insert into t values(9)")
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "25006"
+            );
+        };
+        tokio::select! {
+            result = control => panic!("listener exited: {result:?}"),
+            () = operator => {}
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), check)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
