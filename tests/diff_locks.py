@@ -76,8 +76,9 @@ def matrix(target, extended):
         assert execute(holder, "LOCK TABLE a") == b"LOCK TABLE"
         yield execute(waiter, "SHOW lock_timeout")
         start = time.monotonic()
-        yield execute(waiter, "SELECT * FROM a")
+        code = execute(waiter, "SELECT * FROM a")
         assert time.monotonic() - start >= 0.015
+        yield code
         yield execute(holder, "COMMIT")
 
 
@@ -133,9 +134,22 @@ def progress(target, extended):
         deadline = time.monotonic() + 5
         while run(observer, f"SELECT vedb_blocking_pids({pid})"):
             assert time.monotonic() < deadline, "disconnected waiter still queued"
+        wait_for(observer, waiters[2], holder, False)
         assert run(holder, "COMMIT", extended) == b"COMMIT"
         for waiter in waiters[2:]:
             assert finish(waiter) in (b"SELECT 0", b"0")
+
+        # A disconnect while waiting also releases earlier grants.
+        with session(target) as doomed:
+            for conn, table in ((holder, "a"), (doomed, "b")):
+                assert run(conn, "BEGIN", extended) == b"BEGIN"
+                assert run(conn, f"LOCK TABLE {table}", extended) == b"LOCK TABLE"
+            send(doomed, "LOCK TABLE a", extended)
+            wait_for(observer, doomed, holder, False)
+            send(waiters[2], "SELECT * FROM b", extended)
+            wait_for(observer, waiters[2], doomed, False)
+        assert finish(waiters[2]) in (b"SELECT 0", b"1")
+        assert run(holder, "ROLLBACK", extended) == b"ROLLBACK"
 
 
 if __name__ == "__main__":
