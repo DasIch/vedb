@@ -338,10 +338,10 @@ fn checkpoint_preserves_time_floor_and_later_proof_is_validated() {
         .unwrap();
     let timed = redo::stamp(create, 0, 100);
     core.apply_committed(1, &timed).unwrap();
-    let floor = core.last_commit;
+    let floor = core.last_time;
     assert!(floor > 0);
     let mut restored = Core::restore(1, &core.checkpoint(u64::MAX).unwrap()).unwrap();
-    assert_eq!(restored.last_commit, floor);
+    assert_eq!(restored.last_time, floor);
     let insert = restored
         .decide(&session, "insert into t values (1)", 2)
         .proposal
@@ -355,7 +355,7 @@ fn checkpoint_preserves_time_floor_and_later_proof_is_validated() {
     record[1..9].copy_from_slice(&(floor + 1).to_le_bytes());
     assert!(!restored.apply_through(2, &record, Some(floor)).unwrap());
     assert_eq!(restored.applied, 1);
-    assert_eq!(restored.last_commit, floor);
+    assert_eq!(restored.last_time, floor);
     assert!(rows(&restored, &session).is_empty());
 }
 
@@ -367,7 +367,7 @@ fn legacy_base_accepts_first_timed_write() {
     let image = core.checkpoint(u64::MAX).unwrap();
     let legacy = [b"VEC1".as_slice(), &image[12..]].concat();
     let mut restored = Core::restore(1, &legacy).unwrap();
-    assert_eq!(restored.last_commit, 0);
+    assert_eq!(restored.last_time, 0);
     let insert = restored
         .decide(&session, "insert into t values (1)", 2)
         .proposal
@@ -375,6 +375,6 @@ fn legacy_base_accepts_first_timed_write() {
     restored
         .apply_committed(2, &redo::stamp(insert, 0, 42))
         .unwrap();
-    assert_eq!(restored.last_commit, 42);
+    assert_eq!(restored.last_time, 42);
     assert_eq!(rows(&restored, &session), [1]);
 }

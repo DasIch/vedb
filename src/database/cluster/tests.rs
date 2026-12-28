@@ -508,12 +508,12 @@ fn promotion_keeps_commit_time_after_clock_regression() {
     let next = sim.elect();
     sim.members[next].node.clock = || 20;
     sim.sql(next, &mut Session::default(), "insert into t values(2)");
-    assert_eq!(sim.members[next].node.core.last_commit, 42);
+    assert_eq!(sim.members[next].node.core.last_time, 42);
 }
 
 #[test]
 fn legacy_peer_cannot_participate_even_with_matching_cluster_id() {
-    for prefix in [b"".as_slice(), b"VED2"] {
+    for prefix in [b"".as_slice(), b"VED2", b"VED3"] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut msg = Message::default();
@@ -936,4 +936,59 @@ fn archive_takeover_after_creation_before_readback() {
     assert_eq!(position, committed);
     let rows = core.decide(&Session::default(), "select * from t", position + 1);
     assert_eq!(rows.reply.unwrap().collect_rows(), expected);
+}
+
+#[test]
+fn idle_fence_requires_quorum_and_survives_promotion() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.members[leader].node.clock = || 42;
+    sim.sql(leader, &mut session, "create table t(v int)");
+    sim.sql(leader, &mut session, "insert into t values(1)");
+    let index = sim.members[leader].node.core.applied;
+    sim.members[leader].fences = Some(FenceSchedule {
+        period: Duration::ZERO,
+        last: Instant::now(),
+        sample: Some(41),
+    });
+    sim.drive(leader);
+    // The commit at 42 already closes the earlier sample at 41.
+    assert_eq!(sim.members[leader].node.voter.next_index(), index + 1);
+    sim.cut = Some(leader);
+    for _ in 0..5 {
+        sim.tick();
+    }
+    let node = &sim.members[leader].node;
+    assert_eq!(node.voter.next_index(), index + 2);
+    assert_eq!(node.core.coverage(), Some(41));
+    sim.cut = None;
+    for _ in 0..6 {
+        sim.tick();
+    }
+    let core = &sim.members[leader].node.core;
+    assert_eq!(core.applied, index + 1);
+    assert_eq!(core.coverage(), Some(42));
+    let image = core.checkpoint(u64::MAX).unwrap();
+    let mut restored = Core::restore(core.applied, &image).unwrap();
+    assert_eq!(restored.commit_floor(), 43);
+    let insert = restored
+        .decide(&session, "insert into t values(2)", index + 2)
+        .proposal
+        .unwrap();
+    let tied = crate::core::redo::stamp(insert, 0, 42);
+    assert!(restored.apply_committed(index + 2, &tied).is_err());
+    sim.crash(leader);
+    let next = sim.elect();
+    sim.members[next].node.clock = || 20;
+    for sql in [
+        "insert into t values(2)",
+        "begin",
+        "insert into t values(3)",
+        "commit",
+    ] {
+        sim.sql(next, &mut session, sql);
+        assert_eq!(sim.members[next].node.core.commit_floor(), 43);
+    }
+    assert_eq!(sim.members[next].node.core.last_time, 43);
 }

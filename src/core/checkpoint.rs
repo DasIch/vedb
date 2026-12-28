@@ -1,4 +1,5 @@
-//! VEC2 stores one current image per page in allocation order. Page headers
+//! VEC3 marks a closed UTC label. Otherwise it shares the VEC2 layout.
+//! Each checkpoint stores one current image per page in allocation order. Page headers
 //! rebuild the catalog. For append-only inserts the slot owner and outcome
 //! are the undo information: an aborted slot stays physically present.
 use super::*;
@@ -21,8 +22,8 @@ impl Core {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
-        bytes.extend(b"VEC2");
-        bytes.extend(self.last_commit.to_le_bytes());
+        bytes.extend(if self.fenced { b"VEC3" } else { b"VEC2" });
+        bytes.extend(self.last_time.to_le_bytes());
         bytes.extend(self.applied.to_le_bytes());
         bytes.extend((heap.pages.len() as u64).to_le_bytes());
         bytes.extend((heap.outcomes.len() as u64).to_le_bytes());
@@ -53,12 +54,14 @@ impl Core {
 
     pub(crate) fn restore(position: u64, bytes: &[u8]) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
-        let (last_commit, mut input) = if let Some(mut input) = bytes.strip_prefix(b"VEC2") {
-            (word(&mut input)?, input)
-        } else {
-            (0, bytes.strip_prefix(b"VEC1").ok_or_else(invalid)?)
-        };
-        if word(&mut input)? != position {
+        let fenced = bytes.starts_with(b"VEC3");
+        let (last_time, mut input) =
+            if let Some(mut input) = bytes.strip_prefix(if fenced { b"VEC3" } else { b"VEC2" }) {
+                (word(&mut input)?, input)
+            } else {
+                (0, bytes.strip_prefix(b"VEC1").ok_or_else(invalid)?)
+            };
+        if (fenced && matches!(last_time, 0 | u64::MAX)) || word(&mut input)? != position {
             return Err(invalid());
         }
         let pages = word(&mut input)?;
@@ -108,7 +111,8 @@ impl Core {
         }
         Ok(Self {
             applied: position,
-            last_commit,
+            last_time,
+            fenced,
             heap: Arc::new(RwLock::new(heap)),
         })
     }

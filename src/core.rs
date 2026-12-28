@@ -126,7 +126,9 @@ enum Outcome {
 #[derive(Default)]
 pub(crate) struct Core {
     pub(crate) applied: u64,
-    pub(crate) last_commit: u64,
+    // Latest UTC label, inclusive for a fence and exclusive for SQL coverage.
+    pub(crate) last_time: u64,
+    fenced: bool,
     heap: Arc<RwLock<Heap>>,
 }
 
@@ -152,6 +154,14 @@ enum Bound<'a> {
 }
 
 impl Core {
+    pub(crate) fn commit_floor(&self) -> u64 {
+        self.last_time + u64::from(self.fenced)
+    }
+
+    pub(crate) fn coverage(&self) -> Option<u64> {
+        self.commit_floor().checked_sub(1)
+    }
+
     #[cfg(test)]
     pub fn unfinished(&self) -> Vec<u64> {
         self.heap.read().unwrap().open.iter().copied().collect()
@@ -188,11 +198,11 @@ impl Core {
             return Err("noncontiguous apply");
         }
         let (time, inner) = redo::split(data)?;
-        if time.is_some_and(|t| t < self.last_commit) {
+        if time.is_some_and(|t| t < self.commit_floor()) {
             return Err("decreasing commit time");
         }
         let command = redo::decode_inner(inner)?;
-        if time.is_none() && self.last_commit != 0 && command.is_commit() {
+        if time.is_none() && self.last_time != 0 && command.is_commit() {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
@@ -201,7 +211,8 @@ impl Core {
             return Ok(false);
         }
         if let Some(time) = time {
-            self.last_commit = time;
+            self.last_time = time;
+            self.fenced = redo::is_fence(data);
         }
         self.applied = lsn;
         Ok(true)

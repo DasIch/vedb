@@ -272,7 +272,7 @@ bootstrap for replay.
 ### Timed WAL cutover
 
 This upgrade requires a coordinated offline cutover under [ADR 024](docs/adr/024-format-upgrades.md).
-The journal still uses VED2 frames. Peer traffic now uses VED3 so older
+The journal still uses VED2 frames. Peer traffic now uses VED4 so older
 voters cannot vote or replicate with upgraded voters.
 
 1. Quiesce writes, verify a restorable backup and contiguous archive through
@@ -280,11 +280,13 @@ voters cannot vote or replicate with upgraded voters.
    voters and disable automatic restarts. Preserve the old tools and volumes.
 2. Upgrade all voters and recovery tools together. Start on copies of the
    stopped volumes with clients fenced. The new reader accepts existing WAL
-   and VEC1 checkpoints without conversion. If interrupted before activation,
-   stop every voter and retry from the preserved volumes.
-3. Reopen writes only after checking quorum and reads. The first timed WAL
-   append or VEC2 checkpoint ends safe downgrade for that data. Older tools
-   cannot read either format. After activation, recover with upgraded tools.
+   plus VEC1 and VEC2 checkpoints without conversion. If interrupted before
+   activation, stop every voter and retry from the preserved volumes.
+3. Reopen writes only after checking quorum and reads. The first fence WAL
+   append or VEC3 checkpoint ends safe downgrade to VED3 peers. A server
+   with archiving enabled can append a fence even without SQL traffic.
+   Older VED2 peers also cannot read timed commits or VEC2 checkpoints.
+   After activation, recover with upgraded tools.
    Returning to the preserved cut loses subsequent writes.
 4. Keep the same archive history. Position recovery spans the transition.
    After the first timed commit, create and verify a base at a fresh position
@@ -323,7 +325,8 @@ The builder verifies WAL from bootstrap through the requested entry. It
 joins no cluster and reads no voter files. The byte limit covers the serialized
 image and manifest in memory, excluding the replay heap and transfer buffers.
 VEC2 stores the last commit time, current pages, slot owners and transaction
-outcomes. Page headers rebuild the catalog. The builder conditionally creates
+outcomes. VEC3 uses the same layout with a fence time in place of the
+commit time. Page headers rebuild the catalog. The builder conditionally creates
 `3.base`, verifies it by readback, then publishes `3.manifest` (VEM1) and
 reloads the backup.
 Retry the same command after interruption. Conflicting objects are never
@@ -360,18 +363,27 @@ include all commits tied at 2023-11-14 22:13:20 UTC, run
 vedb archive-restore 4 utc-us:1700000000000000 recovered 6201,6202,6203
 ```
 
-Choose a base whose last timestamped commit is at or before the target.
+Choose a base whose latest commit or fence time is at or before the target.
 Older VEC1 bases still support position restores. Each leader records the
-greater of its clock reading and the last applied commit time in WAL.
+greater of its clock reading and the applied timestamp floor in WAL.
 These labels can repeat across elections and can differ from wall time.
 Use a commit position to separate ties.
 
-Time restore verifies contiguous WAL through the first strictly later
-SQL commit and excludes that commit. The printed position is its immediate
-predecessor, which can be a barrier or provisional write. If the archive
-ends at a commit stamped T, it proves coverage only through T minus one
-microsecond. The command reports that limit and refuses an unproven target.
-Idle time alone never advances coverage.
+Time restore verifies contiguous WAL until a SQL commit strictly after
+the target or a time fence at or after it. Replay excludes later records.
+A commit stamped T proves coverage through T minus one microsecond.
+A fence at T closes T inclusively. Every subsequent commit must be at
+least one microsecond later, even after a leadership change.
+
+With archiving enabled, set `VEDB_ARCHIVE_FRESHNESS_MS` to the desired
+coverage lag in milliseconds (default 60000, minimum 1000). The leader
+samples UTC every third of this interval. At the next check it proposes
+a fence through the current time if the previous sample still needs
+coverage. Each fence occupies one WAL entry and one archive object.
+Every archiving voter attempts a conditional PUT and verifies the object.
+Loss of quorum, low WAL headroom or stalled uploads can delay coverage
+beyond the budget. Restore reports the last proven limit and refuses
+an unverified target.
 
 Record the printed `cluster` and `history` values. Each run generates a fresh
 pair. After success, set `VEDB_CLUSTER_ID` and `VEDB_ARCHIVE_HISTORY` to those

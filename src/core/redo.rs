@@ -46,6 +46,15 @@ impl Command<'_> {
 }
 
 const TIMED: u8 = 2;
+const FENCE: u8 = 3;
+
+pub(crate) fn fence(time: u64) -> Vec<u8> {
+    [&[FENCE][..], &time.to_le_bytes()].concat()
+}
+
+pub(crate) fn is_fence(data: &[u8]) -> bool {
+    matches!(data, [FENCE, ..])
+}
 
 pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64) -> Vec<u8> {
     if !decode(&data).is_ok_and(|command| command.is_commit()) {
@@ -56,6 +65,12 @@ pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64) -> Vec<u8> {
 }
 
 pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
+    if let [FENCE, body @ ..] = data {
+        if body.len() != 8 || matches!(word(body), 0 | u64::MAX) {
+            return Err("invalid time fence");
+        }
+        return Ok((Some(word(body)), &[]));
+    }
     if let [TIMED, body @ ..] = data {
         let (time, inner) = body.split_at_checked(8).ok_or("short commit time")?;
         if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT, ..]) {
