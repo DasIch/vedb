@@ -11,6 +11,7 @@ Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/
 - **T7** Safety and liveness (004, 032). Check invariants at every step and separately check eventual progress once faults cease and prerequisites return.
 - **T8** Real processes (004). Complement simulations with real clients, filesystems, partitions, process kills and restarts to validate shell assumptions.
 - **T9** Exploration bounds (004). Report schedules, fault classes, election paths, isolation workloads and input bounds exercised. Distinguish fixed regressions and bounded exhaustive CI runs from longer randomized campaigns.
+- **T10** Bounded model checking (004, 005, 007, 028). Separate assumptions from checked properties. Derive observations from transitions so violations remain detectable. Verify scenario reachability, including each permitted ambiguous outcome. Check that the default configuration exhausts its documented bounds and negative controls fail for the intended properties.
 
 ## Select evidence by change
 
@@ -22,6 +23,7 @@ Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/
 | Transactions | Generated histories checked against independent isolation models, including ambiguous commits |
 | Raft or membership | DST with generated delivery schedules, partitions, quorum loss and interrupted membership changes |
 | WAL or recovery | DST with crashes, truncation, torn writes and persistence boundaries |
+| Formal model or behavior it covers | Check correspondence under E6, run the affected model checks under T10 and compare witnesses with the corresponding production-code tests |
 | Resource admission | Generated exhaustion and recovery workloads |
 | Network protocol | Real clients and malformed input |
 | Mechanical refactor | Existing relevant regressions |

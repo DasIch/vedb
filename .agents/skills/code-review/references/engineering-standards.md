@@ -45,3 +45,4 @@ Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/
 - **E3** Upgrade and rollback (024). Identify irreversible transitions, activation prerequisites and safe operational recovery steps.
 - **E4** Least privilege (022). Preserve trust boundaries and use established security implementations.
 - **E5** Decision consistency (all affected ADRs). Surface intentional departures for explicit architectural reconsideration. Distinguish accepted invariants from hypotheses awaiting benchmarks.
+- **E6** Formal specification alignment (all affected ADRs). Keep models under `specs/`, their documented assumptions and action mappings, production behavior and deterministic scenarios consistent with the accepted contract. Check changes in either direction. Require an update wherever a change invalidates that correspondence. Explain why an unchanged abstraction still covers the changed behavior.
