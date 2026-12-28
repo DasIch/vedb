@@ -16,6 +16,14 @@ Apply the following checks where relevant, including semantic issues that automa
 - **Server inputs and output**. Trace untrusted lengths and values through parsing, allocation and output. Check logs for sensitive data. Trace upgrade and rollback behavior across mixed-version peers and persisted data.
 - **Maintenance**. Check hot-path allocations, I/O, complexity, portability, dependency features and justification. Verify comments explain invariants.
 
+## Formal specifications
+
+Apply E6 and T10 when a change touches a model, its runner or a contract, implementation path or test it covers. Look for relevant models under `specs/` even when the diff leaves that directory untouched.
+
+- Trace the affected ADR and production paths through the model's actions, guards, assumptions and observable results. Check the reverse mapping for model changes. Flag newly possible production schedules that the model rules out, stale mappings and weakened properties or bounds that hide a regression.
+- For [commit failover](../../../../specs/commit/README.md), follow `Replica::start` and `Replica::drive` through voter persistence, application, delivery and recovery. Compare each witness with the corresponding deterministic Rust case at the same interruption point. Check both uncertain outcomes, row multiplicities and primary versus replica visibility. Record missing counterparts as verification gaps.
+- Run the documented exhaustive check and witness searches on the reviewed snapshot. For model or harness changes, also reproduce the negative controls and identify the violated properties. Verify the documented tool versions, bounds and state counts. Report discrepancies and any checks you could not run. A bounded safety result alone cannot establish Rust correctness or progress.
+
 ## Verification
 
 Select and combine rows from the testing standards for each changed behavior. Run applicable CI checks on the reviewed snapshot, including fmt, Clippy, locked tests and the built server's integration suites where relevant. Report commands, results, exploration bounds and gaps. Distinguish observed failures from plausible risks. Classify findings using the [review rules](../SKILL.md#findings-and-verdict).
