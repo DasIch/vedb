@@ -796,16 +796,27 @@ async fn cancel_with_libpq() {
 #[tokio::test]
 async fn cancel_mid_frame_preserves_row_and_next_command() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
-        Database::open(dir.path()).unwrap(),
-    ))));
+    let mut local = Database::open(dir.path()).unwrap();
+    local.execute("create table t(v int)").unwrap();
+    for value in [1, 3] {
+        local
+            .execute(&format!("insert into t values({value})"))
+            .unwrap();
+    }
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(local))));
     let (backend, key) = cancel::Backend::register().unwrap();
     let (mut writer, mut reader) = tokio::io::duplex(1);
     let mut state = Session::default();
     let write = async {
-        query(&mut writer, "select 1", db.clone(), &mut state, &backend)
-            .await
-            .unwrap();
+        query(
+            &mut writer,
+            "select * from t",
+            db.clone(),
+            &mut state,
+            &backend,
+        )
+        .await
+        .unwrap();
         query(&mut writer, "select 2", db, &mut state, &backend)
             .await
             .unwrap();
@@ -819,6 +830,10 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             let n = reader.read_u32().await.unwrap();
             let mut body = vec![0; n as usize - 4];
             reader.read_exact(&mut body).await.unwrap();
+            if *tag == b'D' {
+                // The buffered second row (3) must not leak into the next response.
+                assert_eq!(&body[6..], if i == 1 { b"1" } else { b"2" });
+            }
             if *tag == b'E' {
                 assert!(body.windows(6).any(|s| s == b"C57014"));
             }
