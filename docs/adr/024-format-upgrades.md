@@ -162,3 +162,19 @@ length and ordered catalog changes. Each change includes its version and
 writer ID (zero for autocommit), a one-byte payload length and the catalog
 row. The base's outcome map governs both catalog and data visibility.
 An older base can cross the switch by replaying the contiguous suffix.
+
+### Table access records
+
+[Table access activation](../upgrades.md#table-access) uses field 1002
+(reader 1, protected 3) and VED7 framing for the first append and
+post-activation traffic. It also requires catalog support. The first
+access record persists this decision, including for aborted transactions.
+
+In opcodes 32 and 33 and the VEC5 catalog section, an access record adds
+byte 0x80 immediately before the old name length and ten bytes after
+the column name. These are an operation (1 owner, 2 grant, 3 revoke),
+privilege bits (1 SELECT, 2 INSERT, 3 both, 7 ALL, 0 for owner), and a
+little-endian u64 cluster role ID. Zero denotes PUBLIC on grants and
+revocations. Authenticated CREATE includes an owner. Later access changes
+use identical old and new names, scoped by database, root and version.
+The previous encodings remain valid for unowned CREATE, rename and drop.

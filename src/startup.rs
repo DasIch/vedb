@@ -48,7 +48,7 @@ pub(super) async fn reject(conn: &mut Connection, fields: &[u8]) -> io::Result<(
 pub(super) async fn negotiate(
     socket: TcpStream,
     auth: Option<&auth::Auth>,
-) -> io::Result<Option<(Connection, DatabaseId, Option<vedb::RoleId>)>> {
+) -> io::Result<Option<(Connection, DatabaseId, Option<auth::Identity>)>> {
     let mut conn: Connection = BufWriter::new(Box::new(socket));
     let mut secure = false;
     for _ in 0..3 {

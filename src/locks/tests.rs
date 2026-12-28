@@ -278,3 +278,88 @@ async fn cancel_and_pipeline_limit_remove_waiters() {
         );
     }
 }
+
+#[tokio::test]
+async fn unauthorized_locks_do_not_enter_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Server::Local(Arc::new(tokio::sync::Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    )));
+    let mut owner = Session::default().authenticated(vedb::RoleId::new(1).unwrap());
+    db.execute_in(&mut owner, "create table t(v int)")
+        .await
+        .unwrap();
+    let manager = Manager::default();
+    let mut locks = Locks::new(manager.clone(), 1);
+    let mut other = Locks::new(manager, 2);
+    let mut reader = Session::default().authenticated(vedb::RoleId::new(2).unwrap());
+    let (_tx, rx) = watch::channel(false);
+    let (mut socket, _peer) = tokio::io::duplex(8192);
+    db.execute_in(&mut owner, "begin").await.unwrap();
+    locks
+        .execute(
+            &mut socket,
+            &db,
+            &mut owner,
+            "lock table t in access share mode".into(),
+            rx.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    for sql in [
+        "lock table t nowait",
+        "drop table t",
+        "alter table t rename to u",
+    ] {
+        db.execute_in(&mut reader, "begin").await.unwrap();
+        db.execute_in(&mut reader, "set local lock_timeout='50ms'")
+            .await
+            .unwrap();
+        let err = other
+            .execute(&mut socket, &db, &mut reader, sql.into(), rx.clone(), false)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "42501");
+        assert_eq!(reader.status(), b'E');
+        db.execute_in(&mut reader, "rollback").await.unwrap();
+    }
+    db.execute_in(&mut owner, "commit").await.unwrap();
+    locks.release();
+    for (rights, expected) in [
+        ("select", [true, false, false]),
+        ("insert", [true, true, false]),
+        ("all", [true, true, true]),
+    ] {
+        db.execute_in(&mut owner, "revoke all on t from public")
+            .await
+            .unwrap();
+        db.execute_in(&mut owner, &format!("grant {rights} on t to public"))
+            .await
+            .unwrap();
+        for (mode, permit) in ["access share", "row exclusive", "access exclusive"]
+            .into_iter()
+            .zip(expected)
+        {
+            db.execute_in(&mut reader, "begin").await.unwrap();
+            let sql = format!("lock table t in {mode} mode");
+            assert_eq!(
+                other
+                    .execute(
+                        &mut socket,
+                        &db,
+                        &mut reader,
+                        (&sql).into(),
+                        rx.clone(),
+                        false
+                    )
+                    .await
+                    .is_ok(),
+                permit
+            );
+            db.execute_in(&mut reader, "rollback").await.unwrap();
+            other.release();
+        }
+    }
+}

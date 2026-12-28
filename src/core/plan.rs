@@ -27,7 +27,10 @@ impl Heap {
         };
         let mut result = ResultSet::empty();
         match &statement {
-            Bound::Scan(binding, ..) => result.column = Some(binding.column.clone()),
+            Bound::Scan(binding, ..) => {
+                result.column = Some(binding.column.clone());
+                result.relation = Some(binding.relation);
+            }
             Bound::Scalar(value, alias) => {
                 result.column = Some(alias.clone());
                 if matches!(value, sql::Value::Text(_)) {
@@ -147,6 +150,10 @@ impl Heap {
             Bound::Catalog(change) => {
                 result.tag = if change.before.is_empty() {
                     "CREATE TABLE"
+                } else if matches!(change.edit, Some(Edit::Grant(..))) {
+                    "GRANT"
+                } else if matches!(change.edit, Some(Edit::Revoke(..))) {
+                    "REVOKE"
                 } else if change.after.is_empty() {
                     "DROP TABLE"
                 } else {
@@ -157,6 +164,7 @@ impl Heap {
                 // Old voters understand the original autocommit CREATE image
                 // until the first catalog operation switches the history.
                 let redo = if writer.is_none()
+                    && !change.has_access()
                     && change.before.is_empty()
                     && self.catalog.records.is_empty()
                 {

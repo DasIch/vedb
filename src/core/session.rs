@@ -4,6 +4,7 @@ pub struct Session {
     pub(super) timeout: u32,
     pub(super) pending_timeout: Option<u32>,
     pub(super) local_timeout: Option<u32>,
+    pub(super) admin: bool,
     pub(super) role: Option<RoleId>,
     pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     pub(super) database: DatabaseId,
@@ -37,9 +38,16 @@ impl Session {
     }
 
     pub fn authenticated(mut self, role: RoleId) -> Self {
+        self.admin = false;
         self.role = Some(role);
         self
     }
+    pub fn administrator(mut self, role: RoleId) -> Self {
+        self.role = Some(role);
+        self.admin = true;
+        self
+    }
+
     pub fn role(&self) -> Option<RoleId> {
         self.role
     }

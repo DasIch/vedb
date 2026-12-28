@@ -14,7 +14,7 @@ Set environment variables before starting each server.
 By default anyone on the local host can connect without authentication.
 To accept remote connections, configure all three settings below on every
 voter before opening access. Both SQL ports then require TLS and SCRAM.
-All logins have the same privileges. SQL ports reject replication requests.
+SQL ports reject replication requests. Check the [table access upgrade](upgrades.md#table-access) before enabling authentication on existing data.
 
 | Setting | Contents |
 | --- | --- |
@@ -32,11 +32,14 @@ binding can use SCRAM-SHA-256 inside TLS. VEDB accepts PostgreSQL SSLRequest.
 Use one administrator-controlled file per cluster. The header contains
 the decimal cluster ID (0 for standalone). Each following line contains a
 permanent role ID, login name and PostgreSQL SCRAM verifier separated by
-whitespace. Replace the placeholders in this example for cluster 42.
+whitespace. Append the optional fourth field `admin` only for SQL administrators.
+Replace the placeholders in this example for cluster 42.
 
 ```text
 VEDB-SQL-1 42
 7 app SCRAM-SHA-256$4096:<salt>$<stored-key>:<server-key>
+8 reader SCRAM-SHA-256$4096:<salt>$<stored-key>:<server-key>
+9 manager SCRAM-SHA-256$4096:<salt>$<stored-key>:<server-key> admin
 ```
 
 - Use unique nonzero unsigned 64-bit IDs. Never reuse an ID.
@@ -50,6 +53,26 @@ VEDB-SQL-1 42
 Back up the registry separately. Raft and archive backups do not include
 it. Provision it before starting replacement voters. After a restore,
 update the header for the new cluster.
+
+### Table privileges
+
+Every login can create a table. Its creator owns it and initially has all
+table privileges. Other logins start with none. Only the owner or an SQL
+administrator can grant or revoke privileges, rename or drop a table.
+An administrator can bypass all table checks and assign ownership to a
+different login. No login is an administrator by default. Keep administrative
+credentials separate from applications. This designation gives no authority
+over peer or archive operations.
+
+Use the [table privilege statements](postgresql-18.md#table-privileges)
+on the primary. Keep role IDs stable through credential rotation, renames
+and restore. Privileges belong to the ID. Removing a registry entry blocks
+new logins but leaves the ID on disk. Transfer ownership and revoke grants
+before retiring a role. End existing connections when removing a login or
+changing its administrator status, which VEDB reads at authentication.
+
+Without the registry, loopback clients share one development identity.
+It can use unowned tables only, and cannot issue privilege statements.
 
 ### Rotate credentials
 

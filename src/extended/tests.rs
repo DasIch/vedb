@@ -240,3 +240,93 @@ async fn exercise() {
         .unwrap();
     assert_eq!(rows.pull(&mut [0; 16]).unwrap(), 2);
 }
+
+#[tokio::test]
+async fn revoked_access_rechecks_statement_portal_and_suspended_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Server::Local(Arc::new(Mutex::new(
+        vedb::Database::open(dir.path()).unwrap(),
+    )));
+    let mut owner = Session::default().authenticated(vedb::RoleId::new(1).unwrap());
+    for sql in [
+        "create table t(v int)",
+        "insert into t values(1)",
+        "insert into t values(2)",
+        "grant all on t to public",
+    ] {
+        db.execute_in(&mut owner, sql).await.unwrap();
+    }
+    let mut reader = Session::default().authenticated(vedb::RoleId::new(2).unwrap());
+    let pool = Arc::new(Semaphore::new(1 << 20));
+    let mut extended = Extended::new(crate::locks::Locks::new(
+        crate::locks::Manager::default(),
+        1,
+    ));
+    let (writer, _peer) = tokio::io::duplex(8192);
+    let mut conn: Connection = BufWriter::new(Box::new(writer));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let bind = (b'B', &b"p\0s\0\0\0\0\0\0\0"[..]);
+    let insert = (b'B', &b"i\0w\0\0\0\0\0\0\0"[..]);
+    let execute = (b'E', &b"p\0\0\0\0\x01"[..]);
+    for msg in [
+        (b'P', &b"s\0select * from t\0\0\0"[..]),
+        (b'P', b"w\0insert into t values (3)\0\0\0"),
+        bind,
+        insert,
+        execute,
+    ] {
+        assert!(
+            extended
+                .process(&mut conn, &db, &mut reader, &pool, msg, &rx)
+                .await
+                .is_ok()
+        );
+    }
+    db.execute_in(&mut owner, "revoke all on t from public")
+        .await
+        .unwrap();
+    for msg in [
+        (b'D', &b"Ss\0"[..]),
+        (b'D', b"Pp\0"),
+        (b'B', b"q\0s\0\0\0\0\0\0\0"),
+        (b'B', b"j\0w\0\0\0\0\0\0\0"),
+        execute,
+        (b'E', b"i\0\0\0\0\0"),
+    ] {
+        let Err(Failure::Sql(e)) = extended
+            .process(&mut conn, &db, &mut reader, &pool, msg, &rx)
+            .await
+        else {
+            panic!("authorized after revoke")
+        };
+        assert_eq!(e.code, "42501");
+    }
+    extended.sync(&db, &mut reader).await.unwrap();
+    let mut set = db.execute_in(&mut owner, "select * from t").await.unwrap();
+    assert_eq!(set.pull(&mut [0; 8]).unwrap(), 2);
+
+    // Followers can apply drop/recreate despite local portal locks.
+    db.execute_in(&mut owner, "grant select on t to public")
+        .await
+        .unwrap();
+    assert!(
+        extended
+            .process(&mut conn, &db, &mut reader, &pool, bind, &rx)
+            .await
+            .is_ok()
+    );
+    for sql in [
+        "drop table t",
+        "create table t(v int)",
+        "grant select on t to public",
+    ] {
+        db.execute_in(&mut owner, sql).await.unwrap();
+    }
+    let Err(Failure::Sql(e)) = extended
+        .process(&mut conn, &db, &mut reader, &pool, execute, &rx)
+        .await
+    else {
+        panic!("authorized stale portal")
+    };
+    assert_eq!(e.code, "42501");
+}

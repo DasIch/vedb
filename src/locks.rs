@@ -35,6 +35,7 @@ impl Default for Manager {
 pub struct Locks {
     manager: Manager,
     owner: Owner,
+    auth: Option<Arc<crate::auth::Auth>>,
     pub pending: Cursor<Vec<u8>>,
 }
 
@@ -42,9 +43,25 @@ impl Locks {
     pub fn new(manager: Manager, pid: u32) -> Self {
         Self {
             manager,
+            auth: None,
             owner: Owner(pid),
             pending: Cursor::default(),
         }
+    }
+
+    pub fn with_auth(mut self, auth: Option<Arc<crate::auth::Auth>>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub async fn resolve(&self, query: Query) -> Query {
+        if let Some(auth) = &self.auth
+            && let Some(name) = query.target_role()
+            && let Some(id) = auth.resolve(&name).await
+        {
+            return query.with_grantee(id);
+        }
+        query
     }
 
     pub fn release(&mut self) {
@@ -137,6 +154,18 @@ impl Locks {
                 }
                 None => [None, None],
             };
+            // An unauthorized exclusive waiter would block subsequent
+            // readers even if the table holder never released its lock.
+            if state.role().is_some()
+                && requests[0].is_some()
+                && let Some(check) = query.before_wait()
+                && let Err(error) = db
+                    .execute_cancellable(state, self.resolve(check).await, cancel.clone())
+                    .await
+            {
+                self.release();
+                return Err(error);
+            }
             for (key, mode, nowait) in requests.into_iter().flatten() {
                 if !state.permits_table_lock(mode) {
                     continue;
@@ -159,7 +188,9 @@ impl Locks {
                 query = query.with_lock_grant();
             }
         }
-        let result = db.execute_cancellable(state, query, cancel).await;
+        let result = db
+            .execute_cancellable(state, self.resolve(query).await, cancel)
+            .await;
         if result.is_err() {
             self.release();
         }

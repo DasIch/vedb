@@ -114,6 +114,74 @@ impl Sim {
 }
 
 #[test]
+fn access_rollout_and_revocation_across_leader_loss() {
+    let login = |id| Session::default().authenticated(crate::RoleId::new(id).unwrap());
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut owner = login(1);
+        sim.sql(leader, &mut owner, "select 1");
+        sim.tick();
+        let mut old = Message {
+            from: 3,
+            to: 1,
+            term: sim.members[leader].node.voter.leader_term().unwrap(),
+            ..Default::default()
+        };
+        old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+        old.mut_unknown_fields().add_varint(1001, 1);
+        sim.cut = Some(2);
+        assert!(sim.members[leader].compatible(&old));
+        assert_eq!(
+            sim.try_sql(leader, &mut owner, "create table t(v int)")
+                .unwrap_err()
+                .code,
+            "0A000"
+        );
+        sim.cut = None;
+        sim.sql(leader, &mut owner, "select 1");
+        sim.tick();
+        sim.begin_query(leader, &mut owner, "create table t(v int)");
+        while !sim.messages.iter().any(|m| format::magic(m) == b"VED7") {
+            sim.deliver();
+        }
+        let first = sim
+            .messages
+            .iter()
+            .find(|m| format::magic(m) == b"VED7")
+            .unwrap();
+        let mut bytes = vec![];
+        write_frame(&mut bytes, first, 19).unwrap();
+        assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
+        let decision = sim.tick().unwrap().unwrap();
+        decision.reply.unwrap();
+        owner = decision.session;
+        assert!(!sim.members[leader].compatible(&old));
+        for sql in [
+            "insert into t values(42)",
+            "grant select on t to public",
+            "begin",
+            "revoke select on t from public",
+        ] {
+            sim.sql(leader, &mut owner, sql);
+        }
+        assert_eq!(sim.sql(leader, &mut login(2), "select * from t"), [42]);
+        if commit {
+            sim.sql(leader, &mut owner, "commit");
+        }
+        sim.crash(leader);
+        let successor = sim.elect();
+        let result = sim.try_sql(successor, &mut login(2), "select * from t");
+        if commit {
+            assert_eq!(result.unwrap_err().code, "42501");
+        } else {
+            assert_eq!(result.unwrap(), [42]);
+        }
+        assert_eq!(sim.sql(successor, &mut login(1), "select * from t"), [42]);
+    }
+}
+
+#[test]
 fn restored_voters_start_at_the_sql_cut_with_fresh_membership() {
     use raft::Storage;
 
