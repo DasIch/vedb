@@ -27,15 +27,17 @@ fn now() -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct Recovery {
     seeded: bool,
+    checkpoint: u64,
     replayed: u64,
     elapsed: Duration,
 }
 
 impl Recovery {
-    pub(crate) fn new(origin: u64, replayed: u64, started: Instant) -> Self {
+    pub(crate) fn new(seed: u64, origin: u64, through: u64, started: Instant) -> Self {
         Self {
-            seeded: origin != 0,
-            replayed,
+            seeded: seed != 0 && seed == origin,
+            checkpoint: if origin > seed { origin } else { 0 },
+            replayed: through - origin,
             elapsed: started.elapsed(),
         }
     }

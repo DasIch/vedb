@@ -78,6 +78,7 @@ Use whole bytes or append a case-sensitive unit. For example, `64MiB`,
 | `VEDB_ENGINE_BYTES` | `512MiB` | Growth threshold for the in-memory log and heap |
 | `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
 | `VEDB_DIRTY_BYTES` | Half the heap cache, rounded down to at least one page | Maximum dirty frames before synchronous writeback |
+| `VEDB_CHECKPOINT_BYTES` | `64MiB` | Separate staging budget for a local checkpoint, including up to 1 MiB for metadata |
 | `VEDB_WAL_BYTES` | `1GiB` | Retained journal threshold, including prior segments |
 | `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
 
@@ -122,9 +123,9 @@ before waiting on clients. Each voter keeps a private `heap.v1` file.
 Protect it like the journal. Embedded callers must release streaming
 results before reopening the directory.
 
-At startup, VEDB replays the seed and committed journal, reuses matching
-pages and repairs missing, stale or torn pages. Keep the seed and **all**
-journal segments even after a heap sync. Reloads check the page's log
+At startup, VEDB restores a local checkpoint or the original seed, applies
+the committed suffix and repairs missing, stale or torn pages. Keep the
+seed and **all** journal segments even after a heap sync. Reloads check the page's log
 position and checksum. Only committed Raft entries change pages. They
 can include inserts awaiting SQL commit. Followers preserve open writers
 across restarts. A new leader aborts unresolved writers before serving SQL.
@@ -136,9 +137,31 @@ page metadata, kernel cache and offline replay.
 
 For [heap recovery](adr/013-recovery-and-torn-writes.md#local-heap-repair),
 `reused` counts matching pages and `syncs` counts successful heap syncs.
-VEDB syncs after seed restore, after recovery and after an apply batch
-brings pending images to at least 256. `first_images` counts each page's
+VEDB syncs at checkpoints, after seed restore, after recovery and after
+an apply batch brings pending images to at least 256. `first_images` counts each page's
 first committed image per group, even across evictions.
+
+### Local restart checkpoints
+
+Each voter attempts a checkpoint every 1,024 applied entries. Set
+`VEDB_CHECKPOINT_ENTRIES` to an integer count or zero to stop new
+checkpoints. Existing checkpoints still load. Size the staging budget for
+one full image plus 1 MiB of metadata and leave disk space for the previous
+copy during publication. Capturing and syncing an image pauses apply locally.
+Watch for skipped checkpoint diagnostics if staging space runs low.
+
+Protect `checkpoint.v1` like the journal. Startup checks the file, member
+identity and journal history before restoring the heap and membership.
+A missing file causes full replay from the original seed or empty state.
+A damaged, mismatched or oversized file stops startup. Check the volume
+identity and staging limit first. With the server stopped and the complete
+original journal and seed available, move the suspect checkpoint aside
+and restart. VEDB ignores interrupted writes in `checkpoint.tmp`.
+
+The journal still supplies Raft history for peer catch-up and archive
+uploads. Checkpoints never authorize journal deletion. Older binaries
+ignore these local files. The existing [format upgrade](upgrades.md)
+and backup procedures still apply.
 
 ## Observe replication and recovery
 
@@ -147,6 +170,10 @@ VEDB sends OTLP/HTTP JSON to a local collector by default. Configure
 loopback IP and port. The exporter appends `/v1/metrics` and `/v1/traces`.
 Use a local sidecar for authenticated remote forwarding. An invalid endpoint
 disables export with a diagnostic. Set `OTEL_SDK_DISABLED=true` to opt out.
+
+Check `vedb.recovery.checkpoint` for the restored local index, or zero
+when no local checkpoint loaded. `vedb.recovery.replayed` counts prior
+entries applied after that point. All retained WAL is still scanned.
 
 Compare `vedb.raft.committed` with `vedb.raft.applied` to diagnose delayed
 replay. A lower `vedb.archive.verified` indicates archive lag. Check

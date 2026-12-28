@@ -337,6 +337,63 @@ fn replacement_requires_surviving_quorum() {
     }
 }
 
+// Use the simulator's persisted WAL at the exact learner, joint or
+// retired-member transition, before delivering another packet.
+fn check_membership_checkpoint(node: &Node<Disk>) {
+    use crate::{
+        database::checkpoint_tests::{CUTS, interrupt},
+        journal::checkpoint::Step,
+    };
+    let id = node.voter.id();
+    let identity = format!("{id} 17");
+    let store = || MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
+    for cut in CUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut journal = Journal::open_member(path, &store(), Some(&identity)).unwrap();
+        journal.append(&node.journal.durable).unwrap();
+        journal.sync().unwrap();
+        let err = journal
+            .publish(&node.core, &node.voter, interrupt(Some(cut)))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "crash");
+        drop(journal);
+
+        let restored = store();
+        let mut journal = Journal::open_member(path, &restored, Some(&identity)).unwrap();
+        let core = journal
+            .restore(heap_file::open(path).unwrap(), None)
+            .unwrap();
+        let published = matches!(cut, Step::Rename | Step::Directory);
+        assert_eq!(core.applied, if published { node.core.applied } else { 0 });
+        let mut replica = Replica::recover(id, restored, journal).unwrap();
+        replica.node.core = core;
+        replica.drive(|_| {}).unwrap();
+        let recovered = &replica.node;
+        assert_eq!(recovered.core.applied, node.core.applied);
+        assert_eq!(recovered.core.open_count(), node.core.open_count());
+        assert_eq!(
+            recovered.core.checkpoint(8192).unwrap(),
+            node.core.checkpoint(8192).unwrap()
+        );
+        let mut actual = recovered.voter.membership();
+        let mut expected = node.voter.membership();
+        for conf in [&mut actual, &mut expected] {
+            conf.voters.sort_unstable();
+            conf.voters_outgoing.sort_unstable();
+        }
+        assert_eq!(actual, expected);
+        assert!(recovered.voter.retired_ids().eq(node.voter.retired_ids()));
+        drop(replica);
+
+        if published {
+            // Keep an identical WAL while changing the member/cluster identity.
+            std::fs::write(path.join("member"), "1 18").unwrap();
+            assert!(Journal::open_member(path, &store(), Some("1 18")).is_err());
+        }
+    }
+}
+
 #[test]
 fn resume_membership_and_fence_returned_disk() {
     for joint in [false, true] {
@@ -344,6 +401,9 @@ fn resume_membership_and_fence_returned_disk() {
         assert_eq!(sim.elect(), 0);
         let mut s = Session::default();
         sim.sql(0, &mut s, "create table t(v int)");
+        let mut pending = Session::default();
+        sim.sql(0, &mut pending, "begin");
+        sim.sql(0, &mut pending, "insert into t values(41)");
         sim.sql(0, &mut s, "insert into t values(7)");
         let retired = std::mem::replace(&mut sim.members[1], reopen(5, Disk::default()));
         sim.members[1].tick(|m| sim.messages.push_back(m));
@@ -362,6 +422,8 @@ fn resume_membership_and_fence_returned_disk() {
         let c = sim.members[0].node.voter.membership();
         assert_eq!(c.voters_outgoing.is_empty(), !joint);
         assert!(joint || c.learners == [5]);
+        assert_eq!(sim.members[0].node.core.open_count(), 1);
+        check_membership_checkpoint(&sim.members[0].node);
         sim.messages.clear();
         for r in &mut sim.members {
             *r = reopen(r.node.voter.id(), std::mem::take(&mut r.node.journal));
@@ -374,6 +436,7 @@ fn resume_membership_and_fence_returned_disk() {
             assert!(r.node.voter.retired(2));
             assert_eq!(r.node.voter.membership().voters.len(), 3);
         }
+        check_membership_checkpoint(&sim.members[0].node);
         let active = std::mem::replace(&mut sim.members[1], reopen(2, retired.node.journal));
         sim.cut = Some(0);
         for _ in 0..80 {

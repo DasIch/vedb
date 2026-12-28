@@ -17,6 +17,7 @@ pub(crate) trait Backing: Send + Sync {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum SyncPoint {
     RestoredSeed,
+    Checkpoint,
     EndOfRecovery,
     AppliedBatch,
 }

@@ -61,12 +61,12 @@ fn fenced() -> Diagnostic {
 }
 
 impl<W: Wal> Replica<W> {
-    fn recover(id: u64, store: MemStorage, journal: W) -> io::Result<Self> {
+    fn recover(id: u64, store: MemStorage, mut journal: W) -> io::Result<Self> {
         Ok(Self {
             node: Node {
                 monitor: None,
                 clock: super::utc_micros,
-                voter: Voter::recover(id, store)?,
+                voter: Voter::recover(id, store, journal.resume())?,
                 journal,
                 core: Core::default(),
                 failed: false,
@@ -429,14 +429,11 @@ impl Cluster {
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
         let (id, mut identity) = peers.identity(path, id, cluster, bootstrap)?;
         let (index, seed) = Self::load_seed(path, &mut identity, &store)?;
-        let journal = Journal::open_member(path, &store, Some(&identity))?;
+        let mut journal = Journal::open_member(path, &store, Some(&identity))?;
         // Seed replay may evict and write pages. Hold the journal directory
         // lock before touching any shared data file.
         let pages = heap_file::open(path)?;
-        let core = match &seed {
-            Some(image) => Core::restore_into(index, image, pages)?,
-            None => Core::with_pages(pages),
-        };
+        let core = journal.restore(pages, seed.as_deref().map(|image| (index, image)))?;
         let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
         if let Some(uploader) = &archive {
@@ -444,7 +441,7 @@ impl Cluster {
             replica.fences = Some(FenceSchedule::configured()?);
         }
         replica.rollout.requested = reader.is_some();
-        replica.restored = core.applied != 0;
+        replica.restored = index != 0;
         let origin = core.applied;
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
@@ -460,7 +457,7 @@ impl Cluster {
             Some(cluster),
             id,
             archive.as_ref(),
-            Recovery::new(origin, applied - origin, started),
+            Recovery::new(index, origin, applied, started),
             applied,
         );
         replica.pause_file = std::env::var_os("VEDB_TEST_PAUSE_APPLY_FILE").map(Into::into);

@@ -196,7 +196,8 @@ def lagging_replica(leader, follower):
 
 
 def start(i, bootstrap=False):
-    env = dict(os.environ, VEDB_TRANSFER="1", VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
+    env = dict(os.environ, VEDB_CHECKPOINT_ENTRIES="8" if bootstrap else "1",
+               VEDB_TRANSFER="1", VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_NODE_ID=str(i), VEDB_REPLICA_PORT=str(replicas[i]),
                VEDB_TEST_PAUSE_APPLY_FILE=str(Path(root) / str(i) / "pause"), VEDB_PORT=str(ports[i]),
                VEDB_DATA_DIR=str(Path(root) / str(i)), VEDB_RAFT_PORT=str(targets[i]),
                VEDB_PEERS=",".join(str(port(p)) for p in proxies))
@@ -265,6 +266,36 @@ def switchover(leader):
     assert sql(ports[target], read).stdout.splitlines() == list(map(str, rows + [2001]))
     print(f"transfer {leader} -> {target}, {len(ack)} acknowledged pairs", flush=True)
     return target
+
+
+def checkpoint_with_open_writer(leader):
+    endpoint = ports[leader]
+    sql(endpoint, "create table t(v int)").check_returncode()
+    args = ["psql", "-d", "postgres", "-XAtq", "-v", "ON_ERROR_STOP=1",
+            "-h", HOST, "-p", str(endpoint)]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=dict(os.environ, PGSSLMODE="disable", PGGSSENCMODE="disable")) as writer:
+        try:
+            writer.stdin.write(b"begin; insert into t values(41); select * from t;\n")
+            writer.stdin.flush()
+            assert select.select([writer.stdout], [], [], 5)[0]
+            assert writer.stdout.readline() == b"41\n"
+            # Quorum barriers advance the log to a fresh checkpoint. The
+            # second session's insert must be recovered from its suffix.
+            path = Path(root) / str(leader) / "checkpoint.v1"
+            before = path.read_bytes()
+            for _ in range(8):
+                sql(endpoint, "select 1").check_returncode()
+                if path.read_bytes() != before:
+                    break
+            else:
+                raise AssertionError("checkpoint failed to advance")
+            snapshot = path.read_bytes()
+            sql(endpoint, "insert into t values(42)").check_returncode()
+            assert path.read_bytes() == snapshot
+            kill(leader)
+        finally:
+            writer.terminate()
 
 
 def replace_volume(leader):
@@ -368,9 +399,7 @@ with tempfile.TemporaryDirectory() as root:
             "commit").check_returncode()
         lagging_replica(leader, next(i for i in nodes if i != leader))
         read = "select * from t"
-        sql(ports[leader], "create table t(v int)", "begin", "insert into t values (42)",
-            "commit").check_returncode()
-        kill(leader)
+        checkpoint_with_open_writer(leader)
         successor = primary(processes)
         check_database(ports[successor])
         assert sql(ports[successor], "select * from original").returncode != 0

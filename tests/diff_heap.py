@@ -1,6 +1,7 @@
 """Exercise the shared cache through libpq, then kill and replay the journal."""
 
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -18,7 +19,8 @@ from wire import packet
 @contextmanager
 def server(data):
     env = dict(os.environ, VEDB_PORT="0", VEDB_DATA_DIR=data,
-               VEDB_HEAP_BYTES="8KiB", VEDB_DIRTY_BYTES="4KiB")
+               VEDB_HEAP_BYTES="8KiB", VEDB_DIRTY_BYTES="4KiB",
+               VEDB_CHECKPOINT_ENTRIES="1024")
     with subprocess.Popen(["target/debug/vedb"], env=env,
                           stdout=subprocess.PIPE, text=True) as db:
         clients = []
@@ -129,9 +131,18 @@ if __name__ == "__main__":
             assert len(original) == 4096 and any(original[2048:])
             file.seek(2048)
             file.write(bytes(2048))
-        with server(data) as clients:
-            stats = verify(clients, acknowledged)
-            assert int(stats["reused"]) > 0
-            assert int(stats["syncs"]) == 1
-            with heap.open("rb") as file:
-                assert file.read(4096) == original
+        # Compare the same torn heap and WAL with and without a checkpoint.
+        # Full replay syncs at recovery end. Restoring a checkpoint first
+        # syncs the repaired base, then the remaining suffix at recovery end.
+        assert Path(data, "checkpoint.v1").is_file()
+        with tempfile.TemporaryDirectory() as full:
+            for segment in Path(data).glob("*.wal"):
+                shutil.copyfile(segment, Path(full, segment.name))
+            shutil.copyfile(heap, Path(full, "heap.v1"))
+            for directory, syncs in [(full, 1), (data, 2)]:
+                with server(directory) as clients:
+                    stats = verify(clients, acknowledged)
+                    assert int(stats["reused"]) > 0
+                    assert int(stats["syncs"]) == syncs
+                    with Path(directory, "heap.v1").open("rb") as file:
+                        assert file.read(4096) == original
