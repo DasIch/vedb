@@ -13,7 +13,7 @@ def observe(result):
                      for i in range(result.ntuples)])
 
 
-def run(target, seed):
+def run(target, seed, postgres):
     rng = random.Random(seed)
     conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
     try:
@@ -40,6 +40,10 @@ def run(target, seed):
                   "select a,b,c from t where (a > 0 and b is null) or c < 0",
                   "select f, a = null as x from t where a <> 0",
                   "select -2::int4, +3::int8, null::boolean is unknown, false is not unknown",
+                  "select 2147483648 as big", "select (2147483648)",
+                  "select false and (32768::int2 = 1)", "select true or (32768::int2 = 1)",
+                  "select 1 where true or 'bad'::text::bool",
+                  "select 1 where false and 'bad'::text::bool",
                   "select null, true, 'yes'::bool, '123'::int2, '42'::bigint",
                   "select cast(null as bytea), 'null'::text, false::int4"]:
             yield sql(q)
@@ -61,6 +65,18 @@ def run(target, seed):
             query = f"select * from {table}"
             yield sql(query)
             yield query, observe(conn.exec_params(query.encode(), [], result_format=1))
+        yield sql("create table digits(v text)")
+        for oid in [None, [0], [23]]:
+            result = conn.exec_params(b"insert into digits values($1)", [b"0012"], param_types=oid)
+            if oid == [23]:
+                yield "explicit int4", observe(result)
+            elif postgres:
+                assert result.status == pq.ExecStatus.COMMAND_OK
+                assert observe(conn.exec_(b"select * from digits"))[-1][-1] == [b"0012"]
+            else:
+                assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"0A000"
+                assert observe(conn.exec_(b"select * from digits"))[-1] == []
+        assert observe(conn.exec_(b"select * from digits"))[-1][-1] == [b"12"]
         yield "NULL", observe(conn.exec_params(b"SELECT $1::int4", [None], result_format=1))
         yield "prepare", observe(conn.prepare(b"scan", b"select * from t"))
         for finish in ["rollback", "commit"]:
@@ -77,6 +93,6 @@ def run(target, seed):
 if __name__ == "__main__":
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 68
     with servers() as targets:
-        streams = [run(t, seed) for t in targets]
+        streams = [run(t, seed, i == 0) for i, t in enumerate(targets)]
         for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
             assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"

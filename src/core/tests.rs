@@ -20,6 +20,35 @@ fn rows(core: &Core, session: &Session) -> Vec<i32> {
     rows
 }
 
+#[test]
+fn legacy_literal_names_still_project_the_column() {
+    for name in ["true", "false", "null"] {
+        let mut core = Core::default();
+        let mut session = Session::default();
+        let sql = format!("create table t({name} int)");
+        assert_eq!(
+            step(&mut core, &mut session, &sql).err().unwrap().code,
+            "42601"
+        );
+        // Replay an old autocommit CREATE image with a now-reserved name.
+        let page = catalog::empty_page(1, "t", name);
+        core.apply_committed(
+            1,
+            &redo::Command::Image(session.database, 0, &page, None).encode(),
+        )
+        .unwrap();
+        step(&mut core, &mut session, "insert into t values(0)").unwrap();
+        step(&mut core, &mut session, "insert into t values(NULL)").unwrap();
+        let mut result = step(&mut core, &mut session, &format!("select {name} from t")).unwrap();
+        assert_eq!(result.fields[0].name, name);
+        let mut buf = [vec![], vec![]];
+        for value in [sql::Scalar::Integer(0), sql::Scalar::Null] {
+            assert_eq!(result.pull_rows(&mut buf).unwrap(), Some(1));
+            assert_eq!(buf[0], [value]);
+        }
+    }
+}
+
 #[hegel::test]
 fn proposed_changes_are_invisible_until_apply(tc: TestCase) {
     let value = tc.draw(gs::integers::<i32>());
@@ -876,6 +905,10 @@ fn typed_projections_and_predicates() {
         assert_eq!(set.pull_rows(&mut batch).unwrap(), Some(1), "{q}");
         assert_eq!(batch[0], expected);
     }
+    for q in ["select 32768::int2", "select 2147483648::int4"] {
+        let mut set = step(&mut core, &mut session, q).unwrap();
+        assert_eq!(set.pull_rows(&mut [vec![]]).unwrap_err().code, "22003");
+    }
     for (q, code) in [
         ("insert into t(a,a) values(1,2)", "42701"),
         ("create table u(a int,a text)", "42701"),
@@ -884,8 +917,6 @@ fn typed_projections_and_predicates() {
         ("select 'yes'::int", "22P02"),
         ("select 'o'::bool", "22P02"),
         ("select '99999999999999999999'::int8", "22003"),
-        ("select 32768::int2", "22003"),
-        ("select 2147483648::int4", "22003"),
         ("select 1::bytea", "42846"),
         ("select 1::xyz", "42704"),
         ("select b from t where a", "42804"),

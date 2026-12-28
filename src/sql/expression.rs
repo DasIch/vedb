@@ -149,6 +149,12 @@ fn overflow() -> Diagnostic {
 }
 
 impl Expression {
+    // Parentheses and aliases do not change a literal's integer width.
+    // Keep arithmetic on its existing int4 path.
+    pub(super) fn wide_literal(&self, sql: &str) -> bool {
+        matches!(&self.operations[..], [Operation::Number(span)] | [Operation::Number(span), Operation::Negate] if sql[span.clone()].parse::<i32>().is_err())
+    }
+
     pub(crate) fn evaluate(self, sql: &str, describe: bool) -> Result<(Value, String), Diagnostic> {
         let alias = match self.alias {
             Some(span) => {

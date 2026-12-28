@@ -167,11 +167,6 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             access::parse(sql, &tokens, &spans).ok_or_else(|| unsupported(&span))?
         }
         ["drop", "table", t] if name(t) => Statement::Drop(at(2)),
-        ["select", number] | ["select", "-" | "+", number]
-            if number.as_bytes()[0].is_ascii_digit() && number.parse::<i32>().is_err() =>
-        {
-            typed::parse(sql, &tokens, &spans, boundary)?
-        }
         ["select", "$1"] => Statement::Parameter(at(1), false),
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
             Statement::Parameter(at(1), true)
@@ -200,7 +195,14 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         {
             typed::parse(sql, &tokens, &spans, boundary)?
         }
-        ["select", ..] => Statement::Scalar(expression::parse(sql, &spans[1..], boundary)?),
+        ["select", ..] => {
+            let expr = expression::parse(sql, &spans[1..], boundary)?;
+            if expr.wide_literal(sql) {
+                typed::parse(sql, &tokens, &spans, boundary)?
+            } else {
+                Statement::Scalar(expr)
+            }
+        }
         _ => return Err(unsupported(&span)),
     };
     Ok(Syntax { span, statement })

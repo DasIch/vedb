@@ -7,6 +7,7 @@ pub struct Query {
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
     pub(crate) granted: bool,
+    pub(crate) infer_insert: bool,
     pub(crate) phase: Phase,
 }
 
@@ -23,6 +24,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             sql: sql.as_ref().into(),
             granted: false,
             grantee: None,
+            infer_insert: false,
             phase: Phase::Simple,
         }
     }
@@ -87,6 +89,7 @@ impl Query {
                 sql: sql.into(),
                 granted: false,
                 grantee: None,
+                infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
                 phase: Phase::Describe,
             },
             kind,
@@ -143,6 +146,7 @@ impl Query {
             sql: self.sql.clone(),
             granted: false,
             grantee: None,
+            infer_insert: self.infer_insert,
             phase: Phase::Execute(value),
         }
     }

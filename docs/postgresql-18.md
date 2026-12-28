@@ -181,7 +181,9 @@ the transaction.
 
 Parse one statement at a time. Bind one `int4` as decimal text,
 four big-endian bytes or NULL. Use `SELECT $1::int4`, `SELECT $1` with parameter
-OID 23, or `INSERT INTO numbers VALUES ($1)`. Result descriptions include
+OID 23, or `INSERT INTO numbers VALUES ($1)`. An unspecified INSERT parameter
+requires an int4 target column or a direct int4 cast. Other inferred types
+are rejected before Bind. Result descriptions include
 names, types and formats in projection order. Bind can request one
 result format for all fields or separate text and binary formats per field.
 Relation and attribute IDs are zero.

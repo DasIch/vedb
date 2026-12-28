@@ -257,6 +257,9 @@ pub(crate) fn parse(
             let t = p.ident()?;
             p.require("(")?;
             let fields = p.list(|p| {
+                if matches!(p.peek(), "true" | "false" | "null") {
+                    return Err(p.syntax());
+                }
                 Ok(Field {
                     name: sql[p.ident()?].to_ascii_lowercase(),
                     ty: p.ty()?,

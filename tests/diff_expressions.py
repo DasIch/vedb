@@ -25,6 +25,16 @@ def expressions(seed):
         if rng.randrange(2):
             left = f"({left})"
         yield f"SELECT {left} {other} {c} AS {alias}"
+        flag = rng.choice(["true", "false", "NULL"])
+        ty = rng.choice(["int2", "int4", "int8"])
+        predicate = f"NOT ({a}::{ty} < {b}) AND {flag} OR false"
+        yield f"SELECT {predicate} AS {alias}"
+        yield rng.choice([
+            f"SELECT 'π'::text, {predicate} AND )",
+            f"SELECT '名', CAST({a} AS {ty}",
+            f"SELECT {predicate} AS {alias}, ",
+            f"SELECT 'π'::text, ({a}::{ty} = )",
+        ])
         tag = rng.choice(["$$", "$tag$", "$π_2$"])
         value = rng.choice(["a;bc", "π;'😃' --", "1; SELECT 2", 'a"b', ""])
         quoted = f"{tag}{value}{tag}"

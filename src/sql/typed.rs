@@ -81,7 +81,9 @@ impl Term {
             }
         }
         Ok(match expr {
-            Bound::Literal(v) => Bound::Literal(v.cast(ty)?),
+            // Resolve unknown literals now. A cast of a typed value is an
+            // operation and may never execute under AND or OR.
+            Bound::Literal(v) if from.is_none() => Bound::Literal(v.cast(ty)?),
             v => Bound::Cast(Box::new(v), ty),
         })
     }
@@ -128,7 +130,21 @@ impl Expr {
                 let i = slot(&request.sql, fields, span)?;
                 Term(Bound::Slot(i), Some(fields[i].ty))
             }
+            Self::Parameter(s) if request.infer_insert => {
+                return Err(diagnostic(
+                    &request.sql,
+                    &s,
+                    "0A000",
+                    "specify int4 for this parameter",
+                ));
+            }
             Self::Parameter(s) => Term(Bound::Literal(request.parameter(s)?), Some(Type::Int4)),
+            Self::Cast(child, Type::Int4) if matches!(*child, Self::Parameter(_)) => {
+                let Self::Parameter(s) = *child else {
+                    unreachable!()
+                };
+                Term(Bound::Literal(request.parameter(s)?), Some(Type::Int4))
+            }
             Self::Literal(v, ty) => Term(Bound::Literal(v), ty),
             Self::Cast(expr, ty) => Term(expr.bind(request, fields)?.coerce(ty, true)?, Some(ty)),
             Self::Not(expr) => Term(
@@ -230,11 +246,29 @@ impl Select {
         let mut output = vec![];
         for item in self.projection {
             if let Some((expr, alias)) = item {
-                let name = alias.unwrap_or_else(|| expr.name(&request.sql));
-                let term = expr.bind(request, fields)?;
-                let ty = term.1.unwrap_or(Type::Text);
-                output.push(Field { name, ty });
-                projection.push(term.coerce(ty, false)?);
+                // Before typed literals, a lone TRUE, FALSE or NULL in a
+                // legacy single-column projection named the stored field.
+                if let [field] = fields
+                    && field.ty == Type::Int4
+                    && matches!(
+                        (&expr, field.name.as_str()),
+                        (Expr::Literal(Scalar::Bool(true), _), "true")
+                            | (Expr::Literal(Scalar::Bool(false), _), "false")
+                            | (Expr::Literal(Scalar::Null, _), "null")
+                    )
+                {
+                    output.push(Field {
+                        name: alias.unwrap_or_else(|| field.name.clone()),
+                        ty: field.ty,
+                    });
+                    projection.push(Bound::Slot(0));
+                } else {
+                    let name = alias.unwrap_or_else(|| expr.name(&request.sql));
+                    let term = expr.bind(request, fields)?;
+                    let ty = term.1.unwrap_or(Type::Text);
+                    output.push(Field { name, ty });
+                    projection.push(term.coerce(ty, false)?);
+                }
             } else {
                 if fields.is_empty() {
                     return Err(error("42601", "no relation for wildcard"));
@@ -319,8 +353,14 @@ pub(crate) fn insert(
             return Err(error("42701", "duplicate column"));
         }
         seen[i] = true;
-        let term = expr.bind(request, &[])?;
         let ty = fields[i].ty;
+        if ty == Type::Int4
+            && let Expr::Parameter(s) = expr
+        {
+            row[i] = request.parameter(s)?;
+            continue;
+        }
+        let term = expr.bind(request, &[])?;
         row[i] = term.coerce(ty, ty == Type::Text)?.eval(&[])?;
     }
     Ok(row)

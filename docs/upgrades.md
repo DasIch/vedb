@@ -130,6 +130,12 @@ the contiguous WAL and matching recovery tool and verify a new base.
 Earlier bases can cross this boundary in the same history using the new
 reader. Never truncate the journal to downgrade.
 
+Before upgrading, check for legacy columns named `true`, `false` or `null`.
+A bare projection of the matching name on these tables still reads the stored
+integer. Use `SELECT *` to export these rows and recreate the table with a
+different column name before relying on SQL literals. New tables reject these
+three names.
+
 See [ADR 024](adr/024-format-upgrades.md#typed-heap-pages) for the encodings.
 
 ## Table access

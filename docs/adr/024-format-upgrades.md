@@ -188,6 +188,12 @@ length and raw bytes. The first NULL on an existing int4 table allocates
 a version 2 continuation page. Earlier pages remain version 1. Checkpoints
 retain each page version and restore the switch from the images.
 
+Run `python3 tests/upgrade.py --typed PREVIOUS CURRENT` with executable
+paths for 30901ce and the new build. This transfers leadership between
+mixed readers before activation, checks typed CREATE is blocked, upgrades
+the last voter and writes a NULL. It then verifies downgrade refusal and
+both old and typed rows after a current-binary restart.
+
 ## Table access records
 
 [Table access activation](../upgrades.md#table-access) uses field 1002
