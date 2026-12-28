@@ -200,19 +200,31 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
+    run_listeners(
+        db,
+        listener,
+        replica,
+        path.as_ref(),
+        std::env::var_os("VEDB_TRANSFER"),
+    )
+    .await
+}
+
+async fn run_listeners(
+    db: Shared,
+    listener: TcpListener,
+    replica: Option<TcpListener>,
+    path: &std::path::Path,
+    transfer_setting: Option<std::ffi::OsString>,
+) -> io::Result<()> {
     let bytes = vedb::foreground_bytes()?;
     if bytes > tokio::sync::Semaphore::MAX_PERMITS {
         return Err(io::Error::other("foreground budget too large"));
     }
     let pool = Arc::new(tokio::sync::Semaphore::new(bytes));
-    let admin = match std::env::var_os("VEDB_TRANSFER")
-        .as_deref()
-        .map(std::ffi::OsStr::to_str)
-    {
+    let admin = match transfer_setting.as_deref().map(std::ffi::OsStr::to_str) {
         None | Some(Some("0")) => None,
-        Some(Some("1")) if matches!(*db, Server::Cluster(_)) => {
-            Some(transfer::bind(path.as_ref())?)
-        }
+        Some(Some("1")) if matches!(*db, Server::Cluster(_)) => Some(transfer::bind(path)?),
         _ => {
             return Err(io::Error::other(
                 "expected VEDB_TRANSFER=0 or 1 in cluster mode",
@@ -634,4 +646,94 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
     drop(first);
     assert!(t1.await.unwrap().is_err());
     assert_eq!(pool.available_permits(), 32 * 1024 + 30);
+}
+
+#[tokio::test]
+async fn operator_socket_transfers_between_live_voters() {
+    use std::{net::Ipv4Addr, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let reserved: [_; 3] =
+        std::array::from_fn(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let ports = reserved.each_ref().map(|l| l.local_addr().unwrap().port());
+    drop(reserved);
+    let paths: [_; 3] = std::array::from_fn(|i| temp.path().join(i.to_string()));
+    let nodes: [_; 3] = std::array::from_fn(|i| {
+        Arc::new(Server::Cluster(
+            vedb::Cluster::open(&paths[i], i as u64 + 1, ports, None, 42, true).unwrap(),
+        ))
+    });
+    let database = DatabaseId::default();
+    let check = async {
+        let (old, mut idle) = 'election: loop {
+            for (i, db) in nodes.iter().enumerate() {
+                let Server::Cluster(cluster) = &**db else {
+                    unreachable!()
+                };
+                if let Some(mut session) = cluster.admit_async(false, database).await
+                    && db.execute_in(&mut session, "select 1").await.is_ok()
+                {
+                    break 'election (i, session);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let next = (old + 1) % 3;
+        let Server::Cluster(target) = &*nodes[next] else {
+            unreachable!()
+        };
+        let mut replica = loop {
+            if let Some(session) = target.admit_async(true, database).await {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let reader = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let control = run_listeners(
+            nodes[old].clone(),
+            listener,
+            Some(reader),
+            &paths[old],
+            Some("1".into()),
+        );
+        let operator = async {
+            while !paths[old].join("admin/transfer").exists() {
+                tokio::task::yield_now().await;
+            }
+            assert!(transfer::request(&paths[old], 0).await.is_err());
+            transfer::request(&paths[old], next as u64 + 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                nodes[old]
+                    .execute_in(&mut idle, "select 1")
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "08006"
+            );
+            let mut primary = target.admit_async(false, database).await.unwrap();
+            nodes[next]
+                .execute_in(&mut primary, "create table t(v int)")
+                .await
+                .unwrap();
+            assert_eq!(
+                nodes[next]
+                    .execute_in(&mut replica, "insert into t values(9)")
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "25006"
+            );
+        };
+        tokio::select! {
+            result = control => panic!("listener exited: {result:?}"),
+            () = operator => {}
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), check)
+        .await
+        .unwrap();
 }
