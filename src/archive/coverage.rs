@@ -45,7 +45,7 @@ fn show(value: Option<u64>) -> String {
 }
 
 pub fn inspect_archive(selected: Option<u64>) -> io::Result<()> {
-    let archive = Archive::config(None)?;
+    let archive = Archive::config(None, super::Role::Restore)?;
     let base = match selected {
         Some(index) => Some(index),
         None => configured_base()?,

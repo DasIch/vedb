@@ -352,8 +352,9 @@ was flushed to the single voter's durable journal.
 
 ## Verify an archive offline
 
-Archiving is opt-in. This implementation targets the local [AWS Emulator](https://github.com/aws/aws-emulator)
-on https://127.0.0.1:9297 with authentication disabled and dummy signing
+Archiving is opt-in. Without an explicit endpoint, the development client
+targets the local [AWS Emulator](https://github.com/aws/aws-emulator) on
+https://127.0.0.1:9297 with authentication disabled and dummy signing
 credentials. Keep it on loopback. Set `AWS_CA_BUNDLE` to the emulator's
 `ca.pem` and create an empty bucket before starting the server. For example,
 use these settings for a standalone server and for the offline commands.
@@ -394,6 +395,53 @@ the admission watermark, increase `VEDB_WAL_BYTES` with sufficient disk
 and memory headroom and restart to resume writes.
 Keep a VEA1 reader that understands timed redo and all WAL after the
 retained base, or the full prefix for replay from bootstrap.
+
+### Configure S3 credentials
+
+For a path-style S3 endpoint, keep the bucket, cluster and history settings
+above. Set the regional HTTPS origin and signing region on each host.
+
+```sh
+export VEDB_ARCHIVE_ENDPOINT=https://s3.us-east-1.amazonaws.com
+export VEDB_ARCHIVE_REGION=us-east-1
+```
+
+Use a DNS name or IPv4 address with an optional port. Set `AWS_CA_BUNDLE`
+for a private CA or unset it for curl's default trust store. The client
+uses certificate and hostname verification, SigV4, and no redirects or
+proxy. Keep curl and the credential directory under administrative control.
+
+Give each process only its own absolute credential file path and use a
+separate principal for each role.
+
+| Process | Variable | Object permissions |
+| --- | --- | --- |
+| Voter | `VEDB_ARCHIVE_UPLOAD_NETRC` | Read and conditionally create WAL, read the configured retained base |
+| Offline backup | `VEDB_ARCHIVE_BACKUP_NETRC` | Read history, conditionally create bases and manifests |
+| Inspection and restore | `VEDB_ARCHIVE_RESTORE_NETRC` | Read history and list the dedicated bucket to distinguish absent keys |
+
+Protect each netrc file with mode 0600. Write one entry in this form,
+substituting the endpoint hostname without its port and the access key pair.
+
+```text
+machine s3.us-east-1.amazonaws.com login ACCESSKEYID password SECRETACCESSKEY
+```
+
+Use alphanumeric access IDs and base64-character secrets. Session tokens
+are unsupported. To rotate, atomically rename a complete replacement over
+the file. Each transfer loads the current key. Confirm successful readback
+with the replacement before revoking the old key. Missing or invalid keys
+block archival and trigger retries in the background.
+
+Adapt the [IAM identity policy examples](tests/fixtures/archive-policies.json)
+to the dedicated bucket and history. Apply one policy per role without
+additional grants. The examples require [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html)
+and grant no deletes. The upload example allows readback of retained base
+2 and its manifest. Replace both keys with the exact `VEDB_ARCHIVE_BASE`
+position, or remove those grants when no retained base is selected.
+For restored voters publishing a seed, also allow read and conditional
+create of the two exact seed keys, `<cluster>/<history>/<seed>.base` and
+`<cluster>/<history>/<seed>.manifest`. They republish that seed on restart.
 
 ### Timed WAL cutover
 
