@@ -1035,8 +1035,18 @@ fn format_activation_requires_all_readers_follows_transfer_and_survives_restart(
         }
         assert!(sim.messages.iter().any(format::protected));
         assert!(!sim.members[1].node.core.activated);
+        // An older member's discovery request cannot create a learner.
+        let mut join = Message {
+            from: 6,
+            to: 2,
+            ..Message::default()
+        };
+        join.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
+        sim.members[1].receive(join.clone()).unwrap();
+        assert_eq!(sim.members[1].join, Some(6));
         sim.tick();
         assert!(sim.members.iter().all(|m| m.node.core.activated));
+        assert!(sim.members[1].node.voter.membership().learners.is_empty());
         sim.sql(1, &mut session, "insert into t values(2)");
         sim.tick();
         let node = &sim.members[1].node;
@@ -1051,13 +1061,6 @@ fn format_activation_requires_all_readers_follows_transfer_and_survives_restart(
             node.core.checkpoint(8192).unwrap()
         );
 
-        // An older member's discovery request cannot create a learner.
-        let mut join = Message {
-            from: 6,
-            to: 2,
-            ..Message::default()
-        };
-        join.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
         sim.members[1].receive(join).unwrap();
         assert!(sim.members[1].join.is_none());
         sim.crash(1);

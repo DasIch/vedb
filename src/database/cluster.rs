@@ -164,6 +164,7 @@ impl<W: Wal> Replica<W> {
 
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
+            let was_active = self.node.core.activated;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
             let paused = self.node.voter.leader_term().is_none()
@@ -183,6 +184,11 @@ impl<W: Wal> Replica<W> {
                 } else {
                     self.node.apply(output)?;
                 }
+            }
+            if !was_active && self.node.core.activated {
+                // A legacy join may have arrived during the proposal.
+                // Capable learners retry discovery on every tick.
+                self.join = None;
             }
             if self.transfer.is_some() {
                 if self.advance_transfer() {
