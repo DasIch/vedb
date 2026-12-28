@@ -8,6 +8,7 @@ fn invalid_configuration_stops_startup() {
             vec![("VEDB_FOREGROUND_BYTES", "1Mb")],
             "invalid VEDB_FOREGROUND_BYTES",
         ),
+        (vec![("VEDB_TRANSFER", "1")], "expected VEDB_TRANSFER"),
         (vec![("VEDB_HEAP_BYTES", "1KiB")], "VEDB_HEAP_BYTES"),
         (
             vec![("VEDB_HEAP_BYTES", "4KiB"), ("VEDB_DIRTY_BYTES", "8KiB")],

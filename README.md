@@ -343,6 +343,41 @@ elect a leader with a retired disk. Run `cargo test --locked
 database::cluster` for the deterministic schedules, including a crash
 before either follower receives the commit notification.
 
+### Planned leadership transfer
+
+Enable `VEDB_TRANSFER=1` on each voter that may initiate a transfer. The
+default is off. This adds a private Unix socket at `admin/transfer` in
+the data directory. Keep that directory private and choose a short path
+that fits the platform's Unix socket limit. Run the command locally as
+the server user, passing the **current leader's directory** and the full
+member ID from the first field of the **target's** `member` file.
+
+```sh
+target/debug/vedb transfer-leadership /data/voter1 2
+```
+
+The example targets bootstrap member 2. A replacement has a new ID.
+The leader rejects transfers to itself, nonvoters and transfers during
+membership changes. The request queues behind the active SQL statement,
+fences existing primary connections and pauses new primary work,
+replacement proposals and idle time fences. A fresh quorum barrier must
+apply locally and the target must acknowledge the entire log before Raft
+asks it to campaign. Replica sessions retain read-only semantics.
+Reconnect primary clients even on timeout. An unfinished transaction is
+aborted through consensus before new primary SQL proceeds.
+
+Success means the former leader observed the target as leader in a newer
+term. The drain expires after 30 Raft ticks (normally 1.5 seconds). The
+operator request has a four-second server budget and a five-second client
+timeout. On failure, a delayed election may still occur. Probe the primary
+with `SELECT 1` before rerouting clients or retrying. Every new primary
+statement still requires a committed barrier. Check ambiguous COMMIT
+outcomes before retrying writes.
+
+Run `cargo test --locked --lib transfer` for deterministic schedules and
+`cargo build --locked && python3 tests/election.py` for loopback transfer
+under write load, including an interrupted campaign.
+
 ## Core and shell
 
 `Core::decide` takes an immutable view of the applied database, a session,

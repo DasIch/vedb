@@ -46,6 +46,9 @@ impl<W: Wal> Replica<W> {
     pub(super) fn tick(&mut self, mut send: impl FnMut(Message)) {
         let voter = &mut self.node.voter;
         voter.tick();
+        if let Some(transfer) = &mut self.transfer {
+            transfer.tick();
+        }
         if let Some(schedule) = &mut self.fences {
             schedule.elapsed = schedule.elapsed.saturating_add(TICK);
         }
@@ -72,8 +75,17 @@ impl<W: Wal> Replica<W> {
         if msg.from == 0 || msg.to == 0 || v.retired(msg.from) || slot(msg.from) == slot(v.id()) {
             return Ok(());
         }
+        // Only a local operator can request the drain. Never let a peer
+        // bypass the admission barrier via RawNode's transfer command.
+        if msg.get_msg_type() == MessageType::MsgTransferLeader
+            || msg.get_msg_type() == MessageType::MsgTimeoutNow
+                && !v.current_leader(msg.from, msg.term)
+        {
+            return Ok(());
+        }
         if msg.get_msg_type() == MessageType::MsgPropose {
-            if msg.from > 3
+            if self.transfer.is_none()
+                && msg.from > 3
                 && v.leader_term().is_some()
                 && v.membership().voters.iter().all(|&id| id != msg.from)
             {
