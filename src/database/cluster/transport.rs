@@ -153,8 +153,10 @@ impl Peers {
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider.clone())
                 .build()
                 .map_err(io::Error::other)?;
+        // SQL enables TLS 1.2 in the shared rustls build. Keep peers on TLS 1.3.
+        let versions = &[&rustls::version::TLS13];
         let mut server = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .map_err(io::Error::other)?
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain.clone(), key.clone_key())
@@ -163,7 +165,7 @@ impl Peers {
         // post-handshake tickets, which can reset TCP before the frame arrives.
         server.send_tls13_tickets = 0;
         let client = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .map_err(io::Error::other)?
             .with_root_certificates(roots)
             .with_client_auth_cert(chain, key)
