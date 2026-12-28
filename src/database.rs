@@ -4,6 +4,7 @@ use crate::{
     core::{Core, Session, buffer::SyncPoint, outcome},
     journal::{Journal, Wal, encode},
     sql::{Diagnostic, Query, ResultSet},
+    telemetry::{Monitor, Recovery},
     voter::{Output, Voter},
 };
 mod cluster;
@@ -37,12 +38,21 @@ impl Drop for Database {
 
 impl Database {
     pub fn open(path: &Path) -> io::Result<Self> {
+        let started = std::time::Instant::now();
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let journal = Journal::open(path, &store)?;
+        let replayed = raft::Storage::last_index(&store).map_err(io::Error::other)?;
         let archive = crate::archive::start(&store, None, None)?;
         let mut recovered =
             Node::recover(store, journal, Core::with_pages(heap_file::open(path)?))?;
         recovered.archive_source = archive.as_ref().map(|a| a.source);
+        recovered.monitor = Monitor::start(
+            None,
+            1,
+            archive.as_ref(),
+            Recovery::new(0, replayed, started),
+            recovered.core.applied,
+        );
         let node = Arc::new(Mutex::new(recovered));
         let fences = if archive.is_some() {
             let mut schedule = FenceSchedule::configured()?;
@@ -178,6 +188,7 @@ impl FenceSchedule {
 }
 
 struct Node<W> {
+    monitor: Option<Monitor>,
     archive_source: Option<crate::core::ArchiveSource>,
     clock: fn() -> u64,
     voter: Voter,
@@ -199,6 +210,7 @@ impl<W: Wal> Node<W> {
         voter.campaign()?;
         let barrier = voter.next_index() - 1;
         let mut db = Self {
+            monitor: None,
             clock: utc_micros,
             voter,
             journal,
@@ -238,7 +250,15 @@ impl<W: Wal> Node<W> {
         if needs_sync {
             self.journal.sync()?;
         }
-        self.voter.flushed(ticket)
+        let output = self.voter.flushed(ticket)?;
+        if let (Some(monitor), Some(ready)) = (&self.monitor, &output) {
+            monitor.committed(
+                self.voter.committed(),
+                self.voter.leader_term().is_some(),
+                &ready.committed,
+            );
+        }
+        Ok(output)
     }
 
     fn apply(&mut self, output: Output) -> io::Result<()> {
@@ -253,6 +273,9 @@ impl<W: Wal> Node<W> {
                     self.voter.id(),
                     entry.index
                 );
+            }
+            if let Some(monitor) = &self.monitor {
+                monitor.applied(entry.index);
             }
         }
         self.core.sync_heap(SyncPoint::AppliedBatch)?;

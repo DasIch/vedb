@@ -6,6 +6,7 @@ mod core;
 mod database;
 mod journal;
 pub mod sql;
+mod telemetry;
 pub mod voter;
 pub use core::{DatabaseId, RoleId, Session};
 pub use database::Database;

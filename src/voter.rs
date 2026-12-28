@@ -221,6 +221,10 @@ impl Voter {
             committed,
         }))
     }
+    pub(crate) fn committed(&self) -> u64 {
+        self.node.store().rl().hard_state().commit
+    }
+
     pub(crate) fn applied(&mut self) {
         self.node.advance_apply();
     }

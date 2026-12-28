@@ -64,6 +64,7 @@ impl<W: Wal> Replica<W> {
     fn recover(id: u64, store: MemStorage, journal: W) -> io::Result<Self> {
         Ok(Self {
             node: Node {
+                monitor: None,
                 clock: super::utc_micros,
                 voter: Voter::recover(id, store)?,
                 journal,
@@ -402,6 +403,7 @@ impl Cluster {
                 "expected nonzero cluster ID and node 1..3",
             ));
         }
+        let started = Instant::now();
         let peers = ports.into();
         peers.validate()?;
         let reader = std::env::var_os("VEDB_ACTIVATE_FORMAT_2_READER");
@@ -433,6 +435,7 @@ impl Cluster {
         }
         replica.rollout.requested = reader.is_some();
         replica.restored = core.applied != 0;
+        let origin = core.applied;
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
         replica.drive(|_| {})?;
@@ -442,6 +445,14 @@ impl Cluster {
                 "Member {id} waiting for surviving Raft quorum to authorize replacement and catch-up"
             );
         }
+        let applied = replica.node.core.applied;
+        replica.node.monitor = Monitor::start(
+            Some(cluster),
+            id,
+            archive.as_ref(),
+            Recovery::new(origin, applied - origin, started),
+            applied,
+        );
         replica.pause_file = std::env::var_os("VEDB_TEST_PAUSE_APPLY_FILE").map(Into::into);
         let (tx, rx) = mpsc::sync_channel(256);
         let address = listener.local_addr()?;

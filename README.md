@@ -531,6 +531,21 @@ cases. Its history must show either both rows or neither across two
 restarts. A separate check requires both rows exactly when the COMMIT
 was flushed to the single voter's durable journal.
 
+## Observe replication and recovery
+
+VEDB sends OTLP/HTTP JSON to a local collector by default. Configure
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` or another HTTP
+loopback IP and port. The exporter appends `/v1/metrics` and `/v1/traces`.
+Use a local sidecar for authenticated remote forwarding. An invalid endpoint
+disables export with a diagnostic. Set `OTEL_SDK_DISABLED=true` to opt out.
+
+Compare `vedb.raft.committed` with `vedb.raft.applied` to diagnose delayed
+replay. A lower `vedb.archive.verified` indicates archive lag. Check
+`vedb.archive.known` and observation timestamps first. Export overload or
+a disconnected collector increments `vedb.telemetry.dropped` and reports
+the first loss and subsequent doublings to stderr. See the [v1 metrics
+and spans](docs/adr/023-observability.md#vedb-telemetry-vocabulary-v1).
+
 ## Verify an archive offline
 
 Archiving is opt-in. By default the AWS SDK resolves the S3 endpoint,
