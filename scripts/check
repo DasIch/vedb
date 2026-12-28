@@ -10,12 +10,22 @@ quality() {
     cargo clippy --locked --all-targets --all-features -- -D warnings
 }
 
-tests() {
-    cargo test --locked
+tests() (
+    local tmp election status=0
     cargo build --locked
     bash tests/psql.sh
-    python3 tests/election.py
-}
+
+    # Cargo can replace target/debug/vedb when linking integration tests.
+    tmp=$(mktemp -d target/election.XXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    cp target/debug/vedb "$tmp/vedb"
+    VEDB_BIN="$tmp/vedb" python3 tests/election.py &
+    election=$!
+    trap 'wait "$election" || true; exit 130' INT
+    cargo test --locked || status=$?
+    wait "$election" || status=$?
+    return "$status"
+)
 
 differential() {
     local python=${VEDB_CANCEL_PYTHON:-python3}

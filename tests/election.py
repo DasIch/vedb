@@ -2,12 +2,16 @@
 import itertools
 import os
 import select
+import signal
 import socket
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+# Bash ignores SIGINT for background jobs. Let Ctrl-C unwind the voter cleanup.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 HOST = "127.0.0.1"
 BIN = os.environ.get("VEDB_BIN", "target/debug/vedb")

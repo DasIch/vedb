@@ -4,12 +4,17 @@ on:
     - cron: "23 3 * * *"
   workflow_dispatch:
 
+# Keep source locations in backtraces without generating full debug symbols.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   schedules:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked --lib raft_schedules
         env:
           HEGEL_SEED: ${{ github.run_id }}
