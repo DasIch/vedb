@@ -24,6 +24,7 @@ struct Replica<W> {
     node: Node<W>,
     join: Option<u64>,
     pause_file: Option<std::path::PathBuf>,
+    replication_stopped: bool,
     deferred: Vec<raft::eraftpb::Entry>,
     ready_term: Option<u64>,
     pending: Option<Pending>,
@@ -61,13 +62,14 @@ impl<W: Wal> Replica<W> {
             },
             join: None,
             pause_file: None,
+            replication_stopped: false,
             deferred: Vec::new(),
             ready_term: None,
             pending: None,
         })
     }
 
-    fn start(&mut self, session: Session, sql: String) -> io::Result<Option<Reply>> {
+    fn start(&mut self, mut session: Session, sql: String) -> io::Result<Option<Reply>> {
         if self.node.voter.retired(self.node.voter.id()) {
             return Ok(Some(Err(fenced())));
         }
@@ -98,7 +100,23 @@ impl<W: Wal> Replica<W> {
         // A fresh committed no-op provides a quorum read barrier and also
         // covers the new leader's entire inherited prefix on its first query.
         let target = self.node.voter.next_index();
-        self.node.voter.propose(vec![])?;
+        // Read barriers also grow the retained log. Leave room for an
+        // inherited prefix to be resolved, and for existing writers to exit.
+        let protected = self.ready_term != Some(term) || session.finishing(&sql);
+        if !protected
+            && !self
+                .node
+                .journal
+                .permits(OVERHEAD, self.node.core.open_count() * OVERHEAD, target)
+        {
+            session.fail();
+            return Ok(Some(Ok(Decision {
+                session,
+                reply: Err(stopped()),
+                proposal: None,
+            })));
+        }
+        self.node.voter.barrier(protected)?;
         self.pending = Some(Pending {
             term,
             target,
@@ -146,10 +164,11 @@ impl<W: Wal> Replica<W> {
                 Stage::Apply(decision) => return Ok(Some(Ok(decision))),
                 Stage::Barrier(session, sql) => {
                     if self.ready_term != Some(request.term) {
-                        for writer in self.node.core.unfinished() {
+                        if let Some(writer) = self.node.core.first_open() {
                             self.node.voter.propose(outcome(writer, false))?;
+                        } else {
+                            self.ready_term = Some(request.term);
                         }
-                        self.ready_term = Some(request.term);
                         request.target = self.node.voter.next_index() - 1;
                         request.stage = Stage::Barrier(session, sql);
                     } else {
@@ -162,6 +181,12 @@ impl<W: Wal> Replica<W> {
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
+                        if !self.node.admit(&redo) {
+                            decision.reply = Err(stopped());
+                            decision.session = session;
+                            decision.session.fail();
+                            return Ok(Some(Ok(decision)));
+                        }
                         self.node.voter.propose(redo)?;
                         request.stage = Stage::Apply(decision);
                     }
@@ -184,7 +209,7 @@ enum Event {
         replica: bool,
         reply: oneshot::Sender<bool>,
     },
-    Peer(Message),
+    Peer(Packet),
     Query(Session, String, Client),
 }
 
@@ -242,13 +267,15 @@ impl Cluster {
         let address = listener.local_addr()?;
         let events = Arc::new(tx);
         let incoming = Arc::downgrade(&events);
+        let inbox = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
         let reader = thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 let Some(incoming) = incoming.upgrade() else {
                     break;
                 };
                 if let Ok(msg) = receive(socket, cluster)
-                    && incoming.send(Event::Peer(msg)).is_err()
+                    && let Some(packet) = packet(msg, &inbox)
+                    && incoming.send(Event::Peer(packet)).is_err()
                 {
                     break;
                 }
@@ -351,18 +378,14 @@ impl Cluster {
 }
 
 impl Replica<Journal> {
-    fn run(
-        &mut self,
-        rx: mpsc::Receiver<Event>,
-        peers: [SyncSender<Message>; 3],
-    ) -> io::Result<()> {
+    fn run(&mut self, rx: mpsc::Receiver<Event>, peers: [Peer; 3]) -> io::Result<()> {
         let mut next = Instant::now() + TICK;
         let mut client = None;
         loop {
             let reply = if Instant::now() >= next {
                 next = Instant::now() + TICK;
                 self.tick(|msg| {
-                    let _ = peers[slot(msg.to)].try_send(msg);
+                    peers[slot(msg.to)].send(msg);
                 });
                 None
             } else {
@@ -378,8 +401,8 @@ impl Replica<Journal> {
                             reply.send(available && !self.joining() && !voter.retired(voter.id()));
                         None
                     }
-                    Ok(Event::Peer(msg)) => {
-                        self.receive(msg)?;
+                    Ok(Event::Peer(packet)) => {
+                        self.receive(packet.msg)?;
                         None
                     }
                     Ok(Event::Query(session, sql, tx)) => {
@@ -392,7 +415,7 @@ impl Replica<Journal> {
             };
             let progress = self.drive(|msg| {
                 // A full queue is packet loss. Raft retries on heartbeats.
-                let _ = peers[slot(msg.to)].try_send(msg);
+                peers[slot(msg.to)].send(msg);
             })?;
             if let Some(result) = reply.or(progress) {
                 let _ = client.take().unwrap().reply.send(result);
@@ -424,11 +447,53 @@ fn receive(mut socket: TcpStream, cluster: u64) -> io::Result<Message> {
     Ok(Message::parse_from_bytes(&bytes)?)
 }
 
-fn sender(port: u16, cluster: u64) -> SyncSender<Message> {
-    let (tx, rx) = mpsc::sync_channel::<Message>(32);
+// Count decoded entry storage as well as payloads. Control packets have
+// their own headroom so bulk transfers cannot exhaust all queue slots.
+struct Packet {
+    msg: Message,
+    _credit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+fn packet(msg: Message, pool: &Arc<tokio::sync::Semaphore>) -> Option<Packet> {
+    let bytes = msg.compute_size() as usize
+        + std::mem::size_of::<Message>()
+        + msg.entries.len() * std::mem::size_of::<raft::eraftpb::Entry>();
+    // Small control frames are bounded by channel count. Charge data
+    // at least 8 KiB, leaving half the slots free for protocol traffic.
+    let credit = if msg.entries.is_empty() && bytes <= 1024 {
+        None
+    } else {
+        Some(
+            pool.clone()
+                .try_acquire_many_owned(bytes.max(8192).try_into().ok()?)
+                .ok()?,
+        )
+    };
+    Some(Packet {
+        msg,
+        _credit: credit,
+    })
+}
+
+struct Peer {
+    tx: SyncSender<Packet>,
+    pool: Arc<tokio::sync::Semaphore>,
+}
+
+impl Peer {
+    fn send(&self, msg: Message) {
+        if let Some(packet) = packet(msg, &self.pool) {
+            let _ = self.tx.try_send(packet);
+        }
+    }
+}
+
+fn sender(port: u16, cluster: u64) -> Peer {
+    let (tx, rx) = mpsc::sync_channel::<Packet>(32);
     thread::spawn(move || {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        for msg in rx {
+        for packet in rx {
+            let msg = packet.msg;
             if let Ok(mut socket) = TcpStream::connect_timeout(&addr, TIMEOUT)
                 && socket.set_write_timeout(Some(TIMEOUT)).is_ok()
                 && let Ok(bytes) = msg.write_to_bytes()
@@ -443,7 +508,10 @@ fn sender(port: u16, cluster: u64) -> SyncSender<Message> {
             }
         }
     });
-    tx
+    Peer {
+        tx,
+        pool: Arc::new(tokio::sync::Semaphore::new(128 * 1024)),
+    }
 }
 
 #[cfg(test)]

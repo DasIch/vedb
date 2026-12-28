@@ -106,29 +106,44 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
+    let bytes = std::env::var_os("VEDB_FOREGROUND_BYTES")
+        .map_or(Ok(64 * 1024 * 1024), |s| {
+            s.to_string_lossy().parse::<usize>()
+        })
+        .map_err(|_| io::Error::other("invalid VEDB_FOREGROUND_BYTES"))?;
+    if bytes > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(io::Error::other("foreground budget too large"));
+    }
+    let pool = Arc::new(tokio::sync::Semaphore::new(bytes));
     println!("Listening on {}", listener.local_addr()?);
     if let Some(replica) = replica {
         println!("Replica listening on {}", replica.local_addr()?);
         tokio::try_join!(
-            listen(listener, db.clone(), false),
-            listen(replica, db, true)
+            listen(listener, db.clone(), false, pool.clone()),
+            listen(replica, db, true, pool)
         )?;
         Ok(())
     } else {
-        listen(listener, db, false).await
+        listen(listener, db, false, pool).await
     }
 }
 
-async fn listen(listener: TcpListener, db: Shared, replica: bool) -> io::Result<()> {
+async fn listen(
+    listener: TcpListener,
+    db: Shared,
+    replica: bool,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
     // Each connection can retain one query while waiting for the FIFO gate.
     let sessions = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
         let permit = sessions.clone().acquire_owned().await.unwrap();
         let (socket, _) = listener.accept().await?;
         let db = db.clone();
+        let pool = pool.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = session(socket, db, replica).await
+            if let Err(error) = session(socket, db, replica, pool).await
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
@@ -257,7 +272,12 @@ async fn query(
     Ok(())
 }
 
-async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()> {
+async fn session(
+    socket: TcpStream,
+    db: Shared,
+    replica: bool,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
     let mut conn = BufWriter::new(socket);
     let Some(database) = negotiate(&mut conn).await? else {
         send(
@@ -281,20 +301,46 @@ async fn session(socket: TcpStream, db: Shared, replica: bool) -> io::Result<()>
         send(&mut conn, b'E', error).await?;
         return conn.flush().await;
     };
-    let result = serve(conn, &db, &mut state).await;
+    let result = serve(conn, &db, &mut state, pool).await;
     if state.status() != b'I' {
         let _ = db.execute_in(&mut state, "ROLLBACK").await;
     }
     result
 }
 
-async fn serve(mut conn: Connection, db: &Shared, state: &mut Session) -> io::Result<()> {
+async fn serve(
+    mut conn: Connection,
+    db: &Shared,
+    state: &mut Session,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
     startup(&mut conn).await?;
     loop {
         send(&mut conn, b'Z', &[state.status()]).await?;
         conn.flush().await?;
         let tag = conn.read_u8().await?;
-        let body = payload(&mut conn, 1024 * 1024).await?;
+        let length = conn.read_u32().await?;
+        if tag == b'X' && length == 4 {
+            return Ok(());
+        }
+        if !(4..=1024 * 1024).contains(&length) {
+            return Err(io::Error::other("invalid query length"));
+        }
+        let len = length - 4;
+        // Wire body, owned dispatch copy and lowercase parser scratch,
+        // plus a page image, redo and streaming response batch. Retain
+        // through gate waits and slow writes. Reject before reading the body.
+        let Ok(_credit) = pool.try_acquire_many(3 * len + 32 * 1024) else {
+            send(
+                &mut conn,
+                b'E',
+                b"SFATAL\0C53300\0Mforeground memory exhausted\0\0",
+            )
+            .await?;
+            return conn.flush().await;
+        };
+        let mut body = vec![0; len as usize];
+        conn.read_exact(&mut body).await?;
         match tag {
             b'X' => return Ok(()),
             b'Q' => {
@@ -354,4 +400,40 @@ async fn disconnect_while_writing_a_scan() {
     db.execute_in(&mut session, "insert into t values (4)")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn queued_query_reserves_bytes_before_receiving_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    ))));
+    let pool = Arc::new(tokio::sync::Semaphore::new(32 * 1024 + 30));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect = || async {
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let db = db.clone();
+        let pool = pool.clone();
+        let task = tokio::spawn(async move {
+            serve(BufWriter::new(socket), &db, &mut Session::default(), pool).await
+        });
+        (client, task)
+    };
+    let (mut first, t1) = connect().await;
+    first.write_all(b"Q\0\0\0\x0e").await.unwrap();
+    while pool.available_permits() != 0 {
+        tokio::task::yield_now().await;
+    }
+    let (mut second, t2) = connect().await;
+    second.write_all(b"Q\0\0\0\x0e").await.unwrap();
+    let mut reply = vec![];
+    second.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.windows(6).any(|s| s == b"C53300"));
+    t2.await.unwrap().unwrap();
+    drop(first);
+    assert!(t1.await.unwrap().is_err());
+    assert_eq!(pool.available_permits(), 32 * 1024 + 30);
 }

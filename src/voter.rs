@@ -26,7 +26,10 @@ impl Voter {
         let mut config = Config::new(id);
         config.check_quorum = true;
         config.pre_vote = true;
-        config.max_size_per_msg = 1024 * 1024;
+        // Bound catch-up bursts and the in-flight window per peer.
+        config.max_size_per_msg = 4096;
+        config.max_inflight_msgs = 8;
+        config.max_committed_size_per_ready = 64 * 1024;
         let node = RawNode::new(&config, store, &logger).map_err(io::Error::other)?;
         Ok(Self {
             node,
@@ -112,6 +115,13 @@ impl Voter {
     pub(crate) fn next_index(&self) -> u64 {
         self.node.raft.raft_log.last_index() + 1
     }
+    // Identify ordinary read barriers on followers. Election and cleanup
+    // barriers must still make progress at the producer watermark.
+    pub(crate) fn barrier(&mut self, protected: bool) -> io::Result<()> {
+        let context = if protected { vec![] } else { b"read".to_vec() };
+        self.node.propose(context, vec![]).map_err(io::Error::other)
+    }
+
     pub(crate) fn propose(&mut self, data: Vec<u8>) -> io::Result<()> {
         self.node.propose(vec![], data).map_err(io::Error::other)
     }

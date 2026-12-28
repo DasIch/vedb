@@ -16,11 +16,15 @@ enum Fault {
 #[derive(Default)]
 pub(super) struct Disk {
     pub(super) durable: Vec<u8>,
+    pub(super) remaining: Option<u64>,
     buffered: Vec<u8>,
     fault: Fault,
 }
 
 impl Wal for Disk {
+    fn permits(&self, forward: u64, rollback: u64, _: u64) -> bool {
+        self.remaining.is_none_or(|n| forward + rollback <= n)
+    }
     fn append(&mut self, frame: &[u8]) -> io::Result<()> {
         assert!(self.buffered.is_empty());
         if let Fault::TornAppend(offset) = self.fault {
@@ -203,3 +207,29 @@ fn crash_during_recovery_abort() {
 }
 
 mod commit;
+
+#[test]
+fn reserve_one_outcome_per_writer_before_proposing() {
+    let mut node = boot(vec![]);
+    let mut a = Session::default();
+    let mut b = Session::default();
+    run(&mut node, &mut a, "create table t(v int)");
+    let insert = "insert into t values(7)";
+    run(&mut node, &mut a, "begin");
+    run(&mut node, &mut b, "begin");
+    node.journal.remaining = Some(3 * OVERHEAD);
+    run(&mut node, &mut a, insert);
+    run(&mut node, &mut a, insert);
+    let before = (node.voter.next_index(), node.journal.durable.len());
+    assert_eq!(node.execute(&mut b, insert).err().unwrap().code, "53100");
+    assert_eq!(
+        before,
+        (node.voter.next_index(), node.journal.durable.len())
+    );
+    assert_eq!(b.status(), b'E');
+    assert_eq!(node.core.open_count(), 1);
+    node.journal.remaining = Some(0);
+    run(&mut node, &mut a, "rollback");
+    assert_eq!(node.core.open_count(), 0);
+    assert!(run(&mut node, &mut Session::default(), "select * from t").is_empty());
+}

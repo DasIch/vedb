@@ -2,7 +2,7 @@
 //! A decision can be discarded without changing either the session or the heap.
 use crate::sql::{self, Diagnostic, ResultSet, Statement};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
 };
 
@@ -85,6 +85,18 @@ impl Session {
         }
     }
 
+    pub(crate) fn fail(&mut self) {
+        if let State::Active(writer) = self.state {
+            self.state = State::Failed(writer);
+        }
+    }
+
+    pub(crate) fn finishing(&self, sql: &str) -> bool {
+        self.status() != b'I'
+            && sql::parse(sql)
+                .is_ok_and(|s| matches!(s.statement, Statement::Commit | Statement::Rollback))
+    }
+
     pub fn status(&self) -> u8 {
         match self.state {
             State::Idle => b'I',
@@ -121,6 +133,7 @@ struct Heap {
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
+    open: BTreeSet<u64>,
     outcomes: BTreeMap<u64, Outcome>,
     pages: BTreeMap<(DatabaseId, usize), Page>,
     tables: BTreeMap<(DatabaseId, String), Vec<usize>>,
@@ -137,14 +150,17 @@ enum Bound<'a> {
 }
 
 impl Core {
+    #[cfg(test)]
     pub fn unfinished(&self) -> Vec<u64> {
-        self.heap
-            .read()
-            .unwrap()
-            .outcomes
-            .iter()
-            .filter_map(|(&id, state)| (*state == Outcome::Open).then_some(id))
-            .collect()
+        self.heap.read().unwrap().open.iter().copied().collect()
+    }
+
+    pub fn open_count(&self) -> u64 {
+        self.heap.read().unwrap().open.len() as u64
+    }
+
+    pub fn first_open(&self) -> Option<u64> {
+        self.heap.read().unwrap().open.first().copied()
     }
 
     pub fn apply_committed(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
@@ -172,6 +188,7 @@ impl Heap {
                 let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
                     return Err("invalid transaction outcome");
                 };
+                self.open.remove(&writer);
                 *status = if commit {
                     Outcome::Committed(lsn)
                 } else {
@@ -212,6 +229,7 @@ impl Heap {
                 return Err("invalid provisional insert");
             }
             if writer == lsn {
+                self.open.insert(writer);
                 self.outcomes.insert(writer, Outcome::Open);
             } else if self.outcomes.get(&writer) != Some(&Outcome::Open) {
                 return Err("unknown writer");

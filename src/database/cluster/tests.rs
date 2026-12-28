@@ -458,3 +458,65 @@ fn legacy_peer_cannot_participate_even_with_matching_cluster_id() {
         "incompatible peer format"
     );
 }
+
+#[test]
+fn full_voter_does_not_ack_data_or_block_healthy_quorum() {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let mut s = Session::default();
+    sim.sql(0, &mut s, "create table t(v int)");
+    sim.tick();
+    sim.members[2].node.journal.remaining = Some(0);
+    sim.sql(0, &mut s, "insert into t values(42)");
+    for _ in 0..30 {
+        sim.tick();
+    }
+    assert!(sim.members[2].node.voter.has_leader());
+    assert!(sim.members[2].node.voter.next_index() <= sim.members[0].node.core.applied);
+    assert_eq!(sim.sql(0, &mut s, "select * from t"), [42]);
+    sim.members[2].node.journal.remaining = None;
+    for _ in 0..30 {
+        sim.tick();
+    }
+    assert_eq!(
+        sim.members[2].node.core.applied,
+        sim.members[0].node.core.applied
+    );
+}
+
+#[test]
+fn heartbeat_uses_protected_queue_space() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(8192));
+    let mut append = Message::default();
+    append.mut_entries().push(Default::default());
+    let held = packet(append.clone(), &pool).unwrap();
+    assert!(packet(append.clone(), &pool).is_none());
+    let mut heartbeat = Message::default();
+    heartbeat.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+    assert!(packet(heartbeat, &pool).is_some());
+    drop(held);
+    assert!(packet(append, &pool).is_some());
+}
+
+#[test]
+fn paused_apply_reaches_a_bound_and_catches_up() {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let pause = tempfile::NamedTempFile::new().unwrap();
+    sim.members[2].pause_file = Some(pause.path().into());
+    let mut s = Session::default();
+    for _ in 0..1030 {
+        assert_eq!(sim.sql(0, &mut s, "select 1"), [1]);
+        sim.tick();
+    }
+    assert!(sim.members[2].deferred.len() <= 1024);
+    assert!(sim.members[2].node.voter.next_index() <= sim.members[0].node.core.applied);
+    drop(pause);
+    for _ in 0..30 {
+        sim.tick();
+    }
+    assert_eq!(
+        sim.members[2].node.core.applied,
+        sim.members[0].node.core.applied
+    );
+}

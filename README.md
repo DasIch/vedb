@@ -54,6 +54,41 @@ It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`.
 
+## Admission limits
+
+Set these per process as unsigned decimal byte counts before starting VEDB.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `VEDB_FOREGROUND_BYTES` | 67108864 | SQL requests across both listeners, including queued work and streaming results |
+| `VEDB_ENGINE_BYTES` | 536870912 | Growth watermark for the in-memory log and heap |
+| `VEDB_WAL_BYTES` | 1073741824 | Retained journal watermark, including prior segments |
+| `VEDB_DISK_RESERVE_BYTES` | 67108864 | Filesystem space withheld from ordinary writes |
+
+Each query holds 32 KiB plus three times its body length through response
+production. If the pool is full the server sends fatal SQLSTATE `53300`
+and closes the connection before buffering the body. Retry with backoff.
+Allow extra memory above both memory settings for connections, runtime,
+kernel, recovery and Raft. Engine admission estimates four times projected
+journal bytes plus 512 bytes per log entry. This heuristic does not cap RSS
+or prevent replay of a journal larger than the configured watermark.
+
+SQLSTATE `53100` stops growth before a page proposal. Roll back an affected
+transaction. Clustered primary reads also append barriers and can stop.
+Each open writer reserves 8 KiB for one outcome and Raft framing. Replay
+rebuilds the open writer set. Cleanup resolves one writer at a time.
+Elections and cleanup may exceed the watermarks. They still require
+successful persistence and quorum. External disk consumption or a sync
+failure can prevent rollback or restart.
+
+Raft has separate queue budgets of 1 MiB inbound and 128 KiB per outbound
+peer, with slots reserved for small control messages. A voter logs when
+it stops accepting data because of resource pressure or a backlog exceeding
+1,024 unapplied entries. Raft retries while heartbeats continue. Two
+healthy voters can proceed. Without a writable quorum requests may wait.
+Free space or add storage to resume, or raise the relevant watermark and
+restart after checking available resources. Never delete journal segments.
+
 ## Three local voters
 
 Run this example from the repository root on a trusted host. All SQL and
