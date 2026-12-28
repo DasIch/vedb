@@ -518,14 +518,15 @@ was flushed to the single voter's durable journal.
 
 ## Verify an archive offline
 
-Archiving is opt-in. Without an explicit endpoint, the development client
-targets the local [AWS Emulator](https://github.com/aws/aws-emulator) on
-https://127.0.0.1:9297 with authentication disabled and dummy signing
-credentials. Keep it on loopback. Set `AWS_CA_BUNDLE` to the emulator's
+Archiving is opt-in. By default the AWS SDK resolves the S3 endpoint,
+region, credentials and retry policy. For local development, explicitly set
+`VEDB_TEST_EMULATOR_PORT` to select the loopback [AWS Emulator](https://github.com/aws/aws-emulator)
+with dummy signing credentials. Set `AWS_CA_BUNDLE` to the emulator's
 `ca.pem` and create an empty bucket before starting the server. For example,
 use these settings for a standalone server and for the offline commands.
 
 ```sh
+export VEDB_TEST_EMULATOR_PORT=9297
 export VEDB_ARCHIVE_BUCKET=vedb-example
 export VEDB_ARCHIVE_CLUSTER=17
 export VEDB_ARCHIVE_HISTORY=9
@@ -564,40 +565,30 @@ retained base, or the full prefix for replay from bootstrap.
 
 ### Configure S3 credentials
 
-For a path-style S3 endpoint, keep the bucket, cluster and history settings
-above. Set the regional HTTPS origin and signing region on each host.
+For AWS, keep the bucket, cluster and history settings above and unset
+`VEDB_TEST_EMULATOR_PORT`. Configure a region using an AWS profile or
+`AWS_REGION`. The SDK can retry transient failures within the archive's
+10-second transfer deadline. All resolved S3 endpoints must use HTTPS.
+Use a positive integer for `AWS_MAX_ATTEMPTS` if overriding retries. Invalid
+values can cause the SDK configuration task to panic and the transfer to fail.
 
-```sh
-export VEDB_ARCHIVE_ENDPOINT=https://s3.us-east-1.amazonaws.com
-export VEDB_ARCHIVE_REGION=us-east-1
-```
+For a custom path-style S3 service, `VEDB_ARCHIVE_ENDPOINT` overrides endpoint
+discovery and the emulator port. Use an HTTPS origin with a DNS name or IPv4
+address and optional port. `VEDB_ARCHIVE_REGION` overrides the signing region.
+Set `AWS_CA_BUNDLE` for a private CA or unset it for the system trust store.
 
-Use a DNS name or IPv4 address with an optional port. Set `AWS_CA_BUNDLE`
-for a private CA or unset it for curl's default trust store. The client
-uses certificate and hostname verification, SigV4, and no redirects or
-proxy. Keep curl and the credential directory under administrative control.
+The AWS SDK for Rust resolves credentials through its default provider chain
+and manages their refresh. Give each process a separate IAM principal using
+its workload role, AWS environment variables or a shared profile selected by
+`AWS_PROFILE`. Before upgrading, migrate each `VEDB_ARCHIVE_*_NETRC` setting
+to an SDK credential source. The server and offline tools ignore those legacy
+settings.
 
-Give each process only its own absolute credential file path and use a
-separate principal for each role.
-
-| Process | Variable | Object permissions |
-| --- | --- | --- |
-| Voter | `VEDB_ARCHIVE_UPLOAD_NETRC` | Read and conditionally create WAL, read the configured retained base |
-| Offline backup | `VEDB_ARCHIVE_BACKUP_NETRC` | Read history, conditionally create bases and manifests |
-| Inspection and restore | `VEDB_ARCHIVE_RESTORE_NETRC` | Read history and list the dedicated bucket to distinguish absent keys |
-
-Protect each netrc file with mode 0600. Write one entry in this form,
-substituting the endpoint hostname without its port and the access key pair.
-
-```text
-machine s3.us-east-1.amazonaws.com login ACCESSKEYID password SECRETACCESSKEY
-```
-
-Use alphanumeric access IDs and base64-character secrets. Session tokens
-are unsupported. To rotate, atomically rename a complete replacement over
-the file. Each transfer loads the current key. Confirm successful readback
-with the replacement before revoking the old key. Missing or invalid keys
-block archival and trigger retries in the background.
+| Process | Object permissions |
+| --- | --- |
+| Voter | Read and conditionally create WAL, read the configured retained base |
+| Offline backup | Read history, conditionally create bases and manifests |
+| Inspection and restore | Read history and list the dedicated bucket to distinguish absent keys |
 
 Adapt the [IAM identity policy examples](tests/fixtures/archive-policies.json)
 to the dedicated bucket and history. Apply one policy per role without
@@ -705,7 +696,7 @@ and image copies, and 256 bytes per WAL byte for transfer and protobuf
 decoding. Replay allows for one entry's maximum checkpoint growth before
 fetching each segment. Only one segment is in flight. Success reports
 `peak_staging_bytes`, the high-water mark of these conservative charges.
-Allow extra process memory for runtime, allocator, stacks and curl overhead.
+Allow extra process memory for runtime, allocator, stacks and AWS SDK overhead.
 An exhausted budget fails the build. Retry with a larger budget.
 
 VEC2 stores the last commit time, current pages, slot owners and transaction
@@ -828,7 +819,7 @@ segment in a separate bucket.
 
 ### AWS Emulator tests
 
-Install Docker or Podman, Python 3, psql and curl with SigV4 support.
+Install Docker or Podman, Python 3, psql, OpenSSL and curl with SigV4 support for the archive tests.
 Run from the repository root, optionally setting
 `CONTAINER_ENGINE=podman` with a running Podman machine.
 

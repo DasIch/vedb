@@ -149,7 +149,7 @@ fn archive_stops_at_commit_and_checks_coordinates() {
     assert_eq!(first, entries[0]);
     assert!(committed(&store, 2).unwrap().is_none());
     let mut archive = Archive {
-        client: Client::Emulator,
+        client: Client::emulator(),
         bucket: "test".into(),
         cluster: 17,
         history: 9,

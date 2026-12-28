@@ -17,7 +17,7 @@ Paths below are relative to `src/`. The baseline is main at `4c209ab`.
 | archive.rs | Upload cursor, retries and background worker | archive/upload.rs |
 | archive.rs | Cut selection and redo traversal | archive/replay.rs |
 | archive.rs | Restore validation and cluster seeding | archive/restore.rs |
-| archive.rs | S3 credentials, curl and HTTP responses | archive/client.rs |
+| archive.rs | S3 credentials, AWS SDK requests and responses | archive/client.rs |
 
 Keep archive record encoding and validation in `archive.rs`. The base and
 coverage modules share replay. Keep blocking scan batches in `stream.rs`.
