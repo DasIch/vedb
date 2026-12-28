@@ -9,6 +9,47 @@ enum Server {
     Cluster(vedb::Cluster),
 }
 
+fn setting<T: std::str::FromStr>(
+    name: &str,
+    value: Option<std::ffi::OsString>,
+) -> io::Result<Option<T>> {
+    value
+        .map(|raw| {
+            raw.to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("invalid {name}")))
+        })
+        .transpose()
+}
+
+fn bootstrap(value: Option<std::ffi::OsString>) -> io::Result<bool> {
+    match value.as_deref().map(std::ffi::OsStr::to_str) {
+        None | Some(Some("0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "expected VEDB_BOOTSTRAP=0 or 1",
+        )),
+    }
+}
+
+#[test]
+fn only_missing_settings_use_defaults() {
+    use std::os::unix::ffi::OsStringExt;
+    assert!(!bootstrap(None).unwrap());
+    assert!(!bootstrap(Some("0".into())).unwrap());
+    assert!(bootstrap(Some("1".into())).unwrap());
+    assert!(bootstrap(Some("yes".into())).is_err());
+    assert_eq!(setting::<u16>("PORT", None).unwrap(), None);
+    let invalid = std::ffi::OsString::from_vec(vec![255]);
+    assert!(
+        setting::<u16>("PORT", Some(invalid))
+            .unwrap_err()
+            .to_string()
+            .contains("PORT")
+    );
+}
+
 impl Server {
     fn open(path: &std::path::Path) -> io::Result<Self> {
         fn number<T: std::str::FromStr>(s: &str) -> io::Result<T> {
@@ -35,17 +76,14 @@ impl Server {
             .collect::<io::Result<Vec<_>>>()?
             .try_into()
             .map_err(|_| io::Error::other("expected three VEDB_PEERS ports"))?;
-        let bind = std::env::var("VEDB_RAFT_PORT")
-            .ok()
-            .map(|s| number(&s))
-            .transpose()?;
+        let bind = setting("VEDB_RAFT_PORT", std::env::var_os("VEDB_RAFT_PORT"))?;
         Ok(Self::Cluster(vedb::Cluster::open(
             path,
             id,
             ports,
             bind,
             number(&env("VEDB_CLUSTER_ID")?)?,
-            std::env::var("VEDB_BOOTSTRAP").as_deref() == Ok("1"),
+            bootstrap(std::env::var_os("VEDB_BOOTSTRAP"))?,
         )?))
     }
 
@@ -87,10 +125,7 @@ async fn main() -> io::Result<()> {
         }
         _ => return Err(io::Error::other("usage: vedb [upgrade SOURCE TARGET]")),
     }
-    let port: u16 = std::env::var("VEDB_PORT")
-        .unwrap_or_else(|_| "55432".into())
-        .parse()
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid VEDB_PORT"))?;
+    let port: u16 = setting("VEDB_PORT", std::env::var_os("VEDB_PORT"))?.unwrap_or(55432);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
     let db = Arc::new(Server::open(std::path::Path::new(&path))?);
