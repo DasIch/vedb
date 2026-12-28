@@ -29,6 +29,7 @@ struct Replica<W> {
     deferred: Vec<raft::eraftpb::Entry>,
     ready_term: Option<u64>,
     pending: Option<Pending>,
+    fences: Option<FenceSchedule>,
 }
 
 struct Pending {
@@ -69,6 +70,7 @@ impl<W: Wal> Replica<W> {
             deferred: Vec::new(),
             ready_term: None,
             pending: None,
+            fences: None,
         })
     }
 
@@ -154,6 +156,14 @@ impl<W: Wal> Replica<W> {
                 continue;
             }
             let Some(mut request) = self.pending.take() else {
+                // A new leader appends a term barrier. Require the entire
+                // log (including that barrier) to apply before sampling.
+                if let Some(schedule) = &mut self.fences
+                    && let Some(record) = schedule.poll(&self.node)
+                {
+                    self.node.voter.propose(record)?;
+                    continue;
+                }
                 return Ok(None);
             };
             if self.node.voter.leader_term() != Some(request.term) {
@@ -357,6 +367,9 @@ impl Cluster {
         let journal = Journal::open_member(path, &store, Some(&identity))?;
         let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
+        if archive.is_some() {
+            replica.fences = Some(FenceSchedule::configured()?);
+        }
         replica.restored = core.applied != 0;
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
@@ -536,7 +549,7 @@ fn receive(mut socket: TcpStream, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     // A legacy receiver rejects this prefix as an oversized message.
-    if length != *b"VED3" {
+    if length != *b"VED4" {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;
@@ -605,7 +618,7 @@ fn sender(port: u16, cluster: u64, workers: &mut Vec<thread::JoinHandle<()>>) ->
                 && socket.set_write_timeout(Some(TIMEOUT)).is_ok()
                 && let Ok(bytes) = msg.write_to_bytes()
                 && socket
-                    .write_all(b"VED3")
+                    .write_all(b"VED4")
                     .and_then(|_| socket.write_all(&(bytes.len() as u32).to_be_bytes()))
                     .is_ok()
             {

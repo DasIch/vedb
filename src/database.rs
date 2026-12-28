@@ -9,12 +9,29 @@ use crate::{
 mod cluster;
 pub use cluster::Cluster;
 use raft::storage::MemStorage;
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub struct Database {
     _archive: Option<std::sync::mpsc::Sender<()>>,
+    fences: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     default_session: Session,
-    node: Node<Journal>,
+    node: Arc<Mutex<Node<Journal>>>,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        if let Some((stop, worker)) = self.fences.take() {
+            drop(stop);
+            if worker.join().is_err() {
+                eprintln!("time fence worker panicked");
+            }
+        }
+    }
 }
 
 impl Database {
@@ -22,15 +39,44 @@ impl Database {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let journal = Journal::open(path, &store)?;
         let archive = crate::archive::start(&store, None, None)?;
+        let node = Arc::new(Mutex::new(Node::recover(store, journal)?));
+        let fences = if archive.is_some() {
+            let mut schedule = FenceSchedule::configured()?;
+            let db = node.clone();
+            let (stop, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .name("time-fence".into())
+                .spawn(move || {
+                    while rx.recv_timeout(schedule.period)
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        schedule.elapsed = schedule.period;
+                        let mut db = db.lock().unwrap();
+                        if let Some(record) = schedule.poll(&db)
+                            && let Err(error) = db.persist(record)
+                        {
+                            eprintln!("time fence failed: {error}");
+                            break;
+                        }
+                    }
+                })?;
+            Some((stop, worker))
+        } else {
+            None
+        };
         Ok(Self {
+            fences,
             _archive: archive,
             default_session: Session::default(),
-            node: Node::recover(store, journal)?,
+            node,
         })
     }
 
     pub fn execute(&mut self, query: &str) -> Result<ResultSet, Diagnostic> {
-        self.node.execute(&mut self.default_session, query)
+        self.node
+            .lock()
+            .unwrap()
+            .execute(&mut self.default_session, query)
     }
 
     pub fn execute_in(
@@ -38,7 +84,7 @@ impl Database {
         session: &mut Session,
         query: &str,
     ) -> Result<ResultSet, Diagnostic> {
-        self.node.execute(session, query)
+        self.node.lock().unwrap().execute(session, query)
     }
 }
 
@@ -71,6 +117,60 @@ fn utc_micros() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
+}
+
+// Sample once per third of the budget. A commit during the next
+// interval can close the sample for free, leaving one interval for upload.
+struct FenceSchedule {
+    period: Duration,
+    elapsed: Duration,
+    sample: Option<u64>,
+}
+
+impl FenceSchedule {
+    fn configured() -> io::Result<Self> {
+        let ms = match std::env::var_os("VEDB_ARCHIVE_FRESHNESS_MS") {
+            None => 60_000,
+            Some(value) => value
+                .to_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n >= 1000)
+                .ok_or_else(|| io::Error::other("expected VEDB_ARCHIVE_FRESHNESS_MS >= 1000"))?,
+        };
+        Ok(Self {
+            period: Duration::from_millis(ms / 3),
+            elapsed: Duration::ZERO,
+            sample: None,
+        })
+    }
+
+    fn poll<W: Wal>(&mut self, node: &Node<W>) -> Option<Vec<u8>> {
+        if self.elapsed < self.period
+            || node.failed
+            || node.voter.leader_term().is_none()
+            || node.core.applied + 1 != node.voter.next_index()
+        {
+            return None;
+        }
+        self.elapsed = Duration::ZERO;
+        let now = (node.clock)();
+        let target = self.sample.replace(now)?;
+        if node.core.coverage().is_some_and(|end| end >= target) {
+            return None;
+        }
+        let time = now.max(target).max(node.core.last_time);
+        let record = crate::core::redo::fence(time);
+        if matches!(time, 0 | u64::MAX)
+            || !node.journal.permits(
+                OVERHEAD + record.len() as u64,
+                node.core.open_count() * OVERHEAD,
+                node.voter.next_index(),
+            )
+        {
+            return None;
+        }
+        Some(record)
+    }
 }
 
 struct Node<W> {
@@ -182,7 +282,7 @@ impl<W: Wal> Node<W> {
         let mut decision = self.core.decide(session, query, self.voter.next_index());
         decision.proposal = decision
             .proposal
-            .map(|redo| crate::core::redo::stamp(redo, self.core.last_commit, (self.clock)()));
+            .map(|redo| crate::core::redo::stamp(redo, self.core.commit_floor(), (self.clock)()));
         decision
     }
 
@@ -213,3 +313,42 @@ impl<W: Wal> Node<W> {
 
 #[cfg(test)]
 mod simulation;
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn standalone_archive_fence_survives_close_and_reopen() {
+    // Isolate archive configuration from other tests in this process.
+    if std::env::var_os("VEDB_TEST_FENCE_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "database::standalone_archive_fence_survives_close_and_reopen",
+            ])
+            .env("VEDB_TEST_FENCE_CHILD", "1")
+            .env(
+                "VEDB_ARCHIVE_BUCKET",
+                std::env::var_os("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
+            )
+            .env("VEDB_ARCHIVE_CLUSTER", "40")
+            .env("VEDB_ARCHIVE_HISTORY", "1")
+            .env("VEDB_ARCHIVE_FRESHNESS_MS", "1000")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table t(v int)").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while db.node.lock().unwrap().core.coverage() != Some(1) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(db);
+    let mut reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.node.lock().unwrap().core.commit_floor(), 2);
+    reopened.execute("insert into t values(1)").unwrap();
+    assert_eq!(reopened.node.lock().unwrap().core.last_time, 2);
+}

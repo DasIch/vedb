@@ -46,6 +46,9 @@ impl<W: Wal> Replica<W> {
     pub(super) fn tick(&mut self, mut send: impl FnMut(Message)) {
         let voter = &mut self.node.voter;
         voter.tick();
+        if let Some(schedule) = &mut self.fences {
+            schedule.elapsed = schedule.elapsed.saturating_add(TICK);
+        }
         if self.joining() {
             let from = self.node.voter.id();
             for to in VOTERS {
@@ -107,7 +110,8 @@ impl<W: Wal> Replica<W> {
             let mut growth = false;
             for entry in &msg.entries {
                 use crate::core::redo::{Command, decode};
-                growth |= entry.context.as_ref() == b"read";
+                growth |=
+                    entry.context.as_ref() == b"read" || crate::core::redo::is_fence(&entry.data);
                 if let Ok(Command::Image(_, _, _, writer)) = decode(&entry.data) {
                     growth = true;
                     writers += u64::from(writer == Some(entry.index));

@@ -436,7 +436,7 @@ fn replay_to(archive: &Archive, mut core: Core, cut: Cut) -> io::Result<(Core, u
     let target = match cut {
         Cut::Replay(index) => index,
         Cut::Commit(index) => Some(index),
-        Cut::Time(t) if core.last_commit == 0 || core.last_commit > t => {
+        Cut::Time(t) if core.last_time == 0 || core.last_time > t => {
             return Err(io::Error::other(
                 "no coverage from this base, need a timestamped base at or before target",
             ));
@@ -453,8 +453,16 @@ fn replay_to(archive: &Archive, mut core: Core, cut: Cut) -> io::Result<(Core, u
     }
     while target != Some(position) {
         let index = position + 1;
-        let floor = core.last_commit;
-        let coverage = || format!("unverified target, covered through utc-us:{}", floor - 1);
+        let through = core.coverage();
+        if limit.is_some_and(|t| through.is_some_and(|end| end >= t)) {
+            break;
+        }
+        let coverage = || {
+            format!(
+                "unverified target, covered through utc-us:{}",
+                through.unwrap()
+            )
+        };
         let checked = |error: io::Error| match cut {
             Cut::Time(_) => io::Error::other(format!("{}: {error}", coverage())),
             _ => error,
@@ -599,4 +607,36 @@ fn archive_reaps_early_exits() {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
     }
+}
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn archive_fence_beyond_a_gap_does_not_close_time() {
+    let archive = Archive::for_test(39);
+    let put = |index, data: Vec<u8>| {
+        let bytes = archive
+            .seal(&Entry {
+                index,
+                term: 1,
+                data: data.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        archive.request(index, Some(&bytes)).unwrap();
+    };
+    let restore = |target| {
+        let mut core = Core::default();
+        core.apply_committed(1, &crate::core::redo::fence(10))
+            .unwrap();
+        replay_to(&archive, core, Cut::Time(target))
+    };
+
+    put(3, crate::core::redo::fence(20));
+    let err = restore(20).err().unwrap();
+    assert!(err.to_string().contains("covered through utc-us:10"));
+    put(2, vec![]);
+    assert_eq!(restore(19).unwrap().1, 2);
+    assert_eq!(restore(20).unwrap().1, 3);
+    let err = restore(21).err().unwrap();
+    assert!(err.to_string().contains("covered through utc-us:20"));
 }

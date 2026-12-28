@@ -45,7 +45,7 @@ def wait_for(n):
     raise AssertionError(f"archive stalled before {n}")
 
 
-def serve(insert):
+def serve(insert, expected):
     server = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, text=True)
     try:
         port = server.stdout.readline().strip().split(":")[-1]
@@ -57,7 +57,7 @@ BEGIN;
 INSERT INTO numbers VALUES (42);
 COMMIT;
 """)
-        wait_for(4 if insert else 5)
+        wait_for(expected)
     finally:
         server.terminate()
         server.wait()
@@ -72,8 +72,8 @@ with tempfile.TemporaryDirectory() as work:
     inspect("archive-position", error="archive HTTP 404")
     s3("PUT")
     assert inspect("archive-position") == position(0)
-    serve(True)
-    serve(False)  # Restart retries conditional creation from position one.
+    serve(True, 4)
+    serve(False, 5)  # Restart retries conditional creation from position one.
     shutil.rmtree("voter")
     select = "SELECT answer FROM numbers"
     assert inspect("archive-replay", "3", select) == position(3, 1)
@@ -111,6 +111,17 @@ with tempfile.TemporaryDirectory() as work:
                             "-c", "CREATE TABLE live (v integer)"], check=True, timeout=10)
         finally:
             server.terminate()
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    Path("clock").write_text("42")
+    env.update(VEDB_ARCHIVE_HISTORY="17", VEDB_ARCHIVE_FRESHNESS_MS="1500",
+               VEDB_TEST_CLOCK=str(Path("clock").resolve()))
+    serve(True, 5)
+    inspect("archive-backup", "5", "8388608")
+    assert "position=5 " in inspect("archive-restore", "5", "utc-us:42", "copy", "6201,6202,6203")
+    del env["VEDB_TEST_CLOCK"], env["VEDB_ARCHIVE_FRESHNESS_MS"]
 
 
 def spanning_backup(outcome, history):
@@ -290,6 +301,65 @@ def disaster_recovery():
         ids = dict(field.split("=") for field in result.split())
         with quorum(root, ids["cluster"], ids["history"]) as client:
             assert sql("SELECT answer FROM numbers") == expected
+
+    # Hold the idle PUTs before curl contacts AWS Emulator. All members
+    # archive independently, so count even the losing conditional PUTs.
+    wrapper = Path("curl")
+    wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"/17/16/"*".wal"*PUT*)
+        if test -f stall && echo "$*" | grep -qF "/17/16/$(cat stall).wal"; then
+            echo put >> attempts
+            while test -f stall; do sleep 0.05; done
+        fi ;;
+esac
+exec {shutil.which("curl")} "$@"
+""")
+    wrapper.chmod(0o755)
+    budget = 6
+    old_path = env["PATH"]
+    env.update(VEDB_ARCHIVE_HISTORY="16", VEDB_TEST_CLOCK=str(clock),
+               VEDB_ARCHIVE_FRESHNESS_MS=str(budget * 1000),
+               PATH=str(Path.cwd()) + ":" + old_path)
+    clock.write_text(str(t))
+    Path("idle").mkdir()
+    with quorum("idle", "17", "16", True) as client:
+        base = cut("CREATE TABLE numbers (answer integer)")
+        inspect("archive-backup", base, "8388608")
+        clock.with_suffix(".new").write_text(str(t + 10))
+        clock.with_suffix(".new").replace(clock)
+        last = int(cut("INSERT INTO numbers VALUES (1)"))
+        start = time.monotonic()
+        wait_for(last + 1)  # SHOW barrier
+        target = f"utc-us:{t + 10}"
+        def wal_size():
+            return sum(p.stat().st_size for p in Path("idle").glob("*/*.wal"))
+
+        before = wal_size()
+        Path("stall").write_text(str(last + 2))
+        try:
+            while not Path("attempts").exists() or len(Path("attempts").read_text().splitlines()) < 3:
+                assert time.monotonic() - start < budget
+                time.sleep(0.05)
+            inspect("archive-restore", base, target, "blocked", peers,
+                    error=f"covered through utc-us:{t + 9}")
+            assert not Path("blocked").exists()
+        finally:
+            Path("stall").unlink()
+        wait_for(last + 2)
+        lag = time.monotonic() - start
+        growth = wal_size() - before
+        puts = len(Path("attempts").read_text().splitlines())
+        print(f"idle WAL={growth} bytes PUTs={puts} lag={lag:.3f}s budget={budget}s")
+        assert 0 < growth <= 3 * 8192 and puts == 3 and lag <= budget
+        result = inspect("archive-restore", base, target, "idle-copy", peers)
+        ids = dict(field.split("=") for field in result.split())
+        assert int(ids["position"]) == last + 2
+    env.pop("VEDB_ARCHIVE_FRESHNESS_MS")
+    env.pop("VEDB_TEST_CLOCK")
+    env["PATH"] = old_path
+    with quorum("idle-copy", ids["cluster"], ids["history"]) as client:
+        assert sql("SELECT answer FROM numbers") == "1\n"
 
     env.update(VEDB_ARCHIVE_HISTORY="14")
     Path("original").mkdir()
