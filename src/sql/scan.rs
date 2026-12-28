@@ -91,6 +91,8 @@ pub(super) fn tokens(sql: &str) -> Result<Vec<Span>, Diagnostic> {
                 return Err(error("zero-length delimited identifier"));
             }
             len
+        } else if first == '$' {
+            1 + rest[1..].bytes().take_while(u8::is_ascii_digit).count()
         } else if initial(first) {
             rest.find(|c: char| !initial(c) && !c.is_ascii_digit() && c != '$')
                 .unwrap_or(rest.len())

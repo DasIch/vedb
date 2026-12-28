@@ -1,4 +1,102 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
+
+/// Dispatch the same SQL through the ordinary admission and quorum gates.
+/// Parameters travel as typed values, never as interpolated SQL.
+#[derive(Clone)]
+pub struct Query {
+    pub(crate) sql: Arc<str>,
+    pub(crate) phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Simple,
+    Describe,
+    Execute(Option<i32>),
+}
+
+impl<T: AsRef<str> + ?Sized> From<&T> for Query {
+    fn from(sql: &T) -> Self {
+        Self {
+            sql: sql.as_ref().into(),
+            phase: Phase::Simple,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Read,
+    Insert,
+    Begin,
+    End,
+    Empty,
+}
+
+impl Query {
+    /// Check the admitted parameter signature before catalog resolution.
+    pub fn prepare(sql: &str, oid: Option<u32>) -> Result<(Self, Kind, bool), Diagnostic> {
+        let syntax = parse(sql)?;
+        let error = |message| diagnostic(sql, &syntax.span, "0A000", message);
+        if !matches!(oid, None | Some(0 | 23)) {
+            return Err(error("only int4 parameters are supported"));
+        }
+        let cast = matches!(syntax.statement, Statement::Parameter(_, true));
+        let (kind, slot) = match syntax.statement {
+            Statement::Begin => (Kind::Begin, None),
+            Statement::Commit | Statement::Rollback => (Kind::End, None),
+            Statement::Scan(..)
+            | Statement::HeapStats
+            | Statement::LastCommit
+            | Statement::AppliedIndex => (Kind::Read, None),
+            Statement::Parameter(v, _) => (Kind::Read, Some(v)),
+            Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
+            Statement::Empty => (Kind::Empty, None),
+            Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
+            // DDL cannot be rolled back if a later pipelined command fails.
+            Statement::Create(..) => return Err(error("extended DDL requires transactional DDL")),
+        };
+        let parameter = slot.is_some_and(|r| sql[r].starts_with('$'));
+        if parameter && kind == Kind::Read && oid != Some(23) && !cast {
+            return Err(error("specify int4 for SELECT parameters"));
+        }
+        if !parameter && oid == Some(0) {
+            return Err(diagnostic(
+                sql,
+                &syntax.span,
+                "42P18",
+                "could not determine parameter type",
+            ));
+        }
+        Ok((
+            Self {
+                sql: sql.into(),
+                phase: Phase::Describe,
+            },
+            kind,
+            parameter || oid.is_some(),
+        ))
+    }
+
+    pub fn bind(&self, value: Option<i32>) -> Self {
+        Self {
+            sql: self.sql.clone(),
+            phase: Phase::Execute(value),
+        }
+    }
+
+    pub(crate) fn value(&self, span: Span) -> Result<i32, Diagnostic> {
+        if self.sql[span.clone()].starts_with('$') {
+            match self.phase {
+                Phase::Describe => Ok(0), // Type check only. No execution or proposal.
+                Phase::Execute(Some(value)) => Ok(value),
+                _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
+            }
+        } else {
+            int4(&self.sql, span)
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Diagnostic {
@@ -63,6 +161,7 @@ pub(crate) enum Statement {
     Insert(Span, Option<Span>, Span),
     Scan(Span, Span),
     Empty,
+    Parameter(Span, bool),
     Scalar(expression::Expression),
     Setting(&'static str, &'static str),
 }
@@ -76,6 +175,15 @@ pub struct ResultSet {
 }
 
 impl ResultSet {
+    pub(crate) fn empty() -> Self {
+        Self {
+            column: None,
+            text: None,
+            rows: crate::core::Rows::Empty,
+            returned: 0,
+            tag: String::new(),
+        }
+    }
     pub fn is_scan(&self) -> bool {
         matches!(self.rows, crate::core::Rows::Scan(_))
     }
@@ -190,11 +298,24 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             let start = tokens.len() - rest.len() + 2;
             let digits = |n: &str| n.as_bytes()[0].is_ascii_digit();
             let literal = match rest {
-                ["values", "(", n, ")"] if digits(n) => at(start),
+                [
+                    "values",
+                    "(",
+                    "$1",
+                    ":",
+                    ":",
+                    "int" | "integer" | "int4",
+                    ")",
+                ] if at(start + 1).end == at(start + 2).start => at(start),
+                ["values", "(", n, ")"] if digits(n) || *n == "$1" => at(start),
                 ["values", "(", "-", n, ")"] if digits(n) => at(start).start..at(start + 1).end,
                 _ => return Err(unsupported(&span)),
             };
             Statement::Insert(at(2), col, literal)
+        }
+        ["select", "$1"] => Statement::Parameter(at(1), false),
+        ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
+            Statement::Parameter(at(1), true)
         }
         ["select", "null" | "true" | "false", ..] => return Err(unsupported(&at(1))),
         ["select", ..] => Statement::Scalar(expression::parse(sql, &spans[1..], boundary)?),
@@ -210,7 +331,7 @@ mod tests {
     fn constant(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
         let value = match parse(sql)?.statement {
             Statement::Empty => None,
-            Statement::Scalar(expr) => match expr.evaluate(sql)?.0 {
+            Statement::Scalar(expr) => match expr.evaluate(sql, false)?.0 {
                 Value::Int(n) => Some(n),
                 _ => panic!(),
             },

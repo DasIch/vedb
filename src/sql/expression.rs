@@ -106,7 +106,9 @@ pub(super) fn parse(sql: &str, spans: &[Span], end: usize) -> Result<Expression,
         operations: Vec::new(),
     };
     if parser.peek().starts_with('\'')
-        || (parser.peek().starts_with('$') && parser.peek().len() > 1)
+        || (parser.peek().starts_with('$')
+            && parser.peek().ends_with('$')
+            && parser.peek().len() > 1)
     {
         let text = parser.take();
         parser.operations.push(Operation::Text(text));
@@ -147,7 +149,7 @@ fn overflow() -> Diagnostic {
 }
 
 impl Expression {
-    pub(crate) fn evaluate(self, sql: &str) -> Result<(Value, String), Diagnostic> {
+    pub(crate) fn evaluate(self, sql: &str, describe: bool) -> Result<(Value, String), Diagnostic> {
         let alias = match self.alias {
             Some(span) => {
                 let raw = &sql[span];
@@ -181,6 +183,9 @@ impl Expression {
                         super::int4(sql, span)?
                     }
                 }
+                // Parse/Describe resolves names and literal types. Runtime
+                // arithmetic errors belong to execution of the bound query.
+                Operation::Negate | Operation::Binary(_) if describe => continue,
                 Operation::Negate => stack.pop().unwrap().checked_neg().ok_or_else(overflow)?,
                 Operation::Binary(op) => {
                     let b = stack.pop().unwrap();
