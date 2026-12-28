@@ -25,6 +25,23 @@ fn segment(path: &Path, n: u64) -> PathBuf {
     path.join(format!("{n:016x}.wal"))
 }
 
+fn segments(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let p = entry?.path();
+        if p.extension().is_some_and(|s| s == "wal") {
+            names.push(p);
+        }
+    }
+    names.sort();
+    for (i, p) in names.iter().enumerate() {
+        if *p != segment(path, i as u64) {
+            return Err(io::Error::other("missing WAL segment"));
+        }
+    }
+    Ok(names)
+}
+
 impl Journal {
     pub fn open(path: &Path, store: &MemStorage) -> io::Result<Self> {
         Self::open_member(path, store, None)
@@ -41,13 +58,7 @@ impl Journal {
         }
         let dir = File::open(path)?;
         dir.try_lock()?;
-        let mut names = Vec::new();
-        for entry in fs::read_dir(path)? {
-            let p = entry?.path();
-            if p.extension().is_some_and(|s| s == "wal") {
-                names.push(p);
-            }
-        }
+        let names = segments(path)?;
         // An unmarked existing journal belongs to a standalone server.
         let member = path.join("member");
         match (identity, member.try_exists()?) {
@@ -63,11 +74,7 @@ impl Journal {
             (Some(id), true) if fs::read_to_string(&member)? == id => {}
             _ => return Err(io::Error::other("Raft membership mismatch")),
         }
-        names.sort();
         for (i, p) in names.iter().enumerate() {
-            if *p != segment(path, i as u64) {
-                return Err(io::Error::other("missing WAL segment"));
-            }
             recover(
                 File::options().read(true).write(true).open(p)?,
                 i + 1 == names.len(),
@@ -110,7 +117,7 @@ pub(crate) fn encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     }
     let len = bytes.len() as u32;
     let mut frame = Vec::with_capacity(HEADER + bytes.len());
-    frame.extend(b"VED1");
+    frame.extend(b"VED2");
     frame.extend(len.to_le_bytes());
     frame.extend((!len).to_le_bytes());
     frame.extend(crc32fast::hash(bytes).to_le_bytes());
@@ -119,13 +126,20 @@ pub(crate) fn encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 // None means a short final write. Never treat a bad checksum as a short write.
-fn decode(frame: &[u8]) -> io::Result<Option<&[u8]>> {
+fn decode<'a>(frame: &'a [u8], magic: &[u8; 4]) -> io::Result<Option<&'a [u8]>> {
+    if frame.len() >= 4 && &frame[..4] != magic {
+        return Err(io::Error::other(if frame.starts_with(b"VED1") {
+            "VED1 requires offline upgrade"
+        } else {
+            "unsupported WAL version"
+        }));
+    }
     if frame.len() < HEADER {
         return Ok(None);
     }
     let word = |i| u32::from_le_bytes(frame[i..i + 4].try_into().unwrap());
     let len = word(4);
-    if &frame[..4] != b"VED1" || len != !word(8) || len as u64 > SEGMENT {
+    if len != !word(8) || len as u64 > SEGMENT {
         return Err(io::Error::other("invalid WAL header"));
     }
     let Some(bytes) = frame.get(HEADER..HEADER + len as usize) else {
@@ -139,7 +153,7 @@ fn decode(frame: &[u8]) -> io::Result<Option<&[u8]>> {
 
 pub(crate) fn replay_segment(segment: &[u8], last: bool, store: &MemStorage) -> io::Result<usize> {
     let mut pos = 0;
-    while let Some(bytes) = decode(&segment[pos..])? {
+    while let Some(bytes) = decode(&segment[pos..], b"VED2")? {
         replay(store, bytes)?;
         pos += HEADER + bytes.len();
     }
@@ -149,7 +163,7 @@ pub(crate) fn replay_segment(segment: &[u8], last: bool, store: &MemStorage) -> 
     Ok(pos)
 }
 
-fn recover(mut file: File, last: bool, store: &MemStorage) -> io::Result<()> {
+fn read_segment(mut file: &File) -> io::Result<Vec<u8>> {
     // Rotation happens before append, so the final frame can cross the limit.
     let max = 2 * SEGMENT + HEADER as u64;
     if file.metadata()?.len() > max {
@@ -157,12 +171,65 @@ fn recover(mut file: File, last: bool, store: &MemStorage) -> io::Result<()> {
     }
     let mut segment = Vec::new();
     file.read_to_end(&mut segment)?;
+    Ok(segment)
+}
+
+fn recover(file: File, last: bool, store: &MemStorage) -> io::Result<()> {
+    let segment = read_segment(&file)?;
     let valid = replay_segment(&segment, last, store)?;
     if valid != segment.len() {
         file.set_len(valid as u64)?;
         file.sync_all()?;
     }
     Ok(())
+}
+
+/// Convert a stopped VED1 volume into a new directory. Never modify the source.
+pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
+    let lock = File::open(source)?;
+    lock.try_lock()?;
+    let names = segments(source)?;
+    if names.is_empty() {
+        return Err(io::Error::other("no source journal"));
+    }
+    fs::create_dir(target)?;
+    let dir = File::open(target)?;
+    dir.try_lock()?;
+    // Both generations reject a non-numeric WAL name after interruption.
+    let marker = target.join("incomplete.wal");
+    File::create_new(&marker)?.sync_all()?;
+    dir.sync_all()?;
+    let member = source.join("member");
+    if member.try_exists()? {
+        let mut out = File::create_new(target.join("member"))?;
+        out.write_all(&fs::read(member)?)?;
+        out.sync_all()?;
+    }
+    let mut journal = Journal {
+        file: File::create_new(segment(target, 0))?,
+        number: 0,
+        path: target.into(),
+        dir,
+    };
+    let store = MemStorage::new();
+    for (i, path) in names.iter().enumerate() {
+        let bytes = read_segment(&File::open(path)?)?;
+        let mut rest = bytes.as_slice();
+        while let Some(batch) = decode(rest, b"VED1")? {
+            let upgraded = crate::voter::upgrade_batch(batch)?;
+            replay(&store, &upgraded)?;
+            journal.append(&encode(&upgraded)?)?;
+            journal.sync()?;
+            rest = &rest[HEADER + batch.len()..];
+        }
+        if !rest.is_empty() && i + 1 != names.len() {
+            return Err(io::Error::other("truncated interior WAL segment"));
+        }
+    }
+    journal.dir.sync_all()?;
+    fs::remove_file(marker)?;
+    journal.dir.sync_all()?;
+    File::open(target.canonicalize()?.parent().unwrap())?.sync_all()
 }
 
 #[cfg(test)]
@@ -174,10 +241,45 @@ mod tests {
     fn frame_round_trip_and_damage(tc: TestCase) {
         let payload = tc.draw(gs::binary().min_size(1).max_size(8192));
         let mut frame = encode(&payload).unwrap();
-        assert_eq!(decode(&frame).unwrap(), Some(payload.as_slice()));
+        assert_eq!(decode(&frame, b"VED2").unwrap(), Some(payload.as_slice()));
         let cut = tc.draw(gs::integers::<usize>().max_value(frame.len() - 1));
-        assert_eq!(decode(&frame[..cut]).unwrap(), None);
+        assert_eq!(decode(&frame[..cut], b"VED2").unwrap(), None);
         frame[cut] ^= 1;
-        assert!(decode(&frame).is_err());
+        assert!(decode(&frame, b"VED2").is_err());
+    }
+}
+
+#[test]
+fn unknown_versions_prevent_tail_repair_and_campaign() {
+    use protobuf::Message as _;
+    use raft::eraftpb::{Entry, HardState};
+    let dir = tempfile::tempdir().unwrap();
+    let wal = segment(dir.path(), 0);
+    for offset in [0, 1, 18] {
+        let mut data = vec![0; 19 + 4096];
+        data[0] = 1;
+        data[1] = 1;
+        data[18] = 1;
+        data[offset] = 99;
+        let mut batch = Vec::new();
+        HardState {
+            term: 1,
+            ..Default::default()
+        }
+        .write_length_delimited_to_vec(&mut batch)
+        .unwrap();
+        Entry {
+            index: 1,
+            term: 1,
+            data: data.into(),
+            ..Default::default()
+        }
+        .write_length_delimited_to_vec(&mut batch)
+        .unwrap();
+        let mut bytes = encode(&batch).unwrap();
+        bytes.extend(b"VED");
+        fs::write(&wal, &bytes).unwrap();
+        assert!(crate::Database::open(dir.path()).is_err());
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
     }
 }

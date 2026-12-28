@@ -101,6 +101,9 @@ impl Voter {
 
     pub fn step(&mut self, msg: Message) -> io::Result<()> {
         assert!(self.pending.is_none());
+        for entry in msg.get_entries() {
+            validate_command(entry)?;
+        }
         self.node.step(msg).map_err(io::Error::other)
     }
     pub(crate) fn campaign(&mut self) -> io::Result<()> {
@@ -199,9 +202,36 @@ fn decode_batch(bytes: &[u8], old: &HardState, last: u64) -> io::Result<(HardSta
     Ok((hs, entries))
 }
 
+fn validate_command(entry: &Entry) -> io::Result<()> {
+    if entry.get_entry_type() == EntryType::EntryNormal {
+        crate::core::redo::decode(&entry.data).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn upgrade_batch(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut input = protobuf::CodedInputStream::from_bytes(bytes);
+    let hs: HardState = input.read_message()?;
+    let mut output = Vec::new();
+    hs.write_length_delimited_to_vec(&mut output)?;
+    while !input.eof()? {
+        let mut entry: Entry = input.read_message()?;
+        if entry.get_entry_type() == EntryType::EntryNormal {
+            entry.data = crate::core::redo::upgrade(&entry.data)
+                .map_err(io::Error::other)?
+                .into();
+        }
+        entry.write_length_delimited_to_vec(&mut output)?;
+    }
+    Ok(output)
+}
+
 pub(crate) fn replay(store: &MemStorage, bytes: &[u8]) -> io::Result<()> {
     let last = store.last_index().map_err(io::Error::other)?;
     let (hs, entries) = decode_batch(bytes, store.rl().hard_state(), last)?;
+    for entry in &entries {
+        validate_command(entry)?;
+    }
     let mut storage = store.wl();
     storage.append(&entries).map_err(io::Error::other)?;
     storage.set_hardstate(hs);

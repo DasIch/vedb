@@ -167,8 +167,13 @@ fn same_named_tables_are_isolated_across_replay() {
         if let Some(redo) = decision.proposal {
             core.apply_committed(index, &redo).unwrap();
             // Replay the first CREATE in the legacy format without a database prefix.
-            let record = if index == 1 { &redo[8..] } else { &redo };
-            recovered.apply_committed(index, record).unwrap();
+            let record = if index == 1 {
+                let legacy = [&redo[10..18], &redo[19..], b"COMMIT"].concat();
+                redo::upgrade(&legacy).unwrap()
+            } else {
+                redo
+            };
+            recovered.apply_committed(index, &record).unwrap();
         }
     }
     for db in [&core, &recovered] {

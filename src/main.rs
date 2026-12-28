@@ -79,6 +79,14 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => (),
+        [cmd, source, target] if cmd == "upgrade" => {
+            return vedb::upgrade(source.as_ref(), target.as_ref());
+        }
+        _ => return Err(io::Error::other("usage: vedb [upgrade SOURCE TARGET]")),
+    }
     let port: u16 = std::env::var("VEDB_PORT")
         .unwrap_or_else(|_| "55432".into())
         .parse()

@@ -441,3 +441,20 @@ fn cancelled_client_retains_gate_until_driver_finishes() {
         assert!(query.as_mut().poll(&mut cx).is_ready());
     }
 }
+
+#[test]
+fn legacy_peer_cannot_participate_even_with_matching_cluster_id() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut msg = Message::default();
+    msg.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+    let bytes = msg.write_to_bytes().unwrap();
+    peer.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+    peer.write_all(&bytes).unwrap();
+    peer.write_all(&42u64.to_be_bytes()).unwrap();
+    let socket = listener.accept().unwrap().0;
+    assert_eq!(
+        receive(socket, 42).unwrap_err().to_string(),
+        "incompatible peer format"
+    );
+}
