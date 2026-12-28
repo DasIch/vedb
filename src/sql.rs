@@ -92,9 +92,19 @@ impl ResultSet {
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
     /// point the SELECT tag includes the total number of rows returned.
     pub fn pull(&mut self, buffer: &mut [i32]) -> usize {
+        loop {
+            if let Some(n) = self.pull_step(buffer) {
+                return n;
+            }
+        }
+    }
+
+    /// Inspect at most one page. None means the page had no visible rows
+    /// and the caller should yield before trying again.
+    pub fn pull_step(&mut self, buffer: &mut [i32]) -> Option<usize> {
         use crate::core::Rows;
         assert!(!buffer.is_empty());
-        match &mut self.rows {
+        Some(match &mut self.rows {
             Rows::Empty => 0,
             Rows::Scalar(value) => {
                 buffer[0] = *value;
@@ -102,7 +112,7 @@ impl ResultSet {
                 1
             }
             Rows::Scan(scan) => {
-                let n = scan.pull(buffer);
+                let n = scan.pull_page(buffer)?;
                 self.returned += n;
                 if n == 0 {
                     self.tag = format!("SELECT {}", self.returned);
@@ -110,7 +120,7 @@ impl ResultSet {
                 }
                 n
             }
-        }
+        })
     }
 
     #[cfg(test)]

@@ -152,6 +152,14 @@ append and sync before reporting a flush to Raft, then applies committed
 entries before publishing the session and reply. The TCP shell streams
 the messages produced by `src/protocol.rs`.
 
+Each listener accepts up to 128 simultaneous sessions, including idle
+connections. Further connections wait in the TCP backlog. Sessions wait
+asynchronously for a turn to execute. The standalone server admits one
+blocking database operation at a time. In cluster mode the voter handles
+one SQL decision at a time while continuing to process ticks and peer
+messages. The session streams the resulting snapshot outside that turn,
+yielding every 128 messages and after pages with no visible rows.
+
 ### Reproducing tests
 
 `cargo test --locked` includes the Hegel properties and deterministic
