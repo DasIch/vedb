@@ -1,10 +1,18 @@
-//! Path-style S3 with a single identity per process. Let curl load netrc on
-//! each transfer, so atomic file replacement rotates keys without a restart.
+//! Path-style S3. Reload the role's credentials before each transfer.
+use aws_sdk_s3::{
+    config::{BehaviorVersion, Credentials, Region, retry::RetryConfig},
+    primitives::ByteStream,
+};
+use aws_smithy_http_client::{
+    Builder,
+    tls::{Provider, TlsContext, TrustStore, rustls_provider::CryptoMode},
+};
 use std::{
     env, io,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    sync::{Mutex, OnceLock, mpsc},
+    time::Duration,
 };
 
 #[derive(Clone, Copy)]
@@ -35,7 +43,12 @@ impl Role {
     }
 }
 
-pub(super) enum Client {
+pub(super) struct Client {
+    target: Target,
+    cached: Mutex<Option<(Credentials, aws_sdk_s3::Client)>>,
+}
+
+enum Target {
     Emulator,
     Signed {
         endpoint: String,
@@ -65,9 +78,7 @@ fn valid_endpoint(endpoint: &str) -> bool {
     })
 }
 
-// curl can fall back to an unsigned request if the host is missing from
-// netrc. Require exactly one complete entry, including after key rotation.
-fn check_identity(file: &Path, endpoint: &str) -> io::Result<()> {
+fn credentials(file: &Path, endpoint: &str) -> io::Result<Credentials> {
     let invalid = || io::Error::other("invalid archive credential file");
     let mut entry = String::new();
     std::fs::File::open(file)
@@ -81,26 +92,42 @@ fn check_identity(file: &Path, endpoint: &str) -> io::Result<()> {
         .next()
         .unwrap();
     let mut words = entry.split_ascii_whitespace();
+    let [machine, name, login, id, password, secret] =
+        std::array::from_fn(|_| words.next().unwrap_or(""));
     if entry.len() > 4096
-        || words.next() != Some("machine")
-        || words.next() != Some(host)
-        || words.next() != Some("login")
-        || !words
-            .next()
-            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        || words.next() != Some("password")
-        || !words.next().is_some_and(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-        })
+        || machine != "machine"
+        || name != host
+        || login != "login"
+        || id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        || password != "password"
+        || secret.is_empty()
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
         || words.next().is_some()
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(Credentials::new(id, secret, None, None, "archive"))
+}
+
+fn transport() -> io::Error {
+    io::Error::other("archive transport failed")
 }
 
 impl Client {
+    fn new(target: Target) -> Self {
+        Self {
+            target,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn emulator() -> Self {
+        Self::new(Target::Emulator)
+    }
+
     pub(super) fn configured(role: Role) -> io::Result<Self> {
         let Some(endpoint) = env::var_os("VEDB_ARCHIVE_ENDPOINT") else {
             if [Role::Upload { seed: None }, Role::Backup, Role::Restore]
@@ -110,7 +137,7 @@ impl Client {
             {
                 return Err(io::Error::other("missing VEDB_ARCHIVE_ENDPOINT"));
             }
-            return Ok(Self::Emulator);
+            return Ok(Self::emulator());
         };
         let endpoint = endpoint
             .to_str()
@@ -128,39 +155,18 @@ impl Client {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| io::Error::other(format!("expected absolute {}", role.file())))?;
-        Ok(Self::Signed {
+        Ok(Self::new(Target::Signed {
             endpoint: endpoint.into(),
             region,
             file,
             role,
-        })
+        }))
     }
 
-    fn command(&self, path: &str, key: &str, put: bool) -> io::Result<Command> {
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-q",
-            "-s",
-            "--noproxy",
-            "*",
-            "--proto",
-            "=https",
-            "--globoff",
-            "--max-time",
-            "10",
-        ])
-        .env_remove("SSLKEYLOGFILE")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        if let Some(ca) = env::var_os("AWS_CA_BUNDLE") {
-            cmd.arg("--cacert").arg(ca);
-        } else if matches!(self, Self::Emulator) {
-            return Err(io::Error::other("missing AWS_CA_BUNDLE"));
-        }
+    fn sdk(&self, key: &str, put: bool) -> io::Result<aws_sdk_s3::Client> {
         let emulator;
-        let (endpoint, region) = match self {
-            Self::Emulator => {
-                cmd.args(["-u", "test:test"]);
+        let (endpoint, region, identity) = match &self.target {
+            Target::Emulator => {
                 let port = match env::var("VEDB_TEST_EMULATOR_PORT") {
                     Err(env::VarError::NotPresent) => 9297,
                     value => value
@@ -170,9 +176,13 @@ impl Client {
                         .ok_or_else(|| io::Error::other("invalid VEDB_TEST_EMULATOR_PORT"))?,
                 };
                 emulator = format!("https://127.0.0.1:{port}");
-                (emulator.as_str(), "us-east-1")
+                (
+                    emulator.as_str(),
+                    "us-east-1",
+                    Credentials::new("test", "test", None, None, "emulator"),
+                )
             }
-            Self::Signed {
+            Target::Signed {
                 endpoint,
                 region,
                 file,
@@ -181,24 +191,132 @@ impl Client {
                 if put && !role.allows_put(key) {
                     return Err(io::Error::other("archive role cannot publish object"));
                 }
-                check_identity(file, endpoint)?;
-                cmd.arg("--netrc-file").arg(file);
-                (endpoint.as_str(), region.as_str())
+                (
+                    endpoint.as_str(),
+                    region.as_str(),
+                    credentials(file, endpoint)?,
+                )
             }
         };
-        cmd.args([
-            "--aws-sigv4",
-            &format!("aws:amz:{region}:s3"),
-            "-w",
-            "%{http_code}",
-            &format!("{endpoint}/{path}/{key}"),
-        ]);
-        if put {
-            cmd.args(["-X", "PUT", "-H", "If-None-Match: *", "--data-binary", "@-"])
-                .stdin(Stdio::piped());
+        let mut cached = self.cached.lock().unwrap();
+        if let Some((previous, client)) = &*cached
+            && previous == &identity
+        {
+            return Ok(client.clone());
         }
-        Ok(cmd)
+        let mut config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(region.to_owned()))
+            .endpoint_url(endpoint)
+            .force_path_style(true)
+            .retry_config(RetryConfig::disabled())
+            .credentials_provider(identity.clone());
+        if let Some(path) = env::var_os("AWS_CA_BUNDLE") {
+            let pem = std::fs::read(path).map_err(|_| transport())?;
+            let context = TlsContext::builder()
+                .with_trust_store(TrustStore::empty().with_pem_certificate(pem))
+                .build()
+                .map_err(|_| transport())?;
+            let http = Builder::new()
+                .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+                .tls_context(context)
+                .build_https();
+            config = config.http_client(http);
+        } else if matches!(self.target, Target::Emulator) {
+            return Err(io::Error::other("missing AWS_CA_BUNDLE"));
+        }
+        let client = aws_sdk_s3::Client::from_conf(config.build());
+        *cached = Some((identity, client.clone()));
+        Ok(client)
     }
+
+    pub(super) fn object(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        key: &str,
+        put: Option<&[u8]>,
+        limit: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        // Synchronous callers include both Tokio tasks and the archive worker.
+        static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        let runtime = RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("archive runtime")
+        });
+        let client = self.sdk(key, put.is_some())?;
+        let bucket = bucket.to_owned();
+        let key = format!("{prefix}/{key}");
+        let body = put.map(|bytes| ByteStream::from(bytes.to_vec()));
+        let (send, receive) = mpsc::channel();
+        runtime.spawn(async move {
+            let request = exchange(client, bucket, key, body, limit);
+            let result = tokio::time::timeout(Duration::from_secs(10), request).await;
+            let _ = send.send(result.unwrap_or_else(|_| Err(transport())));
+        });
+        receive.recv().map_err(|_| transport())?
+    }
+}
+
+fn failure(status: Option<u16>) -> io::Error {
+    match status {
+        Some(code) => io::Error::other(format!("archive HTTP {code}")),
+        None => transport(),
+    }
+}
+
+async fn exchange(
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    put: Option<ByteStream>,
+    limit: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    if let Some(body) = put {
+        return match client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .if_none_match("*")
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(Some(Vec::new())),
+            Err(error) => {
+                let status = error.raw_response().map(|r| r.status().as_u16());
+                if status == Some(412) {
+                    Ok(None)
+                } else {
+                    Err(failure(status))
+                }
+            }
+        };
+    }
+    let mut body = match client.get_object().bucket(bucket).key(key).send().await {
+        Ok(response) => response.body,
+        Err(error) => {
+            let status = error.raw_response().map(|r| r.status().as_u16());
+            if status == Some(404) && error.as_service_error().is_some_and(|e| e.is_no_such_key()) {
+                return Ok(None);
+            }
+            return Err(failure(status));
+        }
+    };
+    let mut output = Vec::new();
+    while let Some(chunk) = body.try_next().await.map_err(|_| transport())? {
+        if chunk.len() as u64 > limit - output.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize archive response",
+            ));
+        }
+        output.extend_from_slice(&chunk);
+    }
+    Ok(Some(output))
 }
 
 #[test]
@@ -233,14 +351,14 @@ fn signed_client_checks_role_and_exact_identity_before_request() {
     let file = dir.path().join("restore");
     let endpoint = "https://s3.us-east-1.amazonaws.com";
     assert!(valid_endpoint(endpoint));
-    let client = Client::Signed {
+    let client = Client::new(Target::Signed {
         role: Role::Restore,
         file: file.clone(),
         region: "us-east-1".into(),
         endpoint: endpoint.into(),
-    };
-    assert!(client.command("bucket/1/1", "3.wal", true).is_err());
-    assert!(client.command("bucket/1/1", "3.wal", false).is_err());
+    });
+    assert!(client.sdk("3.wal", true).is_err());
+    assert!(client.sdk("3.wal", false).is_err());
     for text in [
         "machine s3.us-east-1.amazonaws.com login LOGIN password BAD!",
         "machine s3.us-east-1.amazonaws.com login LOGIN password VALUE default login OTHER password VALUE",
@@ -249,81 +367,16 @@ fn signed_client_checks_role_and_exact_identity_before_request() {
         &"a".repeat(4097),
     ] {
         std::fs::write(&file, text).unwrap();
-        assert!(check_identity(&file, endpoint).is_err());
+        assert!(credentials(&file, endpoint).is_err());
     }
     std::fs::write(
         &file,
         "machine s3.us-east-1.amazonaws.com login LOGIN password VALUE+123/=",
     )
     .unwrap();
-    let cmd = client.command("bucket/1/1", "3.wal", false).unwrap();
-    let args = format!("{cmd:?}");
-    assert!(!args.contains("LOGIN") && !args.contains("VALUE"));
-}
-
-impl Client {
-    pub(super) fn object(
-        &self,
-        path: &str,
-        key: &str,
-        put: Option<&[u8]>,
-        limit: u64,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let mut cmd = self.command(path, key, put.is_some())?;
-        let mut output = exchange(&mut cmd, put, limit)?;
-        let status = output.split_off(output.len() - 3);
-        match status.as_slice() {
-            b"200" => Ok(Some(output)),
-            b"412" if put.is_some() => Ok(None),
-            b"404" if put.is_none() && output.windows(9).any(|s| s == b"NoSuchKey") => Ok(None),
-            _ => Err(io::Error::other(format!(
-                "archive HTTP {}",
-                String::from_utf8_lossy(&status)
-            ))),
-        }
-    }
-}
-// One WAL frame bounds an entry. Allow the archive header, CRC and curl status.
-// Close the pipe on overflow and reap curl even if writing its stdin failed.
-fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec<u8>> {
-    let limit = limit + 3; // curl appends a three-digit HTTP status.
-    let mut child = cmd.spawn()?;
-    let mut output = Vec::new();
-    let result = (|| {
-        if let Some(bytes) = put {
-            child.stdin.take().unwrap().write_all(bytes)?;
-        }
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .take(limit + 1)
-            .read_to_end(&mut output)?;
-        if output.len() as u64 > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversize archive response",
-            ));
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    if !status.success() || output.len() < 3 {
-        return Err(io::Error::other("archive transport failed"));
-    }
-    Ok(output)
-}
-
-#[test]
-fn archive_reaps_early_exits() {
-    for _ in 0..4 {
-        let mut cmd = Command::new("false");
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped());
-        assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
-    }
+    assert_eq!(
+        credentials(&file, endpoint).unwrap().access_key_id(),
+        "LOGIN"
+    );
+    assert!(client.sdk("3.wal", true).is_err());
 }

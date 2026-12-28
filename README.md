@@ -573,9 +573,9 @@ export VEDB_ARCHIVE_REGION=us-east-1
 ```
 
 Use a DNS name or IPv4 address with an optional port. Set `AWS_CA_BUNDLE`
-for a private CA or unset it for curl's default trust store. The client
+for a private CA or unset it for the system trust store. The AWS SDK for Rust
 uses certificate and hostname verification, SigV4, and no redirects or
-proxy. Keep curl and the credential directory under administrative control.
+proxy. Keep the credential directory under administrative control.
 
 Give each process only its own absolute credential file path and use a
 separate principal for each role.
@@ -705,7 +705,7 @@ and image copies, and 256 bytes per WAL byte for transfer and protobuf
 decoding. Replay allows for one entry's maximum checkpoint growth before
 fetching each segment. Only one segment is in flight. Success reports
 `peak_staging_bytes`, the high-water mark of these conservative charges.
-Allow extra process memory for runtime, allocator, stacks and curl overhead.
+Allow extra process memory for runtime, allocator, stacks and AWS SDK overhead.
 An exhausted budget fails the build. Retry with a larger budget.
 
 VEC2 stores the last commit time, current pages, slot owners and transaction
@@ -828,7 +828,7 @@ segment in a separate bucket.
 
 ### AWS Emulator tests
 
-Install Docker or Podman, Python 3, psql and curl with SigV4 support.
+Install Docker or Podman, Python 3, psql, OpenSSL and curl with SigV4 support for the archive tests.
 Run from the repository root, optionally setting
 `CONTAINER_ENGINE=podman` with a running Podman machine.
 

@@ -15,7 +15,7 @@ pub(super) struct Staging {
 // Fixed page/codec scratch, manifest, HTTP status and small S3 error bodies.
 const SCRATCH: u64 = 128 * 1024;
 // Per checkpoint byte: 32 for decoded B-trees, catalog and page ordering
-// (smallest record is a 16-byte outcome), 4 for the image, curl upload
+// (smallest record is a 16-byte outcome), 4 for the image, SDK upload
 // and growing readback buffer. Includes reloading the published image.
 const IMAGE: u64 = 36;
 // Envelope, growing response buffer and protobuf decoding, including

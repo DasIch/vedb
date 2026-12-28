@@ -112,13 +112,13 @@ impl Archive {
     }
 
     fn object(&self, key: &str, put: Option<&[u8]>, limit: u64) -> io::Result<Option<Vec<u8>>> {
-        let path = format!("{}/{}/{}", self.bucket, self.cluster, self.history);
-        self.client.object(&path, key, put, limit)
+        let path = format!("{}/{}", self.cluster, self.history);
+        self.client.object(&self.bucket, &path, key, put, limit)
     }
     #[cfg(test)]
     pub(crate) fn for_test(cluster: u64) -> Self {
         Self {
-            client: Client::Emulator,
+            client: Client::emulator(),
             bucket: std::env::var("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
             cluster,
             history: 1,

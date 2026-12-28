@@ -1,5 +1,10 @@
 """Run against AWS Emulator on loopback with --auth off."""
+from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
+import ssl
+import threading
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,9 +20,77 @@ env = dict(os.environ, VEDB_ARCHIVE_BUCKET=bucket, VEDB_ARCHIVE_CLUSTER="17",
            VEDB_ARCHIVE_HISTORY="9", VEDB_PORT="0", VEDB_DATA_DIR="voter")
 
 
+class ArchiveProxy(BaseHTTPRequestHandler):
+    """Observe signed SDK requests and interrupt PUTs at the emulator boundary."""
+
+    def log_message(self, *args):
+        pass
+
+    def forward(self):
+        key = self.path.partition("?")[0].rsplit("/", 1)[-1]
+        put = self.command == "PUT"
+        if put:
+            assert self.headers["If-None-Match"] == "*"
+        if self.server.record:
+            login = re.search(r"Credential=([a-zA-Z0-9]+)/", self.headers["Authorization"])[1]
+            with open("signed", "a") as log:
+                print(login, self.command, file=log)
+            if not put and key in ("2.base", "2.manifest"):
+                with open("base-reads", "a") as log:
+                    print(login, key, file=log)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if put and key == self.server.stop and not self.server.lose_reply:
+            return
+        stall = Path("stall")
+        if put and stall.exists() and key == stall.read_text() + ".wal":
+            with open("attempts", "a") as log:
+                print("put", file=log)
+            while stall.exists():
+                time.sleep(0.05)
+        upstream = HTTPSConnection("127.0.0.1", int(os.environ["VEDB_TEST_EMULATOR_PORT"]),
+                                   context=self.server.upstream, timeout=10)
+        try:
+            upstream.request(self.command, self.path, body, dict(self.headers))
+            response = upstream.getresponse()
+            data = response.read()
+            if put and key == self.server.stop:
+                return
+            self.send_response(response.status)
+            for name, value in response.getheaders():
+                if name.lower() not in ("connection", "transfer-encoding", "content-length"):
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        finally:
+            upstream.close()
+
+    do_GET = do_PUT = forward
+
+
+def archive_proxy(record=False):
+    Path("tls.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n[ext]\n"
+                               "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", "key.pem", "-out", "cert.pem", "-subj", "/CN=localhost",
+                    "-config", "tls.cnf", "-extensions", "ext"], check=True,
+                   stderr=subprocess.DEVNULL)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("cert.pem", "key.pem")
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), ArchiveProxy)
+    proxy.socket = tls.wrap_socket(proxy.socket, server_side=True)
+    proxy.upstream = ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
+    proxy.record = record
+    proxy.stop = None
+    proxy.lose_reply = False
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    return proxy, dict(VEDB_TEST_EMULATOR_PORT=str(proxy.server_port),
+                       AWS_CA_BUNDLE=str(Path("cert.pem").resolve()))
+
+
 def s3(method, key="", data=None, endpoint=url):
     cmd = ["curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "10",
-           "--cacert", env["AWS_CA_BUNDLE"], "--aws-sigv4", "aws:amz:us-east-1:s3",
+           "--cacert", os.environ["AWS_CA_BUNDLE"], "--aws-sigv4", "aws:amz:us-east-1:s3",
            "-u", "test:test", "-X", method, endpoint + key]
     if data is not None:
         cmd.extend(["--data-binary", "@-"])
@@ -253,26 +326,10 @@ def spanning_backup(outcome, history):
                 inspect(*backup, error="backup checksum mismatch")
                 s3("PUT", key, original)
                 inspect(*replay, error="missing 3.manifest")
-                # Interrupt curl at each PUT boundary. Forward every other
-                # request unchanged to AWS Emulator.
-                wrapper = Path("curl")
-                wrapper.write_text(f"""#!/bin/sh
-case "$*" in
-    *"$STOP"*PUT*)
-        if [ "$LOSE_REPLY" = 1 ]; then
-            {shutil.which("curl")} "$@" >/dev/null
-        else
-            cat >/dev/null
-        fi
-        exit 1 ;;
-
-esac
-exec {shutil.which("curl")} "$@"
-""")
-                wrapper.chmod(0o755)
+                proxy, settings = archive_proxy()
                 for suffix in ("base", "manifest"):
-                    inspect(*backup, PATH=str(Path.cwd()) + ":" + env["PATH"],
-                            STOP=f"3.{suffix}", error="transport failed")
+                    proxy.stop = f"3.{suffix}"
+                    inspect(*backup, **settings, error="transport failed")
                     inspect(*replay, error="missing 3.manifest")
                 key = prefix + "3.base"
                 image = s3("GET", key)
@@ -281,13 +338,15 @@ exec {shutil.which("curl")} "$@"
                 assert s3("GET", key) == b"conflict"
                 inspect(*replay, error="missing 3.manifest")
                 s3("PUT", key, image)
-                fault = dict(env, PATH=str(Path.cwd()) + ":" + env["PATH"],
-                             STOP="3.manifest", LOSE_REPLY="1")
+                proxy.lose_reply = True
+                fault = env | settings
                 with subprocess.Popen([binary, *backup], env=fault,
                                       stderr=subprocess.PIPE) as builder:
                     execute("INSERT INTO numbers VALUES (20)")
                     _, errors = builder.communicate(timeout=30)
                     assert builder.returncode and b"transport failed" in errors
+                proxy.shutdown()
+                proxy.server_close()
                 assert inspect(*replay).endswith("position=3 open=1\n")
                 manifest = s3("GET", prefix + "3.manifest")
                 peak = int(inspect(*backup).split("peak_staging_bytes=")[1])
@@ -424,25 +483,10 @@ def disaster_recovery():
         with quorum(root, ids["cluster"], ids["history"]) as client:
             assert sql("SELECT answer FROM numbers") == expected
 
-    # Hold the idle PUTs before curl contacts AWS Emulator. All members
-    # archive independently, so count even the losing conditional PUTs.
-    wrapper = Path("curl")
-    wrapper.write_text(f"""#!/bin/sh
-case "$*" in
-    *"/17/16/"*".wal"*PUT*)
-        if test -f stall && echo "$*" | grep -qF "/17/16/$(cat stall).wal"; then
-            echo put >> attempts
-            while test -f stall; do sleep 0.05; done
-        fi ;;
-esac
-exec {shutil.which("curl")} "$@"
-""")
-    wrapper.chmod(0o755)
+    proxy, settings = archive_proxy()
     budget = 6
-    old_path = env["PATH"]
     env.update(VEDB_ARCHIVE_HISTORY="16", VEDB_TEST_CLOCK=str(clock),
-               VEDB_ARCHIVE_FRESHNESS_MS=str(budget * 1000),
-               PATH=str(Path.cwd()) + ":" + old_path)
+               VEDB_ARCHIVE_FRESHNESS_MS=str(budget * 1000), **settings)
     clock.write_text(str(t))
     Path("idle").mkdir()
     with quorum("idle", "17", "16", True) as client:
@@ -481,7 +525,10 @@ exec {shutil.which("curl")} "$@"
         assert int(ids["position"]) == last + 2
     env.pop("VEDB_ARCHIVE_FRESHNESS_MS")
     env.pop("VEDB_TEST_CLOCK")
-    env["PATH"] = old_path
+    proxy.shutdown()
+    proxy.server_close()
+    for name in settings:
+        env[name] = os.environ[name]
     with quorum("idle-copy", ids["cluster"], ids["history"]) as client:
         assert sql("SELECT answer FROM numbers") == "1\n"
 
@@ -708,29 +755,8 @@ def credential_rotation():
     rotate("backup", "Builder")
     rotate("upload", "First")
     inspect("archive-position", AWS_CA_BUNDLE="missing-ca", error="transport failed")
-    # Capture only the test access ID from curl's actual signature. Never log
-    # the signed header, body or secret. Forward all requests to AWS Emulator.
-    wrapper = Path("curl")
-    wrapper.write_text(f"""#!/usr/bin/env python3
-import re, subprocess, sys
-args = sys.argv[1:]
-assert "--netrc-file" in args and "-u" not in args and "-k" not in args
-if "PUT" in args:
-    assert "If-None-Match: *" in args
-result = subprocess.run([{shutil.which("curl")!r}, *args, "-v"], stderr=subprocess.PIPE)
-match = re.search(rb"Credential=([a-zA-Z0-9]+)/", result.stderr)
-if not match:
-    sys.exit(1)
-with open("signed", "ab") as log:
-    log.write(match[1] + b" " + (b"PUT" if "PUT" in args else b"GET") + b"\\n")
-for arg in args:
-    if arg.endswith(("/2.base", "/2.manifest")) and "PUT" not in args:
-        with open("base-reads", "ab") as log:
-            log.write(match[1] + b" " + arg.rsplit("/", 1)[1].encode() + b"\\n")
-sys.exit(result.returncode)
-""")
-    wrapper.chmod(0o755)
-    env.update(PATH=str(Path.cwd()) + ":" + env["PATH"])
+    proxy, settings = archive_proxy(record=True)
+    env.update(VEDB_ARCHIVE_ENDPOINT=f"https://127.0.0.1:{proxy.server_port}", **settings)
     log = Path("errors")
     with log.open("w") as errors, subprocess.Popen(
             [binary], env=env, stdout=subprocess.PIPE, stderr=errors, text=True) as server:
@@ -763,6 +789,8 @@ sys.exit(result.returncode)
         s3("DELETE", f"/17/20/{index}.wal")
     Path("base-reads").write_text("")
     serve(False, 4)
+    proxy.shutdown()
+    proxy.server_close()
     assert set(Path("base-reads").read_text().splitlines()) == {
         "Second 2.base", "Second 2.manifest", "Reader 2.base", "Reader 2.manifest"}
     assert set(Path("signed").read_text().splitlines()) == {
