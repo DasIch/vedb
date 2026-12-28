@@ -1,0 +1,299 @@
+use super::*;
+pub(super) async fn session(
+    socket: TcpStream,
+    db: Shared,
+    replica: bool,
+    pool: Arc<tokio::sync::Semaphore>,
+    logins: Arc<tokio::sync::Semaphore>,
+    auth: Option<Arc<auth::Auth>>,
+) -> io::Result<()> {
+    let Some((mut conn, database, role)) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        negotiate(socket, auth.as_deref()),
+    )
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)??
+    else {
+        return Ok(());
+    };
+    let Ok(_slot) = logins.try_acquire() else {
+        return reject(&mut conn, b"SFATAL\0C53300\0Mtoo many connections\0\0").await;
+    };
+    let admitted = match &*db {
+        Server::Cluster(cluster) => cluster.admit_async(replica, database).await,
+        Server::Local(_) => Some(Session::new(database)),
+    };
+    let Some(mut state) = admitted else {
+        let error: &[u8] = if replica {
+            b"SFATAL\0C57P03\0Mreplica unavailable\0\0"
+        } else {
+            b"SFATAL\0C57P03\0Mprimary unavailable, requires Raft quorum and completed membership\0\0"
+        };
+        send(&mut conn, b'E', error).await?;
+        return conn.flush().await;
+    };
+    if let Some(role) = role {
+        state = state.authenticated(role);
+    }
+    let result = serve(conn, &db, &mut state, pool).await;
+    if state.status() != b'I' {
+        let _ = db.execute_in(&mut state, "ROLLBACK").await;
+    }
+    result
+}
+
+async fn serve(
+    mut conn: Connection,
+    db: &Shared,
+    state: &mut Session,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
+    let (backend, key) = cancel::Backend::register()?;
+    startup(&mut conn).await?;
+    send(&mut conn, b'K', &key).await?;
+    let mut extended = extended::Extended::default();
+    let mut ready = true;
+    loop {
+        if ready {
+            send(&mut conn, b'Z', &[state.status()]).await?;
+            conn.flush().await?;
+            ready = false;
+        }
+        let tag = conn.read_u8().await?;
+        let length = conn.read_u32().await?;
+        if tag == b'X' && length == 4 {
+            return Ok(());
+        }
+        if !(4..=1024 * 1024).contains(&length) {
+            return Err(io::Error::other("invalid query length"));
+        }
+        let len = length - 4;
+        // Wire body, owned dispatch copy and lowercase parser scratch,
+        // plus a page image, redo and streaming response batch. Retain
+        // through gate waits and slow writes. Reject before reading the body.
+        let Ok(_credit) = pool.try_acquire_many(3 * len + 32 * 1024) else {
+            send(
+                &mut conn,
+                b'E',
+                b"SFATAL\0C53300\0Mforeground memory exhausted\0\0",
+            )
+            .await?;
+            return conn.flush().await;
+        };
+        let mut body = vec![0; len as usize];
+        conn.read_exact(&mut body).await?;
+        if extended.skipping && tag != b'S' {
+            continue;
+        }
+        let result = match tag {
+            b'Q' => {
+                let sql = std::ffi::CStr::from_bytes_with_nul(&body)
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "invalid query string")
+                    })?;
+                extended.simple();
+                query(&mut conn, sql, db.clone(), state, &backend).await?;
+                ready = true;
+                extended
+                    .sync(db, state)
+                    .await
+                    .map_err(extended::Failure::Sql)
+            }
+            b'S' if body.is_empty() => {
+                ready = true;
+                extended
+                    .sync(db, state)
+                    .await
+                    .map_err(extended::Failure::Sql)
+            }
+            b'H' if body.is_empty() => {
+                conn.flush().await?;
+                Ok(())
+            }
+            b'P' | b'B' | b'D' | b'E' | b'C' => {
+                let cancel = backend.begin();
+                let result = extended
+                    .process(&mut conn, db, state, &pool, (tag, &body), &cancel)
+                    .await;
+                backend.finish();
+                result
+            }
+            _ => {
+                send(
+                    &mut conn,
+                    b'E',
+                    b"SFATAL\0C08P01\0Minvalid frontend message\0\0",
+                )
+                .await?;
+                return conn.flush().await;
+            }
+        };
+        match result {
+            Ok(()) => (),
+            Err(extended::Failure::Io(error)) => return Err(error),
+            Err(extended::Failure::Sql(error)) => {
+                state.fail();
+                extended.cleanup(state);
+                extended.skipping = !ready;
+                let fatal = error.code == "08006";
+                let (_, body) = protocol::error(error);
+                send(&mut conn, b'E', &body).await?;
+                conn.flush().await?;
+                if fatal {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_query_reserves_bytes_before_receiving_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    ))));
+    let pool = Arc::new(tokio::sync::Semaphore::new(32 * 1024 + 30));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect = || async {
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let db = db.clone();
+        let pool = pool.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                BufWriter::new(Box::new(socket)),
+                &db,
+                &mut Session::default(),
+                pool,
+            )
+            .await
+        });
+        (client, task)
+    };
+    let (mut first, t1) = connect().await;
+    first.write_all(b"Q\0\0\0\x0e").await.unwrap();
+    while pool.available_permits() != 0 {
+        tokio::task::yield_now().await;
+    }
+    let (mut second, t2) = connect().await;
+    second.write_all(b"Q\0\0\0\x0e").await.unwrap();
+    let mut reply = vec![];
+    second.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.windows(6).any(|s| s == b"C53300"));
+    t2.await.unwrap().unwrap();
+    drop(first);
+    assert!(t1.await.unwrap().is_err());
+    assert_eq!(pool.available_permits(), 32 * 1024 + 30);
+}
+
+#[tokio::test]
+async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(Mutex::new(Database::open(dir.path()).unwrap()));
+    let db = Arc::new(Server::Local(local.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(65536));
+    let task = tokio::spawn(listener::listen(listener, db, false, pool.clone(), None));
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let params = b"\0\x03\0\0user\0postgres\0\0";
+    conn.write_u32(params.len() as u32 + 4).await.unwrap();
+    conn.write_all(params).await.unwrap();
+    let mut conn: Connection = BufWriter::new(Box::new(conn));
+    let mut key = Vec::new();
+    loop {
+        let tag = conn.read_u8().await.unwrap();
+        let data = payload(&mut conn, 1024).await.unwrap();
+        if tag == b'K' {
+            key = data;
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    send(&mut conn, b'Q', b"begin\0").await.unwrap();
+    conn.flush().await.unwrap();
+    assert_eq!(conn.read_u8().await.unwrap(), b'C');
+    payload(&mut conn, 1024).await.unwrap();
+    assert_eq!(conn.read_u8().await.unwrap(), b'Z');
+    assert_eq!(payload(&mut conn, 1024).await.unwrap(), b"T");
+    let guard = local.lock().await;
+    send(&mut conn, b'Q', b"select 1\0").await.unwrap();
+    conn.flush().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while pool.available_permits() == 65536 {
+            tokio::task::yield_now().await;
+        }
+        let mut cancel = TcpStream::connect(addr).await.unwrap();
+        cancel.write_u32(16).await.unwrap();
+        cancel.write_u32(80877102).await.unwrap();
+        cancel.write_all(&key).await.unwrap();
+        assert_eq!(cancel.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(conn.read_u8().await.unwrap(), b'E');
+        let error = payload(&mut conn, 1024).await.unwrap();
+        assert!(error.windows(6).any(|s| s == b"C57014"));
+        assert_eq!(conn.read_u8().await.unwrap(), b'Z');
+        assert_eq!(payload(&mut conn, 1024).await.unwrap(), b"E");
+    })
+    .await
+    .unwrap();
+    assert_eq!(pool.available_permits(), 65536);
+    drop(guard);
+    drop(conn);
+    task.abort();
+}
+
+// Set a small TCP window to exercise a real blocked stream without a
+// timing-dependent sleep or a production test hook.
+#[tokio::test]
+async fn cancel_with_libpq() {
+    for secure in [false, true] {
+        check_cancel(secure).await;
+    }
+}
+
+#[cfg(test)]
+async fn check_cancel(secure: bool) {
+    let Some(python) = std::env::var_os("VEDB_CANCEL_PYTHON") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    ))));
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(4096).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let pool = Arc::new(tokio::sync::Semaphore::new(65536));
+    let auth = secure.then(|| auth::tests::fixture(dir.path()));
+    let task = tokio::spawn(listener::listen(
+        socket.listen(16).unwrap(),
+        db,
+        false,
+        pool.clone(),
+        auth,
+    ));
+    let certificate = dir.path().join("server.crt");
+    let status = tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(python);
+        command
+            .arg("-B")
+            .arg("tests/cancel.py")
+            .arg(port.to_string());
+        if secure {
+            command.arg(certificate);
+        }
+        command.status().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(pool.available_permits(), 65536);
+    task.abort();
+}

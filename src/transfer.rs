@@ -105,3 +105,6 @@ async fn control_requires_a_private_directory_and_preserves_unrelated_files() {
             .contains("private")
     );
 }
+
+#[cfg(test)]
+mod tests;

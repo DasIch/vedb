@@ -847,7 +847,7 @@ mod schedules {
 #[test]
 #[ignore = "requires tests/archive.sh"]
 fn archive_takeover_after_creation_before_readback() {
-    use crate::archive::{Archive, Cursor};
+    use crate::archive::{Archive, upload::Cursor};
     fn durable(sim: &Sim, member: usize) -> MemStorage {
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
         replay_segment(&sim.members[member].node.journal.durable, true, &store).unwrap();
@@ -915,7 +915,7 @@ fn archive_takeover_after_creation_before_readback() {
             assert_eq!(retry.verified, 1);
         }
         assert!(archive.request(4, None).unwrap().is_some());
-        assert_eq!(crate::archive::replay(&archive, None).unwrap().1, 1);
+        assert_eq!(crate::archive::replay::replay(&archive, None).unwrap().1, 1);
         if restart {
             for _ in 0..=committed {
                 if retry.verified == committed {
@@ -929,7 +929,7 @@ fn archive_takeover_after_creation_before_readback() {
         }
     }
     assert_eq!(archive.request(1, None).unwrap().unwrap(), created);
-    let (core, position) = crate::archive::replay(&archive, None).unwrap();
+    let (core, position) = crate::archive::replay::replay(&archive, None).unwrap();
     assert_eq!(position, committed);
     let rows = core.decide(&Session::default(), "select * from t", position + 1);
     assert_eq!(rows.reply.unwrap().collect_rows(), expected);
