@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONDONTWRITEBYTECODE=1
+export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-1000}
+export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-12345}}
+
+quality() {
+    cargo fmt --all -- --check
+    cargo clippy --locked --all-targets --all-features -- -D warnings
+}
+
+tests() {
+    cargo test --locked
+    cargo build --locked
+    bash tests/psql.sh
+    python3 tests/election.py
+}
+
+visibility() {
+    local python=${VEDB_CANCEL_PYTHON:-python3}
+    local history
+    cargo build --locked
+    history=$(mktemp -d target/histories.XXXXXX)
+    echo "Client and simulation histories in $history"
+    VEDB_CANCEL_PYTHON="$python" cargo test --locked --bin vedb cancel_with_libpq
+    "$python" tests/extended.py
+    VEDB_CLIENT_HISTORY="$history/client.jsonl" "$python" tests/visibility.py
+    "$python" tests/test_history.py
+    VEDB_BUILD=$(git rev-parse HEAD) VEDB_SIM_HISTORY="$history/sim.jsonl" \
+        cargo test --locked --lib simulation::commit -- --test-threads=1
+    "$python" tests/history.py "$history/client.jsonl" "$history/sim.jsonl"
+    "$python" tests/expressions.py
+    "$python" tests/heap.py
+}
+
+coverage() {
+    local base
+    # CI passes an empty base for pushes to main, where only the overall floor applies.
+    base=${VEDB_COVERAGE_BASE-$(git merge-base origin/main HEAD)}
+    mkdir -p target
+    HEGEL_SEED=12345 bash tests/archive.sh cargo llvm-cov --locked --lcov \
+        --output-path target/coverage.info -- --include-ignored --test-threads=1
+    python3 .github/coverage.py target/coverage.info "$base"
+}
+
+case "${1:-default}" in
+    default) quality; tests ;;
+    quality) quality ;;
+    test) tests ;;
+    visibility) visibility ;;
+    coverage) coverage ;;
+    all) quality; tests; visibility; coverage ;;
+    *) echo "Usage: $0 [quality|test|visibility|coverage|all]" >&2; exit 2 ;;
+esac

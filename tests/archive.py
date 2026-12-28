@@ -9,7 +9,8 @@ import uuid
 
 binary = Path(os.environ.get("VEDB_BIN", "target/debug/vedb")).resolve()
 bucket = "vedb-" + uuid.uuid4().hex
-url = "https://127.0.0.1:9297/" + bucket
+endpoint = "https://127.0.0.1:" + os.environ["VEDB_TEST_EMULATOR_PORT"]
+url = endpoint + "/" + bucket
 env = dict(os.environ, VEDB_ARCHIVE_BUCKET=bucket, VEDB_ARCHIVE_CLUSTER="17",
            VEDB_ARCHIVE_HISTORY="9", VEDB_PORT="0", VEDB_DATA_DIR="voter")
 
@@ -68,6 +69,9 @@ with tempfile.TemporaryDirectory() as work:
     inspect("archive-replay", error="usage")
     inspect("archive-position", VEDB_ARCHIVE_HISTORY="0", error="expected nonzero")
     inspect("archive-position", VEDB_ARCHIVE_BUCKET="../", error="invalid archive bucket")
+    for port in ("0", "65536", "1234/other"):
+        inspect("archive-position", VEDB_TEST_EMULATOR_PORT=port,
+                error="invalid VEDB_TEST_EMULATOR_PORT")
     # An absent bucket is an operational error, distinct from an empty prefix.
     inspect("archive-position", error="archive HTTP 404")
     s3("PUT")
@@ -682,7 +686,6 @@ def check_policies():
 
 
 def credential_rotation():
-    endpoint = "https://127.0.0.1:9297"
     secret = uuid.uuid4().hex
     env.update(VEDB_ARCHIVE_HISTORY="20", VEDB_DATA_DIR="rotating")
     inspect("archive-position", VEDB_ARCHIVE_REGION="us-east-1", error="missing VEDB_ARCHIVE_ENDPOINT")

@@ -157,10 +157,20 @@ impl Client {
         } else if matches!(self, Self::Emulator) {
             return Err(io::Error::other("missing AWS_CA_BUNDLE"));
         }
+        let emulator;
         let (endpoint, region) = match self {
             Self::Emulator => {
                 cmd.args(["-u", "test:test"]);
-                ("https://127.0.0.1:9297", "us-east-1")
+                let port = match env::var("VEDB_TEST_EMULATOR_PORT") {
+                    Err(env::VarError::NotPresent) => 9297,
+                    value => value
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .filter(|&port| port != 0)
+                        .ok_or_else(|| io::Error::other("invalid VEDB_TEST_EMULATOR_PORT"))?,
+                };
+                emulator = format!("https://127.0.0.1:{port}");
+                (emulator.as_str(), "us-east-1")
             }
             Self::Signed {
                 endpoint,

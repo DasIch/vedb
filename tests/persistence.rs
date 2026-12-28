@@ -158,3 +158,26 @@ fn offline_upgrade_preserves_visibility_and_can_restart_from_source() {
     assert_eq!(rows(db.execute("select * from t").unwrap()), [1, 2, 4]);
     assert_eq!(fs::read(wal).unwrap(), OLD);
 }
+
+#[test]
+fn reopen_while_spawning_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..32 {
+                assert!(
+                    std::process::Command::new("true")
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        });
+        barrier.wait();
+        for _ in 0..32 {
+            drop(Database::open(dir.path()).unwrap());
+        }
+    });
+}

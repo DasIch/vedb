@@ -67,6 +67,19 @@ Sync commits pending inserts and drops portals. After an extended protocol
 error, the server skips messages through Sync and rolls back implicit work.
 Use ROLLBACK to recover a failed explicit transaction.
 
+## Running checks
+
+Run `./scripts/check` for formatting, Clippy, the parallel Rust suite and
+the psql and election tests. Install rustfmt, Clippy, OpenSSL, Python 3 and
+psql first. Use `./scripts/check quality` or `./scripts/check test` to repeat
+one CI job. Set `HEGEL_SEED` to replay a CI run ID.
+
+Run `./scripts/check all` to include `./scripts/check visibility` and
+[`./scripts/check coverage`](#coverage). For visibility, activate a Python
+environment with `psycopg[binary]` and put PostgreSQL 18 tools on PATH.
+Each run writes fresh client and simulation histories in a new
+`target/histories.*` directory.
+
 Run `cargo test --locked` for unit tests. With `psql` on PATH, run
 `cargo build --locked && bash tests/psql.sh` for the acceptance test.
 It starts a temporary server on an available port and deliberately issues
@@ -810,8 +823,8 @@ segment in a separate bucket.
 
 ### AWS Emulator tests
 
-Install Docker or Podman, Python 3, psql and curl with SigV4 support. Leave
-loopback port 9297 free. Run from the repository root, optionally setting
+Install Docker or Podman, Python 3, psql and curl with SigV4 support.
+Run from the repository root, optionally setting
 `CONTAINER_ENGINE=podman` with a running Podman machine.
 
 ```sh
@@ -819,7 +832,9 @@ bash tests/archive.sh cargo test --locked archive -- --include-ignored --test-th
 ```
 
 The wrapper builds the emulator from the AWS LTS package, starts an ephemeral
-container, copies its CA certificate, creates a random bucket for the worker
+container on an available loopback port and passes that port to its children
+as `VEDB_TEST_EMULATOR_PORT`. Separate worktrees can run concurrently.
+The wrapper copies the CA certificate, creates a random bucket for the worker
 and failover tests and removes the container on exit. The psql test creates another unique
 bucket and deletes the voter directory before replay. All S3 operations go
 to that emulator. Ordinary Cargo runs skip the emulator tests. CI runs
@@ -831,13 +846,11 @@ CI requires 85% line coverage across production Rust code. Pull requests also
 require 90% coverage of executable lines added or modified since the merge base.
 Changes with no executable production lines only need the overall check.
 
-With cargo-llvm-cov and the Rust llvm-tools-preview component installed, run
-the following from the repository root on a committed branch.
-
-```sh
-HEGEL_SEED=12345 HEGEL_TEST_CASES=1000 bash tests/archive.sh cargo llvm-cov --locked --lcov --output-path /tmp/vedb.info -- --include-ignored --test-threads=1
-python3 .github/coverage.py /tmp/vedb.info "$(git merge-base origin/main HEAD)"
-```
+Install cargo-llvm-cov and the Rust llvm-tools-preview component, then
+run `./scripts/check coverage` with the [AWS Emulator prerequisites](#aws-emulator-tests).
+The command writes `target/coverage.info` and compares the working tree
+with the merge base of `origin/main` and `HEAD`. Fetch the latest main
+before checking a branch, or set `VEDB_COVERAGE_BASE` to a specific commit.
 
 The check uses LLVM line counts under `src/`. It excludes the test and simulation
 modules and rustfmt-formatted inline tests and helpers. The psql, election and
