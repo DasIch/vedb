@@ -1,0 +1,392 @@
+//! One immutable segment per Raft position gives every voter identical
+//! boundaries, independent of Ready batching, elections and restart timing.
+use crate::core::{Core, Session};
+use protobuf::Message;
+use raft::{
+    GetEntriesContext, Storage,
+    eraftpb::{Entry, EntryType},
+    storage::MemStorage,
+};
+use std::{
+    io::{self, Read, Write},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+pub(crate) struct Archive {
+    bucket: String,
+    cluster: u64,
+    history: u64,
+}
+
+fn number(name: &str) -> io::Result<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n| *n != 0)
+        .ok_or_else(|| io::Error::other(format!("expected nonzero {name}")))
+}
+
+impl Archive {
+    fn config(cluster: Option<u64>) -> io::Result<Self> {
+        let bucket = std::env::var("VEDB_ARCHIVE_BUCKET").map_err(io::Error::other)?;
+        if bucket.is_empty()
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(io::Error::other("invalid archive bucket"));
+        }
+        Ok(Self {
+            bucket,
+            cluster: match cluster {
+                Some(id) => id,
+                None => number("VEDB_ARCHIVE_CLUSTER")?,
+            },
+            history: number("VEDB_ARCHIVE_HISTORY")?,
+        })
+    }
+
+    fn header(&self, index: u64) -> Vec<u8> {
+        let mut bytes = b"VEA1".to_vec();
+        for n in [self.cluster, self.history, index] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn seal(&self, entry: &Entry) -> io::Result<Vec<u8>> {
+        let mut bytes = self.header(entry.index);
+        entry.write_to_vec(&mut bytes)?;
+        bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
+        Ok(bytes)
+    }
+
+    fn verify(&self, index: u64, bytes: &[u8]) -> io::Result<Entry> {
+        let header = self.header(index);
+        if bytes.len() < header.len() + 4 || !bytes.starts_with(&header) {
+            return Err(io::Error::other(
+                "wrong archive format, identity or position",
+            ));
+        }
+        let (body, sum) = bytes.split_at(bytes.len() - 4);
+        if crc32fast::hash(body).to_le_bytes() != sum {
+            return Err(io::Error::other("archive checksum mismatch"));
+        }
+        let entry = Entry::parse_from_bytes(&body[header.len()..])?;
+        if entry.index != index {
+            return Err(io::Error::other("wrong Raft position"));
+        }
+        Ok(entry)
+    }
+
+    // Local AWS Emulator only. Never inherit a remote endpoint or AWS credentials.
+    pub(crate) fn request(&self, index: u64, put: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+        self.bounded_request(index, put, crate::journal::SEGMENT + 28 + 4)
+    }
+
+    fn bounded_request(
+        &self,
+        index: u64,
+        put: Option<&[u8]>,
+        limit: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let url = format!(
+            "https://127.0.0.1:9297/{}/{}/{}/{}.wal",
+            self.bucket, self.cluster, self.history, index
+        );
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-q",
+            "-sS",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "10",
+            "--cacert",
+        ])
+        .arg(
+            std::env::var_os("AWS_CA_BUNDLE")
+                .ok_or_else(|| io::Error::other("missing AWS_CA_BUNDLE"))?,
+        )
+        .args([
+            "--aws-sigv4",
+            "aws:amz:us-east-1:s3",
+            "-u",
+            "test:test",
+            "-w",
+            "%{http_code}",
+            &url,
+        ])
+        .stdout(Stdio::piped());
+        if put.is_some() {
+            cmd.args(["-X", "PUT", "-H", "If-None-Match: *", "--data-binary", "@-"])
+                .stdin(Stdio::piped());
+        }
+        let mut output = exchange(&mut cmd, put, limit)?;
+        let status = output.split_off(output.len() - 3);
+        match status.as_slice() {
+            b"200" => Ok(Some(output)),
+            b"412" if put.is_some() => Ok(None),
+            b"404" if put.is_none() && output.windows(9).any(|s| s == b"NoSuchKey") => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "archive HTTP {}",
+                String::from_utf8_lossy(&status)
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(cluster: u64) -> Self {
+        Self {
+            bucket: std::env::var("VEDB_TEST_ARCHIVE_BUCKET").unwrap(),
+            cluster,
+            history: 1,
+        }
+    }
+}
+
+// One WAL frame bounds an entry. Allow the archive header, CRC and curl status.
+// Close the pipe on overflow and reap curl even if writing its stdin failed.
+fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec<u8>> {
+    let limit = limit + 3; // curl appends a three-digit HTTP status.
+    let mut child = cmd.spawn()?;
+    let mut output = Vec::new();
+    let result = (|| {
+        if let Some(bytes) = put {
+            child.stdin.take().unwrap().write_all(bytes)?;
+        }
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(limit + 1)
+            .read_to_end(&mut output)?;
+        if output.len() as u64 > limit {
+            return Err(io::Error::other("oversize archive response"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() || output.len() < 3 {
+        return Err(io::Error::other("archive transport failed"));
+    }
+    Ok(output)
+}
+
+#[derive(Default)]
+pub(crate) struct Cursor {
+    pub(crate) verified: u64,
+}
+
+impl Cursor {
+    // Completions are supplied by the shell. A failed PUT or readback leaves
+    // the same entry pending, even if the store actually accepted the PUT.
+    pub(crate) fn step(
+        &mut self,
+        archive: &Archive,
+        store: &MemStorage,
+        mut request: impl FnMut(u64, Option<&[u8]>, u64) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<bool> {
+        let index = self.verified + 1;
+        let Some(entry) = committed(store, index)? else {
+            return Ok(false);
+        };
+        let bytes = archive.seal(&entry)?;
+        // Allow small S3 error documents, but bound readback by the expected entry.
+        let limit = (bytes.len() as u64).max(4096);
+        request(index, Some(&bytes), 4096)?;
+        if request(index, None, limit)?.as_deref() != Some(&bytes) {
+            return Err(io::Error::other("missing or conflicting archive segment"));
+        }
+        self.verified = index;
+        Ok(true)
+    }
+}
+
+fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
+    if index > store.rl().hard_state().commit {
+        return Ok(None);
+    }
+    // The committed prefix cannot be replaced. Release the storage lock
+    // before encoding or doing any network I/O.
+    Ok(store
+        .entries(index, index + 1, None, GetEntriesContext::empty(false))
+        .map_err(io::Error::other)?
+        .pop())
+}
+
+pub(crate) fn start(
+    store: &MemStorage,
+    cluster: Option<u64>,
+) -> io::Result<Option<mpsc::Sender<()>>> {
+    if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
+        return Ok(None);
+    }
+    spawn(Archive::config(cluster)?, store.clone()).map(Some)
+}
+
+fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
+    let (stop, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("archive".into())
+        .spawn(move || {
+            let mut cursor = Cursor::default();
+            loop {
+                let delay = match cursor.step(&archive, &store, |i, put, limit| {
+                    archive.bounded_request(i, put, limit)
+                }) {
+                    Ok(true) => Duration::ZERO,
+                    Ok(false) => Duration::from_millis(100),
+                    Err(err) => {
+                        eprintln!("archive position {}: {err}", cursor.verified + 1);
+                        Duration::from_secs(2)
+                    }
+                };
+                if rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        })?;
+    Ok(stop)
+}
+
+/// Replay from bootstrap through the requested position, or stop at the
+/// first absent object when discovering the contiguous frontier.
+pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<()> {
+    let archive = Archive::config(None)?;
+    let mut core = Core::default();
+    let mut position = 0;
+    while target != Some(position) {
+        let index = position + 1;
+        let Some(bytes) = archive.request(index, None)? else {
+            if target.is_some() {
+                return Err(io::Error::other(format!("missing segment {index}")));
+            }
+            break;
+        };
+        let entry = archive.verify(index, &bytes)?;
+        let redo = match entry.get_entry_type() {
+            EntryType::EntryNormal => entry.data.as_ref(),
+            EntryType::EntryConfChangeV2 => &[],
+            _ => return Err(io::Error::other("unsupported membership entry")),
+        };
+        core.apply_committed(index, redo)
+            .map_err(io::Error::other)?;
+        position = index;
+    }
+    println!(
+        "cluster={} history={} position={} open={}",
+        archive.cluster,
+        archive.history,
+        position,
+        core.open_count()
+    );
+    if let Some(sql) = query {
+        let decision = core.decide(&Session::default(), sql, position + 1);
+        let mut result = decision.reply.map_err(|e| io::Error::other(e.message))?;
+        if decision.proposal.is_some() || result.column.is_none() {
+            return Err(io::Error::other("expected SELECT"));
+        }
+        let mut rows = [0; 128];
+        loop {
+            let count = result.pull(&mut rows);
+            if count == 0 {
+                break;
+            }
+            for value in &rows[..count] {
+                println!("{value}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_stops_at_commit_and_checks_coordinates() {
+    let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let entries = [1, 2].map(|index| Entry {
+        index,
+        term: 1,
+        ..Default::default()
+    });
+    store.wl().append(&entries).unwrap();
+    store.wl().mut_hard_state().commit = 1;
+    let first = committed(&store, 1).unwrap().unwrap();
+    assert_eq!(first, entries[0]);
+    assert!(committed(&store, 2).unwrap().is_none());
+    let mut archive = Archive {
+        bucket: "test".into(),
+        cluster: 17,
+        history: 9,
+    };
+    let mut bytes = archive.seal(&first).unwrap();
+    assert_eq!(archive.verify(1, &bytes).unwrap(), first);
+    assert!(archive.verify(2, &bytes).is_err());
+    archive.cluster += 1;
+    assert!(archive.verify(1, &bytes).is_err());
+    archive.cluster -= 1;
+    archive.history += 1;
+    assert!(archive.verify(1, &bytes).is_err());
+    archive.history -= 1;
+    bytes[28] ^= 1;
+    assert!(archive.verify(1, &bytes).is_err());
+    bytes[3] = b'2';
+    assert!(archive.verify(1, &bytes).is_err());
+}
+
+// The CI harness provisions a fresh AWS Emulator bucket for this test.
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn competing_uploaders_cannot_replace_a_segment() {
+    let archive = || Archive::for_test(7);
+    let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let entries = [1, 2].map(|index| Entry {
+        index,
+        term: 1,
+        ..Default::default()
+    });
+    store.wl().append(&entries).unwrap();
+    store.wl().mut_hard_state().commit = 1;
+    let _worker = spawn(archive(), store).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while archive().request(1, None).unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut cursor = Cursor::default();
+    let conflicting = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let mut other = entries[0].clone();
+    other.term += 1;
+    conflicting.wl().append(&[other]).unwrap();
+    conflicting.wl().mut_hard_state().commit = 1;
+    assert!(
+        cursor
+            .step(&archive(), &conflicting, |i, p, limit| archive()
+                .bounded_request(i, p, limit))
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting")
+    );
+    assert_eq!(cursor.verified, 0);
+    assert_eq!(
+        archive().request(1, None).unwrap().unwrap(),
+        archive().seal(&entries[0]).unwrap()
+    );
+    assert!(archive().request(2, None).unwrap().is_none());
+}
+
+#[test]
+fn archive_reaps_early_exits() {
+    for _ in 0..4 {
+        let mut cmd = Command::new("false");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
+    }
+}

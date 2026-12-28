@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SEGMENT: u64 = 16 * 1024 * 1024;
+pub(crate) const SEGMENT: u64 = 16 * 1024 * 1024;
 const HEADER: usize = 16;
 
 pub(crate) trait Wal {

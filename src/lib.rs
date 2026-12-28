@@ -1,3 +1,5 @@
+mod archive;
+pub use archive::inspect_archive;
 mod config;
 pub use config::foreground_bytes;
 mod core;

@@ -120,10 +120,24 @@ async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => (),
+        [cmd] if cmd == "archive-position" => return vedb::inspect_archive(None, None),
+        [cmd, index, sql] if cmd == "archive-replay" => {
+            return vedb::inspect_archive(
+                Some(index.to_string_lossy().parse().map_err(io::Error::other)?),
+                Some(
+                    sql.to_str()
+                        .ok_or_else(|| io::Error::other("invalid SQL"))?,
+                ),
+            );
+        }
         [cmd, source, target] if cmd == "upgrade" => {
             return vedb::upgrade(source.as_ref(), target.as_ref());
         }
-        _ => return Err(io::Error::other("usage: vedb [upgrade SOURCE TARGET]")),
+        _ => {
+            return Err(io::Error::other(
+                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-replay INDEX SELECT]",
+            ));
+        }
     }
     let port: u16 = setting("VEDB_PORT", std::env::var_os("VEDB_PORT"))?.unwrap_or(55432);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;

@@ -233,6 +233,66 @@ cases. Its history must show either both rows or neither across two
 restarts. A separate check requires both rows exactly when the COMMIT
 was flushed to the single voter's durable journal.
 
+## Verify an archive offline
+
+Archiving is opt-in. This implementation targets the local [AWS Emulator](https://github.com/aws/aws-emulator)
+on https://127.0.0.1:9297 with authentication disabled and dummy signing
+credentials. Keep it on loopback. Set `AWS_CA_BUNDLE` to the emulator's
+`ca.pem` and create an empty bucket before starting the server. For example,
+use these settings for a standalone server and for the offline commands.
+
+```sh
+export VEDB_ARCHIVE_BUCKET=vedb-example
+export VEDB_ARCHIVE_CLUSTER=17
+export VEDB_ARCHIVE_HISTORY=9
+```
+
+Clustered servers use their existing `VEDB_CLUSTER_ID` as the archive cluster.
+Use that value for `VEDB_ARCHIVE_CLUSTER` when inspecting their objects.
+Choose stable, nonzero numeric IDs and a fresh history for each independent
+bootstrap. All voters on a history must agree on the bucket and IDs.
+
+Each worker reads the Raft committed prefix asynchronously. SQL acknowledgments
+can precede upload. Each `<cluster>/<history>/<index>.wal` contains the ASCII
+magic VEA1, those three little-endian u64 values, one protobuf Raft entry and
+a little-endian CRC32 of all preceding bytes. Voters use conditional creation
+and compare the full readback before continuing. Restart retries from index
+one. Conflicting bytes stop progress and produce a diagnostic on stderr.
+This initial archive format leaves VED2 unchanged. Keep a VEA1 reader and
+the entire prefix from bootstrap for replay.
+
+Run these commands without a voter directory. Substitute the desired verified
+position and a SELECT against the recovered catalog.
+
+```sh
+vedb archive-position
+vedb archive-replay 4 'SELECT answer FROM numbers'
+```
+
+Both commands rebuild in memory from the empty bootstrap using production
+redo. Position discovery stops at the first missing key. Targeted replay
+fails on any gap through the target. Both reject corruption or mismatched
+coordinates. The output includes the number of open writers. Their changes
+remain invisible until the SQL commit record. Replay opens no listener and
+writes no restored files.
+
+### AWS Emulator tests
+
+Install Docker or Podman, Python 3, psql and curl with SigV4 support. Leave
+loopback port 9297 free. Run from the repository root, optionally setting
+`CONTAINER_ENGINE=podman` with a running Podman machine.
+
+```sh
+bash tests/archive.sh cargo test --locked archive -- --include-ignored --test-threads=1
+```
+
+The wrapper builds the emulator from the AWS LTS package, starts an ephemeral
+container, copies its CA certificate, creates a random bucket for the worker
+and failover tests and removes the container on exit. The psql test creates another unique
+bucket and deletes the voter directory before replay. All S3 operations go
+to that emulator. Ordinary Cargo runs skip the emulator tests. CI runs
+them in the coverage job using the command below.
+
 ## Coverage
 
 CI requires 80% line coverage across production Rust code. Pull requests also
@@ -243,7 +303,7 @@ With cargo-llvm-cov and the Rust llvm-tools-preview component installed, run
 the following from the repository root on a committed branch.
 
 ```sh
-HEGEL_SEED=12345 HEGEL_TEST_CASES=1000 cargo llvm-cov --locked --lcov --output-path /tmp/vedb.info
+HEGEL_SEED=12345 HEGEL_TEST_CASES=1000 bash tests/archive.sh cargo llvm-cov --locked --lcov --output-path /tmp/vedb.info -- --include-ignored --test-threads=1
 python3 .github/coverage.py /tmp/vedb.info "$(git merge-base origin/main HEAD)"
 ```
 

@@ -12,6 +12,7 @@ use raft::storage::MemStorage;
 use std::{io, path::Path};
 
 pub struct Database {
+    _archive: Option<std::sync::mpsc::Sender<()>>,
     default_session: Session,
     node: Node<Journal>,
 }
@@ -20,7 +21,9 @@ impl Database {
     pub fn open(path: &Path) -> io::Result<Self> {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let journal = Journal::open(path, &store)?;
+        let archive = crate::archive::start(&store, None)?;
         Ok(Self {
+            _archive: archive,
             default_session: Session::default(),
             node: Node::recover(store, journal)?,
         })

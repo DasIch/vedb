@@ -214,6 +214,7 @@ enum Event {
 }
 
 pub struct Cluster {
+    _archive: Option<std::sync::mpsc::Sender<()>>,
     gate: Arc<Mutex<()>>,
     events: Option<Arc<SyncSender<Event>>>,
     address: SocketAddr,
@@ -257,6 +258,7 @@ impl Cluster {
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
         let (id, identity) = membership::identity(path, id, ports, cluster, bootstrap)?;
         let journal = Journal::open_member(path, &store, Some(&identity))?;
+        let archive = crate::archive::start(&store, Some(cluster))?;
         let mut replica = Replica::recover(id, store, journal)?;
         // Replay committed membership before accepting packets or ticking.
         replica.drive(|_| {})?;
@@ -293,6 +295,7 @@ impl Cluster {
         });
         workers.insert(1, driver);
         Ok(Self {
+            _archive: archive,
             gate: Arc::default(),
             events: Some(events),
             address,

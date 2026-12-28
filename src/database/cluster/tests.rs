@@ -393,6 +393,7 @@ fn suspended_scan_allows_heartbeats_and_new_quorum_reads() {
 fn cancelled_client_retains_gate_until_driver_finishes() {
     let (tx, rx) = mpsc::sync_channel(1);
     let cluster = Cluster {
+        _archive: None,
         gate: Arc::default(),
         events: Some(Arc::new(tx)),
         address: "127.0.0.1:0".parse().unwrap(),
@@ -773,4 +774,61 @@ mod schedules {
         .settings(Settings::default().seed(Some(seed)))
         .run();
     }
+}
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn archive_takeover_after_creation_before_readback() {
+    use crate::archive::{Archive, Cursor};
+    fn durable(sim: &Sim, member: usize) -> MemStorage {
+        let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
+        replay_segment(&sim.members[member].node.journal.durable, true, &store).unwrap();
+        store
+    }
+    let archive = Archive::for_test(8);
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table t(v int)");
+    let store = durable(&sim, leader);
+    let mut cursor = Cursor::default();
+    let mut created = Vec::new();
+    let interrupted = cursor.step(&archive, &store, |index, put, _| {
+        created = put.unwrap().to_vec();
+        archive.request(index, put)?;
+        // Withhold completion while another SQL transaction commits.
+        sim.sql(leader, &mut session, "insert into t values(42)");
+        sim.crash(leader);
+        Err(io::Error::other("lost PUT response"))
+    });
+    assert!(interrupted.is_err());
+    assert_eq!(cursor.verified, 0);
+
+    let successor = sim.elect();
+    assert_ne!(leader, successor);
+    assert_eq!(
+        sim.sql(successor, &mut Session::default(), "select * from t"),
+        [42]
+    );
+    let store = durable(&sim, successor);
+    let committed = store.rl().hard_state().commit;
+    assert!(committed > 1);
+    let mut retry = Cursor::default();
+    for index in 1..=committed {
+        assert!(
+            retry
+                .step(&archive, &store, |i, p, _| {
+                    assert_eq!(i, index);
+                    let result = archive.request(i, p)?;
+                    if p.is_some() {
+                        assert_eq!(result.is_none(), index == 1);
+                    }
+                    Ok(result)
+                })
+                .unwrap()
+        );
+        assert_eq!(retry.verified, index);
+    }
+    assert_eq!(archive.request(1, None).unwrap().unwrap(), created);
+    assert!(archive.request(committed + 1, None).unwrap().is_none());
 }
