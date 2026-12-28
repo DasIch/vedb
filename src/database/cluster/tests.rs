@@ -372,6 +372,10 @@ fn check_membership_checkpoint(node: &Node<Disk>) {
         let recovered = &replica.node;
         assert_eq!(recovered.core.applied, node.core.applied);
         assert_eq!(recovered.core.open_count(), node.core.open_count());
+        assert_eq!(
+            recovered.core.checkpoint(8192).unwrap(),
+            node.core.checkpoint(8192).unwrap()
+        );
         let mut actual = recovered.voter.membership();
         let mut expected = node.voter.membership();
         for conf in [&mut actual, &mut expected] {
@@ -397,6 +401,9 @@ fn resume_membership_and_fence_returned_disk() {
         assert_eq!(sim.elect(), 0);
         let mut s = Session::default();
         sim.sql(0, &mut s, "create table t(v int)");
+        let mut pending = Session::default();
+        sim.sql(0, &mut pending, "begin");
+        sim.sql(0, &mut pending, "insert into t values(41)");
         sim.sql(0, &mut s, "insert into t values(7)");
         let retired = std::mem::replace(&mut sim.members[1], reopen(5, Disk::default()));
         sim.members[1].tick(|m| sim.messages.push_back(m));
@@ -415,6 +422,7 @@ fn resume_membership_and_fence_returned_disk() {
         let c = sim.members[0].node.voter.membership();
         assert_eq!(c.voters_outgoing.is_empty(), !joint);
         assert!(joint || c.learners == [5]);
+        assert_eq!(sim.members[0].node.core.open_count(), 1);
         check_membership_checkpoint(&sim.members[0].node);
         sim.messages.clear();
         for r in &mut sim.members {
