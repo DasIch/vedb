@@ -31,7 +31,13 @@ impl ResultSet {
     }
 
     /// Inspect at most one page. None means the page had no visible rows
-    /// and the caller should yield before trying again.
+    /// and the caller should yield before trying again. Some(n) reports
+    /// the initialized prefix of the nonempty buffer. Some(0) is permanent EOF.
+    ///
+    /// A suspended scan retains its original visibility frontier and page
+    /// bounds. Each step may block on storage and releases its pin before
+    /// returning. Check cancellation between steps and drop the result on
+    /// cancellation or I/O error. An error never signals successful EOF.
     pub fn pull_step(&mut self, buffer: &mut [i32]) -> std::io::Result<Option<usize>> {
         use crate::core::Rows;
         assert!(!buffer.is_empty());

@@ -242,6 +242,7 @@ fn tiny_pulls_keep_one_snapshot_and_release_the_heap() {
         }
     }
     assert_eq!(expected.next(), None);
+    assert_eq!(scan.pull_step(&mut batch).unwrap(), Some(0));
     assert_eq!(scan.tag, "SELECT 700");
     assert_eq!(Arc::strong_count(&core.heap), 1);
     assert_eq!(rows(&core, &a), (0..702).collect::<Vec<_>>());
