@@ -1621,3 +1621,5 @@ fn catalog_requires_capable_members_and_fences_old_peers() {
     sim.tick().unwrap().unwrap().reply.unwrap();
     assert!(!sim.members[leader].compatible(&old));
 }
+
+mod snapshot_install;

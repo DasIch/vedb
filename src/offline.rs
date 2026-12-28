@@ -1,6 +1,20 @@
 use super::{io, setting, transfer};
 pub(super) async fn dispatch(args: &[std::ffi::OsString]) -> io::Result<()> {
     match args {
+        [cmd, dir, file] if cmd == "snapshot-handoff" => {
+            transfer::handoff(dir.as_ref(), file.as_ref()).await
+        }
+        [cmd, base, file] if cmd == "install-snapshot" => {
+            let env = |name| std::env::var(name).map_err(io::Error::other);
+            vedb::Cluster::install_snapshot(
+                std::path::Path::new(&env("VEDB_DATA_DIR")?),
+                env("VEDB_NODE_ID")?.parse().map_err(io::Error::other)?,
+                env("VEDB_PEERS")?.parse()?,
+                env("VEDB_CLUSTER_ID")?.parse().map_err(io::Error::other)?,
+                base.to_string_lossy().parse().map_err(io::Error::other)?,
+                file.as_ref(),
+            )
+        }
         [cmd, dir, target] if cmd == "transfer-leadership" => {
             let target = target.to_string_lossy().parse().map_err(io::Error::other)?;
             return transfer::request(dir.as_ref(), target).await;
@@ -54,7 +68,7 @@ pub(super) async fn dispatch(args: &[std::ffi::OsString]) -> io::Result<()> {
             vedb::upgrade(source.as_ref(), target.as_ref())
         }
         _ => Err(io::Error::other(
-            "usage: vedb [transfer-leadership DIR MEMBER_ID | upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+            "usage: vedb [transfer-leadership DIR MEMBER_ID | snapshot-handoff DIR FILE | install-snapshot BASE FILE | upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
         )),
     }
 }

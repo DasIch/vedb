@@ -420,7 +420,7 @@ def disaster_recovery():
     env.update(VEDB_ARCHIVE_HISTORY="14")
     with ExitStack() as stack:
         sockets = [stack.enter_context(socket.create_server(("127.0.0.1", 0)))
-                   for _ in range(6)]
+                   for _ in range(7)]
         ports = [str(sock.getsockname()[1]) for sock in sockets]
     peers = ",".join(ports[:3])
     psql = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
@@ -430,7 +430,7 @@ def disaster_recovery():
 
     def primary():
         for _ in range(100):
-            for port in ports[3:]:
+            for port in ports[3:6]:
                 result = subprocess.run(psql + [port, "-c", "select 1"],
                                         capture_output=True, timeout=5)
                 if result.stdout == b"1\n":
@@ -439,13 +439,15 @@ def disaster_recovery():
         raise AssertionError("no primary")
 
     @contextmanager
-    def quorum(root, cluster, history, bootstrap=False, errors=None):
+    def quorum(root, cluster, history, bootstrap=False, errors=None, members=(1, 2, 3)):
         with ExitStack() as stack:
-            for i in range(1, 4):
+            for i in members:
                 settings = dict(env, VEDB_CLUSTER_ID=cluster, VEDB_NODE_ID=str(i),
                                 VEDB_ARCHIVE_HISTORY=history, VEDB_PORT=ports[i + 2],
                                 VEDB_PEERS=peers, VEDB_DATA_DIR=f"{root}/{i}",
-                                VEDB_BOOTSTRAP=str(int(bootstrap)))
+                                VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_TRANSFER="1")
+                if i == 3:
+                    settings["VEDB_REPLICA_PORT"] = ports[6]
                 server = stack.enter_context(subprocess.Popen([binary], env=settings, stderr=errors))
                 stack.callback(server.terminate)
                 servers[ports[i + 2]] = server
@@ -696,18 +698,55 @@ def disaster_recovery():
                        **seeded).endswith("open=0\n" + rows + "4\n")
         with quorum(root, cluster, history) as client:
             assert sql("SELECT answer FROM numbers") == rows + "4\n"
-        # A fresh learner has no checkpoint. Even after restart it must stay
-        # outside the quorum while the two intact voters continue serving.
-        shutil.rmtree(Path(root) / "3")
-        for _ in range(2):
-            with tempfile.TemporaryFile() as log, quorum(root, cluster, history, errors=log) as client:
+        # Install on an empty replacement, then on the same disconnected
+        # member. Keep the two survivors serving through an archive outage.
+        receiver = Path(root) / "3"
+        shutil.rmtree(receiver)
+        settings = dict(VEDB_CLUSTER_ID=cluster, VEDB_NODE_ID="3", VEDB_PEERS=peers,
+                        VEDB_ARCHIVE_HISTORY=history, VEDB_DATA_DIR=str(receiver))
+        expected = rows + "4\n"
+        member = None
+        for value in (5, 6):
+            with quorum(root, cluster, history, members=(1, 2)) as client:
+                leader = ports.index(client[-1]) - 2
+                handoff = f"handoff-{cluster}-{value}"
+                inspect("snapshot-handoff", f"{root}/{leader}", handoff)
+                install = ("install-snapshot", target, handoff)
+                inspect(*install, **(settings | dict(VEDB_CLUSTER_ID="17")),
+                        error="invalid snapshot")
+                inspect(*install, **(settings | dict(VEDB_ARCHIVE_HISTORY="14")),
+                        error="foreign snapshot history")
+                inspect(*install, **settings, VEDB_ARCHIVE_BUCKET=damaged,
+                        error="missing")
+                # This write is strictly after the handoff. Its presence on the
+                # receiver proves normal replication resumed past the snapshot.
+                current = identified(sql(f"INSERT INTO numbers VALUES ({value})", show),
+                                     cluster, history)
+                expected += f"{value}\n"
+                assert sql("SELECT answer FROM numbers") == expected
                 for _ in range(100):
-                    if b"cannot admit empty learner" in os.pread(log.fileno(), 8192, 0):
+                    if f"{prefix}{current}.wal".encode() in s3("GET", "?prefix=" + prefix):
+                        break
+                    time.sleep(0.1)
+                result = inspect(*install, **settings)
+                installed = int(result.split()[0].split("=")[1])
+                assert installed > 3 and installed % 3 == 0
+                assert member is None or member == installed
+                member = installed
+                inspect(*install, **settings, error="stale snapshot")
+            with quorum(root, cluster, history) as client:
+                for _ in range(100):
+                    # Only a promoted voter can serve replica or primary SQL.
+                    port = ports[5] if client[-1] == ports[5] else ports[6]
+                    result = subprocess.run(psql + [port, "-c", "SELECT answer FROM numbers"],
+                                            capture_output=True, timeout=5, text=True)
+                    if result.stdout == expected:
                         break
                     time.sleep(0.1)
                 else:
-                    raise AssertionError("missing learner rejection")
-                assert sql("SELECT answer FROM numbers") == rows + "4\n"
+                    raise AssertionError("snapshot receiver failed to catch up")
+            with quorum(root, cluster, history, members=(1, 3)) as client:
+                assert sql("SELECT answer FROM numbers") == expected
         assert source() == objects
 
 

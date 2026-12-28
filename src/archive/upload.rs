@@ -90,6 +90,7 @@ pub(crate) fn start(
     store: &MemStorage,
     cluster: Option<u64>,
     seed: Option<Vec<u8>>,
+    installed_base: Option<u64>,
 ) -> io::Result<Option<Uploader>> {
     if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
         return Ok(None);
@@ -97,6 +98,7 @@ pub(crate) fn start(
     let role = Role::Upload {
         seed: seed
             .as_ref()
+            .filter(|_| installed_base.is_none())
             .map(|_| store.first_index().map(|i| i - 1))
             .transpose()
             .map_err(io::Error::other)?,
@@ -113,7 +115,7 @@ pub(crate) fn start(
             archive,
             store.clone(),
             seed,
-            coverage::configured_base()?,
+            coverage::configured_base()?.or(installed_base),
             verified.clone(),
         )?,
         verified,
@@ -128,7 +130,7 @@ pub(super) fn spawn(
     frontier: Arc<AtomicU64>,
 ) -> io::Result<mpsc::Sender<()>> {
     let origin = store.first_index().map_err(io::Error::other)? - 1;
-    let verified = retained.unwrap_or(origin);
+    let verified = retained.unwrap_or(origin).max(origin);
     let (stop, rx) = mpsc::channel();
     thread::Builder::new()
         .name("archive".into())

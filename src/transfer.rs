@@ -58,6 +58,15 @@ pub async fn serve(listener: UnixListener, cluster: &vedb::Cluster) -> io::Resul
         }
         let request = async {
             let target = client.read_u64().await?;
+            // Zero is never a Raft member. Reserve it for the read-only
+            // handoff request, keeping old transfer requests unchanged.
+            if target == 0 {
+                let bytes = match cluster.snapshot_handoff().await {
+                    Ok(bytes) => bytes,
+                    Err(error) => error.to_string().into_bytes(),
+                };
+                return client.write_all(&bytes).await;
+            }
             let result = cluster.transfer_leadership(target).await;
             client
                 .write_all(result.err().unwrap_or("ok").as_bytes())
@@ -70,6 +79,9 @@ pub async fn serve(listener: UnixListener, cluster: &vedb::Cluster) -> io::Resul
 }
 
 pub async fn request(data: &Path, target: u64) -> io::Result<()> {
+    if target == 0 {
+        return Err(io::Error::other("expected nonzero transfer target"));
+    }
     timeout(Duration::from_secs(5), async {
         let mut client = UnixStream::connect(data.join("admin/transfer")).await?;
         client.write_u64(target).await?;
@@ -83,6 +95,30 @@ pub async fn request(data: &Path, target: u64) -> io::Result<()> {
     })
     .await
     .map_err(|_| io::Error::other("transfer outcome unknown"))?
+}
+
+pub async fn handoff(data: &Path, file: &Path) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut bytes = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        let mut client = UnixStream::connect(data.join("admin/transfer")).await?;
+        client.write_u64(0).await?;
+        client.take(1 << 20).read_to_end(&mut bytes).await
+    })
+    .await
+    .map_err(|_| io::Error::other("handoff timed out"))??;
+    if !bytes.starts_with(b"VSH1") {
+        return Err(io::Error::other(
+            "handoff unavailable, check leader and archive settings",
+        ));
+    }
+    let mut out = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)?;
+    out.write_all(&bytes)?;
+    out.sync_all()
 }
 
 #[tokio::test]

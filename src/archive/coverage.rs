@@ -18,11 +18,19 @@ pub(super) fn verify_local(
     seed: Option<&[u8]>,
     base: u64,
 ) -> io::Result<()> {
-    if base < origin || base > store.rl().hard_state().commit {
+    if base > store.rl().hard_state().commit {
         return Err(io::Error::other("base outside local committed history"));
     }
     let budget = crate::config::restore_bytes()?;
-    let expected = archive.load_bounded(base, budget)?.checkpoint(budget)?;
+    // A snapshot receiver can start beyond its retained archive base.
+    // Reverify the bridge before claiming coverage or publishing a suffix.
+    let anchor = archive.load_bounded(base, budget)?;
+    let expected = if base < origin {
+        replay_to(archive, anchor, Cut::Replay(Some(origin)))?.0
+    } else {
+        anchor
+    }
+    .checkpoint(budget)?;
     let mut local = match seed {
         Some(image) => Core::restore(origin, image)?,
         None => Core::default(),

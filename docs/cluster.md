@@ -122,19 +122,76 @@ on disk. Both VED4 and VED5 peer frames run inside TLS.
 
 ## Replace a lost volume
 
-This requires two surviving voters and the full log from an empty
-database. [Restored clusters](backups.md#start-the-restored-voters) lack
-that prefix and require another restore to regain three voters.
+Keep two surviving voters available. When the leader retains the full log
+from an empty database, Raft can stream it directly. For a restored cluster
+or a missing log prefix, install an archive snapshot before starting the
+replacement.
 
 1. Stop the lost member and keep its old volume out of service permanently.
 2. For TLS peers, choose an unused member ID above 3 with the same
    remainder modulo 3 as the original slot. For instance, change `2@`
    to `5@`, keep the address and issue a certificate for 5. Restart
    survivors with the new list. Plan for a write outage during restarts.
-3. Start the replacement in the same slot (`VEDB_NODE_ID=2` in the
-   example) with an empty directory and bootstrap disabled. Local
-   loopback clusters assign a fresh member ID automatically.
-4. The majority admits the new member as a learner, copies the log and
+3. Configure an empty directory in the same slot (`VEDB_NODE_ID=2` in the
+   example) with bootstrap disabled. Loopback clusters assign a fresh
+   member ID automatically. If the prefix is missing, follow the
+   [snapshot procedure](#install-an-archive-snapshot) below.
+4. Start the receiver. The majority admits the new member as a learner,
+   streams the remaining log and
    promotes it to voter. If interrupted, restart with the same directory.
    Wait for replica SQL or a successful primary query on the replacement
    before stopping another voter.
+
+## Install an archive snapshot
+
+Use this for [restored clusters](backups.md#start-the-restored-voters)
+and for a disconnected member that needs entries older than the leader
+retains. First upgrade all three slots to a snapshot-aware binary. Keep
+the receiver stopped. For a returning follower, use its existing directory
+and full member ID. Never reuse a lost voter's ID on an empty volume.
+
+1. Enable [archiving](backups.md) and `VEDB_TRANSFER=1` on the primary.
+   Keep the verified base and all following archive objects available
+   through installation. At the primary, as the server user, run
+
+   ```sh
+   vedb snapshot-handoff /data/voter1 handoff.bin
+   ```
+
+   The private admin socket captures the applied position, term, committed
+   membership, retired IDs, history and state digest. This briefly pauses
+   the voter while it hashes the state. Bound the image with
+   `VEDB_RESTORE_BYTES` (64 MiB by default). Use a new output filename.
+   Transfer the file privately over an authenticated channel to the
+   receiver. Its checksum detects damage. Trust only a current handoff
+   from your primary.
+
+2. Set the receiver's `VEDB_DATA_DIR`, `VEDB_NODE_ID`, `VEDB_PEERS`,
+   `VEDB_CLUSTER_ID` and matching archive bucket, history and read
+   credentials. For example, with a retained base at index 42, run
+
+   ```sh
+   vedb install-snapshot 42 handoff.bin
+   ```
+
+   The command verifies the base, replays contiguous archived entries
+   through the handoff and checks the resulting image. Open writers stay
+   open. Budget additional memory for replay and disk for a separate
+   generation. A missing object or upload lag blocks installation. Keep
+   serving on the majority and retry after archive recovery. For a stale
+   position, obtain a newer handoff beyond the receiver's log. Repeat if
+   the leader's retained suffix moves past the handoff.
+
+3. After successful installation, start the receiver with normal voter
+   credentials and bootstrap disabled. Keep read access to the chosen
+   base and bridge entries for upload verification, or configure a newer
+   verified `VEDB_ARCHIVE_BASE`. Check replica or primary SQL for a
+   write committed after the handoff. A returning voter keeps its vote.
+   A new member enters as a learner and must catch up before promotion.
+
+The `member` file switches atomically to `snapshot.<index>`. If interrupted,
+check it for the expected `snapshot <index>` marker. Restart normally
+if published, otherwise retry installation in the same directory.
+Keep the entire directory together, including prior generations. An
+installed volume requires the new binary. Never edit the marker or
+restore an older volume to downgrade.

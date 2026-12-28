@@ -264,6 +264,12 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn snapshot_resume(&mut self, resume: Resume) {
+        if self.checkpoints.pending.is_none() {
+            self.checkpoints.resume = resume;
+        }
+    }
+
     pub(super) fn take_resume(&mut self) -> Resume {
         std::mem::take(&mut self.checkpoints.resume)
     }
