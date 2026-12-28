@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from time import perf_counter_ns
 
 from psycopg import pq
@@ -97,6 +98,7 @@ def verify(clients, acknowledged):
     assert int(stats["peak"]) == 2 and int(stats["peak_dirty"]) == 1
     assert int(stats["pins"]) == 0
     assert all(int(stats[k]) > 0 for k in ("evictions", "reads", "writes"))
+    return stats
 
 
 if __name__ == "__main__":
@@ -115,6 +117,21 @@ if __name__ == "__main__":
             acknowledged.append(88888)
             run(writer, "BEGIN")
             run(writer, "INSERT INTO big VALUES(99999)")
-            verify(clients, acknowledged)
+            stats = verify(clients, acknowledged)
+            # Two creates, the hot insert and the open writer also dirty pages.
+            assert int(stats["syncs"]) == (len(acknowledged) + 4) // 256
+
+        # Preserve the LSN and slot table but tear the tuple half of the first
+        # page. The old header alone must never authorize this image.
+        heap = Path(data, "heap.v1")
+        with heap.open("r+b") as file:
+            original = file.read(4096)
+            assert len(original) == 4096 and any(original[2048:])
+            file.seek(2048)
+            file.write(bytes(2048))
         with server(data) as clients:
-            verify(clients, acknowledged)
+            stats = verify(clients, acknowledged)
+            assert int(stats["reused"]) > 0
+            assert int(stats["syncs"]) == 1
+            with heap.open("rb") as file:
+                assert file.read(4096) == original

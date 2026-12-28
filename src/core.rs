@@ -91,6 +91,7 @@ pub(crate) struct Core {
     pub(crate) applied: u64,
     // Latest UTC label, inclusive for a fence and exclusive for SQL coverage.
     pub(crate) last_time: u64,
+    pub(crate) activated: bool,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
 }
@@ -122,6 +123,15 @@ impl Core {
             })),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn sync_heap(&self, point: buffer::SyncPoint) -> std::io::Result<()> {
+        self.heap
+            .lock()
+            .unwrap()
+            .pages
+            .sync(self.applied, point)
+            .map_err(std::io::Error::other)
     }
 
     pub(crate) fn commit_floor(&self) -> u64 {
@@ -172,6 +182,12 @@ impl Core {
             return Err("decreasing commit time");
         }
         let command = redo::decode_inner(inner)?;
+        if data == redo::ACTIVATE && self.activated {
+            return Err("duplicate activation");
+        }
+        if command.is_commit() && self.activated != data.starts_with(&[redo::CHECKED]) {
+            return Err("commit format disagrees with capability epoch");
+        }
         if time.is_none() && self.last_time != 0 && command.is_commit() {
             return Err("untimed SQL commit after timed commit");
         }
@@ -184,6 +200,7 @@ impl Core {
             self.last_time = time;
             self.fenced = redo::is_fence(data);
         }
+        self.activated |= data == redo::ACTIVATE;
         self.applied = lsn;
         Ok(true)
     }

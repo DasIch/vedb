@@ -137,8 +137,9 @@ fn restored_voters_start_at_the_sql_cut_with_fresh_membership() {
         let path = root.join(id.to_string());
         let (_, mut identity) = membership::identity(&path, id, ports, 17, false).unwrap();
         let store = MemStorage::new();
-        let (restored, seed) = Cluster::load_seed(&path, &mut identity, &store).unwrap();
+        let (index, seed) = Cluster::load_seed(&path, &mut identity, &store).unwrap();
         assert_eq!(seed.as_deref(), Some(image.as_slice()));
+        let restored = Core::restore(index, seed.as_ref().unwrap()).unwrap();
         assert_eq!(restored.applied, cut);
         assert_eq!(store.rl().hard_state().commit, cut);
         assert_eq!(store.first_index().unwrap(), cut + 1);
@@ -977,7 +978,7 @@ fn idle_fence_requires_quorum_and_survives_promotion() {
         .decide(&session, "insert into t values(2)", index + 2)
         .proposal
         .unwrap();
-    let tied = crate::core::redo::stamp(insert, 0, 42);
+    let tied = crate::core::redo::stamp(insert, 0, 42, false);
     assert!(restored.apply_committed(index + 2, &tied).is_err());
     sim.crash(leader);
     let next = sim.elect();
@@ -999,6 +1000,150 @@ fn transfer(sim: &mut Sim, from: usize, target: u64) -> oneshot::Receiver<transf
     sim.members[from].begin_transfer(target, tx).unwrap();
     assert!(sim.drive(from).is_none());
     rx
+}
+
+#[test]
+fn format_activation_requires_all_readers_follows_transfer_and_survives_restart() {
+    for late in [0, 2] {
+        let mut sim = Sim::new();
+        for (i, member) in sim.members.iter_mut().enumerate() {
+            member.rollout.requested = i != late;
+        }
+        let mut session = Session::default();
+        assert_eq!(sim.elect(), 0);
+        sim.sql(0, &mut session, "create table t(v int)");
+        let mut rx = transfer(&mut sim, 0, 2);
+        for _ in 0..15 {
+            sim.tick();
+        }
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+        assert_eq!(sim.elect(), 1);
+        sim.sql(1, &mut session, "insert into t values(1)");
+        sim.tick();
+        let node = &sim.members[1].node;
+        assert!(!node.core.activated);
+        let (_, log) = node.voter.persisted_log();
+        assert_eq!(log.last().unwrap().data[0], 2);
+        let base = node.core.checkpoint(8192).unwrap();
+        let start = node.core.applied;
+        assert!(base.starts_with(b"VEC2"));
+        sim.members[late].rollout.requested = true;
+        sim.sql(1, &mut session, "select * from t");
+        // Persist the proposal on the leader, with all append messages
+        // still in flight. No format switch on local flush alone.
+        while !sim.messages.is_empty() && !sim.messages.iter().any(format::protected) {
+            sim.deliver();
+        }
+        assert!(sim.messages.iter().any(format::protected));
+        assert!(!sim.members[1].node.core.activated);
+        // An older member's discovery request cannot create a learner.
+        let mut join = Message {
+            from: 6,
+            to: 2,
+            ..Message::default()
+        };
+        join.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
+        sim.members[1].receive(join.clone()).unwrap();
+        assert_eq!(sim.members[1].join, Some(6));
+        sim.tick();
+        assert!(sim.members.iter().all(|m| m.node.core.activated));
+        assert!(sim.members[1].node.voter.membership().learners.is_empty());
+        sim.sql(1, &mut session, "insert into t values(2)");
+        sim.tick();
+        let node = &sim.members[1].node;
+        let (_, log) = node.voter.persisted_log();
+        assert_eq!(log.last().unwrap().data[0], 4);
+        let mut restored = Core::restore(start, &base).unwrap();
+        for e in &log[start as usize..] {
+            restored.apply_committed(e.index, &e.data).unwrap();
+        }
+        assert_eq!(
+            restored.checkpoint(8192).unwrap(),
+            node.core.checkpoint(8192).unwrap()
+        );
+
+        sim.members[1].receive(join).unwrap();
+        assert!(sim.members[1].join.is_none());
+        sim.crash(1);
+        assert!(sim.members[1].node.core.activated);
+        let next = sim.elect();
+        assert_eq!(sim.sql(next, &mut session, "select * from t"), [1, 2]);
+    }
+}
+
+#[test]
+fn format_probe_and_wire_boundary() {
+    let binary = std::env::current_exe().unwrap();
+    format::check_reader(&binary).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = tmp.path().join("bad");
+    std::fs::write(&bad, b"old reader").unwrap();
+    assert!(format::check_reader(&bad).is_err());
+    assert!(format::check_reader(tmp.path()).is_err());
+    std::fs::copy(&binary, &bad).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&bad)
+        .unwrap()
+        .write_all(b"wrong")
+        .unwrap();
+    assert!(format::check_reader(&bad).is_err());
+    let mut member = reopen(1, Disk::default());
+    for (activated, magic) in [(false, b"VED4"), (true, b"VED5")] {
+        member.node.core.activated = activated;
+        let mut bytes = vec![];
+        let msg = member.advertise(Message::default());
+        write_frame(&mut bytes, &msg, 12).unwrap();
+        assert_eq!(&bytes[..4], magic);
+        assert_eq!(read_frame(&bytes[..], 12).unwrap(), msg);
+        bytes[3] ^= 1;
+        assert!(read_frame(&bytes[..], 12).is_err());
+    }
+}
+
+#[test]
+fn format_switch_resolves_an_interrupted_activation_through_election() {
+    for replicated in [false, true] {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        let mut session = Session::default();
+        sim.sql(0, &mut session, "create table t(v int)");
+        sim.tick();
+        for m in &mut sim.members {
+            m.rollout.requested = true;
+        }
+        sim.sql(0, &mut session, "select * from t");
+        while !sim.messages.iter().any(format::protected) {
+            sim.deliver();
+        }
+        if replicated {
+            // One durable follower. Lose the reply before local leader apply.
+            let i = sim.messages.iter().position(format::protected).unwrap();
+            sim.messages.swap(0, i);
+            sim.deliver();
+        }
+        sim.messages.clear();
+        sim.crash(0);
+        assert!(sim.members.iter().all(|m| !m.node.core.activated));
+        for m in &mut sim.members {
+            m.rollout.requested = false;
+        }
+        let leader = sim.elect();
+        sim.sql(leader, &mut session, "insert into t values(57)");
+        let node = &sim.members[leader].node;
+        assert_eq!(node.core.activated, replicated);
+        let (_, log) = node.voter.persisted_log();
+        assert_eq!(log.last().unwrap().data[0], if replicated { 4 } else { 2 });
+        sim.cut = None;
+        for _ in 0..15 {
+            sim.tick();
+        }
+        assert!(
+            sim.members
+                .iter()
+                .all(|m| m.node.core.activated == replicated)
+        );
+    }
 }
 
 #[test]
@@ -1277,4 +1422,48 @@ fn cancel_quorum_wait_keeps_writer_for_rollback() {
     assert_eq!(session.status(), b'E');
     sim.sql(leader, &mut session, "rollback");
     assert!(sim.sql(leader, &mut session, "select * from t").is_empty());
+}
+
+#[test]
+fn restarted_follower_keeps_the_writer_until_commit_or_promotion() {
+    for promote in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut writer = Session::default();
+        sim.sql(leader, &mut writer, "create table t(v int)");
+        sim.sql(leader, &mut writer, "begin");
+        sim.sql(leader, &mut writer, "insert into t values(19)");
+        sim.tick();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("heap.v1"), [0xff; 2048]).unwrap();
+        let disk = std::mem::take(&mut sim.members[1].node.journal);
+        let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
+        replay_segment(&disk.durable, true, &store).unwrap();
+        let mut follower = Replica::recover(2, store, disk).unwrap();
+        follower.node.core = Core::with_pages(heap_file::open(path).unwrap());
+        follower.drive(|_| {}).unwrap();
+        follower
+            .node
+            .core
+            .sync_heap(SyncPoint::EndOfRecovery)
+            .unwrap();
+        assert_eq!(follower.node.core.open_count(), 1);
+        assert_eq!(std::fs::metadata(path.join("heap.v1")).unwrap().len(), 4096);
+        sim.members[1] = follower;
+        if promote {
+            sim.crash(leader);
+            assert_eq!(sim.elect(), 1);
+            assert!(
+                sim.sql(1, &mut Session::default(), "select * from t")
+                    .is_empty()
+            );
+        } else {
+            sim.sql(leader, &mut writer, "commit");
+            sim.tick();
+            assert_eq!(sim.sql(1, &mut Session::replica(), "select * from t"), [19]);
+        }
+        assert_eq!(sim.members[1].node.core.open_count(), 0);
+    }
 }
