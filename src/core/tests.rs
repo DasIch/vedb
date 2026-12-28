@@ -403,7 +403,7 @@ fn rejected_extensions_leave_the_catalog_unchanged() {
     let mut core = Core::default();
     let mut session = Session::default();
     step(&mut core, &mut session, "CREATE TABLE t(v int)").unwrap();
-    let before = core.heap.read().unwrap().tables.clone();
+    let before = core.heap.lock().unwrap().tables.clone();
     for sql in [
         "CREATE EXTENSION hstore",
         "CREATE EXTENSION IF NOT EXISTS hstore",
@@ -415,7 +415,7 @@ fn rejected_extensions_leave_the_catalog_unchanged() {
         session = decision.session;
         assert_eq!(session.status(), b'E');
         step(&mut core, &mut session, "ROLLBACK").unwrap();
-        assert!(core.heap.read().unwrap().tables == before);
+        assert!(core.heap.lock().unwrap().tables == before);
     }
 }
 
