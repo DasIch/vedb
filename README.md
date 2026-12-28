@@ -44,6 +44,21 @@ as of statement start. Disconnecting rolls back open work. Create tables
 outside transaction blocks. Aborted rows and transaction metadata are
 retained until a future reclamation mechanism is implemented.
 
+The extended query protocol supports prepared reads, inserts and transaction
+commands. Bind one non-NULL int4 as decimal text or four big-endian bytes.
+Use `SELECT $1::int4`, `SELECT $1` with parameter OID 23, or
+`INSERT INTO numbers VALUES ($1)`. Parse takes one statement. Use the
+simple query protocol for DDL until transactional DDL is available.
+Row descriptions report column names, types and formats. Relation and
+attribute IDs remain zero until catalog identity is available.
+
+Prepared statements belong to the connection. A SELECT portal keeps its
+Bind snapshot across fetches. Within an explicit transaction, a portal can
+survive Sync until Close, error or transaction end. Outside a transaction,
+Sync commits pending inserts and drops portals. After an extended protocol
+error, the server skips messages through Sync and rolls back implicit work.
+Use ROLLBACK to recover a failed explicit transaction.
+
 Run `cargo test --locked` for unit tests. With `psql` on PATH, run
 `cargo build --locked && bash tests/psql.sh` for the acceptance test.
 It starts a temporary server on an available port and deliberately issues
@@ -55,7 +70,9 @@ For the two-session differential test, put PostgreSQL 18's `initdb` and
 Run `cargo build --locked && python tests/visibility.py` as a non-root user.
 It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
-individual seed with `python tests/visibility.py 7`.
+individual seed with `python tests/visibility.py 7`. In the same environment,
+run `python tests/extended.py` to compare libpq bindings, portal fetches and
+pipeline recovery with PostgreSQL 18.
 
 ### Checking client histories
 
@@ -106,7 +123,10 @@ or append a case-sensitive unit. Binary units are `KiB`, `MiB`, `GiB` and
 | `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
 
 Each query holds 32 KiB plus three times its body length through response
-production. If the pool is full the server sends fatal SQLSTATE `53300`
+production. Prepared statements additionally reserve 2 KiB plus twice the
+Parse body size, portals reserve 2 KiB plus twice their name length.
+A bound portal retains its statement credit even after statement Close.
+If the request pool is full the server sends fatal SQLSTATE `53300`
 and closes the connection before buffering the body. Retry with backoff.
 Allow extra memory above both memory settings for connections, runtime,
 kernel, recovery and Raft. Engine admission estimates four times projected

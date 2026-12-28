@@ -3,7 +3,7 @@
 use crate::{
     core::{Core, Session, outcome},
     journal::{Journal, Wal, encode},
-    sql::{Diagnostic, ResultSet},
+    sql::{Diagnostic, Query, ResultSet},
     voter::{Output, Voter},
 };
 mod cluster;
@@ -76,7 +76,7 @@ impl Database {
         })
     }
 
-    pub fn execute(&mut self, query: &str) -> Result<ResultSet, Diagnostic> {
+    pub fn execute(&mut self, query: impl Into<Query>) -> Result<ResultSet, Diagnostic> {
         self.node
             .lock()
             .unwrap()
@@ -86,7 +86,7 @@ impl Database {
     pub fn execute_in(
         &mut self,
         session: &mut Session,
-        query: &str,
+        query: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
         self.node.lock().unwrap().execute(session, query)
     }
@@ -284,7 +284,7 @@ impl<W: Wal> Node<W> {
             .permits(redo.len() as u64 + OVERHEAD, writers * OVERHEAD, index)
     }
 
-    fn decide(&self, session: &Session, query: &str) -> crate::core::Decision {
+    fn decide(&self, session: &Session, query: impl Into<Query>) -> crate::core::Decision {
         let index = self.voter.next_index();
         let mut decision = self.core.decide(session, query, index);
         // A proposal's session only reaches the client after application.
@@ -300,7 +300,11 @@ impl<W: Wal> Node<W> {
         decision
     }
 
-    fn execute(&mut self, session: &mut Session, query: &str) -> Result<ResultSet, Diagnostic> {
+    fn execute(
+        &mut self,
+        session: &mut Session,
+        query: impl Into<Query>,
+    ) -> Result<ResultSet, Diagnostic> {
         let unavailable = |message| Diagnostic {
             code: "58030",
             message,
