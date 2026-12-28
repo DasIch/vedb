@@ -8,7 +8,6 @@ import sys
 import tempfile
 import time
 
-binary = Path(os.environ["VEDB_BIN"]).resolve()
 nodes = (1, 2, 3)
 
 
@@ -65,7 +64,7 @@ def primary():
                                  if query(ports[s], "SELECT 1").stdout == "1\n"), None))
 
 
-def exercise():
+def credentials():
     for ca in ("ca", "foreign"):
         openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                 "-nodes", "-days", "1", "-subj", f"/CN={ca}", "-addext", "basicConstraints=critical,CA:TRUE",
@@ -74,6 +73,10 @@ def exercise():
         issue(member, str(member))
     issue(2, "foreign2", ca="foreign")
     issue(2, "rotated")
+
+
+def exercise():
+    credentials()
     # Fail closed on an incorrect local identity and accidental plaintext.
     config = settings(1, nodes, "2", True)
     for peers, error in [(config["VEDB_PEERS"], "identity mismatch"),
@@ -129,6 +132,11 @@ def exercise():
     assert query(ports[primary()], read).stdout == "42\n43\n"
 
 
+if sys.argv[1:] == ["credentials"]:
+    credentials()
+    sys.exit(0)
+
+binary = Path(os.environ["VEDB_BIN"]).resolve()
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     # Linux routes all of 127/8. macOS only provisions 127.0.0.1 by default.

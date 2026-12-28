@@ -118,17 +118,32 @@ impl Peers {
         };
         let required =
             |key| env::var_os(key).ok_or_else(|| io::Error::other(format!("missing {key}")));
+        Self::load_tls(
+            ids,
+            ordinal,
+            cluster,
+            [required(CA)?, required(CERT)?, required(KEY)?],
+        )
+        .map(Some)
+    }
+
+    fn load_tls(
+        ids: [u64; 3],
+        ordinal: u64,
+        cluster: u64,
+        [ca, cert, key]: [impl AsRef<Path>; 3],
+    ) -> io::Result<Arc<Tls>> {
         let mut roots = RootCertStore::empty();
-        for cert in CertificateDer::pem_file_iter(required(CA)?).map_err(io::Error::other)? {
+        for cert in CertificateDer::pem_file_iter(ca).map_err(io::Error::other)? {
             roots
                 .add(cert.map_err(io::Error::other)?)
                 .map_err(io::Error::other)?;
         }
-        let chain = CertificateDer::pem_file_iter(required(CERT)?)
+        let chain = CertificateDer::pem_file_iter(cert)
             .map_err(io::Error::other)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
-        let key = PrivateKeyDer::from_pem_file(required(KEY)?)
+        let key = PrivateKeyDer::from_pem_file(key)
             .map_err(|_| io::Error::other("invalid peer private key"))?;
         let names = ids
             .map(|id| ServerName::try_from(format!("peer.{id}.cluster-{cluster}.vedb")).unwrap());
@@ -150,12 +165,12 @@ impl Peers {
             .with_root_certificates(roots)
             .with_client_auth_cert(chain, key)
             .map_err(io::Error::other)?;
-        Ok(Some(Arc::new(Tls {
+        Ok(Arc::new(Tls {
             client: Arc::new(client),
             server: Arc::new(server),
             names,
             ids,
-        })))
+        }))
     }
 }
 
@@ -208,4 +223,63 @@ pub(super) fn send(
     let conn = ClientConnection::new(tls.client.clone(), tls.names[slot(msg.to)].clone())
         .map_err(io::Error::other)?;
     super::write_frame(StreamOwned::new(conn, socket), msg, cluster)
+}
+
+#[test]
+fn signed_client_cannot_speak_for_another_member() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer_tls.py"))
+            .arg("credentials")
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let load = |id| {
+        Peers::load_tls(
+            VOTERS,
+            id,
+            42,
+            [
+                dir.path().join("ca.pem"),
+                dir.path().join(format!("{id}.pem")),
+                dir.path().join(format!("{id}.key")),
+            ],
+        )
+        .unwrap()
+    };
+    let server = load(1);
+    let client = load(2);
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    for from in [2, 3, 5] {
+        let identity = client.clone();
+        let writer = std::thread::spawn(move || {
+            let msg = Message {
+                from,
+                to: 1,
+                term: 1,
+                ..Default::default()
+            };
+            send(
+                TcpStream::connect(address).unwrap(),
+                &msg,
+                42,
+                Some(&identity),
+            )
+            .unwrap();
+        });
+        let result = receive(listener.accept().unwrap().0, 42, Some(&server));
+        writer.join().unwrap();
+        match from {
+            2 => assert_eq!(result.unwrap().from, 2),
+            3 => assert_eq!(
+                result.unwrap_err().to_string(),
+                "peer certificate identity mismatch"
+            ),
+            _ => assert_eq!(result.unwrap_err().to_string(), "unconfigured member"),
+        }
+    }
 }
