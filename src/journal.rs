@@ -116,6 +116,7 @@ fn available(dir: &File) -> io::Result<u64> {
     if unsafe { libc::fstatvfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the successful fstatvfs call above initialized stat.
     let stat = unsafe { stat.assume_init() };
     Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
