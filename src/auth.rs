@@ -286,7 +286,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn standalone_handshake() {
-        use crate::{Server, listen};
+        use crate::{Server, listener::listen};
         use fixtures::{client, sql};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();

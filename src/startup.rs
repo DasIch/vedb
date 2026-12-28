@@ -1,0 +1,130 @@
+use super::*;
+struct Startup<'a> {
+    database: Option<DatabaseId>,
+    user: &'a str,
+    replication: bool,
+}
+
+fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid startup parameters");
+    let mut fields = parameters.split_inclusive(|&byte| byte == 0);
+    let mut user = None;
+    let mut database = None;
+    let mut replication = false;
+    loop {
+        let key = fields.next().ok_or_else(invalid)?;
+        if key == b"\0" {
+            if fields.next().is_some() {
+                return Err(invalid());
+            }
+            break;
+        }
+        let value = fields.next().ok_or_else(invalid)?;
+        let value = value.strip_suffix(&[0]).ok_or_else(invalid)?;
+        match key {
+            b"user\0" if user.is_some() => return Err(invalid()),
+            b"user\0" => user = Some(value),
+            b"replication\0" => replication |= !matches!(value, b"0" | b"false" | b"off"),
+            b"database\0" => database = Some(value),
+            _ => {}
+        }
+    }
+    let name = database
+        .filter(|name| !name.is_empty())
+        .or(user)
+        .unwrap_or_default();
+    Ok(Startup {
+        database: DatabaseId::resolve(name),
+        user: std::str::from_utf8(user.unwrap_or_default()).map_err(|_| invalid())?,
+        replication,
+    })
+}
+
+pub(super) async fn reject(conn: &mut Connection, fields: &[u8]) -> io::Result<()> {
+    send(conn, b'E', fields).await?;
+    conn.flush().await
+}
+
+pub(super) async fn negotiate(
+    socket: TcpStream,
+    auth: Option<&auth::Auth>,
+) -> io::Result<Option<(Connection, DatabaseId, Option<vedb::RoleId>)>> {
+    let mut conn: Connection = BufWriter::new(Box::new(socket));
+    let mut secure = false;
+    for _ in 0..3 {
+        let body = payload(&mut conn, 10000).await?;
+        let mut bytes = body.as_slice();
+        match bytes.read_u32().await? {
+            80877102 if bytes.len() == 8 => {
+                if secure || auth.is_none() {
+                    cancel::request(bytes.try_into().unwrap());
+                }
+                // EOF acknowledges cancellation. TLS needs close_notify for
+                // libpq to distinguish that acknowledgement from truncation.
+                conn.shutdown().await?;
+                return Ok(None);
+            }
+            80877103 if bytes.is_empty() && !secure && auth.is_some() => {
+                conn.write_all(b"S").await?;
+                conn.flush().await?;
+                let tls = auth.unwrap().tls.accept(conn.into_inner()).await?;
+                conn = BufWriter::new(Box::new(tls));
+                secure = true;
+            }
+            80877103 | 80877104 if bytes.is_empty() && !secure => {
+                conn.write_all(b"N").await?;
+                conn.flush().await?;
+            }
+            version if version >> 16 == 3 && bytes.ends_with(&[0]) => {
+                if auth.is_some() && !secure {
+                    reject(&mut conn, b"SFATAL\0C28000\0MTLS required\0\0").await?;
+                    return Ok(None);
+                }
+                if version != 3 << 16 {
+                    send(&mut conn, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]).await?;
+                }
+                let startup = startup_parameters(bytes)?;
+                if startup.replication {
+                    reject(
+                        &mut conn,
+                        b"SFATAL\0C28000\0Mreplication unavailable on SQL listeners\0\0",
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+                let role = if let Some(auth) = auth {
+                    let Ok(role) = auth.authenticate(&mut conn, startup.user).await else {
+                        reject(&mut conn, b"SFATAL\0C28P01\0Mauthentication failed\0\0").await?;
+                        return Ok(None);
+                    };
+                    Some(role)
+                } else {
+                    None
+                };
+                let Some(database) = startup.database else {
+                    reject(&mut conn, b"SFATAL\0C3D000\0Mdatabase does not exist\0\0").await?;
+                    return Ok(None);
+                };
+                return Ok(Some((conn, database, role)));
+            }
+            _ => break,
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        "invalid startup packet",
+    ))
+}
+
+pub(super) async fn startup(conn: &mut Connection) -> io::Result<()> {
+    send(conn, b'R', &0u32.to_be_bytes()).await?;
+    for parameter in [
+        "server_version\x0018.0\0",
+        "server_encoding\0UTF8\0",
+        "client_encoding\0UTF8\0",
+        "standard_conforming_strings\0on\0",
+    ] {
+        send(conn, b'S', parameter.as_bytes()).await?;
+    }
+    Ok(())
+}
