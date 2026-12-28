@@ -3,6 +3,7 @@
 use super::*;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 mod membership;
+mod transfer;
 use crate::core::Decision;
 use membership::slot;
 use protobuf::Message as _;
@@ -28,6 +29,8 @@ struct Replica<W> {
     replication_stopped: bool,
     deferred: Vec<raft::eraftpb::Entry>,
     ready_term: Option<u64>,
+    generation: u64,
+    transfer: Option<transfer::Transfer>,
     pending: Option<Pending>,
     fences: Option<FenceSchedule>,
 }
@@ -70,6 +73,8 @@ impl<W: Wal> Replica<W> {
             replication_stopped: false,
             deferred: Vec::new(),
             ready_term: None,
+            generation: 0,
+            transfer: None,
             pending: None,
             fences: None,
         })
@@ -116,7 +121,12 @@ impl<W: Wal> Replica<W> {
         let Some(term) = self.node.voter.leader_term() else {
             return Ok(Some(Err(fenced())));
         };
-        if session.status() != b'I' && session.term != term {
+        if self.transfer.is_some()
+            || session
+                .admission
+                .is_some_and(|epoch| epoch != (term, self.generation))
+            || session.status() != b'I' && session.term != term
+        {
             return Ok(Some(Err(fenced())));
         }
         // A fresh committed no-op provides a quorum read barrier and also
@@ -168,6 +178,13 @@ impl<W: Wal> Replica<W> {
                 } else {
                     self.node.apply(output)?;
                 }
+            }
+            if self.transfer.is_some() {
+                if self.advance_transfer() {
+                    continue;
+                }
+                // Suppress both membership proposals and idle time fences.
+                return Ok(None);
             }
             if self.reconcile()? {
                 continue;
@@ -237,8 +254,9 @@ struct Client {
 enum Event {
     Admit {
         replica: bool,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<Option<(u64, u64)>>,
     },
+    Transfer(u64, oneshot::Sender<transfer::ResultCode>),
     Peer(Packet),
     Query(Session, Query, Client),
 }
@@ -451,23 +469,24 @@ impl Cluster {
         self.admission(replica)?
             .blocking_recv()
             .ok()?
-            .then(|| Self::session(replica, database))
+            .map(|epoch| Self::session(replica, database, epoch))
     }
 
     pub async fn admit_async(&self, replica: bool, database: crate::DatabaseId) -> Option<Session> {
         self.admission(replica)?
             .await
             .ok()?
-            .then(|| Self::session(replica, database))
+            .map(|epoch| Self::session(replica, database, epoch))
     }
 
-    fn session(replica: bool, database: crate::DatabaseId) -> Session {
+    fn session(replica: bool, database: crate::DatabaseId, epoch: (u64, u64)) -> Session {
         let mut session = Session::new(database);
         session.replica = replica;
+        session.admission = (!replica).then_some(epoch);
         session
     }
 
-    fn admission(&self, replica: bool) -> Option<oneshot::Receiver<bool>> {
+    fn admission(&self, replica: bool) -> Option<oneshot::Receiver<Option<(u64, u64)>>> {
         let (reply, rx) = oneshot::channel();
         self.events
             .as_ref()?
@@ -558,10 +577,19 @@ impl Replica<Journal> {
                         let available = if replica {
                             voter.is_follower() && voter.has_leader()
                         } else {
-                            voter.leader_term().is_some()
+                            self.transfer.is_none() && voter.leader_term().is_some()
                         };
-                        let _ =
-                            reply.send(available && !self.joining() && !voter.retired(voter.id()));
+                        let epoch = (voter.leader_term().unwrap_or_default(), self.generation);
+                        let _ = reply.send(
+                            (available && !self.joining() && !voter.retired(voter.id()))
+                                .then_some(epoch),
+                        );
+                        None
+                    }
+                    Ok(Event::Transfer(target, reply)) => {
+                        if !reply.is_closed() {
+                            self.begin_transfer(target, reply)?;
+                        }
                         None
                     }
                     Ok(Event::Peer(packet)) => {
