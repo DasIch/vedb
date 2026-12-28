@@ -190,10 +190,20 @@ async fn listen(
 ) -> io::Result<()> {
     // Each connection can retain one query while waiting for the FIFO gate.
     let sessions = Arc::new(tokio::sync::Semaphore::new(128));
+    let mut tasks = tokio::task::JoinSet::new();
     let mut failures = 0u32;
     loop {
         let permit = sessions.clone().acquire_owned().await.unwrap();
-        let socket = match listener.accept().await {
+        let accepted = tokio::select! {
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    eprintln!("SQL session task failed: {error}");
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let socket = match accepted {
             Ok((socket, _)) => socket,
             Err(error) => {
                 let Some(delay) = accept_delay(&error, failures) else {
@@ -209,7 +219,7 @@ async fn listen(
         failures = 0;
         let db = db.clone();
         let pool = pool.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
             if let Err(error) = session(socket, db, replica, pool).await
                 && !matches!(

@@ -226,7 +226,10 @@ impl Drop for Cluster {
         // Wake accept so it observes that the last SQL owner has gone.
         let _ = TcpStream::connect_timeout(&self.address, TIMEOUT);
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            let id = worker.thread().id();
+            if worker.join().is_err() {
+                eprintln!("Raft worker {id:?} panicked");
+            }
         }
     }
 }
@@ -281,17 +284,19 @@ impl Cluster {
                 }
             }
         });
-        let peers = ports.map(|port| sender(port, cluster));
+        let mut workers = vec![reader];
+        let peers = ports.map(|port| sender(port, cluster, &mut workers));
         let driver = thread::spawn(move || {
             if let Err(error) = replica.run(rx, peers) {
                 eprintln!("Raft stopped: {error}");
             }
         });
+        workers.insert(1, driver);
         Ok(Self {
             gate: Arc::default(),
             events: Some(events),
             address,
-            workers: vec![reader, driver],
+            workers,
         })
     }
 
@@ -488,9 +493,9 @@ impl Peer {
     }
 }
 
-fn sender(port: u16, cluster: u64) -> Peer {
+fn sender(port: u16, cluster: u64, workers: &mut Vec<thread::JoinHandle<()>>) -> Peer {
     let (tx, rx) = mpsc::sync_channel::<Packet>(32);
-    thread::spawn(move || {
+    workers.push(thread::spawn(move || {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         for packet in rx {
             let msg = packet.msg;
@@ -507,7 +512,7 @@ fn sender(port: u16, cluster: u64) -> Peer {
                     .and_then(|_| socket.write_all(&cluster.to_be_bytes()));
             }
         }
-    });
+    }));
     Peer {
         tx,
         pool: Arc::new(tokio::sync::Semaphore::new(128 * 1024)),
