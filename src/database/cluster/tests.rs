@@ -509,7 +509,7 @@ fn promotion_keeps_commit_time_after_clock_regression() {
 #[test]
 fn legacy_peer_cannot_participate_even_with_matching_cluster_id() {
     for prefix in [b"".as_slice(), b"VED2", b"VED3"] {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut msg = Message::default();
         msg.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
@@ -520,7 +520,9 @@ fn legacy_peer_cannot_participate_even_with_matching_cluster_id() {
         peer.write_all(&42u64.to_be_bytes()).unwrap();
         let socket = listener.accept().unwrap().0;
         assert_eq!(
-            receive(socket, 42).unwrap_err().to_string(),
+            transport::receive(socket, 42, None)
+                .unwrap_err()
+                .to_string(),
             "incompatible peer format"
         );
     }
@@ -1194,6 +1196,70 @@ fn isolated_old_leader_resumes_without_authority_after_transfer() {
         "08006"
     );
     assert_eq!(sim.sql(0, &mut Session::replica(), "select * from t"), [42]);
+}
+
+#[test]
+fn configured_nonvoters_cannot_request_or_supply_votes() {
+    use raft::eraftpb::MessageType::*;
+    let mut sim = Sim::new();
+    for kind in [
+        MsgRequestVote,
+        MsgRequestPreVote,
+        MsgRequestVoteResponse,
+        MsgRequestPreVoteResponse,
+    ] {
+        let mut msg = Message {
+            from: 5,
+            to: 1,
+            term: 99,
+            ..Default::default()
+        };
+        msg.set_msg_type(kind);
+        sim.members[0].receive(msg).unwrap();
+        sim.drive(0);
+        assert!(sim.messages.is_empty());
+    }
+    assert_eq!(sim.elect(), 0);
+    assert_eq!(sim.members[0].node.voter.leader_term(), Some(1));
+}
+
+#[test]
+fn endpoint_identity_survives_restore_without_plaintext_fallback() {
+    let endpoints = "1@192.0.2.1:6100,2@192.0.2.2:6100,3@192.0.2.3:6100";
+    let peers = endpoints.parse::<Peers>().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("1");
+    assert!(peers.identity(&path, 1, 17, false).is_err());
+    let mut core = Core::default();
+    core.apply_committed(1, &[]).unwrap();
+    let image = core.checkpoint(8192).unwrap();
+    Cluster::seed(dir.path(), peers, 17, 9, &image, 1).unwrap();
+    let (_, identity) = endpoints
+        .parse::<Peers>()
+        .unwrap()
+        .identity(&path, 1, 17, false)
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(path.join("member"))
+            .unwrap()
+            .starts_with(&identity)
+    );
+    assert_ne!(
+        identity,
+        membership::identity(&path, 1, [6100; 3], 17, false)
+            .unwrap()
+            .1
+    );
+    assert!(endpoints.replace("2@", "1@").parse::<Peers>().is_err());
+    assert!(endpoints.replace("2@", "").parse::<Peers>().is_err());
+    assert!(
+        endpoints
+            .replace("192.0.2.1", "0.0.0.0")
+            .parse::<Peers>()
+            .unwrap()
+            .validate()
+            .is_err()
+    );
 }
 
 #[test]

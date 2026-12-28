@@ -4,18 +4,20 @@ use super::*;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 mod membership;
 mod transfer;
+mod transport;
 use crate::core::Decision;
 use membership::slot;
 use protobuf::Message as _;
 use raft::eraftpb::Message;
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     sync::mpsc::{self, SyncSender},
     thread,
     time::{Duration, Instant},
 };
+pub use transport::Peers;
 
 const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_millis(250);
@@ -286,16 +288,15 @@ impl Drop for Cluster {
 impl Cluster {
     pub(crate) fn seed(
         path: &Path,
-        ports: [u16; 3],
+        ports: impl Into<Peers>,
         cluster: u64,
         history: u64,
         image: &[u8],
         index: u64,
     ) -> io::Result<()> {
         use std::fs::{self, File};
-        if ports.contains(&0) || (0..3).any(|i| ports[..i].contains(&ports[i])) {
-            return Err(io::Error::other("expected three distinct nonzero ports"));
-        }
+        let peers = ports.into();
+        peers.validate()?;
         if !path.try_exists()? {
             fs::create_dir(path)?;
         }
@@ -307,7 +308,7 @@ impl Cluster {
         for id in VOTERS {
             let dir = path.join(id.to_string());
             fs::create_dir(&dir)?;
-            let (_, identity) = membership::identity(&dir, id, ports, cluster, true)?;
+            let (_, identity) = peers.identity(&dir, id, cluster, true)?;
             let member = format!(
                 "{identity} seed {history} {} {}",
                 index,
@@ -381,24 +382,26 @@ impl Cluster {
     pub fn open(
         path: &Path,
         id: u64,
-        ports: [u16; 3],
+        ports: impl Into<Peers>,
         bind: Option<u16>,
         cluster: u64,
         bootstrap: bool,
     ) -> io::Result<Self> {
-        if cluster == 0
-            || !VOTERS.contains(&id)
-            || ports.contains(&0)
-            || (0..3).any(|i| ports[..i].contains(&ports[i]))
-        {
+        if cluster == 0 || !VOTERS.contains(&id) {
             return Err(io::Error::other(
-                "expected nonzero cluster ID, node 1..3 and three distinct peer ports",
+                "expected nonzero cluster ID and node 1..3",
             ));
         }
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, bind.unwrap_or(ports[id as usize - 1])))?;
+        let peers = ports.into();
+        peers.validate()?;
+        let tls = peers.tls(id, cluster)?;
+        let mut address = peers.addresses[slot(id)];
+        if let Some(port) = bind {
+            address.set_port(port);
+        }
+        let listener = TcpListener::bind(address)?;
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
-        let (id, mut identity) = membership::identity(path, id, ports, cluster, bootstrap)?;
+        let (id, mut identity) = peers.identity(path, id, cluster, bootstrap)?;
         let (core, seed) = Self::load_seed(path, &mut identity, &store)?;
         let journal = Journal::open_member(path, &store, Some(&identity))?;
         let core = if seed.is_none() {
@@ -427,12 +430,13 @@ impl Cluster {
         let events = Arc::new(tx);
         let incoming = Arc::downgrade(&events);
         let inbox = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
+        let incoming_tls = tls.clone();
         let reader = thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 let Some(incoming) = incoming.upgrade() else {
                     break;
                 };
-                if let Ok(msg) = receive(socket, cluster)
+                if let Ok(msg) = transport::receive(socket, cluster, incoming_tls.as_deref())
                     && let Some(packet) = packet(msg, &inbox)
                     && incoming.send(Event::Peer(packet)).is_err()
                 {
@@ -441,7 +445,9 @@ impl Cluster {
             }
         });
         let mut workers = vec![reader];
-        let peers = ports.map(|port| sender(port, cluster, &mut workers));
+        let peers = peers
+            .addresses
+            .map(|addr| sender(addr, cluster, tls.clone(), &mut workers));
         let driver = thread::spawn(move || {
             if let Err(error) = replica.run(rx, peers) {
                 eprintln!("Raft stopped: {error}");
@@ -623,8 +629,7 @@ impl Replica<Journal> {
     }
 }
 
-fn receive(mut socket: TcpStream, cluster: u64) -> io::Result<Message> {
-    socket.set_read_timeout(Some(TIMEOUT))?;
+fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     // A legacy receiver rejects this prefix as an oversized message.
@@ -687,23 +692,26 @@ impl Peer {
     }
 }
 
-fn sender(port: u16, cluster: u64, workers: &mut Vec<thread::JoinHandle<()>>) -> Peer {
+fn write_frame(mut socket: impl Write, msg: &Message, cluster: u64) -> io::Result<()> {
+    let bytes = msg.write_to_bytes()?;
+    socket.write_all(b"VED4")?;
+    socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    socket.write_all(&bytes)?;
+    socket.write_all(&cluster.to_be_bytes())?;
+    socket.flush()
+}
+
+fn sender(
+    addr: SocketAddr,
+    cluster: u64,
+    tls: Option<Arc<transport::Tls>>,
+    workers: &mut Vec<thread::JoinHandle<()>>,
+) -> Peer {
     let (tx, rx) = mpsc::sync_channel::<Packet>(32);
     workers.push(thread::spawn(move || {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         for packet in rx {
-            let msg = packet.msg;
-            if let Ok(mut socket) = TcpStream::connect_timeout(&addr, TIMEOUT)
-                && socket.set_write_timeout(Some(TIMEOUT)).is_ok()
-                && let Ok(bytes) = msg.write_to_bytes()
-                && socket
-                    .write_all(b"VED4")
-                    .and_then(|_| socket.write_all(&(bytes.len() as u32).to_be_bytes()))
-                    .is_ok()
-            {
-                let _ = socket
-                    .write_all(&bytes)
-                    .and_then(|_| socket.write_all(&cluster.to_be_bytes()));
+            if let Ok(socket) = TcpStream::connect_timeout(&addr, TIMEOUT) {
+                let _ = transport::send(socket, &packet.msg, cluster, tls.as_deref());
             }
         }
     }));

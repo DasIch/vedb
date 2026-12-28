@@ -8,7 +8,7 @@ use crate::{
 };
 mod cluster;
 mod heap_file;
-pub use cluster::Cluster;
+pub use cluster::{Cluster, Peers};
 use raft::storage::MemStorage;
 use std::{
     io,

@@ -1510,6 +1510,7 @@ dependencies = [
  "pgwire",
  "protobuf",
  "raft",
+ "rustls",
  "serde_json",
  "slog",
  "tempfile",

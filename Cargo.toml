@@ -11,6 +11,7 @@ libc = "0.2"
 pgwire = { version = "0.44", default-features = false, features = ["server-api-aws-lc-rs"] }
 protobuf = "2"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 slog = "2.8.3"
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
