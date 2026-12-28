@@ -2,7 +2,7 @@
 //! each transfer, so atomic file replacement rotates keys without a restart.
 use std::{
     env, io,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -136,7 +136,7 @@ impl Client {
         })
     }
 
-    pub(super) fn command(&self, path: &str, key: &str, put: bool) -> io::Result<Command> {
+    fn command(&self, path: &str, key: &str, put: bool) -> io::Result<Command> {
         let mut cmd = Command::new("curl");
         cmd.args([
             "-q",
@@ -259,4 +259,71 @@ fn signed_client_checks_role_and_exact_identity_before_request() {
     let cmd = client.command("bucket/1/1", "3.wal", false).unwrap();
     let args = format!("{cmd:?}");
     assert!(!args.contains("LOGIN") && !args.contains("VALUE"));
+}
+
+impl Client {
+    pub(super) fn object(
+        &self,
+        path: &str,
+        key: &str,
+        put: Option<&[u8]>,
+        limit: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut cmd = self.command(path, key, put.is_some())?;
+        let mut output = exchange(&mut cmd, put, limit)?;
+        let status = output.split_off(output.len() - 3);
+        match status.as_slice() {
+            b"200" => Ok(Some(output)),
+            b"412" if put.is_some() => Ok(None),
+            b"404" if put.is_none() && output.windows(9).any(|s| s == b"NoSuchKey") => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "archive HTTP {}",
+                String::from_utf8_lossy(&status)
+            ))),
+        }
+    }
+}
+// One WAL frame bounds an entry. Allow the archive header, CRC and curl status.
+// Close the pipe on overflow and reap curl even if writing its stdin failed.
+fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec<u8>> {
+    let limit = limit + 3; // curl appends a three-digit HTTP status.
+    let mut child = cmd.spawn()?;
+    let mut output = Vec::new();
+    let result = (|| {
+        if let Some(bytes) = put {
+            child.stdin.take().unwrap().write_all(bytes)?;
+        }
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(limit + 1)
+            .read_to_end(&mut output)?;
+        if output.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize archive response",
+            ));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() || output.len() < 3 {
+        return Err(io::Error::other("archive transport failed"));
+    }
+    Ok(output)
+}
+
+#[test]
+fn archive_reaps_early_exits() {
+    for _ in 0..4 {
+        let mut cmd = Command::new("false");
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
+    }
 }

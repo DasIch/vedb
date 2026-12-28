@@ -20,8 +20,7 @@ pub use replay::inspect_from;
 use replay::{Cut, entry_redo, replay_staged, replay_to};
 pub use restore::{restore, restore_time};
 use std::{
-    io::{self, Read, Write},
-    process::Command,
+    io::{self, Read},
     sync::mpsc,
     thread,
     time::Duration,
@@ -114,20 +113,8 @@ impl Archive {
 
     fn object(&self, key: &str, put: Option<&[u8]>, limit: u64) -> io::Result<Option<Vec<u8>>> {
         let path = format!("{}/{}/{}", self.bucket, self.cluster, self.history);
-        let mut cmd = self.client.command(&path, key, put.is_some())?;
-        let mut output = exchange(&mut cmd, put, limit)?;
-        let status = output.split_off(output.len() - 3);
-        match status.as_slice() {
-            b"200" => Ok(Some(output)),
-            b"412" if put.is_some() => Ok(None),
-            b"404" if put.is_none() && output.windows(9).any(|s| s == b"NoSuchKey") => Ok(None),
-            _ => Err(io::Error::other(format!(
-                "archive HTTP {}",
-                String::from_utf8_lossy(&status)
-            ))),
-        }
+        self.client.object(&path, key, put, limit)
     }
-
     #[cfg(test)]
     pub(crate) fn for_test(cluster: u64) -> Self {
         Self {
@@ -137,41 +124,6 @@ impl Archive {
             history: 1,
         }
     }
-}
-
-// One WAL frame bounds an entry. Allow the archive header, CRC and curl status.
-// Close the pipe on overflow and reap curl even if writing its stdin failed.
-fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec<u8>> {
-    let limit = limit + 3; // curl appends a three-digit HTTP status.
-    let mut child = cmd.spawn()?;
-    let mut output = Vec::new();
-    let result = (|| {
-        if let Some(bytes) = put {
-            child.stdin.take().unwrap().write_all(bytes)?;
-        }
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .take(limit + 1)
-            .read_to_end(&mut output)?;
-        if output.len() as u64 > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversize archive response",
-            ));
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    if !status.success() || output.len() < 3 {
-        return Err(io::Error::other("archive transport failed"));
-    }
-    Ok(output)
 }
 
 fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
@@ -184,14 +136,4 @@ fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
         .entries(index, index + 1, None, GetEntriesContext::empty(false))
         .map_err(io::Error::other)?
         .pop())
-}
-
-#[test]
-fn archive_reaps_early_exits() {
-    for _ in 0..4 {
-        let mut cmd = Command::new("false");
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped());
-        assert!(exchange(&mut cmd, Some(&vec![0; 1024 * 1024]), 4096).is_err());
-    }
 }
