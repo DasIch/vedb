@@ -321,9 +321,31 @@ vedb archive-replay 3 3 'SELECT answer FROM numbers'
 vedb archive-replay 3 5 'SELECT answer FROM numbers'
 ```
 
-The builder verifies WAL from bootstrap through the requested entry. It
-joins no cluster and reads no voter files. The byte limit covers the serialized
-image and manifest in memory, excluding the replay heap and transfer buffers.
+The two-argument form verifies WAL from bootstrap through the requested
+entry. To start from a retained base, supply its position first. For example,
+after building base 3, publish a full backup at 5 using only base 3 and
+segments 4 and 5.
+
+```sh
+vedb archive-backup 3 5 8388608
+vedb archive-replay 5 5 'SELECT answer FROM numbers'
+```
+
+For a restored history, use the new cluster and history settings and the
+published seed position as the first argument. The offline builder joins no
+cluster and reads no voter files. Keep the source base and WAL until the new
+base has passed verification and retention allows removal.
+
+The byte budget now includes replay and transfer staging. Increase previous
+image-only budgets before upgrading. The builder charges 128 KiB for scratch
+and small responses, 36 bytes per encoded checkpoint byte for decoded state
+and image copies, and 256 bytes per WAL byte for transfer and protobuf
+decoding. Replay allows for one entry's maximum checkpoint growth before
+fetching each segment. Only one segment is in flight. Success reports
+`peak_staging_bytes`, the high-water mark of these conservative charges.
+Allow extra process memory for runtime, allocator, stacks and curl overhead.
+An exhausted budget fails the build. Retry with a larger budget.
+
 VEC2 stores the last commit time, current pages, slot owners and transaction
 outcomes. VEC3 uses the same layout with a fence time in place of the
 commit time. Page headers rebuild the catalog. The builder conditionally creates

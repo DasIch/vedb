@@ -129,7 +129,7 @@ def spanning_backup(outcome, history):
     prefix = f"/17/{history}/"
     select = "SELECT answer FROM numbers"
     replay = ("archive-replay", "3", "3", select)
-    backup = ("archive-backup", "3", "8192")
+    backup = ("archive-backup", "2", "3", "8388608")
     with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, text=True) as server:
         try:
             port = server.stdout.readline().strip().split(":")[-1]
@@ -149,6 +149,23 @@ def spanning_backup(outcome, history):
                         break
                     time.sleep(0.1)
                 inspect("archive-backup", "3", "100", error="staging budget")
+                inspect("archive-backup", "2", "8388608")
+                for n in (1, 2):
+                    s3("DELETE", prefix + f"{n}.wal")
+                inspect("archive-backup", "3", "8388608", error="missing segment 1")
+                inspect("archive-backup", "2", "1", "8388608", error="precedes base")
+                inspect(*backup[:-1], "140000", error="staging budget")  # source image
+                inspect(*backup[:-1], "500000", error="segment exceeds staging budget")
+                wal = s3("GET", prefix + "3.wal")
+                s3("DELETE", prefix + "3.wal")
+                inspect(*backup, error="missing segment 3")
+                s3("PUT", prefix + "3.wal", wal)
+                key = prefix + "2.base"
+                original = s3("GET", key)
+                s3("PUT", key, b"bad")
+                inspect(*backup, error="backup checksum mismatch")
+                s3("PUT", key, original)
+                inspect(*replay, error="missing 3.manifest")
                 # Interrupt curl at each PUT boundary. Forward every other
                 # request unchanged to AWS Emulator.
                 wrapper = Path("curl")
@@ -186,16 +203,25 @@ exec {shutil.which("curl")} "$@"
                     assert builder.returncode and b"transport failed" in errors
                 assert inspect(*replay).endswith("position=3 open=1\n")
                 manifest = s3("GET", prefix + "3.manifest")
-                inspect(*backup)
+                peak = int(inspect(*backup).split("peak_staging_bytes=")[1])
+                assert len(image) < peak <= int(backup[-1])
+                inspect(*backup[:-1], str(peak - 1), error="staging budget")
+                inspect(*backup[:-1], str(peak))
                 assert s3("GET", prefix + "3.manifest") == manifest
                 execute(outcome)
                 client.stdin.close()
-                wait_for(5)
+                for _ in range(100):
+                    keys = s3("GET", f"?prefix=17/{history}/")
+                    if b"/4.wal" in keys and b"/5.wal" in keys:
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("missing WAL suffix")
         finally:
             server.terminate()
     shutil.rmtree("source")
-    for n in range(1, 4):
-        s3("DELETE", prefix + f"{n}.wal")
+    for key in ("2.manifest", "2.base", "3.wal"):
+        s3("DELETE", prefix + key)
     assert inspect(*replay).endswith("position=3 open=1\n")
     assert inspect("archive-replay", "3", "4", select).endswith("position=4 open=1\n")
     rows = "10\n20\n" if outcome == "COMMIT" else ""
@@ -361,6 +387,55 @@ exec {shutil.which("curl")} "$@"
     with quorum("idle-copy", ids["cluster"], ids["history"]) as client:
         assert sql("SELECT answer FROM numbers") == "1\n"
 
+    # Exercise the PITR finalizer on both sides of a commit spanning B,
+    # while the original cluster continues taking short writes.
+    env.update(VEDB_ARCHIVE_HISTORY="18")
+    Path("busy").mkdir()
+    copies = []
+    with quorum("busy", "17", "18", True) as client:
+        base = cut("CREATE TABLE numbers (answer integer)")
+        inspect("archive-backup", base, "8388608")
+        with subprocess.Popen(client, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as writer:
+            writer.stdin.write("BEGIN; INSERT INTO numbers VALUES (10);\n\\echo ready\n")
+            writer.stdin.flush()
+            assert writer.stdout.readline() == "ready\n"
+            frozen = cut()
+            before = cut("INSERT INTO numbers VALUES (1)")
+            writer.communicate("INSERT INTO numbers VALUES (20); COMMIT;\n", timeout=10)
+            assert writer.returncode == 0
+            after = cut()
+        for n in range(1, int(base) + 1):
+            s3("DELETE", f"/17/18/{n}.wal")
+
+        def under_load(*args):
+            start = time.monotonic()
+            with subprocess.Popen([binary, *args], env=env, stdout=subprocess.PIPE,
+                                  text=True) as job:
+                writes = 0
+                while job.poll() is None:
+                    sql("INSERT INTO numbers VALUES (77)")
+                    writes += 1
+                    assert time.monotonic() - start < 30
+                assert job.returncode == 0 and writes
+                result = job.stdout.read().strip()
+                print(f"{args[0]} writes={writes} seconds={time.monotonic()-start:.3f} {result}")
+                return dict(field.split("=") for field in result.split())
+
+        stats = under_load("archive-backup", base, frozen, "8388608")
+        assert int(stats["peak_staging_bytes"]) <= 8388608
+        for key in (f"{base}.manifest", f"{base}.base"):
+            s3("DELETE", "/17/18/" + key)
+        for n in range(int(base) + 1, int(frozen) + 1):
+            s3("DELETE", f"/17/18/{n}.wal")
+        for target, expected in [(before, "1\n"), (after, "10\n1\n20\n")]:
+            root = f"busy-{target}"
+            ids = under_load("archive-restore", frozen, target, root, peers)
+            copies.append((root, ids, expected))
+    for root, ids, expected in copies:
+        with quorum(root, ids["cluster"], ids["history"]) as client:
+            assert sql("SELECT answer FROM numbers") == expected
+
     env.update(VEDB_ARCHIVE_HISTORY="14")
     Path("original").mkdir()
     with ExitStack() as stack:
@@ -430,6 +505,10 @@ exec {shutil.which("curl")} "$@"
             assert inspect("archive-replay", target, str(new), "SELECT answer FROM numbers",
                            VEDB_ARCHIVE_CLUSTER=cluster, VEDB_ARCHIVE_HISTORY=history) == (
                 f"cluster={cluster} history={history} position={new} open=0\n" + rows + "4\n")
+        seeded = dict(VEDB_ARCHIVE_CLUSTER=cluster, VEDB_ARCHIVE_HISTORY=history)
+        inspect("archive-backup", target, str(new), "8388608", **seeded)
+        assert inspect("archive-replay", str(new), str(new), "SELECT answer FROM numbers",
+                       **seeded).endswith("open=0\n" + rows + "4\n")
         with quorum(root, cluster, history) as client:
             assert sql("SELECT answer FROM numbers") == rows + "4\n"
         # A fresh learner has no checkpoint. Even after restart it must stay
