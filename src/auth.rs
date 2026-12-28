@@ -23,6 +23,11 @@ use tokio_rustls::{
 };
 use vedb::RoleId;
 
+pub struct Identity {
+    pub role: RoleId,
+    pub admin: bool,
+}
+
 pub struct Auth {
     pub tls: TlsAcceptor,
     scram: ScramServerAuth,
@@ -33,6 +38,7 @@ pub struct Auth {
 
 #[derive(PartialEq)]
 struct Login {
+    admin: bool,
     id: RoleId,
     salt: Vec<u8>,
     iterations: usize,
@@ -62,6 +68,7 @@ fn login(id: RoleId, encoded: &str) -> io::Result<Login> {
         return Err(invalid());
     }
     Ok(Login {
+        admin: false,
         id,
         salt,
         iterations,
@@ -96,11 +103,17 @@ fn registry(path: &Path, cluster: u64) -> io::Result<BTreeMap<String, Login>> {
             .ok_or_else(invalid)?;
         let name = fields.next().ok_or_else(invalid)?;
         let verifier = fields.next().ok_or_else(invalid)?;
+        let mut entry = login(id, verifier)?;
+        entry.admin = match fields.next() {
+            None => false,
+            Some("admin") => true,
+            Some(_) => return Err(invalid()),
+        };
         if fields.next().is_some()
             || !ids.insert(id)
             || name.len() > 63
             || name.contains('\0')
-            || users.insert(name.into(), login(id, verifier)?).is_some()
+            || users.insert(name.into(), entry).is_some()
         {
             return Err(invalid());
         }
@@ -180,7 +193,11 @@ impl Auth {
         .map_err(|_| invalid())?
     }
 
-    pub async fn authenticate(&self, conn: &mut Connection, user: &str) -> io::Result<RoleId> {
+    pub async fn resolve(&self, name: &str) -> Option<RoleId> {
+        self.lookup(name).await.ok().map(|login| login.id)
+    }
+
+    pub async fn authenticate(&self, conn: &mut Connection, user: &str) -> io::Result<Identity> {
         let login = self.lookup(user).await;
         send(
             conn,
@@ -260,7 +277,10 @@ impl Auth {
             &[&12u32.to_be_bytes()[..], verifier.as_bytes()].concat(),
         )
         .await?;
-        Ok(login.id)
+        Ok(Identity {
+            role: login.id,
+            admin: login.admin,
+        })
     }
 }
 

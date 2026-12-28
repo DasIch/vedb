@@ -168,6 +168,7 @@ impl<W: Wal> Replica<W> {
         loop {
             let was_active = self.node.core.activated;
             let had_catalog = self.node.core.catalog_active;
+            let had_access = self.node.core.access_active;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
             let paused = self.node.voter.leader_term().is_none()
@@ -197,6 +198,7 @@ impl<W: Wal> Replica<W> {
             }
             if !was_active && self.node.core.activated
                 || !had_catalog && self.node.core.catalog_active
+                || !had_access && self.node.core.access_active
             {
                 // A legacy join may have arrived during the proposal.
                 // Capable learners retry discovery on every tick.
@@ -253,7 +255,7 @@ impl<W: Wal> Replica<W> {
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
-                        if format::catalog_change(&redo) && !self.catalog_ready(request.term) {
+                        if !self.catalog_ready(request.term, &redo) {
                             decision.reply = Err(Diagnostic {
                                 code: "0A000",
                                 message: "transactional catalog requires all voters to support the new format",
@@ -686,7 +688,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let magic = length;
-    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6") {
+    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6" | b"VED7") {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;

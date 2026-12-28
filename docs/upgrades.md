@@ -16,6 +16,7 @@ target/debug/vedb upgrade SOURCE TARGET
 
 Check the peer version first. For VED4, follow the [rolling upgrade](#rolling-format-activation).
 For transactional DDL, also follow the [catalog procedure](#transactional-catalog).
+Authenticated deployments must follow the [table access procedure](#table-access).
 The offline steps below apply to
 clusters with peers older than VED4.
 
@@ -88,7 +89,7 @@ Raft resolve the prefix. Never truncate the journal to downgrade.
 
 The first `ALTER TABLE ... RENAME TO`, `DROP TABLE`, or transactional
 `CREATE TABLE` changes the durable format. This includes CREATE over the
-extended protocol, which uses an implicit transaction. Simple autocommit
+extended protocol, which uses an implicit transaction. Unauthenticated simple autocommit
 CREATE retains its previous encoding until this switch. The switch is
 independent of format epoch 2 and applies to standalone deployments too.
 
@@ -110,6 +111,30 @@ independent of format epoch 2 and applies to standalone deployments too.
 
 See [ADR 024](adr/024-format-upgrades.md#transactional-catalog-records)
 for the peer, journal and base encodings.
+
+## Table access
+
+Keep clients disconnected during this upgrade. Older voters serve tables
+without checking privileges. The first authenticated CREATE or access
+change, including an uncommitted proposal, ends safe downgrade. Older
+servers and recovery tools cannot read the new records. This also applies
+to standalone databases.
+
+1. Save a verified backup and the matching role registry. Retain the new
+   recovery reader and upgrade every voter. The first access change
+   requires both other voters to acknowledge support in the leader's term,
+   even on clusters already using the transactional catalog. Retry
+   `0A000` after all voters are available and caught up.
+2. On upgraded voters provision the same [registry](server.md#create-the-login-registry).
+   Earlier readers reject the optional `admin` field. Existing tables
+   have no recorded owner. Ordinary authenticated logins lose access by
+   default. Use an explicitly designated SQL administrator on the primary
+   to assign each table with `ALTER TABLE t OWNER TO app`, then grant the
+   privileges needed by other logins. Verify access on both listeners.
+3. Reopen traffic and verify a restore across the change. Retain the new
+   reader for the full backup window. After an interrupted rollout, resume
+   with compatible binaries. Returning to saved pre-upgrade volumes loses
+   subsequent writes and restores the former unrestricted access policy.
 
 ## Check credentials
 

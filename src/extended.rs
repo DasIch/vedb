@@ -124,6 +124,31 @@ struct Prepared {
     _credit: OwnedSemaphorePermit,
 }
 
+impl Prepared {
+    // Metadata and privileges may change even while a portal retains
+    // a frozen snapshot. Never authorize old rows via a replacement table.
+    async fn recheck(
+        &self,
+        db: &Server,
+        state: &mut Session,
+        locks: &crate::locks::Locks,
+        bound: Option<&ResultSet>,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), Diagnostic> {
+        if self.query.references_relation() {
+            let query = locks.resolve(self.query.clone()).await;
+            let current = db.execute_cancellable(state, query, cancel.clone()).await?;
+            if self.column != current.column {
+                return Err(error("0A000", "cached plan must not change result type"));
+            }
+            if bound.is_some_and(|set| !set.same_relation(&current)) {
+                return Err(error("42501", "portal relation has changed"));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Portal {
     statement: Arc<Prepared>,
     value: Option<i32>,
@@ -213,7 +238,11 @@ impl Extended {
                 let credit = retain(pool, body.len())?;
                 let (query, kind, parameter) = Query::prepare(sql, oid)?;
                 let set = db
-                    .execute_cancellable(state, query.clone(), cancel.clone())
+                    .execute_cancellable(
+                        state,
+                        self.locks.resolve(query.clone()).await,
+                        cancel.clone(),
+                    )
                     .await?;
                 self.statements.insert(
                     name.into(),
@@ -261,6 +290,9 @@ impl Extended {
                             .await?,
                     )
                 } else {
+                    statement
+                        .recheck(db, state, &self.locks, None, cancel)
+                        .await?;
                     None
                 };
                 if let Some(set) = &result
@@ -298,16 +330,7 @@ impl Extended {
                 }
                 let (statement, binary) = if target == b'S' {
                     let stmt = self.statements.get(name).ok_or_else(missing_statement)?;
-                    if stmt.query.references_relation() {
-                        let current = db
-                            .execute_cancellable(state, stmt.query.clone(), cancel.clone())
-                            .await?;
-                        if current.column != stmt.column {
-                            return Err(
-                                error("0A000", "cached plan must not change result type").into()
-                            );
-                        }
-                    }
+                    stmt.recheck(db, state, &self.locks, None, cancel).await?;
                     let types: &[u8] = if stmt.parameter {
                         &[0, 1, 0, 0, 0, 23]
                     } else {
@@ -317,6 +340,10 @@ impl Extended {
                     (stmt, false)
                 } else {
                     let portal = self.portals.get(name).ok_or_else(missing_portal)?;
+                    portal
+                        .statement
+                        .recheck(db, state, &self.locks, portal.result.as_ref(), cancel)
+                        .await?;
                     (&portal.statement, portal.binary)
                 };
                 if let Some(column) = &statement.column {
@@ -364,6 +391,11 @@ impl Extended {
                     if matches!(kind, Kind::Begin | Kind::End) {
                         self.implicit = false;
                     }
+                } else if kind == Kind::Read {
+                    portal
+                        .statement
+                        .recheck(db, state, &self.locks, portal.result.as_ref(), cancel)
+                        .await?;
                 }
                 let set = portal.result.take().unwrap();
                 let scan = set.is_scan();

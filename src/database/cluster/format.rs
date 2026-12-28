@@ -6,6 +6,7 @@ use raft::eraftpb::MessageType;
 
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
 const CATALOG: u32 = 1001;
+const ACCESS: u32 = 1002;
 const READER: u64 = 1;
 const REQUEST: u64 = 2;
 const PROTECTED: u64 = 3;
@@ -15,7 +16,7 @@ pub(super) struct Rollout {
     pub(super) requested: bool,
     // One acknowledgment per physical slot, scoped to the complete member
     // identity, leader term and exact pre-activation prefix.
-    catalog_readers: [Option<(u64, u64)>; 3],
+    catalog_readers: [Option<(u64, u64, bool)>; 3],
     acknowledgments: [Option<(u64, u64, u64)>; 3],
 }
 
@@ -60,15 +61,17 @@ pub(super) fn protected(msg: &Message) -> bool {
     capability(msg) == Some(PROTECTED)
 }
 
-fn catalog_support(msg: &Message) -> Option<u64> {
-    match msg.get_unknown_fields().get(CATALOG)?.varint.as_slice() {
+fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
+    match msg.get_unknown_fields().get(field)?.varint.as_slice() {
         [value @ (READER | PROTECTED)] => Some(*value),
         _ => None,
     }
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg) == Some(PROTECTED) {
+    if catalog_support(msg, ACCESS) == Some(PROTECTED) {
+        b"VED7"
+    } else if catalog_support(msg, CATALOG) == Some(PROTECTED) {
         b"VED6"
     } else if protected(msg) {
         b"VED5"
@@ -77,16 +80,22 @@ pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
     }
 }
 
-pub(super) fn catalog_change(bytes: &[u8]) -> bool {
+fn catalog_change(bytes: &[u8]) -> Option<u32> {
     use crate::core::redo::{Command, decode};
-    matches!(decode(bytes), Ok(Command::Catalog(..)))
+    let Command::Catalog(change, _) = decode(bytes).ok()? else {
+        return None;
+    };
+    Some(if change.has_access() { ACCESS } else { CATALOG })
 }
 
 impl<W: Wal> Replica<W> {
     // The first catalog entry is itself the durable format switch, even
     // when its SQL transaction subsequently aborts. Check every voter.
-    pub(super) fn catalog_ready(&self, term: u64) -> bool {
-        if self.node.core.catalog_active {
+    pub(super) fn catalog_ready(&self, term: u64, redo: &[u8]) -> bool {
+        let Some(field) = catalog_change(redo) else {
+            return true;
+        };
+        if self.node.core.access_active || (field == CATALOG && self.node.core.catalog_active) {
             return true;
         }
         let v = &self.node.voter;
@@ -96,7 +105,12 @@ impl<W: Wal> Replica<W> {
             && conf.voters_outgoing.is_empty()
             && conf.voters.len() == 3
             && conf.voters.iter().all(|&id| {
-                id == v.id() || self.rollout.catalog_readers[slot(id)] == Some((id, term))
+                id == v.id()
+                    || self.rollout.catalog_readers[slot(id)].is_some_and(
+                        |(reader, epoch, access)| {
+                            reader == id && epoch == term && (field == CATALOG || access)
+                        },
+                    )
             })
     }
 
@@ -111,13 +125,16 @@ impl<W: Wal> Replica<W> {
         } else {
             READER
         };
-        let catalog = if self.node.core.catalog_active
-            || msg.entries.iter().any(|e| catalog_change(&e.data))
-        {
-            PROTECTED
-        } else {
-            READER
-        };
+        let mut catalog_active = self.node.core.catalog_active;
+        let mut access_active = self.node.core.access_active;
+        for change in msg.entries.iter().filter_map(|e| catalog_change(&e.data)) {
+            catalog_active = true;
+            access_active |= change == ACCESS;
+        }
+        msg.mut_unknown_fields().remove(ACCESS);
+        msg.mut_unknown_fields()
+            .add_varint(ACCESS, if access_active { PROTECTED } else { READER });
+        let catalog = if catalog_active { PROTECTED } else { READER };
         msg.mut_unknown_fields().remove(CATALOG);
         msg.mut_unknown_fields().add_varint(CATALOG, catalog);
         msg.mut_unknown_fields().remove(CAPABILITY);
@@ -126,16 +143,19 @@ impl<W: Wal> Replica<W> {
     }
 
     pub(super) fn compatible(&mut self, msg: &Message) -> bool {
-        let catalog = catalog_support(msg);
-        if self.node.core.catalog_active && catalog.is_none() {
+        let catalog = catalog_support(msg, CATALOG);
+        let access = catalog_support(msg, ACCESS).is_some();
+        if self.node.core.catalog_active && catalog.is_none()
+            || self.node.core.access_active && !access
+        {
             return false;
         }
         if msg.to == self.node.voter.id() && self.node.voter.leader_term() == Some(msg.term) {
             let ack = &mut self.rollout.catalog_readers[slot(msg.from)];
-            if catalog.is_none() {
+            if catalog.is_none() || (!access && ack.is_some_and(|(_, _, supported)| supported)) {
                 *ack = None;
             } else if msg.get_msg_type() == MessageType::MsgAppendResponse && !msg.reject {
-                *ack = Some((msg.from, msg.term));
+                *ack = Some((msg.from, msg.term, access));
             }
         }
         let support = capability(msg);

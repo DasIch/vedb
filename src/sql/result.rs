@@ -1,4 +1,5 @@
 pub struct ResultSet {
+    pub(crate) relation: Option<crate::core::Relation>,
     pub column: Option<String>,
     pub text: Option<String>,
     pub(crate) rows: crate::core::Rows,
@@ -9,6 +10,7 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
+            relation: None,
             column: None,
             text: None,
             rows: crate::core::Rows::Empty,
@@ -16,6 +18,11 @@ impl ResultSet {
             tag: String::new(),
         }
     }
+    /// A bound portal retains rows from a specific database and root.
+    pub fn same_relation(&self, current: &Self) -> bool {
+        self.relation == current.relation
+    }
+
     pub fn is_scan(&self) -> bool {
         matches!(self.rows, crate::core::Rows::Scan(_))
     }
