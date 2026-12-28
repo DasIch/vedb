@@ -44,7 +44,9 @@ impl Query {
         let (kind, slot) = match syntax.statement {
             Statement::Begin => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
-            Statement::Scan(..) | Statement::AppliedIndex => (Kind::Read, None),
+            Statement::Scan(..) | Statement::LastCommit | Statement::AppliedIndex => {
+                (Kind::Read, None)
+            }
             Statement::Constant(Some(v)) => (Kind::Read, Some(v)),
             Statement::Constant(None) => (Kind::Empty, None),
             Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
@@ -166,6 +168,7 @@ fn scan(sql: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 pub(crate) enum Statement {
     AppliedIndex,
+    LastCommit,
     Begin,
     Commit,
     Rollback,
@@ -260,6 +263,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
     let statement = match tokens.as_slice() {
         [] => Statement::Constant(None),
+        ["show", "vedb_last_commit"] => Statement::LastCommit,
         ["show", "vedb_applied_index"] => Statement::AppliedIndex,
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
