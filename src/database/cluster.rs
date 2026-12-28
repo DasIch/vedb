@@ -56,6 +56,7 @@ impl<W: Wal> Replica<W> {
     fn recover(id: u64, store: MemStorage, journal: W) -> io::Result<Self> {
         Ok(Self {
             node: Node {
+                clock: super::utc_micros,
                 voter: Voter::recover(id, store)?,
                 journal,
                 core: Core::default(),
@@ -174,10 +175,9 @@ impl<W: Wal> Replica<W> {
                         request.target = self.node.voter.next_index() - 1;
                         request.stage = Stage::Barrier(session, sql);
                     } else {
-                        let mut decision =
-                            self.node
-                                .core
-                                .decide(&session, &sql, self.node.voter.next_index());
+                        // The barrier has applied the authoritative prefix. The
+                        // request gate stays held through apply of this proposal.
+                        let mut decision = self.node.decide(&session, &sql);
                         decision.session.term = request.term;
                         let Some(redo) = decision.proposal.take() else {
                             return Ok(Some(Ok(decision)));
@@ -536,7 +536,7 @@ fn receive(mut socket: TcpStream, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     // A legacy receiver rejects this prefix as an oversized message.
-    if length != *b"VED2" {
+    if length != *b"VED3" {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;
@@ -605,7 +605,7 @@ fn sender(port: u16, cluster: u64, workers: &mut Vec<thread::JoinHandle<()>>) ->
                 && socket.set_write_timeout(Some(TIMEOUT)).is_ok()
                 && let Ok(bytes) = msg.write_to_bytes()
                 && socket
-                    .write_all(b"VED2")
+                    .write_all(b"VED3")
                     .and_then(|_| socket.write_all(&(bytes.len() as u32).to_be_bytes()))
                     .is_ok()
             {

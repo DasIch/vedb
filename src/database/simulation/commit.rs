@@ -76,7 +76,7 @@ fn until_crash(schedule: &Schedule) -> (Vec<u8>, Reply) {
         );
     }
     let index = node.voter.next_index();
-    let decision = node.core.decide(&writer, "commit", index);
+    let decision = node.decide(&writer, "commit");
     node.voter.propose(decision.proposal.unwrap()).unwrap();
     let mut ticket = None;
     let mut ready = None;

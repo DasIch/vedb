@@ -111,14 +111,14 @@ fn simulate(cut: Cut, fail_at: usize, values: &[i32]) {
             }
         }
         Cut::BeforeApply => {
-            let plan = node.core.decide(&a, sql, node.voter.next_index());
+            let plan = node.decide(&a, sql);
             node.voter.propose(plan.proposal.unwrap()).unwrap();
             let ready = node.flush_ready().unwrap().unwrap();
             assert_eq!(ready.committed.last().unwrap().index, frontier + 1);
             assert_eq!(node.core.applied, frontier);
         }
         Cut::LostReply => {
-            let plan = node.core.decide(&a, sql, node.voter.next_index());
+            let plan = node.decide(&a, sql);
             node.persist(plan.proposal.unwrap()).unwrap();
             assert_eq!(node.core.applied, frontier + 1);
         }

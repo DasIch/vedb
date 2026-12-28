@@ -130,12 +130,22 @@ async fn main() -> io::Result<()> {
                 .map_err(io::Error::other)?
                 .try_into()
                 .map_err(|_| io::Error::other("expected three ports"))?;
-            return vedb::restore(
-                base.to_string_lossy().parse().map_err(io::Error::other)?,
-                target.to_string_lossy().parse().map_err(io::Error::other)?,
-                path.as_ref(),
-                peers,
-            );
+            let target = target.to_string_lossy();
+            let base = base.to_string_lossy().parse().map_err(io::Error::other)?;
+            return match target.strip_prefix("utc-us:") {
+                Some(t) => vedb::restore_time(
+                    base,
+                    t.parse().map_err(io::Error::other)?,
+                    path.as_ref(),
+                    peers,
+                ),
+                None => vedb::restore(
+                    base,
+                    target.parse().map_err(io::Error::other)?,
+                    path.as_ref(),
+                    peers,
+                ),
+            };
         }
         [cmd, index, budget] if cmd == "archive-backup" => {
             return vedb::backup(
@@ -161,7 +171,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-restore BASE COMMIT DIR PORTS | archive-backup INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }

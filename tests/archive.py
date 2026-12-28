@@ -220,6 +220,18 @@ def disaster_recovery():
     psql = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
             "-U", "postgres", "-d", "postgres", "-p"]
 
+    servers = {}
+
+    def primary():
+        for _ in range(100):
+            for port in ports[3:]:
+                result = subprocess.run(psql + [port, "-c", "select 1"],
+                                        capture_output=True, timeout=5)
+                if result.stdout == b"1\n":
+                    return psql + [port]
+            time.sleep(0.1)
+        raise AssertionError("no primary")
+
     @contextmanager
     def quorum(root, cluster, history, bootstrap=False, errors=None):
         with ExitStack() as stack:
@@ -230,15 +242,8 @@ def disaster_recovery():
                                 VEDB_BOOTSTRAP=str(int(bootstrap)))
                 server = stack.enter_context(subprocess.Popen([binary], env=settings, stderr=errors))
                 stack.callback(server.terminate)
-            for _ in range(100):
-                for port in ports[3:]:
-                    result = subprocess.run(psql + [port, "-c", "select 1"],
-                                            capture_output=True, timeout=5)
-                    if result.stdout == b"1\n":
-                        yield psql + [port]
-                        return
-                time.sleep(0.1)
-            raise AssertionError("no primary")
+                servers[ports[i + 2]] = server
+            yield primary()
 
     def sql(*queries):
         return subprocess.check_output(client + [a for q in queries for a in ("-c", q)],
@@ -257,6 +262,36 @@ def disaster_recovery():
         listing = ET.fromstring(s3("GET", "?prefix=17/14/"))
         return {key.text: s3("GET", "/" + key.text) for key in listing.iterfind(".//{*}Key")}
 
+    clock = Path("clock").resolve()
+    t = 1700000000000000
+    env.update(VEDB_ARCHIVE_HISTORY="15", VEDB_TEST_CLOCK=str(clock))
+    clock.write_text(str(t - 10))
+    Path("timed").mkdir()
+    with quorum("timed", "17", "15", True) as client:
+        base = cut("CREATE TABLE numbers (answer integer)")
+        inspect("archive-backup", base, "8388608")
+        clock.write_text(str(t))
+        first = cut("INSERT INTO numbers VALUES (1)")
+        leader = servers[client[-1]]
+        leader.terminate()
+        leader.wait()
+        clock.write_text(str(t - 100))
+        client = primary()
+        cut("BEGIN", "INSERT INTO numbers VALUES (2)", "COMMIT")
+        target = f"utc-us:{t}"
+        inspect("archive-restore", base, target, "unverified", peers,
+                error=f"covered through utc-us:{t - 1}")
+        assert not Path("unverified").exists()
+        clock.write_text(str(t + 1))
+        cut("INSERT INTO numbers VALUES (3)")
+    del env["VEDB_TEST_CLOCK"]
+    for root, cut_at, expected in [("ties", target, "1\n2\n"), ("first", first, "1\n")]:
+        result = inspect("archive-restore", base, cut_at, root, peers)
+        ids = dict(field.split("=") for field in result.split())
+        with quorum(root, ids["cluster"], ids["history"]) as client:
+            assert sql("SELECT answer FROM numbers") == expected
+
+    env.update(VEDB_ARCHIVE_HISTORY="14")
     Path("original").mkdir()
     with ExitStack() as stack:
         with quorum("original", "17", "14", True) as client:

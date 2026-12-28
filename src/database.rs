@@ -52,7 +52,29 @@ fn stopped() -> Diagnostic {
     }
 }
 
+#[cfg(test)]
+fn utc_micros() -> u64 {
+    1
+}
+
+#[cfg(not(test))]
+fn utc_micros() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("VEDB_TEST_CLOCK") {
+        return std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
 struct Node<W> {
+    clock: fn() -> u64,
     voter: Voter,
     journal: W,
     core: Core,
@@ -71,6 +93,7 @@ impl<W: Wal> Node<W> {
         voter.campaign()?;
         let barrier = voter.next_index() - 1;
         let mut db = Self {
+            clock: utc_micros,
             voter,
             journal,
             core: Core::default(),
@@ -140,7 +163,7 @@ impl<W: Wal> Node<W> {
         result
     }
 
-    // A provisional writer needs exactly one ten-byte outcome, independent
+    // A provisional writer needs exactly one bounded outcome, independent
     // of insert count. Allow a block for each of append and commit Ready.
     fn admit(&self, redo: &[u8]) -> bool {
         use crate::core::redo::{Command, decode};
@@ -155,6 +178,14 @@ impl<W: Wal> Node<W> {
             .permits(redo.len() as u64 + OVERHEAD, writers * OVERHEAD, index)
     }
 
+    fn decide(&self, session: &Session, query: &str) -> crate::core::Decision {
+        let mut decision = self.core.decide(session, query, self.voter.next_index());
+        decision.proposal = decision
+            .proposal
+            .map(|redo| crate::core::redo::stamp(redo, self.core.last_commit, (self.clock)()));
+        decision
+    }
+
     fn execute(&mut self, session: &mut Session, query: &str) -> Result<ResultSet, Diagnostic> {
         let unavailable = |message| Diagnostic {
             code: "58030",
@@ -164,7 +195,7 @@ impl<W: Wal> Node<W> {
         if self.failed {
             return Err(unavailable("storage unavailable"));
         }
-        let decision = self.core.decide(session, query, self.voter.next_index());
+        let decision = self.decide(session, query);
         if let Some(redo) = decision.proposal {
             if !self.admit(&redo) {
                 session.fail();

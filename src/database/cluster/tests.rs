@@ -497,20 +497,38 @@ fn cancelled_client_retains_gate_until_driver_finishes() {
 }
 
 #[test]
+fn promotion_keeps_commit_time_after_clock_regression() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table t(v int)");
+    sim.members[leader].node.clock = || 42;
+    sim.sql(leader, &mut session, "insert into t values(1)");
+    sim.crash(leader);
+    let next = sim.elect();
+    sim.members[next].node.clock = || 20;
+    sim.sql(next, &mut Session::default(), "insert into t values(2)");
+    assert_eq!(sim.members[next].node.core.last_commit, 42);
+}
+
+#[test]
 fn legacy_peer_cannot_participate_even_with_matching_cluster_id() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let mut msg = Message::default();
-    msg.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
-    let bytes = msg.write_to_bytes().unwrap();
-    peer.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
-    peer.write_all(&bytes).unwrap();
-    peer.write_all(&42u64.to_be_bytes()).unwrap();
-    let socket = listener.accept().unwrap().0;
-    assert_eq!(
-        receive(socket, 42).unwrap_err().to_string(),
-        "incompatible peer format"
-    );
+    for prefix in [b"".as_slice(), b"VED2"] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut msg = Message::default();
+        msg.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+        let bytes = msg.write_to_bytes().unwrap();
+        peer.write_all(prefix).unwrap();
+        peer.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+        peer.write_all(&bytes).unwrap();
+        peer.write_all(&42u64.to_be_bytes()).unwrap();
+        let socket = listener.accept().unwrap().0;
+        assert_eq!(
+            receive(socket, 42).unwrap_err().to_string(),
+            "incompatible peer format"
+        );
+    }
 }
 
 #[test]
