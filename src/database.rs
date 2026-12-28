@@ -13,7 +13,7 @@ use std::{
     io,
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub struct Database {
@@ -50,6 +50,7 @@ impl Database {
                     while rx.recv_timeout(schedule.period)
                         == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                     {
+                        schedule.elapsed = schedule.period;
                         let mut db = db.lock().unwrap();
                         if let Some(record) = schedule.poll(&db)
                             && let Err(error) = db.persist(record)
@@ -122,7 +123,7 @@ fn utc_micros() -> u64 {
 // interval can close the sample for free, leaving one interval for upload.
 struct FenceSchedule {
     period: Duration,
-    last: Instant,
+    elapsed: Duration,
     sample: Option<u64>,
 }
 
@@ -138,20 +139,20 @@ impl FenceSchedule {
         };
         Ok(Self {
             period: Duration::from_millis(ms / 3),
-            last: Instant::now(),
+            elapsed: Duration::ZERO,
             sample: None,
         })
     }
 
     fn poll<W: Wal>(&mut self, node: &Node<W>) -> Option<Vec<u8>> {
-        if self.last.elapsed() < self.period
+        if self.elapsed < self.period
             || node.failed
             || node.voter.leader_term().is_none()
             || node.core.applied + 1 != node.voter.next_index()
         {
             return None;
         }
-        self.last = Instant::now();
+        self.elapsed = Duration::ZERO;
         let now = (node.clock)();
         let target = self.sample.replace(now)?;
         if node.core.coverage().is_some_and(|end| end >= target) {

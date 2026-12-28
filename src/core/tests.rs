@@ -378,3 +378,19 @@ fn legacy_base_accepts_first_timed_write() {
     assert_eq!(restored.last_time, 42);
     assert_eq!(rows(&restored, &session), [1]);
 }
+
+#[test]
+fn reject_invalid_fence_labels_and_lengths() {
+    let mut core = Core::default();
+    let mut image = core.checkpoint(u64::MAX).unwrap();
+    image[..4].copy_from_slice(b"VEC3");
+    for time in [0, u64::MAX] {
+        assert!(core.apply_committed(1, &redo::fence(time)).is_err());
+        image[4..12].copy_from_slice(&time.to_le_bytes());
+        assert!(Core::restore(0, &image).is_err());
+    }
+    let mut record = redo::fence(1);
+    assert!(core.apply_committed(1, &record[..8]).is_err());
+    record.push(0);
+    assert!(core.apply_committed(1, &record).is_err());
+}

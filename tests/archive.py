@@ -45,7 +45,7 @@ def wait_for(n):
     raise AssertionError(f"archive stalled before {n}")
 
 
-def serve(insert):
+def serve(insert, expected):
     server = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, text=True)
     try:
         port = server.stdout.readline().strip().split(":")[-1]
@@ -57,7 +57,7 @@ BEGIN;
 INSERT INTO numbers VALUES (42);
 COMMIT;
 """)
-        wait_for(4 if insert else 5)
+        wait_for(expected)
     finally:
         server.terminate()
         server.wait()
@@ -72,8 +72,8 @@ with tempfile.TemporaryDirectory() as work:
     inspect("archive-position", error="archive HTTP 404")
     s3("PUT")
     assert inspect("archive-position") == position(0)
-    serve(True)
-    serve(False)  # Restart retries conditional creation from position one.
+    serve(True, 4)
+    serve(False, 5)  # Restart retries conditional creation from position one.
     shutil.rmtree("voter")
     select = "SELECT answer FROM numbers"
     assert inspect("archive-replay", "3", select) == position(3, 1)
@@ -111,6 +111,17 @@ with tempfile.TemporaryDirectory() as work:
                             "-c", "CREATE TABLE live (v integer)"], check=True, timeout=10)
         finally:
             server.terminate()
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    Path("clock").write_text("42")
+    env.update(VEDB_ARCHIVE_HISTORY="17", VEDB_ARCHIVE_FRESHNESS_MS="1500",
+               VEDB_TEST_CLOCK=str(Path("clock").resolve()))
+    serve(True, 5)
+    inspect("archive-backup", "5", "8388608")
+    assert "position=5 " in inspect("archive-restore", "5", "utc-us:42", "copy", "6201,6202,6203")
+    del env["VEDB_TEST_CLOCK"], env["VEDB_ARCHIVE_FRESHNESS_MS"]
 
 
 def spanning_backup(outcome, history):

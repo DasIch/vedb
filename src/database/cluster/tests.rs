@@ -948,17 +948,21 @@ fn idle_fence_requires_quorum_and_survives_promotion() {
     sim.sql(leader, &mut session, "insert into t values(1)");
     let index = sim.members[leader].node.core.applied;
     sim.members[leader].fences = Some(FenceSchedule {
-        period: Duration::ZERO,
-        last: Instant::now(),
+        period: TICK * 5,
+        elapsed: Duration::ZERO,
         sample: Some(41),
     });
-    sim.drive(leader);
-    // The commit at 42 already closes the earlier sample at 41.
-    assert_eq!(sim.members[leader].node.voter.next_index(), index + 1);
-    sim.cut = Some(leader);
     for _ in 0..5 {
         sim.tick();
     }
+    // The commit at 42 already closes the earlier sample at 41.
+    assert_eq!(sim.members[leader].node.voter.next_index(), index + 1);
+    sim.cut = Some(leader);
+    for _ in 0..4 {
+        sim.tick();
+    }
+    assert_eq!(sim.members[leader].node.voter.next_index(), index + 1);
+    sim.tick();
     let node = &sim.members[leader].node;
     assert_eq!(node.voter.next_index(), index + 2);
     assert_eq!(node.core.coverage(), Some(41));
