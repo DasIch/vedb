@@ -6,6 +6,7 @@ import sys
 
 from psycopg import pq
 from visibility import servers
+from wire import packet
 
 
 def observe(conn, result):
@@ -62,10 +63,6 @@ def libpq(conn, seed):
     yield observe(conn, conn.get_result())
     conn.exit_pipeline_mode()
     yield observe(conn, conn.exec_params(b"SELECT * FROM t", []))
-
-
-def packet(tag, body=b""):
-    return tag + struct.pack("!I", len(body) + 4) + body
 
 
 def portals(conn):

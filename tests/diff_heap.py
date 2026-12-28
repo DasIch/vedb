@@ -1,6 +1,8 @@
 """Exercise the shared cache through libpq, then kill and replay the journal."""
 
 import os
+import socket
+import struct
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +10,8 @@ from contextlib import contextmanager
 from time import perf_counter_ns
 
 from psycopg import pq
+
+from wire import packet
 
 
 @contextmanager
@@ -37,6 +41,36 @@ def run(client, sql):
     result = client.exec_(sql.encode())
     assert result.status in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK), result.error_message
     return [result.get_value(i, 0) for i in range(result.ntuples)]
+
+
+def suspended_scan(reader, writer, expected):
+    run(reader, "BEGIN")
+    with socket.fromfd(reader.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10)
+        with sock.makefile("rb") as stream:
+            def receive(tag):
+                actual = stream.read(1)
+                assert actual == tag, (actual, tag)
+                size, = struct.unpack("!I", stream.read(4))
+                return stream.read(size - 4)
+
+            sock.sendall(packet(b"P", b"scan\0SELECT v FROM big" + bytes(3))
+                         + packet(b"B", b"p\0scan\0" + bytes(6))
+                         + packet(b"E", b"p\0" + struct.pack("!I", 1)) + packet(b"H"))
+            receive(b"1")
+            receive(b"2")
+            assert int(receive(b"D")[6:]) == expected[0]
+            receive(b"s")
+            # Cycle through eight pages in a two-frame cache while suspended.
+            assert list(map(int, run(writer, "SELECT v FROM big"))) == expected
+            run(writer, "INSERT INTO big VALUES(88888)")
+            sock.sendall(packet(b"E", b"p\0" + bytes(4)) + packet(b"S"))
+            for value in expected[1:]:
+                assert int(receive(b"D")[6:]) == value
+            receive(b"C")
+            assert receive(b"Z") == b"T"
+    run(reader, "ROLLBACK")
+    assert run(reader, "SELECT 1") == [b"1"]
 
 
 def verify(clients, acknowledged):
@@ -77,6 +111,8 @@ if __name__ == "__main__":
                 value = (i * 13) % 3109 - 1500
                 run(writer, f"INSERT INTO big VALUES({value})")
                 acknowledged.append(value)
+            suspended_scan(clients[1], writer, acknowledged)
+            acknowledged.append(88888)
             run(writer, "BEGIN")
             run(writer, "INSERT INTO big VALUES(99999)")
             verify(clients, acknowledged)

@@ -80,6 +80,11 @@ environment with `psycopg[binary]` and put PostgreSQL 18 tools on PATH.
 Each run writes fresh client and simulation histories in a new
 `target/histories.*` directory.
 
+After building, run `./scripts/check differential` for the independent suites.
+CI runs the same suites through `./scripts/check visibility` after comparing
+histories. Name each standalone suite `tests/diff_<name>.py` and keep helper
+modules outside that prefix. Each suite runs in a separate Python process.
+
 Run `cargo test --locked` for unit tests. With `psql` on PATH, run
 `cargo build --locked && bash tests/psql.sh` for the acceptance test.
 It starts a temporary server on an available port and deliberately issues
@@ -92,9 +97,9 @@ Run `cargo build --locked && python tests/visibility.py` as a non-root user.
 It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`. In the same environment,
-run `python tests/expressions.py` for arithmetic, text, syntax diagnostics,
+run `python tests/diff_expressions.py` for arithmetic, text, syntax diagnostics,
 lexical settings and extension rejection. Append a seed to replay a case.
-Also run `python tests/extended.py` to compare libpq bindings, portal fetches and
+Also run `python tests/diff_extended.py` to compare libpq bindings, portal fetches and
 pipeline recovery with PostgreSQL 18.
 
 ### Checking client histories
@@ -281,7 +286,7 @@ file cache and offline archive replay consume additional memory.
 
 `SHOW vedb_heap` reports local page counts, current and peak resident
 and dirty frames, current pins, evictions, reads and writes since startup.
-After building, run `python3 tests/heap.py` with the visibility test
+After building, run `python3 tests/diff_heap.py` with the visibility test
 dependencies. It compares all acknowledged inserts across a process kill
 with a two-frame cache and prints dirty debt and hot-read p99 during scans.
 
