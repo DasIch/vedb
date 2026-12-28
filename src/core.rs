@@ -55,8 +55,15 @@ impl DatabaseId {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveSource {
+    pub(crate) cluster: u64,
+    pub(crate) history: u64,
+}
+
 #[derive(Default)]
 pub struct Session {
+    pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     database: DatabaseId,
     state: State,
     pub(crate) replica: bool,
@@ -88,6 +95,7 @@ impl Session {
     }
 
     pub(crate) fn fail(&mut self) {
+        self.last_commit = None;
         if let State::Active(writer) = self.state {
             self.state = State::Failed(writer);
         }
@@ -146,6 +154,7 @@ struct Heap {
 enum Bound {
     HeapStats,
     AppliedIndex,
+    LastCommit,
     Begin,
     Commit,
     Rollback,
@@ -339,6 +348,7 @@ impl Heap {
         {
             return Decision {
                 session: Session {
+                    last_commit: None,
                     state: State::Idle,
                     ..*current
                 },
@@ -360,6 +370,7 @@ impl Heap {
             };
             Decision {
                 session: Session {
+                    last_commit: None,
                     state,
                     term: 0,
                     ..*current
@@ -411,6 +422,7 @@ impl Heap {
             Statement::Begin => Bound::Begin,
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
+            Statement::LastCommit => Bound::LastCommit,
             Statement::Constant(Some(v)) => Bound::Constant(Some(sql::int4(query, v)?)),
             Statement::Scan(t, c) => {
                 let (_, pages, last) = resolve(t, Some(c), true)?;
@@ -436,8 +448,13 @@ impl Heap {
     fn plan(&self, core: &Core, current: &Session, statement: Bound, index: u64) -> Decision {
         let database = current.database;
         let mut session = current.state;
+        let last_commit = match statement {
+            Bound::Begin | Bound::Commit | Bound::Rollback => None,
+            _ => current.last_commit,
+        };
         let success = |state, result, proposal| Decision {
             session: Session {
+                last_commit,
                 state,
                 term: 0,
                 ..*current
@@ -464,6 +481,18 @@ impl Heap {
             Bound::HeapStats => {
                 result.column = Some("vedb_heap".into());
                 result.text = Some(self.pages.stats());
+                result.tag = "SHOW".into();
+                return success(session, result, None);
+            }
+            Bound::LastCommit => {
+                result.column = Some("vedb_last_commit".into());
+                result.text = Some(match current.last_commit {
+                    Some((source, index)) => format!(
+                        "cluster={} history={} position={index}",
+                        source.cluster, source.history
+                    ),
+                    None => "none".into(),
+                });
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }

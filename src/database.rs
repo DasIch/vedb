@@ -18,7 +18,7 @@ use std::{
 };
 
 pub struct Database {
-    _archive: Option<std::sync::mpsc::Sender<()>>,
+    _archive: Option<crate::archive::Uploader>,
     fences: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     default_session: Session,
     node: Arc<Mutex<Node<Journal>>>,
@@ -40,11 +40,10 @@ impl Database {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let journal = Journal::open(path, &store)?;
         let archive = crate::archive::start(&store, None, None)?;
-        let node = Arc::new(Mutex::new(Node::recover(
-            store,
-            journal,
-            Core::with_pages(heap_file::open(path)?),
-        )?));
+        let mut recovered =
+            Node::recover(store, journal, Core::with_pages(heap_file::open(path)?))?;
+        recovered.archive_source = archive.as_ref().map(|a| a.source);
+        let node = Arc::new(Mutex::new(recovered));
         let fences = if archive.is_some() {
             let mut schedule = FenceSchedule::configured()?;
             let db = node.clone();
@@ -179,6 +178,7 @@ impl FenceSchedule {
 }
 
 struct Node<W> {
+    archive_source: Option<crate::core::ArchiveSource>,
     clock: fn() -> u64,
     voter: Voter,
     journal: W,
@@ -203,6 +203,7 @@ impl<W: Wal> Node<W> {
             journal,
             core,
             failed: false,
+            archive_source: None,
         };
         db.drive(barrier)?;
         Ok(db)
@@ -284,7 +285,15 @@ impl<W: Wal> Node<W> {
     }
 
     fn decide(&self, session: &Session, query: &str) -> crate::core::Decision {
-        let mut decision = self.core.decide(session, query, self.voter.next_index());
+        let index = self.voter.next_index();
+        let mut decision = self.core.decide(session, query, index);
+        // A proposal's session only reaches the client after application.
+        if let Some(data) = &decision.proposal {
+            decision.session.last_commit = self
+                .archive_source
+                .filter(|_| crate::core::redo::decode(data).is_ok_and(|cmd| cmd.is_commit()))
+                .map(|source| (source, index));
+        }
         decision.proposal = decision
             .proposal
             .map(|redo| crate::core::redo::stamp(redo, self.core.commit_floor(), (self.clock)()));

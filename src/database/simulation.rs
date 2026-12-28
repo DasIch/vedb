@@ -282,3 +282,45 @@ fn short_wal_writes_never_release_heap_writeback() {
         );
     }
 }
+
+#[test]
+fn commit_position_survives_fences_but_never_crosses_sessions() {
+    let mut node = boot(vec![]);
+    let mut writer = Session::default();
+    let show = |node: &mut Node<Disk>, session: &mut Session| {
+        node.execute(session, "show vedb_last_commit")
+            .unwrap()
+            .text
+            .unwrap()
+    };
+    run(&mut node, &mut writer, "create table t(v int)");
+    assert_eq!(show(&mut node, &mut writer), "none");
+    node.archive_source = Some(crate::core::ArchiveSource {
+        cluster: 7,
+        history: 9,
+    });
+    let mut other = Session::default();
+    run(&mut node, &mut writer, "insert into t values(1)");
+    let position = format!("cluster=7 history=9 position={}", node.core.applied);
+    run(&mut node, &mut other, "begin");
+    run(&mut node, &mut other, "insert into t values(2)");
+    assert_eq!(show(&mut node, &mut other), "none");
+    run(&mut node, &mut other, "commit");
+    let explicit = format!("cluster=7 history=9 position={}", node.core.applied);
+    node.persist(crate::core::redo::fence(node.core.commit_floor() + 1))
+        .unwrap();
+    run(&mut node, &mut writer, "select * from t");
+    assert_eq!(show(&mut node, &mut writer), position);
+    assert_eq!(show(&mut node, &mut other), explicit);
+    run(&mut node, &mut writer, "begin");
+    run(&mut node, &mut writer, "insert into t values(3)");
+    run(&mut node, &mut writer, "rollback");
+    assert_eq!(show(&mut node, &mut writer), "none");
+    // Apply the commit but lose the reply and its connection.
+    run(&mut node, &mut other, "begin");
+    run(&mut node, &mut other, "insert into t values(4)");
+    let decision = node.decide(&other, "commit");
+    node.persist(decision.proposal.unwrap()).unwrap();
+    assert_eq!(show(&mut node, &mut Session::default()), "none");
+    assert_eq!(show(&mut node, &mut writer), "none");
+}

@@ -72,6 +72,7 @@ fn scan(sql: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 pub(crate) enum Statement {
     HeapStats,
     AppliedIndex,
+    LastCommit,
     Begin,
     Commit,
     Rollback,
@@ -162,6 +163,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let statement = match tokens.as_slice() {
         [] => Statement::Constant(None),
         ["show", "vedb_heap"] => Statement::HeapStats,
+        ["show", "vedb_last_commit"] => Statement::LastCommit,
         ["show", "vedb_applied_index"] => Statement::AppliedIndex,
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
