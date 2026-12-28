@@ -159,7 +159,9 @@ enum Bound<'a> {
     Create(String, String),
     Insert(usize, i32),
     Scan(&'a [usize], &'a str),
-    Constant(Option<i32>),
+    Empty,
+    Scalar(sql::Value, String),
+    Setting(&'static str, &'static str),
 }
 
 impl Core {
@@ -380,7 +382,7 @@ impl Heap {
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
             Statement::Rollback => Bound::Rollback,
-            Statement::Constant(None) => Bound::Constant(None),
+            Statement::Empty => Bound::Empty,
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
@@ -390,7 +392,11 @@ impl Heap {
             Statement::Begin => Bound::Begin,
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::LastCommit => Bound::LastCommit,
-            Statement::Constant(Some(v)) => Bound::Constant(Some(sql::int4(query, v)?)),
+            Statement::Scalar(expression) => {
+                let (value, alias) = expression.evaluate(query)?;
+                Bound::Scalar(value, alias)
+            }
+            Statement::Setting(name, value) => Bound::Setting(name, value),
             Statement::Scan(t, c) => {
                 let (ids, column) = resolve(t, Some(c))?;
                 Bound::Scan(ids, column)
@@ -444,7 +450,6 @@ impl Heap {
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
                 return success(State::Idle, result, proposal);
             }
-            Bound::Constant(None) => return success(session, result, None),
             Bound::LastCommit => {
                 result.column = Some("vedb_last_commit".into());
                 result.text = Some(match current.last_commit {
@@ -454,6 +459,13 @@ impl Heap {
                     ),
                     None => "none".into(),
                 });
+                result.tag = "SHOW".into();
+                return success(session, result, None);
+            }
+            Bound::Empty => return success(session, result, None),
+            Bound::Setting(name, value) => {
+                result.column = Some(name.into());
+                result.text = Some(value.into());
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
@@ -470,9 +482,12 @@ impl Heap {
                 result.tag = "BEGIN".into();
                 return success(session, result, None);
             }
-            Bound::Constant(Some(v)) => {
-                result.column = Some("?column?".into());
-                result.rows = Rows::Scalar(v);
+            Bound::Scalar(value, alias) => {
+                result.column = Some(alias);
+                match value {
+                    sql::Value::Int(v) => result.rows = Rows::Scalar(v),
+                    sql::Value::Text(text) => result.text = Some(text),
+                }
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }

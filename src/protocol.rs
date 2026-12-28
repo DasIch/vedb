@@ -43,10 +43,14 @@ fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iter
             } else {
                 "ERROR"
             };
-            let fields = format!(
-                "S{severity}\0V{severity}\0C{}\0M{}\0P{}\0\0",
-                error.code, error.message, error.position
+            let mut fields = format!(
+                "S{severity}\0V{severity}\0C{}\0M{}\0",
+                error.code, error.message
             );
+            if error.position != 0 {
+                fields.push_str(&format!("P{}\0", error.position));
+            }
+            fields.push('\0');
             (None, Some((b'E', fields.into_bytes())))
         }
         Ok(result) => (Some(result), None),
@@ -91,6 +95,22 @@ mod tests {
         match step {
             Step::Send(message) => message,
             Step::Yield => panic!("unexpected empty page"),
+        }
+    }
+
+    #[test]
+    fn syntax_cursor_is_absent_for_arithmetic_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = vedb::Database::open(dir.path()).unwrap();
+        for (sql, code, position) in [
+            ("SELECT 1 / 0", "22012", None),
+            ("SELECT $$π$$ )", "42601", Some("P14")),
+        ] {
+            let (tag, body) = response(db.execute(sql)).map(message).next().unwrap();
+            assert_eq!(tag, b'E');
+            let fields = std::str::from_utf8(&body).unwrap();
+            assert!(fields.contains(&format!("C{code}\0")));
+            assert_eq!(fields.split('\0').find(|s| s.starts_with('P')), position);
         }
     }
 
