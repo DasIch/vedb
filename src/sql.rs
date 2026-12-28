@@ -71,6 +71,8 @@ pub(crate) enum Statement {
     Commit,
     Rollback,
     Create(Span, Span),
+    Rename(Span, Span),
+    Drop(Span),
     Insert(Span, Option<Span>, Span),
     Scan(Span, Span),
     Empty,
@@ -161,6 +163,10 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             "int" | "integer" | "int4",
             ")",
         ] if name(t) && name(c) => Statement::Create(at(2), at(4)),
+        ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
+            Statement::Rename(at(2), at(5))
+        }
+        ["drop", "table", t] if name(t) => Statement::Drop(at(2)),
         ["select", c, "from", t] if name(t) && (name(c) || *c == "*") => {
             Statement::Scan(at(3), at(1))
         }

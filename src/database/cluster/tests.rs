@@ -1467,3 +1467,94 @@ fn restarted_follower_keeps_the_writer_until_commit_or_promotion() {
         assert_eq!(sim.members[1].node.core.open_count(), 0);
     }
 }
+
+#[test]
+fn promotion_replays_catalog_and_rows_with_one_outcome() {
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut s = Session::default();
+        sim.sql(leader, &mut s, "create table t(v int)");
+        sim.sql(leader, &mut s, "insert into t values(1)");
+        sim.tick();
+        for sql in [
+            "begin",
+            "alter table t rename to u",
+            "insert into u values(2)",
+            "create table t(v int)",
+            "insert into t values(3)",
+        ] {
+            sim.sql(leader, &mut s, sql);
+        }
+        if commit {
+            sim.sql(leader, &mut s, "commit");
+        }
+        sim.crash(leader);
+        let successor = sim.elect();
+        let mut client = Session::default();
+        if commit {
+            assert_eq!(sim.sql(successor, &mut client, "select * from u"), [1, 2]);
+            assert_eq!(sim.sql(successor, &mut client, "select * from t"), [3]);
+        } else {
+            assert_eq!(
+                sim.try_sql(successor, &mut client, "select * from u")
+                    .unwrap_err()
+                    .code,
+                "42P01"
+            );
+            assert_eq!(sim.sql(successor, &mut client, "select * from t"), [1]);
+        }
+        let core = &sim.members[successor].node.core;
+        assert!(core.catalog_active);
+        assert!(core.unfinished().is_empty());
+        let image = core.checkpoint(u64::MAX).unwrap();
+        let restored = Core::restore(core.applied, &image).unwrap();
+        assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
+    }
+}
+
+#[test]
+fn catalog_requires_capable_members_and_fences_old_peers() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut s = Session::default();
+    sim.sql(leader, &mut s, "create table t(v int)");
+    sim.tick();
+    let term = sim.members[leader].node.voter.leader_term().unwrap();
+    let mut old = Message {
+        from: 3,
+        to: 1,
+        term,
+        ..Default::default()
+    };
+    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+    sim.cut = Some(2);
+    assert!(sim.members[leader].compatible(&old));
+    assert_eq!(
+        sim.try_sql(leader, &mut s, "drop table t")
+            .unwrap_err()
+            .code,
+        "0A000"
+    );
+    assert!(!sim.members[leader].node.core.catalog_active);
+    sim.cut = None;
+    sim.sql(leader, &mut s, "select * from t");
+    sim.tick();
+    sim.begin_query(leader, &mut s, "drop table t");
+    while !sim.messages.iter().any(|m| format::magic(m) == b"VED6") {
+        sim.deliver();
+    }
+    let first = sim
+        .messages
+        .iter()
+        .find(|m| format::magic(m) == b"VED6")
+        .unwrap();
+    assert!(!sim.members[leader].node.core.catalog_active);
+    let mut bytes = vec![];
+    write_frame(&mut bytes, first, 19).unwrap();
+    assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
+    bytes[..4].copy_from_slice(b"VED4");
+    assert!(read_frame(&bytes[..], 19).is_err());
+    sim.tick().unwrap().unwrap().reply.unwrap();
+    assert!(!sim.members[leader].compatible(&old));
+}

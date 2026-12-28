@@ -91,3 +91,29 @@ fn buffered_offsets_and_truncated_reads() {
     file.0.set_len(SIZE as u64 + 1).unwrap();
     assert_eq!(file.read(1, &mut page), Err("heap read failed"));
 }
+
+#[test]
+fn torn_heap_replays_committed_rename_and_discards_aborted_catalog_changes() {
+    use super::Database;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for query in [
+        "create table t(v int)",
+        "begin",
+        "insert into t values(42)",
+        "alter table t rename to u",
+        "commit",
+        "begin",
+        "drop table u",
+        "create table u(x int)",
+        "insert into u values(99)",
+        "rollback",
+    ] {
+        db.execute(query).unwrap();
+    }
+    drop(db);
+    std::fs::write(dir.path().join("heap.v1"), [0xff; 117]).unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    assert_eq!(db.execute("select v from u").unwrap().collect_rows(), [42]);
+    assert_eq!(db.execute("select * from t").err().unwrap().code, "42P01");
+}

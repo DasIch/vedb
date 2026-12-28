@@ -263,6 +263,11 @@ impl Extended {
                 } else {
                     None
                 };
+                if let Some(set) = &result
+                    && set.column != statement.column
+                {
+                    return Err(error("0A000", "cached plan must not change result type").into());
+                }
                 self.portals.insert(
                     name.into(),
                     Portal {
@@ -293,6 +298,16 @@ impl Extended {
                 }
                 let (statement, binary) = if target == b'S' {
                     let stmt = self.statements.get(name).ok_or_else(missing_statement)?;
+                    if stmt.query.references_relation() {
+                        let current = db
+                            .execute_cancellable(state, stmt.query.clone(), cancel.clone())
+                            .await?;
+                        if current.column != stmt.column {
+                            return Err(
+                                error("0A000", "cached plan must not change result type").into()
+                            );
+                        }
+                    }
                     let types: &[u8] = if stmt.parameter {
                         &[0, 1, 0, 0, 0, 23]
                     } else {
@@ -320,14 +335,16 @@ impl Extended {
                 if portal.result.is_some()
                     && matches!(
                         kind,
-                        Kind::Insert | Kind::Begin | Kind::Lock | Kind::Setting
+                        Kind::Ddl | Kind::Insert | Kind::Begin | Kind::Lock | Kind::Setting
                     )
                 {
                     return Err(error("55000", "portal cannot be run again").into());
                 }
                 if portal.result.is_none() {
                     // Hold pipeline writes until Sync so later errors roll back the group.
-                    if matches!(kind, Kind::Insert | Kind::Setting) && state.status() == b'I' {
+                    if matches!(kind, Kind::Ddl | Kind::Insert | Kind::Setting)
+                        && state.status() == b'I'
+                    {
                         db.execute_cancellable(state, "BEGIN", cancel.clone())
                             .await?;
                         self.implicit = true;

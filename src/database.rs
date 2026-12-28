@@ -306,7 +306,7 @@ impl<W: Wal> Node<W> {
     fn admit(&self, redo: &[u8]) -> bool {
         use crate::core::redo::{Command, decode};
         let writer = match decode(redo) {
-            Ok(Command::Image(_, _, _, writer)) => writer,
+            Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) => writer,
             Ok(Command::Outcome(..)) => return true, // spend the existing reservation
             _ => return false,
         };

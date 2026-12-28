@@ -46,6 +46,7 @@ impl Mode {
 
 pub enum Action {
     Acquire(String, Mode, bool),
+    Reserve(Option<String>, String),
     Blockers(u32),
 }
 
@@ -55,6 +56,16 @@ impl Query {
     pub fn lock_action(&self, explicit_transaction: bool) -> Option<Action> {
         use Statement::*;
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
+            // Reserve a new spelling separately. Another session looking
+            // up an uncommitted CREATE or rename target sees undefined_table.
+            Create(t, _) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
+            Drop(t) => (t, Mode::AccessExclusive, false),
+            Rename(t, new) => {
+                return Some(Action::Reserve(
+                    Some(self.sql[t].to_ascii_lowercase()),
+                    self.sql[new].to_ascii_lowercase(),
+                ));
+            }
             Scan(t, _) => (t, Mode::AccessShare, false),
             Insert(t, ..) => (t, Mode::RowExclusive, false),
             Lock(t, m, n) if explicit_transaction => (t, m, n),

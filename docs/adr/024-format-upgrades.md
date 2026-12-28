@@ -134,3 +134,31 @@ interrupts the offline converter with a bad tail, restores independent
 copies with each generation, transfers leadership in a mixed cluster
 and attempts a downgrade after activation. The archive test in
 `src/archive/replay.rs` exercises both restore targets with the AWS Emulator.
+
+## Transactional catalog records
+
+The [rolling catalog upgrade](../upgrades.md#transactional-catalog) uses the
+first Raft catalog command as its capability switch. Field 1001 on peer
+messages advertises a catalog reader (1) or protected traffic (3). VED6
+frames protect the first append and traffic after application. A switched
+member ignores peers without catalog support. Earlier binaries cannot read
+these frames, catalog records or VEC5 bases. The server executable includes
+the recovery reader. Operators must retain a matching copy before enabling
+these statements. The checksum epoch and its activation remain independent.
+
+Raw opcode 32 is an autocommit catalog row. Opcode 33 prefixes the row with
+its transaction's writer ID. Both encode the database ID, root page number
+and expected schema version as little-endian u64 values, followed by the
+old name, new name and column, each with a one-byte length. An empty old
+name allocates a new relation with expected version zero. An empty new name
+drops it. Otherwise the change renames it. The row's log position gives its
+new version. The original autocommit CREATE image imports a legacy binding
+with version one plus its root page number. New physical pages identify
+their relation by `#` followed by its immutable decimal root page number.
+An existing page keeps its physical identity across renames.
+
+VEC5 prefixes a VEC2–4 base with the magic, little-endian u64 catalog byte
+length and ordered catalog changes. Each change includes its version and
+writer ID (zero for autocommit), a one-byte payload length and the catalog
+row. The base's outcome map governs both catalog and data visibility.
+An older base can cross the switch by replaying the contiguous suffix.

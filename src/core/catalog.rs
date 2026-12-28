@@ -1,0 +1,260 @@
+//! The first heap page is never reused. Its allocation number, scoped to a
+//! database, survives renames. A scan pins this identity, never a spelling.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Relation(pub(super) DatabaseId, pub(super) usize);
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Binding {
+    pub relation: Relation,
+    pub version: u64,
+    pub column: String,
+}
+
+pub(crate) struct Change {
+    pub(super) relation: Relation,
+    pub(super) expected_version: u64,
+    pub(super) before: String,
+    pub(super) after: String,
+    pub(super) column: String,
+}
+
+impl Change {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        let Relation(database, root) = self.relation;
+        out.extend(database.0.to_le_bytes());
+        out.extend((root as u64).to_le_bytes());
+        out.extend(self.expected_version.to_le_bytes());
+        for s in [&self.before, &self.after, &self.column] {
+            out.push(s.len() as u8);
+            out.extend(s.as_bytes());
+        }
+    }
+
+    pub(super) fn decode(mut bytes: &[u8]) -> Result<Self, InvalidRedo> {
+        let invalid = "invalid catalog change";
+        let (header, rest) = bytes.split_at_checked(24).ok_or(invalid)?;
+        bytes = rest;
+        let mut identifier = || {
+            let (&len, rest) = bytes.split_first().ok_or(invalid)?;
+            let (s, tail) = rest.split_at_checked(len as usize).ok_or(invalid)?;
+            bytes = tail;
+            if len > 63
+                || s.first().is_some_and(|c| !c.is_ascii_lowercase())
+                || !s.iter().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'$')
+                })
+            {
+                return Err(invalid);
+            }
+            Ok(std::str::from_utf8(s).map_err(|_| invalid)?.to_owned())
+        };
+        let row = Self {
+            relation: Relation(
+                DatabaseId(redo::word(header)),
+                redo::word(&header[8..]).try_into().map_err(|_| invalid)?,
+            ),
+            expected_version: redo::word(&header[16..]),
+            before: identifier()?,
+            after: identifier()?,
+            column: identifier()?,
+        };
+        if !bytes.is_empty()
+            || row.before == row.after
+            || row.before.is_empty() != (row.expected_version == 0)
+            || row.column.is_empty()
+        {
+            return Err(invalid);
+        }
+        Ok(row)
+    }
+}
+
+pub(super) enum Apply {
+    Redo,
+    Validate,
+    Restore,
+}
+
+struct Version {
+    writer: Option<u64>,
+    row: Option<Binding>,
+}
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    names: BTreeMap<(DatabaseId, String), Vec<Version>>,
+    // Physical names of original V1 pages are immutable, even when their
+    // SQL name is dropped and reused. New allocations use #<root> instead.
+    legacy: BTreeMap<(DatabaseId, String), Relation>,
+    pub records: Vec<u8>,
+}
+
+impl Catalog {
+    pub(super) fn legacy_count(&self) -> usize {
+        self.legacy.len()
+    }
+}
+
+impl Heap {
+    pub(super) fn lookup(
+        &self,
+        db: DatabaseId,
+        table: &str,
+        owner: Option<u64>,
+    ) -> Option<&Binding> {
+        self.catalog
+            .names
+            .get(&(db, table.into()))?
+            .iter()
+            .rev()
+            .find(|v| {
+                v.writer == owner
+                    || v.writer
+                        .is_none_or(|id| matches!(self.outcomes[&id], Outcome::Committed(_)))
+            })?
+            .row
+            .as_ref()
+    }
+
+    pub(super) fn register_page(
+        &mut self,
+        db: DatabaseId,
+        id: usize,
+        page: &Page,
+    ) -> Result<(), InvalidRedo> {
+        let physical = name(page, 10)?;
+        let relation = if let Some(root) = physical.strip_prefix('#') {
+            let root = root.parse::<usize>().map_err(|_| "invalid relation root")?;
+            if root != id && !self.tables.contains_key(&Relation(db, root)) {
+                return Err("unknown relation root");
+            }
+            Relation(db, root)
+        } else {
+            let key = (db, physical.to_owned());
+            let rel = *self
+                .catalog
+                .legacy
+                .entry(key.clone())
+                .or_insert(Relation(db, id));
+            if rel.1 == id {
+                self.catalog.names.insert(
+                    key,
+                    vec![Version {
+                        writer: None,
+                        row: Some(Binding {
+                            relation: rel,
+                            version: id as u64 + 1,
+                            column: name(page, 74)?.into(),
+                        }),
+                    }],
+                );
+            }
+            rel
+        };
+        self.tables.entry(relation).or_default().push(id);
+        Ok(())
+    }
+
+    pub(super) fn apply_catalog(
+        &mut self,
+        lsn: u64,
+        change: Change,
+        writer: Option<u64>,
+        mode: Apply,
+    ) -> Result<(), InvalidRedo> {
+        let relation @ Relation(db, root) = change.relation;
+        let restoring = matches!(mode, Apply::Restore);
+        let validate_only = matches!(mode, Apply::Validate);
+        if let Some(w) = writer
+            && (w > lsn
+                || if restoring {
+                    !self.outcomes.contains_key(&w)
+                        || matches!(self.outcomes[&w],Outcome::Committed(at) if at <= lsn)
+                } else {
+                    w != lsn && !self.open.contains(&w)
+                })
+        {
+            return Err("invalid catalog writer");
+        }
+        if !change.before.is_empty()
+            && self.lookup(db, &change.before, writer).is_none_or(|b| {
+                b.relation != relation
+                    || b.version != change.expected_version
+                    || b.column != change.column
+            })
+        {
+            return Err("stale catalog change");
+        }
+        if !change.after.is_empty() && self.lookup(db, &change.after, writer).is_some() {
+            return Err("duplicate catalog name");
+        }
+        if change.before.is_empty() {
+            if restoring {
+                if !self.tables.contains_key(&relation) {
+                    return Err("missing catalog root");
+                }
+                let page = self.pages.pin(db, root, true)?;
+                if name(&page, 10)? != format!("#{root}") || name(&page, 74)? != change.column {
+                    return Err("invalid catalog root");
+                }
+            } else {
+                if root != self.pages.len() {
+                    return Err("invalid new relation");
+                }
+                if !validate_only {
+                    let page = empty_page(lsn, &format!("#{root}"), &change.column);
+                    self.pages.install(db, root, page)?;
+                    self.register_page(db, root, &page)?;
+                }
+            }
+        }
+        if validate_only {
+            return Ok(());
+        }
+        if !restoring && writer == Some(lsn) {
+            self.open.insert(lsn);
+            self.outcomes.insert(lsn, Outcome::Open);
+        }
+        let bytes = &mut self.catalog.records;
+        bytes.extend(lsn.to_le_bytes());
+        bytes.extend(writer.unwrap_or(0).to_le_bytes());
+        let offset = bytes.len();
+        bytes.push(0);
+        change.encode(bytes);
+        bytes[offset] = (bytes.len() - offset - 1) as u8;
+        if !change.before.is_empty() {
+            self.catalog
+                .names
+                .entry((db, change.before))
+                .or_default()
+                .push(Version { writer, row: None });
+        }
+        if !change.after.is_empty() {
+            self.catalog
+                .names
+                .entry((db, change.after))
+                .or_default()
+                .push(Version {
+                    writer,
+                    row: Some(Binding {
+                        relation,
+                        version: lsn,
+                        column: change.column,
+                    }),
+                });
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn empty_page(lsn: u64, table: &str, column: &str) -> Page {
+    let mut page = [0; SIZE];
+    page[..8].copy_from_slice(&lsn.to_le_bytes());
+    for (offset, s) in [(10, table), (74, column)] {
+        page[offset] = s.len() as u8;
+        page[offset + 1..offset + 1 + s.len()].copy_from_slice(s.as_bytes());
+    }
+    page
+}

@@ -27,7 +27,7 @@ impl Heap {
         };
         let mut result = ResultSet::empty();
         match &statement {
-            Bound::Scan(_, last) => result.column = Some(name(last, 74).unwrap().into()),
+            Bound::Scan(binding, ..) => result.column = Some(binding.column.clone()),
             Bound::Scalar(value, alias) => {
                 result.column = Some(alias.clone());
                 if matches!(value, sql::Value::Text(_)) {
@@ -128,12 +128,12 @@ impl Heap {
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }
-            Bound::Scan(pages, last) => {
+            Bound::Scan(binding, pages, last) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
                 result.rows = Rows::Scan(Scan {
                     heap: core.heap.clone(),
-                    table: (database, name(&last, 10).unwrap().into()),
+                    table: binding.relation,
                     pages,
                     last_count: count(&last),
                     frontier: core.applied,
@@ -144,14 +144,28 @@ impl Heap {
                 result.tag = "SELECT".into();
                 return success(session, result, None);
             }
-            Bound::Create(t, c) => {
-                let mut page = [0; SIZE];
-                for (offset, s) in [(10, t), (74, c)] {
-                    page[offset] = s.len() as u8;
-                    page[offset + 1..offset + 1 + s.len()].copy_from_slice(s.as_bytes());
+            Bound::Catalog(change) => {
+                result.tag = if change.before.is_empty() {
+                    "CREATE TABLE"
+                } else if change.after.is_empty() {
+                    "DROP TABLE"
+                } else {
+                    "ALTER TABLE"
                 }
-                result.tag = "CREATE TABLE".into();
-                (self.pages.len(), page)
+                .into();
+                let writer = session.begin_write(index);
+                // Old voters understand the original autocommit CREATE image
+                // until the first catalog operation switches the history.
+                let redo = if writer.is_none()
+                    && change.before.is_empty()
+                    && self.catalog.records.is_empty()
+                {
+                    let page = catalog::empty_page(index, &change.after, &change.column);
+                    Command::Image(database, change.relation.1 as u64, &page, None).encode()
+                } else {
+                    Command::Catalog(change, writer).encode()
+                };
+                return success(session, result, Some(redo));
             }
             Bound::Insert(mut id, last, value) => {
                 let mut page = *last;
@@ -169,12 +183,7 @@ impl Heap {
             }
         };
         page[..8].copy_from_slice(&index.to_le_bytes());
-        let writer = if let State::Active(writer) = &mut session {
-            // The first insert's log position identifies this transaction across restarts.
-            Some(*writer.get_or_insert(index))
-        } else {
-            None
-        };
+        let writer = session.begin_write(index);
         let redo = Command::Image(database, id as u64, &page, writer).encode();
         success(session, result, Some(redo))
     }

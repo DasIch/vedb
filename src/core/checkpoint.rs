@@ -1,8 +1,9 @@
+//! VEC5 prefixes the ordered catalog versions to an earlier base.
 //! VEC4 wraps VEC2 or VEC3 after capability epoch 2 activation.
 //! VEC3 marks a closed UTC label. Otherwise it shares the VEC2 layout.
-//! Each checkpoint stores one current image per page in allocation order. Page headers
-//! rebuild the catalog. For append-only inserts the slot owner and outcome
-//! are the undo information: an aborted slot stays physically present.
+//! Each checkpoint stores one current image per page in allocation order.
+//! Only legacy relations infer a binding from the original page header.
+//! Slot owners and outcomes preserve visibility of append-only inserts.
 use super::*;
 use std::io::{self, Read};
 
@@ -13,12 +14,19 @@ fn word(input: &mut &[u8]) -> io::Result<u64> {
 }
 
 fn encoded_size(heap: &Heap) -> usize {
-    36 + heap.pages.len() * (19 + SIZE) + heap.writers.len() * 24 + heap.outcomes.len() * 16
+    let catalog = &heap.catalog.records;
+    usize::from(!catalog.is_empty()) * 12
+        + catalog.len()
+        + 36
+        + heap.pages.len() * (19 + SIZE)
+        + heap.writers.len() * 24
+        + heap.outcomes.len() * 16
 }
 
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
-    pub(crate) const MAX_CHECKPOINT_GROWTH: u64 = 19 + SIZE as u64 + 24 + 16;
+    pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
+        19 + SIZE as u64 + 24 + 16 + 12 + 17 + 27 + 3 * 63;
 
     pub(crate) fn checkpoint_size(&self) -> u64 {
         encoded_size(&self.heap.lock().unwrap()) as u64 + u64::from(self.activated) * 4
@@ -31,6 +39,12 @@ impl Core {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
+        let catalog = &heap.catalog.records;
+        if !catalog.is_empty() {
+            bytes.extend(b"VEC5");
+            bytes.extend((catalog.len() as u64).to_le_bytes());
+            bytes.extend(catalog);
+        }
         if self.activated {
             bytes.extend(b"VEC4");
         }
@@ -74,6 +88,15 @@ impl Core {
         frames: buffer::Pages,
     ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
+        let (mut catalog, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VEC5") {
+            let len = usize::try_from(word(&mut input)?).map_err(|_| invalid())?;
+            if len == 0 {
+                return Err(invalid());
+            }
+            input.split_at_checked(len).ok_or_else(invalid)?
+        } else {
+            (&[][..], bytes)
+        };
         let outer = bytes.strip_prefix(b"VEC4");
         let activated = outer.is_some();
         let bytes = outer.unwrap_or(bytes);
@@ -125,6 +148,40 @@ impl Core {
                 return Err(invalid());
             }
         }
+        // Each nonlegacy root must have exactly one CREATE, ordered by
+        // physical allocation. This includes failed and dropped tables.
+        let mut roots = heap.catalog.legacy_count();
+        let mut last_root = None;
+        let mut previous = 0;
+        while !catalog.is_empty() {
+            let version = word(&mut catalog)?;
+            if version <= previous || version > position {
+                return Err(invalid());
+            }
+            previous = version;
+            let writer = word(&mut catalog)?;
+            let (&len, rest) = catalog.split_first().ok_or_else(invalid)?;
+            let (body, rest) = rest.split_at_checked(len as usize).ok_or_else(invalid)?;
+            let row = Change::decode(body).map_err(io::Error::other)?;
+            if row.before.is_empty() {
+                if last_root.is_some_and(|id| id >= row.relation.1) {
+                    return Err(invalid());
+                }
+                last_root = Some(row.relation.1);
+                roots += 1;
+            }
+            heap.apply_catalog(
+                version,
+                row,
+                (writer != 0).then_some(writer),
+                catalog::Apply::Restore,
+            )
+            .map_err(io::Error::other)?;
+            catalog = rest;
+        }
+        if roots != heap.tables.len() {
+            return Err(invalid());
+        }
         while !input.is_empty() {
             let id = word(&mut input)? as usize;
             let slot = word(&mut input)? as usize;
@@ -144,6 +201,7 @@ impl Core {
         Ok(Self {
             applied: position,
             activated,
+            catalog_active: !heap.catalog.records.is_empty(),
             last_time,
             fenced,
             heap: Arc::new(Mutex::new(heap)),

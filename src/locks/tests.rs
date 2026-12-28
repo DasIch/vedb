@@ -184,6 +184,17 @@ async fn schedule(extended: bool) {
     let mut a = Client::connect(addr, extended).await;
     let mut b = Client::connect(addr, extended).await;
     let mut observer = Client::connect(addr, extended).await;
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("CREATE TABLE c(v int)").await, "CREATE TABLE");
+    assert_eq!(b.query("SELECT * FROM c").await, "42P01");
+    assert_eq!(a.query("COMMIT").await, "COMMIT");
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("ALTER TABLE c RENAME TO d").await, "ALTER TABLE");
+    b.start("SELECT * FROM c").await;
+    observer.wait_for(b.pid, &a.pid.to_string()).await;
+    assert_eq!(a.query("COMMIT").await, "COMMIT");
+    assert_eq!(b.finish().await, "42P01");
+    assert_eq!(b.query("DROP TABLE d").await, "DROP TABLE");
     assert_eq!(a.query("LOCK TABLE a").await, "25P01");
     assert_eq!(a.query("SHOW lock_timeout").await, "0");
     assert_eq!(a.query("SET lock_timeout = '1s'").await, "SET");

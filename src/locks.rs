@@ -122,30 +122,41 @@ impl Locks {
         let scope = Scope(database, epoch);
         let mut inspect = None;
         if state.status() != b'E' {
-            match query.lock_action(state.status() == b'T' && !implicit) {
-                // Let the binder reject forbidden replica modes without
-                // queuing behind readers on the standby.
-                Some(Action::Acquire(_, mode, _)) if !state.permits_table_lock(mode) => {}
+            let requests = match query.lock_action(state.status() == b'T' && !implicit) {
                 Some(Action::Acquire(table, mode, nowait)) => {
-                    if let Err(error) = self
-                        .acquire(
-                            conn,
-                            Key(scope, table),
-                            mode,
-                            nowait,
-                            state.lock_timeout(),
-                            cancel.clone(),
-                        )
-                        .await
-                    {
-                        state.fail();
-                        self.release();
-                        return Err(error);
-                    }
-                    query = query.with_lock_grant();
+                    [Some((Key(scope, table), mode, nowait)), None]
                 }
-                Some(Action::Blockers(pid)) => inspect = Some(Owner(pid)),
-                None => (),
+                Some(Action::Reserve(source, target)) => [
+                    source.map(|name| Key(scope, name)),
+                    Some(Key::reservation(scope, &target)),
+                ]
+                .map(|key| key.map(|k| (k, Mode::AccessExclusive, false))),
+                Some(Action::Blockers(pid)) => {
+                    inspect = Some(Owner(pid));
+                    [None, None]
+                }
+                None => [None, None],
+            };
+            for (key, mode, nowait) in requests.into_iter().flatten() {
+                if !state.permits_table_lock(mode) {
+                    continue;
+                }
+                if let Err(error) = self
+                    .acquire(
+                        conn,
+                        key,
+                        mode,
+                        nowait,
+                        state.lock_timeout(),
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    state.fail();
+                    self.release();
+                    return Err(error);
+                }
+                query = query.with_lock_grant();
             }
         }
         let result = db.execute_cancellable(state, query, cancel).await;

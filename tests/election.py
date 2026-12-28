@@ -59,7 +59,7 @@ def relay(index, proxy, target, isolated):
                 data = conn.makefile("rb").read()
             except ConnectionResetError:
                 continue
-            if data[:4] != b"VED4" or len(data) - 16 < int.from_bytes(data[4:8], "big"):
+            if data[:4] not in (b"VED4", b"VED5", b"VED6") or len(data) - 16 < int.from_bytes(data[4:8], "big"):
                 continue  # voter killed mid-frame
             message = fields(data[8:-8])
             kind, destination, origin = (next(message)[1] for _ in range(3))
@@ -363,6 +363,9 @@ with tempfile.TemporaryDirectory() as root:
         leader = switchover(primary(nodes))
         if os.environ.get("VEDB_TEST_TRANSFER_ONLY"):
             raise SystemExit(0)
+        sql(ports[leader], "begin", "create table original(v int)",
+            "insert into original values (67)", "alter table original rename to renamed",
+            "commit").check_returncode()
         lagging_replica(leader, next(i for i in nodes if i != leader))
         read = "select * from t"
         sql(ports[leader], "create table t(v int)", "begin", "insert into t values (42)",
@@ -370,6 +373,8 @@ with tempfile.TemporaryDirectory() as root:
         kill(leader)
         successor = primary(processes)
         check_database(ports[successor])
+        assert sql(ports[successor], "select * from original").returncode != 0
+        assert sql(ports[successor], "select * from renamed").stdout == "67\n"
         assert sql(ports[successor], read).stdout == "42\n"
         start(leader)
         isolated.add(successor)

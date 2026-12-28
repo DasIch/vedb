@@ -248,3 +248,80 @@ fn restore_format_transition_from_a_retained_base() {
         assert_eq!(result.reply.unwrap().collect_rows(), [57]);
     }
 }
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn restore_catalog_from_before_and_inside_a_mixed_transaction() {
+    use crate::core::redo;
+    let archive = Archive::for_test(67);
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table t(v int)",
+        "begin",
+        "insert into t values(67)",
+        "alter table t rename to u",
+        "commit",
+        "drop table u",
+    ] {
+        let index = core.applied + 1;
+        let decision = core.decide(&session, sql, index);
+        decision.reply.unwrap();
+        session = decision.session;
+        let Some(record) = decision.proposal else {
+            continue;
+        };
+        let data = redo::stamp(record, core.commit_floor(), index * 10, false);
+        core.apply_committed(index, &data).unwrap();
+        let bytes = archive
+            .seal(&Entry {
+                index,
+                term: 1,
+                data: data.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        archive.request(index, Some(&bytes)).unwrap();
+        if matches!(index, 1 | 3) {
+            base::publish_base(&archive, index, &core.checkpoint(8192).unwrap()).unwrap();
+        }
+    }
+    for start in [1, 3] {
+        for cut in [Cut::Commit(4), Cut::Time(40)] {
+            let (restored, position) =
+                replay_to(&archive, archive.load(start).unwrap(), cut).unwrap();
+            assert_eq!(position, 4);
+            let result = restored.decide(&session, "select * from u", 5);
+            assert_eq!(result.reply.unwrap().collect_rows(), [67]);
+            assert_eq!(
+                restored
+                    .decide(&session, "select * from t", 5)
+                    .reply
+                    .err()
+                    .unwrap()
+                    .code,
+                "42P01"
+            );
+        }
+        let (mut before, _) =
+            replay_to(&archive, archive.load(start).unwrap(), Cut::Time(39)).unwrap();
+        before.abort_open();
+        assert!(
+            before
+                .decide(&session, "select * from t", 4)
+                .reply
+                .unwrap()
+                .collect_rows()
+                .is_empty()
+        );
+        assert_eq!(
+            before
+                .decide(&session, "select * from u", 4)
+                .reply
+                .err()
+                .unwrap()
+                .code,
+            "42P01"
+        );
+    }
+}
