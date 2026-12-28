@@ -39,7 +39,7 @@ struct Pending {
 }
 
 enum Stage {
-    Barrier(Session, String),
+    Barrier(Session, Query),
     Apply(Decision),
 }
 
@@ -75,7 +75,7 @@ impl<W: Wal> Replica<W> {
         })
     }
 
-    fn start(&mut self, mut session: Session, sql: String) -> io::Result<Option<Reply>> {
+    fn start(&mut self, mut session: Session, sql: Query) -> io::Result<Option<Reply>> {
         if self.node.voter.retired(self.node.voter.id()) {
             return Ok(Some(Err(fenced())));
         }
@@ -90,7 +90,7 @@ impl<W: Wal> Replica<W> {
             let decision = self
                 .node
                 .core
-                .decide(&session, &sql, self.node.voter.next_index());
+                .decide(&session, sql, self.node.voter.next_index());
             // Never submit redo from a replica connection, even after promotion.
             if decision.proposal.is_some() {
                 return Ok(Some(Err(fenced())));
@@ -108,7 +108,7 @@ impl<W: Wal> Replica<W> {
         let target = self.node.voter.next_index();
         // Read barriers also grow the retained log. Leave room for an
         // inherited prefix to be resolved, and for existing writers to exit.
-        let protected = self.ready_term != Some(term) || session.finishing(&sql);
+        let protected = self.ready_term != Some(term) || session.finishing(&sql.sql);
         if !protected
             && !self
                 .node
@@ -188,7 +188,7 @@ impl<W: Wal> Replica<W> {
                     } else {
                         // The barrier has applied the authoritative prefix. The
                         // request gate stays held through apply of this proposal.
-                        let mut decision = self.node.decide(&session, &sql);
+                        let mut decision = self.node.decide(&session, sql);
                         decision.session.term = request.term;
                         let Some(redo) = decision.proposal.take() else {
                             return Ok(Some(Ok(decision)));
@@ -223,7 +223,7 @@ enum Event {
         reply: oneshot::Sender<bool>,
     },
     Peer(Packet),
-    Query(Session, String, Client),
+    Query(Session, Query, Client),
 }
 
 pub struct Cluster {
@@ -463,7 +463,7 @@ impl Cluster {
         &self,
         gate: OwnedMutexGuard<()>,
         session: &mut Session,
-        sql: &str,
+        sql: impl Into<Query>,
     ) -> Result<oneshot::Receiver<Reply>, Diagnostic> {
         let (reply, rx) = oneshot::channel();
         let client = Client { reply, _gate: gate };
@@ -478,7 +478,7 @@ impl Cluster {
     pub fn execute_in(
         &mut self,
         session: &mut Session,
-        sql: &str,
+        sql: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
         let gate = self.gate.clone().blocking_lock_owned();
         let decision = self
@@ -492,7 +492,7 @@ impl Cluster {
     pub async fn execute_async(
         &self,
         session: &mut Session,
-        sql: &str,
+        sql: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
         let gate = self.gate.clone().lock_owned().await;
         let decision = self
