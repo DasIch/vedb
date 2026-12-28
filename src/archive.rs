@@ -280,15 +280,28 @@ fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
         .pop())
 }
 
+pub(crate) struct Uploader {
+    _stop: mpsc::Sender<()>,
+    pub(crate) source: crate::core::ArchiveSource,
+}
+
 pub(crate) fn start(
     store: &MemStorage,
     cluster: Option<u64>,
     seed: Option<Vec<u8>>,
-) -> io::Result<Option<mpsc::Sender<()>>> {
+) -> io::Result<Option<Uploader>> {
     if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
         return Ok(None);
     }
-    spawn(Archive::config(cluster)?, store.clone(), seed).map(Some)
+    let archive = Archive::config(cluster)?;
+    let source = crate::core::ArchiveSource {
+        cluster: archive.cluster,
+        history: archive.history,
+    };
+    Ok(Some(Uploader {
+        source,
+        _stop: spawn(archive, store.clone(), seed)?,
+    }))
 }
 
 fn spawn(

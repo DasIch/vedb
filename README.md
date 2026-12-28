@@ -396,6 +396,19 @@ Neither command deletes history or promotes a restored server.
 
 ### Restore three voters at a SQL commit
 
+With archival enabled, issue `SHOW vedb_last_commit` on the **same
+connection** after an acknowledged autocommit write or explicit COMMIT.
+For example, `cluster=17 history=9 position=10` identifies that write's
+inclusive restore target in that archive. Record all three numbers before
+returning the connection to a pool. Verify the archive has reached the
+position separately. Upload is asynchronous.
+
+Successful reads, other writers and idle fences leave the position intact.
+A fresh connection, disabled archival, BEGIN, rollback, a statement error
+or a read-only COMMIT leaves no position (`none` outside a failed block).
+A lost reply leaves the transaction outcome uncertain. Reconnecting or
+subtracting a barrier from the applied index cannot recover its identity.
+
 Keep the source bucket, cluster and history settings above. Choose a verified
 base **before** the desired commit. The target is the inclusive Raft index of
 an autocommit write or a transaction's COMMIT record. A barrier, provisional

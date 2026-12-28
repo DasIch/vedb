@@ -62,6 +62,7 @@ impl<W: Wal> Replica<W> {
                 journal,
                 core: Core::default(),
                 failed: false,
+                archive_source: None,
             },
             restored: false,
             join: None,
@@ -226,7 +227,7 @@ enum Event {
 }
 
 pub struct Cluster {
-    _archive: Option<std::sync::mpsc::Sender<()>>,
+    _archive: Option<crate::archive::Uploader>,
     gate: Arc<Mutex<()>>,
     events: Option<Arc<SyncSender<Event>>>,
     address: SocketAddr,
@@ -367,7 +368,8 @@ impl Cluster {
         let journal = Journal::open_member(path, &store, Some(&identity))?;
         let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
-        if archive.is_some() {
+        if let Some(uploader) = &archive {
+            replica.node.archive_source = Some(uploader.source);
             replica.fences = Some(FenceSchedule::configured()?);
         }
         replica.restored = core.applied != 0;
