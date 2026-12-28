@@ -130,7 +130,7 @@ Elect(crash) ==
                      [] client = "success" ->
                           IF core["B"].pos < Request.target THEN "delayed" ELSE "acknowledged"
                      [] client = "gone" -> scenario
-                     [] core["A"].pos = 3 -> "lost"
+                     [] crash /\ client = "waiting" /\ core["A"].pos = Request.target -> "lost"
                      [] OTHER -> "interrupted"
     /\ UNCHANGED <<disk,history,reads>>
 
