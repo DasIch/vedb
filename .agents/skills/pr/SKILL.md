@@ -7,7 +7,7 @@ Adapted from [Matt Pocock's PR workflow](https://github.com/mattpocock/skills/bl
 
 ## 1. Establish scope
 
-Resolve the target branch and exact commits to publish. Check for an existing PR for the proposed branch and target. Reuse an existing PR for authorized updates. Inspect the proposed diff for unrelated files and secrets.
+Resolve the target branch and exact commits to publish. Record the remote head or branch absence. Check for an existing PR for the proposed branch and target. Reuse an existing PR for authorized updates. Inspect the proposed diff for unrelated files and secrets.
 
 ## 2. Review
 
@@ -19,7 +19,13 @@ Prepare a concise title describing the outcome and a body using the format below
 
 ## 4. Publish
 
-Push and create or update a PR only when authorized. Push the reviewed head if needed. Immediately before publication, refresh the target, recompute the merge base and verify the proposed and remote heads match the reviewed head. If the head or merge base changed, return to review and refresh the body. Resolve remote discrepancies before proceeding.
+Push and create or update a PR only when authorized. A push to an existing PR publishes immediately.
+
+1. Before pushing, refresh the target and verify the proposed head and merge base still match the review. Check the remote branch against the recorded state. Resolve unexpected remote changes before proceeding.
+2. Push the reviewed commit if needed. Confirm the remote head matches it.
+3. Immediately before creating or updating the PR, repeat the target, merge base and head checks against the published branch.
+
+At any check, if the proposed head or merge base changed, stop publication, repeat the review and refresh the body. Resolve remote discrepancies before proceeding.
 
 Verify the published target, head SHA, draft status and body. Return the PR link.
 
