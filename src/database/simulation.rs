@@ -62,6 +62,7 @@ fn boot(mut durable: Vec<u8>) -> Node<Disk> {
             durable,
             ..Disk::default()
         },
+        Core::default(),
     )
     .unwrap()
 }
@@ -195,7 +196,7 @@ fn crash_during_recovery_abort() {
             durable,
             ..Disk::default()
         };
-        let mut recovering = Node::campaign(store, disk).unwrap();
+        let mut recovering = Node::campaign(store, disk, Core::default()).unwrap();
         assert_eq!(recovering.core.unfinished().len(), 1);
         recovering.journal.fault = fault;
         assert!(recovering.abort_unfinished().is_err());
@@ -236,6 +237,50 @@ fn reserve_one_outcome_per_writer_before_proposing() {
     run(&mut node, &mut a, "rollback");
     assert_eq!(node.core.open_count(), 0);
     assert!(run(&mut node, &mut Session::default(), "select * from t").is_empty());
+}
+
+#[test]
+fn short_wal_writes_never_release_heap_writeback() {
+    use crate::core::{
+        Page,
+        buffer::{Backing, Pages},
+    };
+    struct UnexpectedWrite;
+    impl Backing for UnexpectedWrite {
+        fn read(&self, _: usize, _: &mut Page) -> Result<(), &'static str> {
+            panic!("only the committed table should be resident");
+        }
+        fn write(&self, _: usize, _: &Page) -> Result<(), &'static str> {
+            panic!("an uncommitted proposal triggered eviction");
+        }
+    }
+
+    for fault in [
+        Fault::TornAppend(1),
+        Fault::TornAppend(2048),
+        Fault::SyncFailed,
+    ] {
+        let pages = Pages::buffered(1, 1, Box::new(UnexpectedWrite));
+        let store = MemStorage::new_with_conf_state((vec![1], vec![]));
+        let mut node = Node::recover(store, Disk::default(), Core::with_pages(pages)).unwrap();
+        let mut session = Session::default();
+        run(&mut node, &mut session, "create table t(v int)");
+        run(&mut node, &mut session, "insert into t values(7)");
+        let applied = node.core.applied;
+        node.journal.fault = fault;
+        assert!(node.execute(&mut session, "create table u(v int)").is_err());
+        assert_eq!(node.core.applied, applied);
+        let mut recovered = boot(node.journal.durable);
+        assert_eq!(run(&mut recovered, &mut session, "select * from t"), [7]);
+        assert_eq!(
+            recovered
+                .execute(&mut session, "select * from u")
+                .err()
+                .unwrap()
+                .code,
+            "42P01"
+        );
+    }
 }
 
 #[test]
