@@ -200,18 +200,15 @@ impl Cursor {
         store: &MemStorage,
         mut request: impl FnMut(u64, Option<&[u8]>, u64) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<bool> {
-        // Scan ahead after a failed request, then retry from the first gap.
-        let offset = self.next + (self.complete >> self.next).trailing_ones();
-        let offset = if offset == u16::BITS { 0 } else { offset };
+        let offset = self.next_offset();
         let index = self.verified + 1 + u64::from(offset);
-        self.next = 0;
         let Some(entry) = committed(store, index)? else {
+            self.next = 0;
             return Ok(false);
         };
         let bytes = archive.seal(&entry)?;
         // Allow small S3 error documents, but bound readback by the expected entry.
         let limit = (bytes.len() as u64).max(4096);
-        self.next = (offset + 1) % u16::BITS;
         request(index, Some(&bytes), 4096)?;
         if request(index, None, limit)?.as_deref() != Some(&bytes) {
             return Err(io::Error::new(
@@ -219,13 +216,47 @@ impl Cursor {
                 format!("missing or conflicting archive segment {index}"),
             ));
         }
+        self.record_readback(offset);
+        Ok(true)
+    }
+
+    fn next_offset(&mut self) -> u32 {
+        // Scan ahead after a failed request, then retry from the first gap.
+        let offset = self.next + (self.complete >> self.next).trailing_ones();
+        let offset = if offset == u16::BITS { 0 } else { offset };
+        self.next = (offset + 1) % u16::BITS;
+        offset
+    }
+
+    fn record_readback(&mut self, offset: u32) {
         self.complete |= 1 << offset;
         while self.complete & 1 != 0 {
             self.complete >>= 1;
             self.verified += 1;
             self.next = 0;
         }
-        Ok(true)
+    }
+}
+
+#[test]
+fn every_window_of_upload_outcomes_recovers() {
+    // Enumerate the first 16 completions, then let all retries succeed.
+    // Model individual positions independently of the sliding bitmap.
+    for failures in 0..=u16::MAX {
+        let mut cursor = Cursor::default();
+        let mut seen = [false; 48];
+        for attempt in 0..48 {
+            let offset = cursor.next_offset();
+            let slot = cursor.verified as usize + offset as usize;
+            assert!(!seen[slot]);
+            if attempt >= 16 || failures & (1 << attempt) == 0 {
+                seen[slot] = true;
+                cursor.record_readback(offset);
+            }
+            let prefix = seen.iter().take_while(|&&done| done).count();
+            assert_eq!(cursor.verified as usize, prefix, "failures={failures:#x}");
+        }
+        assert!(cursor.verified >= 32, "failures={failures:#x}");
     }
 }
 
