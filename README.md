@@ -342,14 +342,25 @@ magic VEA1, those three little-endian u64 values, one protobuf Raft entry and
 a little-endian CRC32 of all preceding bytes. Voters use conditional creation
 and compare the full readback. After a failed upload the worker can verify
 up to 15 later entries while retrying the gap. Only a contiguous verified
-prefix advances the archive position. Restart retries from index one.
-Conflicting bytes block the frontier and produce a diagnostic on stderr.
+prefix advances the archive position. Conflicting bytes block the frontier
+and produce a diagnostic on stderr.
+
+By default, restart retries from index one or publishes the local restore
+seed and retries from its successor. Before expiring a prefix, verify a
+retained backup and set `VEDB_ARCHIVE_BASE` to its nonzero Raft position
+on each voter. Restart the uploaders with this setting. The archive worker
+compares the verified base against the same position in local committed
+history, then resumes conditional creation and readback after the base.
+It retries failed checks asynchronously while SQL continues. A lagging
+voter must catch up before it can verify that base. Budget memory for a
+second replay heap during startup and set `VEDB_RESTORE_BYTES` high enough
+for the checkpoint. Reset the setting when switching to another history.
 
 Uploads never release local WAL space. If the retained journal reaches
 the admission watermark, increase `VEDB_WAL_BYTES` with sufficient disk
 and memory headroom and restart to resume writes.
-Keep a VEA1 reader that understands timed redo and the entire prefix from
-bootstrap for replay.
+Keep a VEA1 reader that understands timed redo and all WAL after the
+retained base, or the full prefix for replay from bootstrap.
 
 ### Timed WAL cutover
 
@@ -385,12 +396,34 @@ vedb archive-position
 vedb archive-replay 4 'SELECT answer FROM numbers'
 ```
 
-Both commands rebuild in memory from the empty bootstrap using production
-redo. Position discovery stops at the first missing key. Targeted replay
-fails on any gap through the target. Both reject corruption or mismatched
-coordinates. The output includes the number of open writers. Their changes
+Both commands use production redo. `archive-position [BASE]` verifies the
+specified base or defaults to `VEDB_ARCHIVE_BASE`. Without either it checks
+WAL from bootstrap. It stops at the first missing segment, even when later
+objects exist. Targeted replay requires an explicit base to skip the prefix
+and fails on any gap through the target. Both reject corruption or
+mismatched coordinates. The output includes the number of open writers. Their changes
 remain invisible until the SQL commit record. Replay opens no listener and
 writes no restored files.
+
+The position report describes one offline observation, independent of Raft
+commit and local apply. For example, `vedb archive-position 3` verifies
+backup 3 before reading any suffix.
+
+- `position` is the contiguous verified Raft position within `cluster` and
+  `history`. It can include barriers and open transactions.
+- `base` is the retained backup position. `restorable_commit` is the latest
+  verified SQL commit after that base usable with `archive-restore`.
+- `utc_from_us` and `utc_through_us` delimit the inclusive UTC restore
+  interval in Unix microseconds. A later commit closes the preceding
+  microsecond. A time fence closes its own label.
+- `observed_us` is the inspection clock. `base_age_us` measures elapsed
+  microseconds since the base's latest engine time label, independent of
+  object upload time. A backwards clock can make age unknown.
+
+Unavailable values print as `unknown`. Without a selected base there is no
+verified restore target. A tied commit alone cannot establish UTC coverage.
+A missing or invalid selected base or corrupt segment fails the command
+without publishing a position.
 
 ### Independent full backups
 

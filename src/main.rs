@@ -121,7 +121,9 @@ async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => (),
-        [cmd] if cmd == "archive-position" => return vedb::inspect_archive(None, None),
+        [cmd, base @ ..] if cmd == "archive-position" && base.len() <= 1 => {
+            return vedb::inspect_archive(setting("BASE", base.first().cloned())?);
+        }
         [cmd, base, target, path, ports] if cmd == "archive-restore" => {
             let peers = ports
                 .to_string_lossy()
@@ -176,7 +178,7 @@ async fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: vedb [upgrade SOURCE TARGET | archive-position | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
+                "usage: vedb [upgrade SOURCE TARGET | archive-position [BASE] | archive-restore BASE COMMIT|utc-us:MICROS DIR PORTS | archive-backup [BASE] INDEX BYTES | archive-replay [BASE] INDEX SELECT]",
             ));
         }
     }
