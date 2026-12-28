@@ -247,6 +247,13 @@ impl<W: Wal> Node<W> {
             self.core
                 .apply_committed(entry.index, &entry.data)
                 .map_err(io::Error::other)?;
+            if entry.data.as_ref() == crate::core::redo::ACTIVATE {
+                eprintln!(
+                    "Member {} applied format epoch 2 at index {}",
+                    self.voter.id(),
+                    entry.index
+                );
+            }
         }
         self.core.sync_heap(SyncPoint::AppliedBatch)?;
         self.voter.applied();
@@ -296,9 +303,14 @@ impl<W: Wal> Node<W> {
                 .filter(|_| crate::core::redo::decode(data).is_ok_and(|cmd| cmd.is_commit()))
                 .map(|source| (source, index));
         }
-        decision.proposal = decision
-            .proposal
-            .map(|redo| crate::core::redo::stamp(redo, self.core.commit_floor(), (self.clock)()));
+        decision.proposal = decision.proposal.map(|redo| {
+            crate::core::redo::stamp(
+                redo,
+                self.core.commit_floor(),
+                (self.clock)(),
+                self.core.activated,
+            )
+        });
         decision
     }
 

@@ -64,7 +64,7 @@ impl<W: Wal> Replica<W> {
                         ..Default::default()
                     };
                     msg.set_msg_type(MessageType::MsgPropose);
-                    send(msg);
+                    send(self.advertise(msg));
                 }
             }
         }
@@ -75,6 +75,10 @@ impl<W: Wal> Replica<W> {
         if msg.from == 0 || msg.to == 0 || v.retired(msg.from) || slot(msg.from) == slot(v.id()) {
             return Ok(());
         }
+        if !self.compatible(&msg) {
+            return Ok(());
+        }
+        let v = &mut self.node.voter;
         // Only a local operator can request the drain. Never let a peer
         // bypass the admission barrier via RawNode's transfer command.
         if msg.get_msg_type() == MessageType::MsgTransferLeader
@@ -128,8 +132,9 @@ impl<W: Wal> Replica<W> {
             let mut growth = false;
             for entry in &msg.entries {
                 use crate::core::redo::{Command, decode};
-                growth |=
-                    entry.context.as_ref() == b"read" || crate::core::redo::is_fence(&entry.data);
+                growth |= entry.data.as_ref() == crate::core::redo::ACTIVATE
+                    || entry.context.as_ref() == b"read"
+                    || crate::core::redo::is_fence(&entry.data);
                 if let Ok(Command::Image(_, _, _, writer)) = decode(&entry.data) {
                     growth = true;
                     writers += u64::from(writer == Some(entry.index));

@@ -2,6 +2,7 @@
 //! but replication and elections continue while a statement waits for quorum.
 use super::*;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+mod format;
 mod membership;
 mod transfer;
 mod transport;
@@ -25,6 +26,7 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 
 struct Replica<W> {
     node: Node<W>,
+    rollout: format::Rollout,
     restored: bool,
     join: Option<u64>,
     pause_file: Option<std::path::PathBuf>,
@@ -69,6 +71,7 @@ impl<W: Wal> Replica<W> {
                 failed: false,
                 archive_source: None,
             },
+            rollout: format::Rollout::default(),
             restored: false,
             join: None,
             pause_file: None,
@@ -161,6 +164,7 @@ impl<W: Wal> Replica<W> {
 
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
+            let was_active = self.node.core.activated;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
             let paused = self.node.voter.leader_term().is_none()
@@ -173,13 +177,18 @@ impl<W: Wal> Replica<W> {
             }
             while let Some(mut output) = self.node.flush_ready()? {
                 for msg in output.messages.drain(..) {
-                    send(msg);
+                    send(self.advertise(msg));
                 }
                 if paused {
                     self.deferred.extend(output.committed);
                 } else {
                     self.node.apply(output)?;
                 }
+            }
+            if !was_active && self.node.core.activated {
+                // A legacy join may have arrived during the proposal.
+                // Capable learners retry discovery on every tick.
+                self.join = None;
             }
             if self.transfer.is_some() {
                 if self.advance_transfer() {
@@ -192,6 +201,9 @@ impl<W: Wal> Replica<W> {
                 continue;
             }
             let Some(mut request) = self.pending.take() else {
+                if self.activate()? {
+                    continue;
+                }
                 // A new leader appends a term barrier. Require the entire
                 // log (including that barrier) to apply before sampling.
                 if let Some(schedule) = &mut self.fences
@@ -392,6 +404,10 @@ impl Cluster {
         }
         let peers = ports.into();
         peers.validate()?;
+        let reader = std::env::var_os("VEDB_ACTIVATE_FORMAT_2_READER");
+        if let Some(path) = &reader {
+            format::check_reader(path.as_ref())?;
+        }
         let tls = peers.tls(id, cluster)?;
         let mut address = peers.addresses[slot(id)];
         if let Some(port) = bind {
@@ -415,6 +431,7 @@ impl Cluster {
             replica.node.archive_source = Some(uploader.source);
             replica.fences = Some(FenceSchedule::configured()?);
         }
+        replica.rollout.requested = reader.is_some();
         replica.restored = core.applied != 0;
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
@@ -633,8 +650,8 @@ impl Replica<Journal> {
 fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
-    // A legacy receiver rejects this prefix as an oversized message.
-    if length != *b"VED4" {
+    let protected = length == *b"VED5";
+    if length != *b"VED4" && !protected {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;
@@ -649,7 +666,11 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     if tag != cluster.to_be_bytes() {
         return Err(io::Error::other("foreign cluster"));
     }
-    Ok(Message::parse_from_bytes(&bytes)?)
+    let msg = Message::parse_from_bytes(&bytes)?;
+    if protected != format::protected(&msg) {
+        return Err(io::Error::other("inconsistent peer capability"));
+    }
+    Ok(msg)
 }
 
 // Count decoded entry storage as well as payloads. Control packets have
@@ -695,7 +716,11 @@ impl Peer {
 
 fn write_frame(mut socket: impl Write, msg: &Message, cluster: u64) -> io::Result<()> {
     let bytes = msg.write_to_bytes()?;
-    socket.write_all(b"VED4")?;
+    socket.write_all(if format::protected(msg) {
+        b"VED5"
+    } else {
+        b"VED4"
+    })?;
     socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
     socket.write_all(&bytes)?;
     socket.write_all(&cluster.to_be_bytes())?;

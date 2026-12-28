@@ -25,8 +25,8 @@ During a mixed-version rollout, transfer leadership and confirm writes stay in t
 
 ## VED1 to VED2 is migration-required
 
-VED2 changes the WAL magic and prefixes every Raft peer frame with the same
-four bytes. A VED1 receiver reads that prefix as an oversized message.
+The original VED2 release changed the WAL magic and prefixed every Raft
+peer frame with the same four bytes. A VED1 receiver reads that prefix as an oversized message.
 A VED2 receiver requires the prefix before reading the length. Mixed voters
 cannot replicate or vote together. Keep the old deployment fenced throughout
 cutover because two independent quorums could otherwise accept writes.
@@ -54,14 +54,20 @@ Older binaries reject VED2 frames. No reverse conversion is provided.
 WAL byte offsets change, so keep separate recovery chains. Use the old
 base, archive and reader for pre-cutover restores and the verified VED2
 base and VED2 archive thereafter. Never splice segments across the boundary.
-VEDB currently replays whole journals and has no arbitrary PITR selector.
+Local restart replays the journal. [Archive recovery](../../README.md#archive-inspection)
+supports an inclusive SQL commit position or UTC microsecond target from
+a verified base under [ADR 021](021-point-in-time-recovery.md). Earlier
+pre-time bases support position targets. VED2 journal magic is independent
+of the peer generation. VED3 and earlier peers require the separate
+[timed WAL cutover](../../README.md#timed-wal-cutover).
 
 ### VED2 encoding
 
 The checksummed frame body remains a length-delimited Raft hard state and
 entries. Empty normal entries remain no-ops and membership entries retain
-their Raft encoding. Nonempty normal entries begin with command version 1
-and an opcode, each one byte. All integers below are little-endian u64.
+their Raft encoding. A raw command starts with version 1
+and an opcode, each one byte. Integers below are little-endian u64 unless
+specified otherwise.
 
 | Opcode | Body in order |
 | --- | --- |
@@ -69,9 +75,62 @@ and an opcode, each one byte. All integers below are little-endian u64.
 | 2 | Database ID, page number, versioned page, writer ID |
 | 3 | Writer ID to commit |
 | 4 | Writer ID to abort |
+| 30 | Activate format epoch 2 (one byte, value 2) |
 
 A versioned page starts with one version byte (1), followed by the original
 4096-byte image with LSN, count, relation and column names, slots and tuples.
 Only the offline VED1 reader interprets legacy lengths and suffixes, including
 images without database IDs. Unknown versions fail recovery before tail
 repair or campaigning, even in an uncommitted suffix.
+
+## Rolling format epoch 2
+
+The VED4 baseline can roll to epoch 2 with unchanged VED2 journal, VEA1
+archive envelope, VEM1 manifest and version 1 pages. See the [operator
+procedure](../../README.md#rolling-format-activation). The epoch covers
+SQL commit checksums. A future incompatible page layout needs its own
+migration or separately authorized epoch. Reserve opcode 31 for future
+logical capture activation and opcodes 32 and above for physical redo
+extensions. Unknown opcodes remain invalid.
+
+| Reader | Peer frames | SQL commit tags | Retained bases |
+| --- | --- | --- | --- |
+| Previous VED4 voter and tools | VED4 | 1, 2 | VEC1–3 |
+| Upgraded voter and tools, before activation | VED4, VED5 | 1, 2 until activation | VEC1–4 |
+| Upgraded voter and tools, after activation | Capable peers only | 4 required for subsequent commits | VEC1–4 with contiguous WAL |
+
+Tag 1 is the raw command version. Tag 2 wraps a commit with its UTC
+microsecond label followed by a raw opcode 1 or 3 command. Tag 3 carries
+only a UTC fence label. Tag 4 adds a little-endian u32 CRC32 of the raw
+command between the label and that command. Fences, provisional images,
+aborts, membership changes and no-ops keep their encodings. The activation
+record is neither a SQL commit nor a time fence. It may fall between a
+provisional image and the corresponding commit.
+
+VED4 protobuf message field 1000 advertises a reader (1), a reader with
+local activation requested and recovery executable verified (2), or
+protected traffic (3). Its absence denotes a legacy peer. Only an idle
+leader with a stable three-voter configuration can propose the unique
+activation record. It requires its own request and successful append
+responses carrying 2 from both other current voter IDs in its term at the
+exact applied log tip. Raft still determines commit. The first activation
+append and traffic sent after activation use VED5 framing with value 3,
+which legacy listeners reject. Activated voters ignore peers lacking
+capability, including join requests. Compatible lagging voters can still
+send VED4 while catching up.
+
+The last guaranteed downgrade point precedes the activation proposal.
+Even a local uncommitted activation entry makes old recovery fail closed.
+Only committed application changes SQL writes. Retain the new recovery
+binary for the entire history. VEC1 lacks time, VEC2 carries the last
+commit label and VEC3 marks an inclusive time fence. VEC4 prefixes VEC2
+or VEC3 with the four bytes `VEC4` to preserve activation across a new
+seed. A retained earlier base crosses activation by replaying the
+contiguous suffix in the same history.
+
+Run `python3 tests/upgrade.py VED1 VED4 CURRENT` with executable paths
+built from revisions `71be613`, `2688719` and the candidate. The drill
+interrupts the offline converter with a bad tail, restores independent
+copies with each generation, transfers leadership in a mixed cluster
+and attempts a downgrade after activation. The archive test in
+`src/archive/replay.rs` exercises both restore targets with the AWS Emulator.

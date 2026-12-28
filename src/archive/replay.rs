@@ -200,3 +200,51 @@ fn archive_fence_beyond_a_gap_does_not_close_time() {
     let err = restore(21).err().unwrap();
     assert!(err.to_string().contains("covered through utc-us:20"));
 }
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn restore_format_transition_from_a_retained_base() {
+    use crate::core::redo;
+    let archive = Archive::for_test(57);
+    let mut core = Core::default();
+    let session = Session::default();
+    let create = core
+        .decide(&session, "create table t(v int)", 1)
+        .proposal
+        .unwrap();
+    core.apply_committed(1, &redo::stamp(create, 0, 10, false))
+        .unwrap();
+    let image = core.checkpoint(8192).unwrap();
+    assert!(image.starts_with(b"VEC2"));
+    base::publish_base(&archive, 1, &image).unwrap();
+    let insert = core
+        .decide(&session, "insert into t values(57)", 3)
+        .proposal
+        .unwrap();
+    for (index, data) in [
+        (2, redo::ACTIVATE.to_vec()),
+        (3, redo::stamp(insert, 10, 20, true)),
+        (4, redo::fence(21)),
+    ] {
+        let bytes = archive
+            .seal(&Entry {
+                index,
+                term: 1,
+                data: data.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        archive.request(index, Some(&bytes)).unwrap();
+    }
+    assert!(replay_to(&archive, archive.load(1).unwrap(), Cut::Commit(2)).is_err());
+    for cut in [Cut::Commit(3), Cut::Time(20)] {
+        let (restored, position) = replay_to(&archive, archive.load(1).unwrap(), cut).unwrap();
+        assert_eq!(position, 3);
+        assert!(restored.activated);
+        let seed = restored.checkpoint(8192).unwrap();
+        assert!(seed.starts_with(b"VEC4VEC2"));
+        let boot = Core::restore(position, &seed).unwrap();
+        let result = boot.decide(&session, "select * from t", 4);
+        assert_eq!(result.reply.unwrap().collect_rows(), [57]);
+    }
+}

@@ -1,3 +1,4 @@
+//! VEC4 wraps VEC2 or VEC3 after capability epoch 2 activation.
 //! VEC3 marks a closed UTC label. Otherwise it shares the VEC2 layout.
 //! Each checkpoint stores one current image per page in allocation order. Page headers
 //! rebuild the catalog. For append-only inserts the slot owner and outcome
@@ -20,16 +21,19 @@ impl Core {
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 = 19 + SIZE as u64 + 24 + 16;
 
     pub(crate) fn checkpoint_size(&self) -> u64 {
-        encoded_size(&self.heap.lock().unwrap()) as u64
+        encoded_size(&self.heap.lock().unwrap()) as u64 + u64::from(self.activated) * 4
     }
 
     pub(crate) fn checkpoint(&self, budget: u64) -> io::Result<Vec<u8>> {
         let mut heap = self.heap.lock().unwrap();
-        let size = encoded_size(&heap);
+        let size = encoded_size(&heap) + usize::from(self.activated) * 4;
         if size as u64 > budget {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
+        if self.activated {
+            bytes.extend(b"VEC4");
+        }
         bytes.extend(if self.fenced { b"VEC3" } else { b"VEC2" });
         bytes.extend(self.last_time.to_le_bytes());
         bytes.extend(self.applied.to_le_bytes());
@@ -70,10 +74,15 @@ impl Core {
         frames: buffer::Pages,
     ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
+        let outer = bytes.strip_prefix(b"VEC4");
+        let activated = outer.is_some();
+        let bytes = outer.unwrap_or(bytes);
         let fenced = bytes.starts_with(b"VEC3");
         let (last_time, mut input) =
             if let Some(mut input) = bytes.strip_prefix(if fenced { b"VEC3" } else { b"VEC2" }) {
                 (word(&mut input)?, input)
+            } else if activated {
+                return Err(invalid());
             } else {
                 (0, bytes.strip_prefix(b"VEC1").ok_or_else(invalid)?)
             };
@@ -134,6 +143,7 @@ impl Core {
             .map_err(io::Error::other)?;
         Ok(Self {
             applied: position,
+            activated,
             last_time,
             fenced,
             heap: Arc::new(Mutex::new(heap)),
