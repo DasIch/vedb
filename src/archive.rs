@@ -165,7 +165,10 @@ fn exchange(cmd: &mut Command, put: Option<&[u8]>, limit: u64) -> io::Result<Vec
             .take(limit + 1)
             .read_to_end(&mut output)?;
         if output.len() as u64 > limit {
-            return Err(io::Error::other("oversize archive response"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize archive response",
+            ));
         }
         Ok(())
     })();
@@ -400,6 +403,33 @@ fn competing_uploaders_cannot_replace_a_segment() {
         archive().seal(&entries[0]).unwrap()
     );
     assert!(archive().request(2, None).unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn oversized_conflict_preserves_object_and_frontier() {
+    let archive = Archive::for_test(9);
+    let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let mut entry = Entry {
+        index: 1,
+        term: 1,
+        ..Default::default()
+    };
+    store.wl().append(std::slice::from_ref(&entry)).unwrap();
+    store.wl().mut_hard_state().commit = 1;
+    entry.data = vec![1; 8192].into();
+    let existing = archive.seal(&entry).unwrap();
+    assert!(archive.request(1, Some(&existing)).unwrap().is_some());
+
+    let mut cursor = Cursor::default();
+    let error = cursor
+        .step(&archive, &store, |i, p, limit| {
+            archive.bounded_request(i, p, limit)
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(cursor.verified, 0);
+    assert_eq!(archive.request(1, None).unwrap().unwrap(), existing);
 }
 
 #[test]
