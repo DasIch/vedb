@@ -135,7 +135,9 @@ impl<W: Wal> Replica<W> {
                 growth |= entry.data.as_ref() == crate::core::redo::ACTIVATE
                     || entry.context.as_ref() == b"read"
                     || crate::core::redo::is_fence(&entry.data);
-                if let Ok(Command::Image(_, _, _, writer)) = decode(&entry.data) {
+                if let Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) =
+                    decode(&entry.data)
+                {
                     growth = true;
                     writers += u64::from(writer == Some(entry.index));
                 }

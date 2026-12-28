@@ -1,4 +1,4 @@
-use super::{DatabaseId, InvalidRedo, SIZE};
+use super::{Change, DatabaseId, InvalidRedo, SIZE};
 
 const VERSION: u8 = 1;
 const PAGE_VERSION: u8 = 1;
@@ -6,25 +6,46 @@ const AUTO: u8 = 1;
 const PROVISIONAL: u8 = 2;
 const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
+const CATALOG: u8 = 32;
+const PENDING_CATALOG: u8 = 33;
 
 pub(crate) enum Command<'a> {
     Noop,
+    Catalog(Change, Option<u64>),
     Outcome(u64, bool),
     Image(DatabaseId, u64, &'a [u8], Option<u64>),
 }
 
-fn word(bytes: &[u8]) -> u64 {
+pub(super) fn word(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
 impl Command<'_> {
     pub(crate) fn is_commit(&self) -> bool {
-        matches!(self, Self::Outcome(_, true) | Self::Image(_, _, _, None))
+        matches!(
+            self,
+            Self::Catalog(_, None) | Self::Outcome(_, true) | Self::Image(_, _, _, None)
+        )
     }
 
     pub(super) fn encode(self) -> Vec<u8> {
         match self {
             Self::Noop => vec![],
+            Self::Catalog(change, writer) => {
+                let mut data = vec![
+                    VERSION,
+                    if writer.is_some() {
+                        PENDING_CATALOG
+                    } else {
+                        CATALOG
+                    },
+                ];
+                if let Some(writer) = writer {
+                    data.extend(writer.to_le_bytes());
+                }
+                change.encode(&mut data);
+                data
+            }
             Self::Outcome(writer, commit) => {
                 let mut data = vec![VERSION, if commit { COMMIT } else { ABORT }];
                 data.extend(writer.to_le_bytes());
@@ -95,7 +116,7 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         } else {
             inner
         };
-        if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT, ..]) {
+        if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT | CATALOG, ..]) {
             return Err("invalid timed commit");
         }
         return Ok((Some(word(time)), inner));
@@ -110,6 +131,11 @@ pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
         [] | ACTIVATE => Ok(Command::Noop),
+        [VERSION, CATALOG, body @ ..] => Ok(Command::Catalog(Change::decode(body)?, None)),
+        [VERSION, PENDING_CATALOG, body @ ..] if body.len() >= 8 => Ok(Command::Catalog(
+            Change::decode(&body[8..])?,
+            Some(word(body)),
+        )),
         [VERSION, op @ (COMMIT | ABORT), body @ ..] if body.len() == 8 => {
             Ok(Command::Outcome(word(body), *op == COMMIT))
         }

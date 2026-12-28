@@ -7,7 +7,9 @@ use std::{
 };
 
 pub(crate) mod buffer;
+mod catalog;
 mod checkpoint;
+use catalog::{Binding, Catalog, Change, Relation};
 pub(crate) mod redo;
 use redo::Command;
 mod bind;
@@ -92,6 +94,7 @@ pub(crate) struct Core {
     // Latest UTC label, inclusive for a fence and exclusive for SQL coverage.
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
+    pub(crate) catalog_active: bool,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
 }
@@ -104,7 +107,8 @@ struct Heap {
     open: BTreeSet<u64>,
     outcomes: BTreeMap<u64, Outcome>,
     pages: buffer::Pages,
-    tables: BTreeMap<(DatabaseId, String), Vec<usize>>,
+    tables: BTreeMap<Relation, Vec<usize>>,
+    catalog: Catalog,
 }
 fn storage_error(message: &'static str) -> Diagnostic {
     Diagnostic {
@@ -192,6 +196,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let catalog = matches!(command, Command::Catalog(..));
         self.heap.lock().unwrap().apply(lsn, command, beyond)?;
         if beyond {
             return Ok(false);
@@ -200,6 +205,7 @@ impl Core {
             self.last_time = time;
             self.fenced = redo::is_fence(data);
         }
+        self.catalog_active |= catalog;
         self.activated |= data == redo::ACTIVATE;
         self.applied = lsn;
         Ok(true)
@@ -221,6 +227,14 @@ impl Heap {
         validate_only: bool,
     ) -> Result<(), InvalidRedo> {
         let (database, id, page, writer) = match command {
+            Command::Catalog(change, writer) => {
+                let mode = if validate_only {
+                    catalog::Apply::Validate
+                } else {
+                    catalog::Apply::Redo
+                };
+                return self.apply_catalog(lsn, change, writer, mode);
+            }
             Command::Noop => return Ok(()),
             Command::Outcome(writer, commit) => {
                 let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
@@ -251,7 +265,7 @@ impl Heap {
         {
             return Err("invalid page image");
         }
-        let table = name(&page, 10)?;
+        name(&page, 10)?;
         let new = id == self.pages.len();
         let prior_count = if new {
             0
@@ -290,10 +304,7 @@ impl Heap {
                 .insert((database, id, count(&page) - 1), writer);
         }
         if new {
-            self.tables
-                .entry((database, table.into()))
-                .or_default()
-                .push(id);
+            self.register_page(database, id, &page)?;
         }
         Ok(())
     }

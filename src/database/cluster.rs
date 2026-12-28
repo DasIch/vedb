@@ -166,6 +166,7 @@ impl<W: Wal> Replica<W> {
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
             let was_active = self.node.core.activated;
+            let had_catalog = self.node.core.catalog_active;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
             let paused = self.node.voter.leader_term().is_none()
@@ -186,7 +187,9 @@ impl<W: Wal> Replica<W> {
                     self.node.apply(output)?;
                 }
             }
-            if !was_active && self.node.core.activated {
+            if !was_active && self.node.core.activated
+                || !had_catalog && self.node.core.catalog_active
+            {
                 // A legacy join may have arrived during the proposal.
                 // Capable learners retry discovery on every tick.
                 self.join = None;
@@ -242,6 +245,16 @@ impl<W: Wal> Replica<W> {
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
+                        if format::catalog_change(&redo) && !self.catalog_ready(request.term) {
+                            decision.reply = Err(Diagnostic {
+                                code: "0A000",
+                                message: "transactional catalog requires all voters to support the new format",
+                                position: 1,
+                            });
+                            decision.session = session;
+                            decision.session.fail();
+                            return Ok(Some(Ok(decision)));
+                        }
                         if !self.node.admit(&redo) {
                             decision.reply = Err(stopped());
                             decision.session = session;
@@ -658,8 +671,8 @@ impl Replica<Journal> {
 fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
-    let protected = length == *b"VED5";
-    if length != *b"VED4" && !protected {
+    let magic = length;
+    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6") {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;
@@ -675,7 +688,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
         return Err(io::Error::other("foreign cluster"));
     }
     let msg = Message::parse_from_bytes(&bytes)?;
-    if protected != format::protected(&msg) {
+    if &magic != format::magic(&msg) {
         return Err(io::Error::other("inconsistent peer capability"));
     }
     Ok(msg)
@@ -724,11 +737,7 @@ impl Peer {
 
 fn write_frame(mut socket: impl Write, msg: &Message, cluster: u64) -> io::Result<()> {
     let bytes = msg.write_to_bytes()?;
-    socket.write_all(if format::protected(msg) {
-        b"VED5"
-    } else {
-        b"VED4"
-    })?;
+    socket.write_all(format::magic(msg))?;
     socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
     socket.write_all(&bytes)?;
     socket.write_all(&cluster.to_be_bytes())?;

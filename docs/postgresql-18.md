@@ -10,17 +10,16 @@ may fail before they run your first query.
 | Feature | Supported behavior | Tests |
 | --- | --- | --- |
 | Connection | Protocol 3.0, database `postgres`, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
-| Tables | Create a table with one `integer` column, insert a row, select the column by name or with `*` | [psql](../tests/psql.sh) |
+| Tables | Create, rename or drop a table with one `integer` column, insert a row, select the column by name or with `*` | [Catalog visibility](../tests/diff_catalog.py) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
 | Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
-| Extended protocol | Prepared reads, inserts, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
+| Extended protocol | Prepared reads, inserts, table definitions, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
 | Replicas | Read-only sessions that may see older data | [Elections](../tests/election.py) |
 
 Specify `dbname=postgres`. If the name is empty or missing, VEDB uses the
 login name. Any other database name fails with `3D000` on either listener.
 
-Send one statement per simple query. Create tables outside transactions
-using this protocol. Table and column names are unquoted ASCII identifiers
+Send one statement per simple query. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 256 tokens and
 expressions allow 32 levels of nesting. Applications that need multiple
 columns, updates, deletes, stronger isolation or
@@ -57,6 +56,29 @@ continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
 [check the outcome before retrying](cluster.md#failover).
 
+## Transactional table definitions
+
+Before first use, check the [catalog upgrade boundary](upgrades.md#transactional-catalog).
+Use either query protocol. Submit each statement separately.
+
+```sql
+BEGIN;
+CREATE TABLE measurements (value integer);
+INSERT INTO measurements VALUES (17);
+ALTER TABLE measurements RENAME TO samples;
+COMMIT;
+SELECT * FROM samples;
+DROP TABLE samples;
+```
+
+The writer sees its changes immediately. Other sessions see the committed
+definition and rows together. Rename and drop take ACCESS EXCLUSIVE on the
+existing name. Reads waiting on that name repeat lookup after the wait.
+Creating a table or renaming one reserves the destination name separately.
+A drop followed by a create assigns a fresh identity. Prepared statements
+resolve names again and reject incompatible result columns with `0A000`.
+Dropping tables does not reclaim their pages or earlier catalog versions.
+
 ## Table locks
 
 Use either query protocol to lock one existing table per statement in an
@@ -75,7 +97,7 @@ COMMIT;
 Scans request ACCESS SHARE and inserts request ROW EXCLUSIVE. In the example
 other sessions can read while their inserts wait. Locks last until transaction
 end, failure or disconnect. A session can hold locks on up to 128 distinct
-tables. During a wait, the server buffers up to 4 KiB of subsequent frontend
+keys, including name reservations. During a wait, the server buffers up to 4 KiB of subsequent frontend
 messages to detect disconnects. Exceeding that limit cancels the wait with
 `53300`. Lock waits consume no database execution slot.
 

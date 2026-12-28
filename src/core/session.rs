@@ -91,6 +91,15 @@ impl Session {
 }
 
 impl State {
+    // All provisional data and catalog changes share one outcome.
+    pub(super) fn begin_write(&mut self, index: u64) -> Option<u64> {
+        if let State::Active(writer) = self {
+            Some(*writer.get_or_insert(index))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn writer(&self) -> Option<u64> {
         match self {
             Self::Idle => None,

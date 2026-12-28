@@ -43,9 +43,8 @@ fn malformed_messages() {
     assert!(Frame(b"missing nul").string().is_err());
     assert!(Query::prepare("INSERT INTO t(v) VALUES ($1::int4); SELECT 1", None).is_err());
     assert!(Query::prepare("INSERT INTO t(v) VALUES ($1::int4);", None).is_ok());
-    for sql in ["SELECT $1", "CREATE TABLE t(v int)"] {
-        assert!(Query::prepare(sql, None).is_err());
-    }
+    assert!(Query::prepare("SELECT $1", None).is_err());
+    assert!(Query::prepare("CREATE TABLE t(v int)", None).is_ok());
     for oid in [0, 25] {
         assert!(Query::prepare("SELECT 1", Some(oid)).is_err());
     }

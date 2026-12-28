@@ -9,6 +9,13 @@ pub struct Scope(pub DatabaseId, pub Option<(u64, u64)>);
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(pub Scope, pub String);
 
+impl Key {
+    // '#' cannot start a supported SQL identifier.
+    pub fn reservation(scope: Scope, name: &str) -> Self {
+        Self(scope, format!("#{name}"))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Owner(pub u32);
 
@@ -64,6 +71,12 @@ impl Graph {
 
     pub fn acquire(&mut self, owner: Owner, key: &Key, mode: Mode) -> Outcome {
         if let Some(held) = self.held.get(&owner) {
+            // The destination is private to this owner. An ordinary
+            // relation lock here would make lookups of a never-visible
+            // table wait. Any earlier DROP keeps its original grant.
+            if !key.1.starts_with('#') && held.contains_key(&Key::reservation(key.0, &key.1)) {
+                return Outcome::Granted;
+            }
             if let Some(modes) = held.get(key) {
                 if modes.contains(&mode) {
                     return Outcome::Granted;

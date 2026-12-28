@@ -15,7 +15,8 @@ target/debug/vedb upgrade SOURCE TARGET
 ## VED2 journals
 
 Check the peer version first. For VED4, follow the [rolling upgrade](#rolling-format-activation).
-Standalone servers keep their write format. The offline steps below apply to
+For transactional DDL, also follow the [catalog procedure](#transactional-catalog).
+The offline steps below apply to
 clusters with peers older than VED4.
 
 ### Upgrade pre-VED4 peers
@@ -50,8 +51,8 @@ back to the saved volumes loses every write made since the upgrade.
 
 ## Rolling format activation
 
-Use this procedure for a three-voter VED4 deployment. Standalone servers
-keep their existing write format. The [reader matrix and encoding](adr/024-format-upgrades.md#rolling-format-epoch-2)
+Use this procedure for a three-voter VED4 deployment. Keep transactional
+DDL disabled in clients until the catalog upgrade is complete. The [reader matrix and encoding](adr/024-format-upgrades.md#rolling-format-epoch-2)
 describe the compatibility boundary.
 
 1. With `VEDB_ACTIVATE_FORMAT_2_READER` unset, replace one binary at a time.
@@ -82,6 +83,33 @@ Treat enabling the final voter as the end of safe rollback. An activation
 append can already prevent an old binary from opening its volume, even
 before commit. If interrupted, restart with compatible binaries and let
 Raft resolve the prefix. Never truncate the journal to downgrade.
+
+## Transactional catalog
+
+The first `ALTER TABLE ... RENAME TO`, `DROP TABLE`, or transactional
+`CREATE TABLE` changes the durable format. This includes CREATE over the
+extended protocol, which uses an implicit transaction. Simple autocommit
+CREATE retains its previous encoding until this switch. The switch is
+independent of format epoch 2 and applies to standalone deployments too.
+
+1. Withhold these operations while upgrading. Retain the new executable
+   as the recovery tool and verify an isolated restore of an existing
+   base. Replace all voters, keep membership stable and check replication.
+   The primary requires successful append responses from both other
+   catalog-capable voters in its current term before the first change.
+   If a voter is missing or still running an earlier release, a first
+   catalog change can fail with `0A000`. Check the rollout before retrying.
+2. **The last safe downgrade point precedes the first catalog proposal.**
+   An uncommitted append can prevent an older executable from opening the
+   volume. Rolling back the SQL transaction does not undo the switch.
+   If interrupted, restart with the upgraded binaries and allow Raft to
+   resolve the log. Never truncate the journal to downgrade.
+3. Keep the existing history and contiguous WAL. Verify recovery across
+   the first mixed transaction from a retained base, then publish and
+   verify a new base. Keep the upgraded tools through the retention window.
+
+See [ADR 024](adr/024-format-upgrades.md#transactional-catalog-records)
+for the peer, journal and base encodings.
 
 ## Check credentials
 

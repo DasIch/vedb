@@ -7,7 +7,7 @@ pub(crate) enum Rows {
 
 pub(crate) struct Scan {
     pub(super) heap: Arc<Mutex<Heap>>,
-    pub(super) table: (DatabaseId, String),
+    pub(super) table: Relation,
     pub(super) pages: usize,
     pub(super) last_count: usize,
     pub(super) frontier: u64,

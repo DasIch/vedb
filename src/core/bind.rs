@@ -10,12 +10,12 @@ pub(super) enum Bound {
     Begin,
     Commit,
     Rollback,
-    Create(String, String),
+    Catalog(Change),
     Empty,
     Scalar(sql::Value, String),
     Setting(&'static str, &'static str),
     Insert(usize, buffer::Pin, i32),
-    Scan(usize, buffer::Pin),
+    Scan(Binding, usize, buffer::Pin),
 }
 
 impl Heap {
@@ -28,25 +28,26 @@ impl Heap {
         let query = &request.sql;
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
+        let owner = session.state.writer();
         let mut resolve = |table: sql::Span, column: Option<sql::Span>, scan: bool| {
-            let ids = self
-                .tables
-                .get(&(database, query[table.clone()].to_ascii_lowercase()))
-                .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?;
-            // All pages of this append-only relation carry the same schema.
+            let binding = self
+                .lookup(database, &query[table.clone()].to_ascii_lowercase(), owner)
+                .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
+                .clone();
+            let ids = &self.tables[&binding.relation];
             let id = *ids.last().unwrap();
             let last = self
                 .pages
                 .pin(database, id, scan && ids.len() > 1)
                 .map_err(storage_error)?;
-            let actual = name(&last, 74).unwrap();
+            let actual = &binding.column;
             if let Some(c) = column
                 && &query[c.clone()] != "*"
                 && !query[c.clone()].eq_ignore_ascii_case(actual)
             {
                 return Err(sql::diagnostic(query, &c, "42703", "unknown column"));
             }
-            Ok((id, ids.len(), last))
+            Ok((id, ids.len(), last, binding))
         };
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
@@ -55,7 +56,12 @@ impl Heap {
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
-            Statement::Create(..) | Statement::Insert(..) if session.replica => {
+            Statement::Drop(..)
+            | Statement::Rename(..)
+            | Statement::Create(..)
+            | Statement::Insert(..)
+                if session.replica =>
+            {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
             Statement::Lock(table, mode, _) => {
@@ -97,22 +103,50 @@ impl Heap {
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
             Statement::Scan(t, c) => {
-                let (_, pages, last) = resolve(t, Some(c), true)?;
-                Bound::Scan(pages, last)
+                let (_, pages, last, binding) = resolve(t, Some(c), true)?;
+                Bound::Scan(binding, pages, last)
             }
             Statement::Insert(t, c, value) => {
-                let (id, _, last) = resolve(t, c, false)?;
+                let (id, _, last, _) = resolve(t, c, false)?;
                 Bound::Insert(id, last, request.value(value)?)
             }
             Statement::Create(t, c) => {
-                if !matches!(session.state, State::Idle) {
-                    return Err(error("0A000", "transactional DDL unsupported"));
-                }
-                let table = query[t.clone()].to_ascii_lowercase();
-                if self.tables.contains_key(&(database, table.clone())) {
+                let after = query[t.clone()].to_ascii_lowercase();
+                if self.lookup(database, &after, owner).is_some() {
                     return Err(sql::diagnostic(query, &t, "42P07", "table already exists"));
                 }
-                Bound::Create(table, query[c].to_ascii_lowercase())
+                Bound::Catalog(Change {
+                    relation: Relation(database, self.pages.len()),
+                    expected_version: 0,
+                    before: String::new(),
+                    after,
+                    column: query[c].to_ascii_lowercase(),
+                })
+            }
+            Statement::Rename(ref t, _) | Statement::Drop(ref t) => {
+                let before = query[t.clone()].to_ascii_lowercase();
+                let binding = self
+                    .lookup(database, &before, owner)
+                    .ok_or_else(|| sql::diagnostic(query, t, "42P01", "unknown table"))?;
+                let mut after = String::new();
+                if let Statement::Rename(_, new) = syntax.statement {
+                    after = query[new.clone()].to_ascii_lowercase();
+                    if self.lookup(database, &after, owner).is_some() {
+                        return Err(sql::diagnostic(
+                            query,
+                            &new,
+                            "42P07",
+                            "table already exists",
+                        ));
+                    }
+                }
+                Bound::Catalog(Change {
+                    relation: binding.relation,
+                    expected_version: binding.version,
+                    before,
+                    after,
+                    column: binding.column.clone(),
+                })
             }
         })
     }

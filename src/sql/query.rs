@@ -32,6 +32,7 @@ pub enum Kind {
     Setting,
     Read,
     Insert,
+    Ddl,
     Begin,
     End,
     Empty,
@@ -61,8 +62,9 @@ impl Query {
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
             Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
-            // DDL cannot be rolled back if a later pipelined command fails.
-            Statement::Create(..) => return Err(error("extended DDL requires transactional DDL")),
+            Statement::Create(..) | Statement::Rename(..) | Statement::Drop(..) => {
+                (Kind::Ddl, None)
+            }
         };
         let parameter = slot.is_some_and(|r| sql[r].starts_with('$'));
         if parameter && kind == Kind::Read && oid != Some(23) && !cast {
@@ -85,6 +87,11 @@ impl Query {
             kind,
             parameter || oid.is_some(),
         ))
+    }
+
+    pub fn references_relation(&self) -> bool {
+        parse(&self.sql)
+            .is_ok_and(|s| matches!(s.statement, Statement::Insert(..) | Statement::Scan(..)))
     }
 
     pub fn bind(&self, value: Option<i32>) -> Self {
