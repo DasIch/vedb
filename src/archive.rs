@@ -281,19 +281,38 @@ fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
 pub(crate) fn start(
     store: &MemStorage,
     cluster: Option<u64>,
+    seed: Option<Vec<u8>>,
 ) -> io::Result<Option<mpsc::Sender<()>>> {
     if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
         return Ok(None);
     }
-    spawn(Archive::config(cluster)?, store.clone()).map(Some)
+    spawn(Archive::config(cluster)?, store.clone(), seed).map(Some)
 }
 
-fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
+fn spawn(
+    archive: Archive,
+    store: MemStorage,
+    seed: Option<Vec<u8>>,
+) -> io::Result<mpsc::Sender<()>> {
+    let verified = store.first_index().map_err(io::Error::other)? - 1;
     let (stop, rx) = mpsc::channel();
     thread::Builder::new()
         .name("archive".into())
         .spawn(move || {
-            let mut cursor = Cursor::default();
+            if let Some(image) = seed {
+                while let Err(error) = base::publish_base(&archive, verified, &image) {
+                    eprintln!("archive base blocked at {verified}: {error}");
+                    if rx.recv_timeout(Duration::from_secs(2))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
+                }
+            }
+            let mut cursor = Cursor {
+                verified,
+                ..Default::default()
+            };
             loop {
                 let delay = match cursor.step(&archive, &store, |i, put, limit| {
                     archive.bounded_request(i, put, limit)
@@ -313,8 +332,42 @@ fn spawn(archive: Archive, store: MemStorage) -> io::Result<mpsc::Sender<()>> {
     Ok(stop)
 }
 
-/// Replay from bootstrap through the requested position, or stop at the
-/// first absent object when discovering the contiguous frontier.
+/// Bootstrap three new voters from an inclusive SQL commit.
+pub fn restore(base: u64, target: u64, path: &std::path::Path, peers: [u16; 3]) -> io::Result<()> {
+    let archive = Archive::config(None)?;
+    if target <= base {
+        return Err(io::Error::other("SQL commit must follow base"));
+    }
+    let budget = crate::config::restore_bytes()?;
+    let initial = archive.load_bounded(base, budget)?;
+    let (mut core, _) = replay_to(&archive, initial, Some(target), true)?;
+    core.abort_open();
+    let mut random = std::fs::File::open("/dev/urandom")?;
+    let mut fresh = |old| loop {
+        let mut bytes = [0; 8];
+        random.read_exact(&mut bytes)?;
+        let id = u64::from_le_bytes(bytes);
+        if id != 0 && id != old {
+            break Ok::<_, io::Error>(id);
+        }
+    };
+    let cluster = fresh(archive.cluster)?;
+    let history = fresh(archive.history)?;
+    crate::database::Cluster::seed(
+        path,
+        peers,
+        cluster,
+        history,
+        &core.checkpoint(budget)?,
+        target,
+    )?;
+    println!(
+        "cluster={cluster} history={history} position={target} open={}",
+        core.open_count()
+    );
+    Ok(())
+}
+
 pub fn inspect_archive(target: Option<u64>, query: Option<&str>) -> io::Result<()> {
     inspect_from(None, target, query)
 }
@@ -356,7 +409,16 @@ pub(crate) fn replay(archive: &Archive, target: Option<u64>) -> io::Result<(Core
     resume(archive, Core::default(), target)
 }
 
-fn resume(archive: &Archive, mut core: Core, target: Option<u64>) -> io::Result<(Core, u64)> {
+fn resume(archive: &Archive, core: Core, target: Option<u64>) -> io::Result<(Core, u64)> {
+    replay_to(archive, core, target, false)
+}
+
+fn replay_to(
+    archive: &Archive,
+    mut core: Core,
+    target: Option<u64>,
+    require_commit: bool,
+) -> io::Result<(Core, u64)> {
     let mut position = core.applied;
     if target.is_some_and(|t| t < position) {
         return Err(io::Error::other("target precedes base"));
@@ -377,6 +439,12 @@ fn resume(archive: &Archive, mut core: Core, target: Option<u64>) -> io::Result<
         };
         core.apply_committed(index, redo)
             .map_err(io::Error::other)?;
+        if require_commit && target == Some(index) {
+            use crate::core::redo::{Command::*, decode};
+            if !matches!(decode(redo), Ok(Outcome(_, true) | Image(_, _, _, None))) {
+                return Err(io::Error::other("target is not a SQL commit"));
+            }
+        }
         position = index;
     }
     Ok((core, position))
@@ -428,7 +496,7 @@ fn competing_uploaders_cannot_replace_a_segment() {
     });
     store.wl().append(&entries).unwrap();
     store.wl().mut_hard_state().commit = 1;
-    let _worker = spawn(archive(), store).unwrap();
+    let _worker = spawn(archive(), store, None).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while archive().request(1, None).unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline);

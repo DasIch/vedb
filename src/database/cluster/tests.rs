@@ -114,6 +114,42 @@ impl Sim {
 }
 
 #[test]
+fn restored_voters_start_at_the_sql_cut_with_fresh_membership() {
+    use raft::Storage;
+
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table t(v int)");
+    sim.sql(leader, &mut session, "insert into t values(42)");
+    let core = &sim.members[leader].node.core;
+    let cut = core.applied;
+    let image = core.checkpoint(8192).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("restored");
+    let ports = [6201, 6202, 6203];
+    assert!(Cluster::seed(&root, [6201; 3], 17, 9, &image, cut).is_err());
+    assert!(!root.exists());
+    Cluster::seed(&root, ports, 17, 9, &image, cut).unwrap();
+
+    for id in VOTERS {
+        let path = root.join(id.to_string());
+        let (_, mut identity) = membership::identity(&path, id, ports, 17, false).unwrap();
+        let store = MemStorage::new();
+        let (restored, seed) = Cluster::load_seed(&path, &mut identity, &store).unwrap();
+        assert_eq!(seed.as_deref(), Some(image.as_slice()));
+        assert_eq!(restored.applied, cut);
+        assert_eq!(store.rl().hard_state().commit, cut);
+        assert_eq!(store.first_index().unwrap(), cut + 1);
+        assert_eq!(store.last_index().unwrap(), cut);
+        assert_eq!(store.initial_state().unwrap().conf_state.voters, VOTERS);
+        let read = restored.decide(&session, "select v from t", cut + 1);
+        assert_eq!(read.reply.unwrap().collect_rows(), [42]);
+    }
+}
+
+#[test]
 fn crash_before_commit_notification() {
     for late_follower in [1, 2] {
         let mut sim = Sim::new();

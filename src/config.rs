@@ -17,6 +17,10 @@ pub(crate) fn byte_setting(name: &str, default: u64) -> io::Result<u64> {
     })
 }
 
+pub(crate) fn restore_bytes() -> io::Result<u64> {
+    byte_setting("VEDB_RESTORE_BYTES", 64 * 1024 * 1024)
+}
+
 fn parse_bytes(value: &str) -> Option<u64> {
     let value = value.trim();
     let end = value.bytes().take_while(u8::is_ascii_digit).count();

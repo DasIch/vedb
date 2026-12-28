@@ -118,7 +118,8 @@ against the durable `member` file and replays the journal. Earlier cluster
 directories without a cluster ID are incompatible. Keep the identity and
 journal together and never copy or roll back an individual voter.
 
-If one volume is permanently lost, stop the old process and start its slot
+For clusters bootstrapped from an empty database, if one volume is
+permanently lost, stop the old process and start its slot
 with an empty directory and bootstrap disabled. It saves a fresh member ID
 and requests admission. The surviving majority commits learner admission,
 replicates the retained log and replaces the old ID through joint consensus.
@@ -307,6 +308,67 @@ the manifest checksum, identity, position, image length and checksum before
 loading the checkpoint, then reads only WAL after the base through the second
 position. Missing or corrupt objects fail recovery. Open writers remain open.
 Neither command deletes history or promotes a restored server.
+
+### Restore three voters at a SQL commit
+
+Keep the source bucket, cluster and history settings above. Choose a verified
+base **before** the desired commit. The target is the inclusive Raft index of
+an autocommit write or a transaction's COMMIT record. A barrier, provisional
+insert or rollback is invalid. The offline command verifies the base and every
+subsequent segment through the target before creating any voter files. A gap
+or unreachable target fails without opening SQL. Open writers are aborted
+in the recovered checkpoint.
+
+For example, given base 4 and good commit 10, choose three free Raft ports
+and an empty or absent destination directory.
+
+```sh
+vedb archive-restore 4 10 recovered 6201,6202,6203
+```
+
+Record the printed `cluster` and `history` values. Each run generates a fresh
+pair. After success, set `VEDB_CLUSTER_ID` and `VEDB_ARCHIVE_HISTORY` to those
+values and start all three members with the same peer list. For example,
+after exporting the two IDs, run this in a fresh shell with the bucket and CA
+configured.
+
+```sh
+export VEDB_PEERS=6201,6202,6203 VEDB_BOOTSTRAP=0
+export VEDB_ARCHIVE_CLUSTER="$VEDB_CLUSTER_ID"
+for i in 1 2 3; do
+  VEDB_NODE_ID=$i VEDB_DATA_DIR=recovered/$i VEDB_PORT=$((5500+i)) vedb &
+done
+wait
+```
+
+`VEDB_RESTORE_BYTES` defaults to 64 MiB. It limits each serialized input base
+and output checkpoint during restore and the local seed on startup. Allow
+additional memory for the replay heap, archive readback and transfer buffers.
+
+Restored clusters cannot admit an empty replacement learner because the WAL
+starts after the seed. If a volume is lost, the surviving majority can still
+serve SQL. Verify archive coverage and restore a fresh cluster from the new
+history to regain three voters.
+
+Keep each member's `seed` file alongside its journal across restarts. If the
+offline command was interrupted, retry into another empty directory. With
+archiving enabled the new voters publish the recovered checkpoint as their
+first base and start WAL at the next index. Use the two-position form of
+`archive-replay` with that base on the new history. Commands that scan from
+index one assume a history created from an empty database.
+
+The AWS Emulator test below automates the drill in `tests/archive.py`. It
+backs up the table, holds a writer with row 99 open, commits row 1 and then
+commits rows 2 and 3 together. It prints both commit positions. With all
+other sessions idle and leadership stable, the drill subtracts the single
+read barrier added by an immediate `SHOW vedb_applied_index`. This calculation
+is unsafe with concurrent statements or an election.
+
+After stopping all three voters and deleting their directories, the drill
+restores each cut independently. It checks with psql for row 1 alone and
+then rows 1, 2 and 3, writes row 4 in each new cluster and checks it after
+restart. It compares all source objects byte for byte and tests a missing
+segment in a separate bucket.
 
 ### AWS Emulator tests
 

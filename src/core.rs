@@ -160,6 +160,13 @@ impl Core {
         self.heap.read().unwrap().open.len() as u64
     }
 
+    pub(crate) fn abort_open(&mut self) {
+        let mut heap = self.heap.write().unwrap();
+        for writer in std::mem::take(&mut heap.open) {
+            heap.outcomes.insert(writer, Outcome::Aborted);
+        }
+    }
+
     pub fn first_open(&self) -> Option<u64> {
         self.heap.read().unwrap().open.first().copied()
     }
