@@ -29,6 +29,7 @@ fn row(text: String) -> Message {
 pub enum Step {
     Send(Message),
     Yield,
+    Failed(std::io::Error),
 }
 
 pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
@@ -65,10 +66,14 @@ fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iter
             return Some(Step::Send(row(text)));
         }
         if pending.is_empty() {
-            let Some(n) = set.pull_step(&mut batch) else {
-                return Some(Step::Yield);
+            pending = match set.pull_step(&mut batch) {
+                Ok(Some(n)) => 0..n,
+                Ok(None) => return Some(Step::Yield),
+                Err(error) => {
+                    result.take();
+                    return Some(Step::Failed(error));
+                }
             };
-            pending = 0..n;
         }
         if let Some(i) = pending.next() {
             return Some(Step::Send(row(batch[i].to_string())));
@@ -90,6 +95,7 @@ mod tests {
     fn message(step: Step) -> Message {
         match step {
             Step::Send(message) => message,
+            Step::Failed(error) => panic!("{error}"),
             Step::Yield => panic!("unexpected empty page"),
         }
     }
