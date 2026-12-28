@@ -202,16 +202,22 @@ impl Bound {
             | Self::Is(child, ..)
             | Self::Not(child) => child.fold()?,
             Self::Binary(op, left, right) => {
-                let known = left.fold()?;
-                if matches!(
-                    (op, &**left),
-                    (Op::And, Self::Literal(Scalar::Bool(false)))
-                        | (Op::Or, Self::Literal(Scalar::Bool(true)))
-                ) {
-                    true
-                } else {
-                    right.fold()? && known
+                let mut known = true;
+                let mut decisive = None;
+                for child in [left, right] {
+                    known &= child.fold()?;
+                    if let Self::Literal(Scalar::Bool(value)) = **child
+                        && matches!((&*op, value), (Op::And, false) | (Op::Or, true))
+                    {
+                        decisive = Some(value);
+                        break;
+                    }
                 }
+                if let Some(value) = decisive {
+                    *self = Self::Literal(Scalar::Bool(value));
+                    return Ok(true);
+                }
+                known
             }
         };
         if constant {

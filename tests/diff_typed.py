@@ -46,6 +46,8 @@ def run(target, seed, postgres):
                   'select -(2147483649) "Big"', "select -9223372036854775808",
                   "select 2147483648 as big", "select (2147483648)",
                   "select false and (32768::int2 = 1)", "select true or (32768::int2 = 1)",
+                  "select f and false and (32768::int2 = 1) from t",
+                  "select f or true or (32768::int2 = 1) from t",
                   "select 1 where true or 'bad'::text::bool",
                   "select 1 where false and 'bad'::text::bool",
                   "select null, true, 'yes'::bool, '123'::int2, '42'::bigint",
