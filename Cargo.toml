@@ -9,8 +9,11 @@ libc = "0.2"
 protobuf = "2"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 slog = "2.8.3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 hegeltest = "0.54.10"
 tempfile = "3.27.0"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
