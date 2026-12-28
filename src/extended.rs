@@ -311,18 +311,10 @@ impl Extended {
                         self.implicit = false;
                     }
                 }
-                let mut stream = protocol::Stream::<128>::new(portal.binary, limit);
-                let mut rows = 0;
-                while let Some(step) = stream.next(portal.result.as_mut().unwrap()) {
-                    match step {
-                        protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
-                        protocol::Step::Yield => tokio::task::yield_now().await,
-                    }
-                    rows += 1;
-                    if rows % 128 == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                }
+                let set = portal.result.take().unwrap();
+                let scan = set.is_scan();
+                let steps = protocol::PortalSteps::new(set, portal.binary, limit);
+                portal.result = Some(crate::stream_steps(conn, scan, steps).await?.set);
                 if kind == Kind::End {
                     self.portals.clear();
                 }

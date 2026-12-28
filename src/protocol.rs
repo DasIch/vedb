@@ -30,6 +30,7 @@ fn row(bytes: impl AsRef<[u8]>) -> Message {
 pub enum Step {
     Send(Message),
     Yield,
+    Failed(std::io::Error),
 }
 
 pub fn response(result: Result<ResultSet, Diagnostic>) -> impl Iterator<Item = Step> {
@@ -73,6 +74,27 @@ fn responses<const N: usize>(result: Result<ResultSet, Diagnostic>) -> impl Iter
     })
 }
 
+pub struct PortalSteps {
+    pub set: ResultSet,
+    stream: Stream<128>,
+}
+
+impl PortalSteps {
+    pub fn new(set: ResultSet, binary: bool, limit: usize) -> Self {
+        Self {
+            set,
+            stream: Stream::new(binary, limit),
+        }
+    }
+}
+
+impl Iterator for PortalSteps {
+    type Item = Step;
+    fn next(&mut self) -> Option<Step> {
+        self.stream.next(&mut self.set)
+    }
+}
+
 /// One Execute. Do not fetch beyond the requested batch, even to probe EOF.
 /// A suspended portal keeps its ResultSet, including its original snapshot.
 pub struct Stream<const N: usize> {
@@ -109,10 +131,14 @@ impl<const N: usize> Stream<N> {
         }
         if self.pending.is_empty() {
             let count = N.min(self.limit - self.sent);
-            let Some(n) = set.pull_step(&mut self.batch[..count]) else {
-                return Some(Step::Yield);
+            self.pending = match set.pull_step(&mut self.batch[..count]) {
+                Ok(Some(n)) => 0..n,
+                Ok(None) => return Some(Step::Yield),
+                Err(error) => {
+                    self.done = true;
+                    return Some(Step::Failed(error));
+                }
             };
-            self.pending = 0..n;
         }
         if let Some(i) = self.pending.next() {
             self.sent += 1;
@@ -142,6 +168,7 @@ mod tests {
     fn message(step: Step) -> Message {
         match step {
             Step::Send(message) => message,
+            Step::Failed(error) => panic!("{error}"),
             Step::Yield => panic!("unexpected empty page"),
         }
     }

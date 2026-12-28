@@ -44,9 +44,10 @@ impl Query {
         let (kind, slot) = match syntax.statement {
             Statement::Begin => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
-            Statement::Scan(..) | Statement::LastCommit | Statement::AppliedIndex => {
-                (Kind::Read, None)
-            }
+            Statement::Scan(..)
+            | Statement::HeapStats
+            | Statement::LastCommit
+            | Statement::AppliedIndex => (Kind::Read, None),
             Statement::Constant(Some(v)) => (Kind::Read, Some(v)),
             Statement::Constant(None) => (Kind::Empty, None),
             Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
@@ -167,6 +168,7 @@ fn scan(sql: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 }
 
 pub(crate) enum Statement {
+    HeapStats,
     AppliedIndex,
     LastCommit,
     Begin,
@@ -196,23 +198,26 @@ impl ResultSet {
             tag: String::new(),
         }
     }
+    pub fn is_scan(&self) -> bool {
+        matches!(self.rows, crate::core::Rows::Scan(_))
+    }
 
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
     /// point the SELECT tag includes the total number of rows returned.
-    pub fn pull(&mut self, buffer: &mut [i32]) -> usize {
+    pub fn pull(&mut self, buffer: &mut [i32]) -> std::io::Result<usize> {
         loop {
-            if let Some(n) = self.pull_step(buffer) {
-                return n;
+            if let Some(n) = self.pull_step(buffer)? {
+                return Ok(n);
             }
         }
     }
 
     /// Inspect at most one page. None means the page had no visible rows
     /// and the caller should yield before trying again.
-    pub fn pull_step(&mut self, buffer: &mut [i32]) -> Option<usize> {
+    pub fn pull_step(&mut self, buffer: &mut [i32]) -> std::io::Result<Option<usize>> {
         use crate::core::Rows;
         assert!(!buffer.is_empty());
-        Some(match &mut self.rows {
+        Ok(Some(match &mut self.rows {
             Rows::Empty => 0,
             Rows::Scalar(value) => {
                 buffer[0] = *value;
@@ -220,7 +225,9 @@ impl ResultSet {
                 1
             }
             Rows::Scan(scan) => {
-                let n = scan.pull_page(buffer)?;
+                let Some(n) = scan.pull_page(buffer).map_err(std::io::Error::other)? else {
+                    return Ok(None);
+                };
                 self.returned += n;
                 if n == 0 {
                     self.tag = format!("SELECT {}", self.returned);
@@ -228,7 +235,7 @@ impl ResultSet {
                 }
                 n
             }
-        })
+        }))
     }
 
     #[cfg(test)]
@@ -236,7 +243,7 @@ impl ResultSet {
         let mut rows = Vec::new();
         let mut batch = [0; 16];
         loop {
-            let n = self.pull(&mut batch);
+            let n = self.pull(&mut batch).unwrap();
             if n == 0 {
                 return rows;
             }
@@ -263,6 +270,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
     let statement = match tokens.as_slice() {
         [] => Statement::Constant(None),
+        ["show", "vedb_heap"] => Statement::HeapStats,
         ["show", "vedb_last_commit"] => Statement::LastCommit,
         ["show", "vedb_applied_index"] => Statement::AppliedIndex,
         ["begin", "transaction" | "work", modes @ ..]

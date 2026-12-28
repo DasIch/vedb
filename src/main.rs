@@ -427,20 +427,55 @@ async fn query(
 ) -> io::Result<()> {
     let result = db.execute_in(state, sql).await;
     let fatal = matches!(&result, Err(error) if error.code == "08006");
-    for (i, step) in protocol::response(result).enumerate() {
-        match step {
-            protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
-            protocol::Step::Yield => tokio::task::yield_now().await,
-        }
-        if i % 128 == 127 {
-            tokio::task::yield_now().await;
-        }
-    }
+    // A scan can fault in a page or wait behind writeback. Move a bounded
+    // batch off the executor and return all pins before awaiting the socket.
+    let scan = result.as_ref().is_ok_and(|set| set.is_scan());
+    let _ = stream_steps(conn, scan, protocol::response(result)).await?;
     if fatal {
         conn.flush().await?;
         return Err(io::ErrorKind::ConnectionReset.into());
     }
     Ok(())
+}
+
+async fn stream_steps<I: Iterator<Item = protocol::Step> + Send + 'static>(
+    conn: &mut (impl tokio::io::AsyncWrite + Unpin),
+    scan: bool,
+    mut steps: I,
+) -> io::Result<I> {
+    let mut batch = Vec::new();
+    loop {
+        if scan {
+            (steps, batch) = tokio::task::spawn_blocking(move || {
+                for step in steps.by_ref().take(128) {
+                    if matches!(step, protocol::Step::Yield) {
+                        batch.push(step);
+                        break;
+                    }
+                    batch.push(step);
+                }
+                (steps, batch)
+            })
+            .await?;
+        } else {
+            batch.extend(steps.by_ref().take(128));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for step in batch.drain(..) {
+            match step {
+                protocol::Step::Send((tag, body)) => send(conn, tag, &body).await?,
+                protocol::Step::Yield => tokio::task::yield_now().await,
+                protocol::Step::Failed(error) => {
+                    send(conn, b'E', b"SFATAL\0C58030\0Mheap access failed\0\0").await?;
+                    conn.flush().await?;
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(steps)
 }
 
 async fn session(

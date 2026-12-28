@@ -231,5 +231,5 @@ async fn exercise() {
         .execute_in(&mut Session::default(), "SELECT * FROM t")
         .await
         .unwrap();
-    assert_eq!(rows.pull(&mut [0; 16]), 2);
+    assert_eq!(rows.pull(&mut [0; 16]).unwrap(), 2);
 }

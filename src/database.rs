@@ -7,6 +7,7 @@ use crate::{
     voter::{Output, Voter},
 };
 mod cluster;
+mod heap_file;
 pub use cluster::Cluster;
 use raft::storage::MemStorage;
 use std::{
@@ -39,7 +40,8 @@ impl Database {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let journal = Journal::open(path, &store)?;
         let archive = crate::archive::start(&store, None, None)?;
-        let mut recovered = Node::recover(store, journal)?;
+        let mut recovered =
+            Node::recover(store, journal, Core::with_pages(heap_file::open(path)?))?;
         recovered.archive_source = archive.as_ref().map(|a| a.source);
         let node = Arc::new(Mutex::new(recovered));
         let fences = if archive.is_some() {
@@ -185,13 +187,13 @@ struct Node<W> {
 }
 
 impl<W: Wal> Node<W> {
-    fn recover(store: MemStorage, journal: W) -> io::Result<Self> {
-        let mut node = Self::campaign(store, journal)?;
+    fn recover(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
+        let mut node = Self::campaign(store, journal, core)?;
         node.abort_unfinished()?;
         Ok(node)
     }
 
-    fn campaign(store: MemStorage, journal: W) -> io::Result<Self> {
+    fn campaign(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
         let mut voter = Voter::recover(1, store)?;
         voter.campaign()?;
         let barrier = voter.next_index() - 1;
@@ -199,7 +201,7 @@ impl<W: Wal> Node<W> {
             clock: utc_micros,
             voter,
             journal,
-            core: Core::default(),
+            core,
             failed: false,
             archive_source: None,
         };
