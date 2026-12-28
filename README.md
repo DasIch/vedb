@@ -1,5 +1,7 @@
 # VEDB
 
+Before migrating, check the [PostgreSQL 18 compatibility matrix](docs/postgresql-18.md).
+
 On Apple Silicon, put `protoc` 3.x on PATH for the Raft build (tested with 3.21.12).
 Run `cargo run` and connect from another terminal with stock PostgreSQL tools.
 
