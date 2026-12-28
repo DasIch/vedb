@@ -9,8 +9,8 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-"$engine" build -t vedb-aws-emulator - < tests/emulator.Dockerfile
-container=$("$engine" run -d -p 127.0.0.1::9297 vedb-aws-emulator -a off)
+"$engine" build --iidfile "$tmp/image" - < tests/emulator.Dockerfile
+container=$("$engine" run -d -p 127.0.0.1::9297 "$(cat "$tmp/image")" -a off)
 binding=$("$engine" port "$container" 9297/tcp)
 [[ "$binding" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "Unexpected emulator binding: $binding" >&2; exit 1; }
 export VEDB_TEST_EMULATOR_PORT=${binding##*:}
