@@ -20,6 +20,7 @@ Use one server per directory. Startup replays the local voter's journal
 before accepting queries. The journal grows without compaction.
 Older VED1 directories require an [offline upgrade to VED2](docs/adr/024-format-upgrades.md#ved1-to-ved2-is-migration-required)
 before startup. Stop all voters before converting any volume.
+See [timed WAL cutover](#timed-wal-cutover) before upgrading an existing VED2 cluster.
 
 The simple query protocol accepts one statement per request. Outside a transaction, each write
 autocommits after Raft persistence, commitment and local application.
@@ -265,8 +266,32 @@ Conflicting bytes block the frontier and produce a diagnostic on stderr.
 Uploads never release local WAL space. If the retained journal reaches
 the admission watermark, increase `VEDB_WAL_BYTES` with sufficient disk
 and memory headroom and restart to resume writes.
-This initial archive format leaves VED2 unchanged. Keep a VEA1 reader and
-the entire prefix from bootstrap for replay.
+Keep a VEA1 reader that understands timed redo and the entire prefix from
+bootstrap for replay.
+
+### Timed WAL cutover
+
+This upgrade requires a coordinated offline cutover under [ADR 024](docs/adr/024-format-upgrades.md).
+The journal still uses VED2 frames. Peer traffic now uses VED3 so older
+voters cannot vote or replicate with upgraded voters.
+
+1. Quiesce writes, verify a restorable backup and contiguous archive through
+   the final commit, and record its cluster, history and position. Stop all
+   voters and disable automatic restarts. Preserve the old tools and volumes.
+2. Upgrade all voters and recovery tools together. Start on copies of the
+   stopped volumes with clients fenced. The new reader accepts existing WAL
+   and VEC1 checkpoints without conversion. If interrupted before activation,
+   stop every voter and retry from the preserved volumes.
+3. Reopen writes only after checking quorum and reads. The first timed WAL
+   append or VEC2 checkpoint ends safe downgrade for that data. Older tools
+   cannot read either format. After activation, recover with upgraded tools.
+   Returning to the preserved cut loses subsequent writes.
+4. Keep the same archive history. Position recovery spans the transition.
+   After the first timed commit, create and verify a base at a fresh position
+   for UTC recovery. Record that position and retain the earlier base for
+   pre-cutover targets.
+
+### Archive inspection
 
 Run these commands without a voter directory. Substitute the desired verified
 position and a SELECT against the recovered catalog.

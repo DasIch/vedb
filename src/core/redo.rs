@@ -47,27 +47,12 @@ impl Command<'_> {
 
 const TIMED: u8 = 2;
 
-pub(crate) fn stamp(data: Vec<u8>, floor: u64) -> Vec<u8> {
+pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64) -> Vec<u8> {
     if !decode(&data).is_ok_and(|command| command.is_commit()) {
         return data;
     }
-    let time = utc_micros().max(floor).max(1);
+    let time = now.max(floor).max(1);
     [&[TIMED][..], &time.to_le_bytes(), &data].concat()
-}
-
-fn utc_micros() -> u64 {
-    #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("VEDB_TEST_CLOCK") {
-        return std::fs::read_to_string(path)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-    }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
 }
 
 pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
