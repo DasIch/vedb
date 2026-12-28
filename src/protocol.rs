@@ -127,6 +127,7 @@ impl<const N: usize> Stream<N> {
             return Some(Step::Send((b's', vec![])));
         }
         if let Some(text) = set.text.take() {
+            self.sent += 1;
             return Some(Step::Send(row(text)));
         }
         if self.pending.is_empty() {
@@ -170,6 +171,22 @@ mod tests {
             Step::Send(message) => message,
             Step::Failed(error) => panic!("{error}"),
             Step::Yield => panic!("unexpected empty page"),
+        }
+    }
+
+    #[test]
+    fn syntax_cursor_is_absent_for_arithmetic_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = vedb::Database::open(dir.path()).unwrap();
+        for (sql, code, position) in [
+            ("SELECT 1 / 0", "22012", None),
+            ("SELECT $$π$$ )", "42601", Some("P14")),
+        ] {
+            let (tag, body) = response(db.execute(sql)).map(message).next().unwrap();
+            assert_eq!(tag, b'E');
+            let fields = std::str::from_utf8(&body).unwrap();
+            assert!(fields.contains(&format!("C{code}\0")));
+            assert_eq!(fields.split('\0').find(|s| s.starts_with('P')), position);
         }
     }
 

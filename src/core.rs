@@ -159,9 +159,11 @@ enum Bound {
     Commit,
     Rollback,
     Create(String, String),
+    Empty,
+    Scalar(sql::Value, String),
+    Setting(&'static str, &'static str),
     Insert(usize, buffer::Pin, i32),
     Scan(usize, buffer::Pin),
-    Constant(Option<i32>),
 }
 
 fn storage_error(message: &'static str) -> Diagnostic {
@@ -419,7 +421,7 @@ impl Heap {
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
             Statement::Rollback => Bound::Rollback,
-            Statement::Constant(None) => Bound::Constant(None),
+            Statement::Empty => Bound::Empty,
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
@@ -430,7 +432,16 @@ impl Heap {
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
             Statement::LastCommit => Bound::LastCommit,
-            Statement::Constant(Some(v)) => Bound::Constant(Some(request.value(v)?)),
+            Statement::Parameter(span, cast) => Bound::Scalar(
+                sql::Value::Int(request.value(span)?),
+                if cast { "int4" } else { "?column?" }.into(),
+            ),
+            Statement::Scalar(expression) => {
+                let (value, alias) =
+                    expression.evaluate(query, matches!(request.phase, sql::Phase::Describe))?;
+                Bound::Scalar(value, alias)
+            }
+            Statement::Setting(name, value) => Bound::Setting(name, value),
             Statement::Scan(t, c) => {
                 let (_, pages, last) = resolve(t, Some(c), true)?;
                 Bound::Scan(pages, last)
@@ -480,15 +491,11 @@ impl Heap {
         let mut result = ResultSet::empty();
         match &statement {
             Bound::Scan(_, last) => result.column = Some(name(last, 74).unwrap().into()),
-            Bound::Constant(Some(_)) => {
-                result.column = Some(
-                    if request.sql.contains("::") {
-                        "int4"
-                    } else {
-                        "?column?"
-                    }
-                    .into(),
-                )
+            Bound::Scalar(value, alias) => {
+                result.column = Some(alias.clone());
+                if matches!(value, sql::Value::Text(_)) {
+                    result.text = Some(String::new());
+                }
             }
             Bound::HeapStats => {
                 result.column = Some("vedb_heap".into());
@@ -503,6 +510,10 @@ impl Heap {
                     ),
                     None => "none".into(),
                 });
+            }
+            Bound::Setting(name, value) => {
+                result.column = Some((*name).into());
+                result.text = Some((*value).into());
             }
             Bound::AppliedIndex => {
                 result.column = Some("vedb_applied_index".into());
@@ -521,8 +532,8 @@ impl Heap {
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
                 return success(State::Idle, result, proposal);
             }
-            Bound::Constant(None) => return success(session, result, None),
-            Bound::HeapStats | Bound::LastCommit | Bound::AppliedIndex => {
+            Bound::Empty => return success(session, result, None),
+            Bound::Setting(..) | Bound::HeapStats | Bound::LastCommit | Bound::AppliedIndex => {
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
@@ -533,8 +544,11 @@ impl Heap {
                 result.tag = "BEGIN".into();
                 return success(session, result, None);
             }
-            Bound::Constant(Some(v)) => {
-                result.rows = Rows::Scalar(v);
+            Bound::Scalar(value, _) => {
+                match value {
+                    sql::Value::Int(v) => result.rows = Rows::Scalar(v),
+                    sql::Value::Text(text) => result.text = Some(text),
+                }
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }

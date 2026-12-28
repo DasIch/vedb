@@ -36,8 +36,15 @@ SELECT * FROM numbers;
 ```
 
 Tables have one signed int4 column. Names are unquoted ASCII identifiers
-starting with a letter, up to 63 bytes. Literal `SELECT` accepts nonnegative
-int4 values. Use `BEGIN` (or `BEGIN ISOLATION LEVEL READ COMMITTED`),
+starting with a letter, up to 63 bytes. Scalar `SELECT` accepts int4 arithmetic
+with unary signs, parentheses, `+`, `-`, `*`, `/` and `%`. It also accepts
+single-quoted and dollar-quoted text. For example, `SELECT 2+3*4 AS "MixedCase"`
+returns 14 and `SELECT $tag$a;b$tag$` returns one text value. Quoted aliases
+preserve case. The server uses UTF8 and `standard_conforming_strings=on`.
+Use `SHOW` to check those settings. Changing them is unsupported. Requests
+are limited to 256 tokens and expressions to 32 parser levels.
+
+Use `BEGIN` (or `BEGIN ISOLATION LEVEL READ COMMITTED`),
 `COMMIT` and `ROLLBACK` for transactions with inserts and reads. Each
 statement sees its own prior inserts and other sessions' committed rows
 as of statement start. Disconnecting rolls back open work. Create tables
@@ -71,7 +78,9 @@ Run `cargo build --locked && python tests/visibility.py` as a non-root user.
 It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`. In the same environment,
-run `python tests/extended.py` to compare libpq bindings, portal fetches and
+run `python tests/expressions.py` for arithmetic, text, syntax diagnostics,
+lexical settings and extension rejection. Append a seed to replay a case.
+Also run `python tests/extended.py` to compare libpq bindings, portal fetches and
 pipeline recovery with PostgreSQL 18.
 
 ### Checking client histories

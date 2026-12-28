@@ -41,6 +41,7 @@ impl Query {
         if !matches!(oid, None | Some(0 | 23)) {
             return Err(error("only int4 parameters are supported"));
         }
+        let cast = matches!(syntax.statement, Statement::Parameter(_, true));
         let (kind, slot) = match syntax.statement {
             Statement::Begin => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
@@ -48,14 +49,15 @@ impl Query {
             | Statement::HeapStats
             | Statement::LastCommit
             | Statement::AppliedIndex => (Kind::Read, None),
-            Statement::Constant(Some(v)) => (Kind::Read, Some(v)),
-            Statement::Constant(None) => (Kind::Empty, None),
+            Statement::Parameter(v, _) => (Kind::Read, Some(v)),
+            Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
+            Statement::Empty => (Kind::Empty, None),
             Statement::Insert(_, _, v) => (Kind::Insert, Some(v)),
             // DDL cannot be rolled back if a later pipelined command fails.
             Statement::Create(..) => return Err(error("extended DDL requires transactional DDL")),
         };
         let parameter = slot.is_some_and(|r| sql[r].starts_with('$'));
-        if parameter && kind == Kind::Read && oid != Some(23) && !sql.contains("::") {
+        if parameter && kind == Kind::Read && oid != Some(23) && !cast {
             return Err(error("specify int4 for SELECT parameters"));
         }
         if !parameter && oid == Some(0) {
@@ -144,28 +146,9 @@ pub(crate) fn diagnostic(
     }
 }
 
-// Token boundaries are byte offsets. Only ASCII tokens are admitted.
-fn scan(sql: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut offset = 0;
-    std::iter::from_fn(move || {
-        let rest = sql[offset..].trim_start_matches([' ', '\t', '\r', '\n', '\x0c', '\x0b']);
-        let first = rest.chars().next()?;
-        let start = sql.len() - rest.len();
-        let len = if first.is_ascii_alphabetic() {
-            rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$'))
-                .unwrap_or(rest.len())
-        } else if first == '$' {
-            1 + rest[1..].bytes().take_while(u8::is_ascii_digit).count()
-        } else if first.is_ascii_digit() {
-            rest.find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len())
-        } else {
-            first.len_utf8()
-        };
-        offset = start + len;
-        Some(start..offset)
-    })
-}
+mod expression;
+mod scan;
+pub(crate) use expression::Value;
 
 pub(crate) enum Statement {
     HeapStats,
@@ -177,7 +160,10 @@ pub(crate) enum Statement {
     Create(Span, Span),
     Insert(Span, Option<Span>, Span),
     Scan(Span, Span),
-    Constant(Option<Span>),
+    Empty,
+    Parameter(Span, bool),
+    Scalar(expression::Expression),
+    Setting(&'static str, &'static str),
 }
 
 pub struct ResultSet {
@@ -254,24 +240,35 @@ impl ResultSet {
 
 pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let lower = sql.to_ascii_lowercase();
-    // At most 13 tokens plus a semicolon. Keep one extra to detect trailing SQL.
-    let mut spans: Vec<_> = scan(sql).take(15).collect();
-    if let Some(end) = spans.iter().position(|r| &sql[r.clone()] == ";")
-        && end + 1 == spans.len()
-    {
-        spans.pop();
+    let mut spans = scan::tokens(sql)?;
+    let mut boundary = sql.len();
+    if let Some(end) = spans.iter().position(|r| &sql[r.clone()] == ";") {
+        if let Some(next) = spans.get(end + 1) {
+            return Err(diagnostic(
+                sql,
+                next,
+                "0A000",
+                "multiple statements unsupported",
+            ));
+        }
+        boundary = spans.pop().unwrap().start;
     }
     let tokens: Vec<_> = spans.iter().map(|r| &lower[r.clone()]).collect();
     let span = spans
         .first()
         .map_or(0..0, |first| first.start..spans.last().unwrap().end);
     let at = |i: usize| spans[i].clone();
-    let name = |s: &str| s.len() <= 63 && s.as_bytes()[0].is_ascii_alphabetic();
+    let name = |s: &str| s.len() <= 63 && s.is_ascii() && s.as_bytes()[0].is_ascii_alphabetic();
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
     let statement = match tokens.as_slice() {
-        [] => Statement::Constant(None),
         ["show", "vedb_heap"] => Statement::HeapStats,
         ["show", "vedb_last_commit"] => Statement::LastCommit,
+        [] => Statement::Empty,
+        ["show", "standard_conforming_strings"] => {
+            Statement::Setting("standard_conforming_strings", "on")
+        }
+        ["show", "client_encoding"] => Statement::Setting("client_encoding", "UTF8"),
+        ["show", "server_encoding"] => Statement::Setting("server_encoding", "UTF8"),
         ["show", "vedb_applied_index"] => Statement::AppliedIndex,
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
@@ -316,25 +313,12 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             };
             Statement::Insert(at(2), col, literal)
         }
-        ["select"] if sql[span.end..].trim().is_empty() => {
-            return Err(diagnostic(
-                sql,
-                &(sql.len()..sql.len()),
-                "42601",
-                "syntax error at end of input",
-            ));
-        }
-        ["select", "$1"] => Statement::Constant(Some(at(1))),
+        ["select", "$1"] => Statement::Parameter(at(1), false),
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
-            Statement::Constant(Some(at(1)))
+            Statement::Parameter(at(1), true)
         }
-        ["select", n, rest @ ..] if n.as_bytes()[0].is_ascii_digit() => {
-            if !rest.is_empty() {
-                return Err(unsupported(&at(if rest[0] == ";" { 3 } else { 2 })));
-            }
-            Statement::Constant(Some(at(1)))
-        }
-        ["select", _, ..] => return Err(unsupported(&at(1))),
+        ["select", "null" | "true" | "false", ..] => return Err(unsupported(&at(1))),
+        ["select", ..] => Statement::Scalar(expression::parse(sql, &spans[1..], boundary)?),
         _ => return Err(unsupported(&span)),
     };
     Ok(Syntax { span, statement })
@@ -345,10 +329,15 @@ mod tests {
     use super::*;
 
     fn constant(sql: &str) -> Result<impl Iterator<Item = i32>, Diagnostic> {
-        let Statement::Constant(value) = parse(sql)?.statement else {
-            panic!()
+        let value = match parse(sql)?.statement {
+            Statement::Empty => None,
+            Statement::Scalar(expr) => match expr.evaluate(sql, false)?.0 {
+                Value::Int(n) => Some(n),
+                _ => panic!(),
+            },
+            _ => panic!(),
         };
-        Ok(value.map(|span| int4(sql, span)).transpose()?.into_iter())
+        Ok(value.into_iter())
     }
 
     #[test]
@@ -394,7 +383,7 @@ mod tests {
         for (sql, position) in [
             ("select1", 1),
             ("select 2147483648", 8),
-            ("SELECT 1+2", 9),
+            ("SELECT 1+)", 10),
             ("SELECT 1; SELECT 2", 11),
             ("SELECT 1;;", 10),
             ("SELECT π", 8),

@@ -76,4 +76,5 @@ jobs:
         with:
           name: client-histories
           path: target/*.jsonl
+      - run: .venv/bin/python tests/expressions.py
       - run: .venv/bin/python tests/heap.py
