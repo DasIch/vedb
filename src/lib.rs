@@ -1,5 +1,5 @@
 mod archive;
-pub use archive::inspect_archive;
+pub use archive::{backup, inspect_archive, inspect_from};
 mod config;
 pub use config::foreground_bytes;
 mod core;
