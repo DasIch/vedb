@@ -798,3 +798,37 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
     };
     tokio::join!(write, read);
 }
+
+#[tokio::test]
+async fn full_listener_rejects_logins_but_accepts_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        Database::open(dir.path()).unwrap(),
+    ))));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (backend, key) = cancel::Backend::register().unwrap();
+    let signal = backend.begin();
+    let login = b"\0\x03\0\0user\0postgres\0\0";
+    let cancel = [80877102u32.to_be_bytes().as_slice(), &key].concat();
+    for body in [login.as_slice(), &cancel] {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        client.write_u32(body.len() as u32 + 4).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let empty = Arc::new(tokio::sync::Semaphore::new(0));
+        session(socket, db.clone(), false, empty.clone(), empty)
+            .await
+            .unwrap();
+        let mut reply = vec![];
+        client.read_to_end(&mut reply).await.unwrap();
+        if body == login {
+            assert!(reply.windows(6).any(|s| s == b"C53300"));
+            assert!(!*signal.borrow());
+        } else {
+            assert!(reply.is_empty());
+            assert!(*signal.borrow());
+        }
+    }
+}
