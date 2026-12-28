@@ -1,0 +1,56 @@
+{
+  "upload": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": [
+          "arn:aws:s3:::vedb-example/17/9/*.wal",
+          "arn:aws:s3:::vedb-example/17/9/2.base",
+          "arn:aws:s3:::vedb-example/17/9/2.manifest"
+        ]
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:PutObject",
+        "Resource": "arn:aws:s3:::vedb-example/17/9/*.wal",
+        "Condition": {"StringEquals": {"s3:if-none-match": "*"}}
+      }
+    ]
+  },
+  "backup": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::vedb-example/17/9/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:PutObject",
+        "Resource": [
+          "arn:aws:s3:::vedb-example/17/9/*.base",
+          "arn:aws:s3:::vedb-example/17/9/*.manifest"
+        ],
+        "Condition": {"StringEquals": {"s3:if-none-match": "*"}}
+      }
+    ]
+  },
+  "restore": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::vedb-example/17/9/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:ListBucket",
+        "Resource": "arn:aws:s3:::vedb-example"
+      }
+    ]
+  }
+}

@@ -36,8 +36,15 @@ SELECT * FROM numbers;
 ```
 
 Tables have one signed int4 column. Names are unquoted ASCII identifiers
-starting with a letter, up to 63 bytes. Literal `SELECT` accepts nonnegative
-int4 values. Use `BEGIN` (or `BEGIN ISOLATION LEVEL READ COMMITTED`),
+starting with a letter, up to 63 bytes. Scalar `SELECT` accepts int4 arithmetic
+with unary signs, parentheses, `+`, `-`, `*`, `/` and `%`. It also accepts
+single-quoted and dollar-quoted text. For example, `SELECT 2+3*4 AS "MixedCase"`
+returns 14 and `SELECT $tag$a;b$tag$` returns one text value. Quoted aliases
+preserve case. The server uses UTF8 and `standard_conforming_strings=on`.
+Use `SHOW` to check those settings. Changing them is unsupported. Requests
+are limited to 256 tokens and expressions to 32 parser levels.
+
+Use `BEGIN` (or `BEGIN ISOLATION LEVEL READ COMMITTED`),
 `COMMIT` and `ROLLBACK` for transactions with inserts and reads. Each
 statement sees its own prior inserts and other sessions' committed rows
 as of statement start. Disconnecting rolls back open work. Create tables
@@ -71,7 +78,9 @@ Run `cargo build --locked && python tests/visibility.py` as a non-root user.
 It starts temporary PostgreSQL and VEDB servers, prints seeds 0 through
 31 as they run, and shrinks mismatches by deleting commands. Replay an
 individual seed with `python tests/visibility.py 7`. In the same environment,
-run `python tests/extended.py` to compare libpq bindings, portal fetches and
+run `python tests/expressions.py` for arithmetic, text, syntax diagnostics,
+lexical settings and extension rejection. Append a seed to replay a case.
+Also run `python tests/extended.py` to compare libpq bindings, portal fetches and
 pipeline recovery with PostgreSQL 18.
 
 ### Checking client histories
@@ -106,7 +115,31 @@ The simulator runs 16 fixed schedules plus Hegel cases (2,000 random
 cases nightly). These bounds exclude overlapping calls, follower reads
 and stronger isolation levels.
 
+## Cancelling a statement
+
+Use libpq cancellation on the current connection. Both listeners accept
+protocol 3.0 CancelRequest packets. Each connection gets a random backend
+ID and secret. Wait for the cancellation request to finish and drain the
+original query before sending another one. The key identifies a session,
+so a late request arriving during a new statement can cancel that statement.
+Idle requests have no effect and disconnect retires the key.
+
+A cancelled statement reports `57014`. In an explicit transaction, issue
+ROLLBACK before resuming. Cancellation interrupts admission waits, pending
+read barriers and scans between complete protocol messages. Keep reading
+the socket so a blocked row can finish. A write already dispatched for
+persistence runs to completion or fencing and may succeed.
+
+After building with the visibility prerequisites above, run
+`VEDB_CANCEL_PYTHON=$(which python) cargo test --locked --bin vedb cancel`
+for a slow-consumer comparison against PostgreSQL 18. The test uses a small
+socket buffer and checks rollback and reuse after the error.
+
 ## Admission limits
+
+Each listener admits 128 sessions, plus one extra startup task for
+cancellation. Startup negotiation times out after 30 seconds. When full,
+new logins receive `53300` after negotiation.
 
 Set these per process before starting VEDB. Use a whole number of bytes
 or append a case-sensitive unit. Binary units are `KiB`, `MiB`, `GiB` and
@@ -354,8 +387,9 @@ was flushed to the single voter's durable journal.
 
 ## Verify an archive offline
 
-Archiving is opt-in. This implementation targets the local [AWS Emulator](https://github.com/aws/aws-emulator)
-on https://127.0.0.1:9297 with authentication disabled and dummy signing
+Archiving is opt-in. Without an explicit endpoint, the development client
+targets the local [AWS Emulator](https://github.com/aws/aws-emulator) on
+https://127.0.0.1:9297 with authentication disabled and dummy signing
 credentials. Keep it on loopback. Set `AWS_CA_BUNDLE` to the emulator's
 `ca.pem` and create an empty bucket before starting the server. For example,
 use these settings for a standalone server and for the offline commands.
@@ -396,6 +430,53 @@ the admission watermark, increase `VEDB_WAL_BYTES` with sufficient disk
 and memory headroom and restart to resume writes.
 Keep a VEA1 reader that understands timed redo and all WAL after the
 retained base, or the full prefix for replay from bootstrap.
+
+### Configure S3 credentials
+
+For a path-style S3 endpoint, keep the bucket, cluster and history settings
+above. Set the regional HTTPS origin and signing region on each host.
+
+```sh
+export VEDB_ARCHIVE_ENDPOINT=https://s3.us-east-1.amazonaws.com
+export VEDB_ARCHIVE_REGION=us-east-1
+```
+
+Use a DNS name or IPv4 address with an optional port. Set `AWS_CA_BUNDLE`
+for a private CA or unset it for curl's default trust store. The client
+uses certificate and hostname verification, SigV4, and no redirects or
+proxy. Keep curl and the credential directory under administrative control.
+
+Give each process only its own absolute credential file path and use a
+separate principal for each role.
+
+| Process | Variable | Object permissions |
+| --- | --- | --- |
+| Voter | `VEDB_ARCHIVE_UPLOAD_NETRC` | Read and conditionally create WAL, read the configured retained base |
+| Offline backup | `VEDB_ARCHIVE_BACKUP_NETRC` | Read history, conditionally create bases and manifests |
+| Inspection and restore | `VEDB_ARCHIVE_RESTORE_NETRC` | Read history and list the dedicated bucket to distinguish absent keys |
+
+Protect each netrc file with mode 0600. Write one entry in this form,
+substituting the endpoint hostname without its port and the access key pair.
+
+```text
+machine s3.us-east-1.amazonaws.com login ACCESSKEYID password SECRETACCESSKEY
+```
+
+Use alphanumeric access IDs and base64-character secrets. Session tokens
+are unsupported. To rotate, atomically rename a complete replacement over
+the file. Each transfer loads the current key. Confirm successful readback
+with the replacement before revoking the old key. Missing or invalid keys
+block archival and trigger retries in the background.
+
+Adapt the [IAM identity policy examples](tests/fixtures/archive-policies.json)
+to the dedicated bucket and history. Apply one policy per role without
+additional grants. The examples require [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html)
+and grant no deletes. The upload example allows readback of retained base
+2 and its manifest. Replace both keys with the exact `VEDB_ARCHIVE_BASE`
+position, or remove those grants when no retained base is selected.
+For restored voters publishing a seed, also allow read and conditional
+create of the two exact seed keys, `<cluster>/<history>/<seed>.base` and
+`<cluster>/<history>/<seed>.manifest`. They republish that seed on restart.
 
 ### Timed WAL cutover
 

@@ -80,6 +80,22 @@ impl<W: Wal> Replica<W> {
         })
     }
 
+    // Once proposed, a write must run through apply or fencing. Before
+    // proposal, abandoning a read barrier leaves only a harmless no-op.
+    fn cancel_barrier(&mut self) -> Option<Reply> {
+        let request = self.pending.as_mut()?;
+        let Stage::Barrier(session, _) = &mut request.stage else {
+            return None;
+        };
+        let mut session = std::mem::take(session);
+        self.pending = None;
+        Some(Ok(Decision {
+            reply: Err(session.cancel_statement()),
+            session,
+            proposal: None,
+        }))
+    }
+
     fn start(&mut self, mut session: Session, sql: Query) -> io::Result<Option<Reply>> {
         if self.node.voter.retired(self.node.voter.id()) {
             return Ok(Some(Err(fenced())));
@@ -230,6 +246,7 @@ impl<W: Wal> Replica<W> {
 // Keep the gate until the driver finishes, even if the caller drops its
 // receiver while a barrier or proposal is outstanding.
 struct Client {
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
     reply: oneshot::Sender<Reply>,
     _gate: OwnedMutexGuard<()>,
 }
@@ -483,9 +500,14 @@ impl Cluster {
         gate: OwnedMutexGuard<()>,
         session: &mut Session,
         sql: impl Into<Query>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<oneshot::Receiver<Reply>, Diagnostic> {
         let (reply, rx) = oneshot::channel();
-        let client = Client { reply, _gate: gate };
+        let client = Client {
+            reply,
+            _gate: gate,
+            cancel,
+        };
         self.events
             .as_ref()
             .unwrap()
@@ -501,7 +523,7 @@ impl Cluster {
     ) -> Result<ResultSet, Diagnostic> {
         let gate = self.gate.clone().blocking_lock_owned();
         let decision = self
-            .submit(gate, session, sql)?
+            .submit(gate, session, sql, None)?
             .blocking_recv()
             .map_err(|_| fenced())??;
         *session = decision.session;
@@ -513,9 +535,23 @@ impl Cluster {
         session: &mut Session,
         sql: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
-        let gate = self.gate.clone().lock_owned().await;
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.execute_cancellable(session, sql, rx).await
+    }
+
+    pub async fn execute_cancellable(
+        &self,
+        session: &mut Session,
+        sql: impl Into<Query>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ResultSet, Diagnostic> {
+        let gate = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|v| *v) => return Err(session.cancel_statement()),
+            gate = self.gate.clone().lock_owned() => gate,
+        };
         let decision = self
-            .submit(gate, session, sql)?
+            .submit(gate, session, sql, Some(cancel))?
             .await
             .map_err(|_| fenced())??;
         *session = decision.session;
@@ -568,6 +604,14 @@ impl Replica<Journal> {
                     Err(_) => return Ok(()),
                 }
             };
+            if client
+                .as_ref()
+                .and_then(|c| c.cancel.as_ref())
+                .is_some_and(|rx| *rx.borrow())
+                && let Some(result) = self.cancel_barrier()
+            {
+                let _ = client.take().unwrap().reply.send(result);
+            }
             let progress = self.drive(|msg| {
                 // A full queue is packet loss. Raft retries on heartbeats.
                 peers[slot(msg.to)].send(msg);

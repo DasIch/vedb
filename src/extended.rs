@@ -181,8 +181,8 @@ impl Extended {
         db: &Server,
         state: &mut Session,
         pool: &Arc<Semaphore>,
-        tag: u8,
-        body: &[u8],
+        (tag, body): (u8, &[u8]),
+        cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), Failure> {
         let mut frame = Frame(body);
         match tag {
@@ -202,7 +202,9 @@ impl Extended {
                 }
                 let credit = retain(pool, body.len())?;
                 let (query, kind, parameter) = Query::prepare(sql, oid)?;
-                let set = db.execute_in(state, query.clone()).await?;
+                let set = db
+                    .execute_cancellable(state, query.clone(), cancel.clone())
+                    .await?;
                 self.statements.insert(
                     name.into(),
                     Arc::new(Prepared {
@@ -236,7 +238,10 @@ impl Extended {
                 let credit = retain(pool, name.len())?;
                 // PostgreSQL freezes a SELECT's statement snapshot at Bind.
                 let result = if statement.kind == Kind::Read {
-                    Some(db.execute_in(state, statement.query.bind(value)).await?)
+                    Some(
+                        db.execute_cancellable(state, statement.query.bind(value), cancel.clone())
+                            .await?,
+                    )
                 } else {
                     None
                 };
@@ -300,12 +305,17 @@ impl Extended {
                 if portal.result.is_none() {
                     // Hold pipeline writes until Sync so later errors roll back the group.
                     if kind == Kind::Insert && state.status() == b'I' {
-                        db.execute_in(state, "BEGIN").await?;
+                        db.execute_cancellable(state, "BEGIN", cancel.clone())
+                            .await?;
                         self.implicit = true;
                     }
                     portal.result = Some(
-                        db.execute_in(state, portal.statement.query.bind(portal.value))
-                            .await?,
+                        db.execute_cancellable(
+                            state,
+                            portal.statement.query.bind(portal.value),
+                            cancel.clone(),
+                        )
+                        .await?,
                     );
                     if matches!(kind, Kind::Begin | Kind::End) {
                         self.implicit = false;
@@ -314,7 +324,11 @@ impl Extended {
                 let set = portal.result.take().unwrap();
                 let scan = set.is_scan();
                 let steps = protocol::PortalSteps::new(set, portal.binary, limit);
-                portal.result = Some(crate::stream_steps(conn, scan, steps).await?.set);
+                let signal = (kind == Kind::Read).then_some(cancel);
+                let completed = crate::stream_steps(conn, scan, steps, signal)
+                    .await?
+                    .ok_or_else(|| state.cancel_statement())?;
+                portal.result = Some(completed.set);
                 if kind == Kind::End {
                     self.portals.clear();
                 }

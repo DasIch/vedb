@@ -1195,3 +1195,20 @@ fn isolated_old_leader_resumes_without_authority_after_transfer() {
     );
     assert_eq!(sim.sql(0, &mut Session::replica(), "select * from t"), [42]);
 }
+
+#[test]
+fn cancel_quorum_wait_keeps_writer_for_rollback() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table t(v int)");
+    sim.sql(leader, &mut session, "begin");
+    sim.sql(leader, &mut session, "insert into t values(42)");
+    sim.begin_query(leader, &mut session, "select * from t");
+    let cancelled = sim.members[leader].cancel_barrier().unwrap().unwrap();
+    assert_eq!(cancelled.reply.err().unwrap().code, "57014");
+    session = cancelled.session;
+    assert_eq!(session.status(), b'E');
+    sim.sql(leader, &mut session, "rollback");
+    assert!(sim.sql(leader, &mut session, "select * from t").is_empty());
+}
