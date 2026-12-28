@@ -128,6 +128,11 @@ impl Voter {
         self.is_follower() && self.node.raft.term == term && self.node.raft.leader_id == from
     }
 
+    pub(crate) fn probe_after_snapshot(&mut self, target: u64) {
+        self.node
+            .report_snapshot(target, raft::SnapshotStatus::Finish);
+    }
+
     pub(crate) fn transfer(&mut self, target: u64) {
         self.node.transfer_leader(target);
     }

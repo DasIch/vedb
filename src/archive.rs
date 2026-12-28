@@ -126,6 +126,21 @@ impl Archive {
     }
 }
 
+pub(crate) fn snapshot(
+    source: crate::core::ArchiveSource,
+    base: u64,
+    index: u64,
+) -> io::Result<Core> {
+    let archive = Archive::config(Some(source.cluster), Role::Restore)?;
+    if archive.history != source.history {
+        return Err(io::Error::other("foreign snapshot history"));
+    }
+    let budget = crate::config::restore_bytes()?;
+    let anchor = archive.load_bounded(base, budget)?;
+    let (core, _) = replay_to(&archive, anchor, Cut::Replay(Some(index)))?;
+    Ok(core)
+}
+
 fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
     if index > store.rl().hard_state().commit {
         return Ok(None);
