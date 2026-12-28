@@ -328,10 +328,10 @@ impl Cluster {
         path: &Path,
         identity: &mut String,
         store: &MemStorage,
-    ) -> io::Result<(Core, Option<Vec<u8>>)> {
+    ) -> io::Result<(u64, Option<Vec<u8>>)> {
         let seed = path.join("seed");
         if !seed.try_exists()? {
-            return Ok((Core::default(), None));
+            return Ok((0, None));
         }
         let file = std::fs::File::open(seed)?;
         let len = file.metadata()?.len();
@@ -364,7 +364,6 @@ impl Cluster {
         {
             return Err(io::Error::other("restored archive history mismatch"));
         }
-        let core = Core::restore_into(index, &image, heap_file::open(path)?)?;
         // Preserve page LSNs and writer IDs, but discard all source Raft membership.
         let mut snapshot = raft::eraftpb::Snapshot::default();
         let meta = snapshot.mut_metadata();
@@ -375,7 +374,7 @@ impl Cluster {
             .wl()
             .apply_snapshot(snapshot)
             .map_err(io::Error::other)?;
-        Ok((core, Some(image)))
+        Ok((index, Some(image)))
     }
 
     pub fn open(
@@ -401,12 +400,14 @@ impl Cluster {
         let listener = TcpListener::bind(address)?;
         let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
         let (id, mut identity) = peers.identity(path, id, cluster, bootstrap)?;
-        let (core, seed) = Self::load_seed(path, &mut identity, &store)?;
+        let (index, seed) = Self::load_seed(path, &mut identity, &store)?;
         let journal = Journal::open_member(path, &store, Some(&identity))?;
-        let core = if seed.is_none() {
-            Core::with_pages(heap_file::open(path)?)
-        } else {
-            core
+        // Seed replay may evict and write pages. Hold the journal directory
+        // lock before touching any shared data file.
+        let pages = heap_file::open(path)?;
+        let core = match &seed {
+            Some(image) => Core::restore_into(index, image, pages)?,
+            None => Core::with_pages(pages),
         };
         let archive = crate::archive::start(&store, Some(cluster), seed)?;
         let mut replica = Replica::recover(id, store, journal)?;
@@ -418,6 +419,7 @@ impl Cluster {
         replica.node.core = core;
         // Replay committed membership before accepting packets or ticking.
         replica.drive(|_| {})?;
+        replica.node.core.sync_heap(SyncPoint::EndOfRecovery)?;
         if replica.joining() {
             eprintln!(
                 "Member {id} waiting for surviving Raft quorum to authorize replacement and catch-up"

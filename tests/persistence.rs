@@ -181,3 +181,46 @@ fn reopen_while_spawning_children() {
         }
     });
 }
+
+#[test]
+fn only_exact_committed_images_are_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Database::open(dir.path()).unwrap();
+    let heap = dir.path().join("heap.v1");
+    let mut db = open();
+    db.execute("create table t(v int)").unwrap();
+    db.execute("insert into t values(19)").unwrap();
+    let pending = db.execute("select * from t").unwrap();
+    drop(db);
+    // A surviving cursor can evict frames and must keep the file exclusive.
+    assert!(Database::open(dir.path()).is_err());
+    assert_eq!(rows(pending), [19]);
+    drop(open());
+    let image = fs::read(&heap).unwrap();
+    assert_eq!(image.len(), 4096);
+    let mut stale = image.clone();
+    stale[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut torn = image.clone();
+    torn[4095] ^= 1;
+    for damaged in [stale, torn, image[..2048].to_vec(), vec![]] {
+        fs::write(&heap, damaged).unwrap();
+        let mut db = open();
+        assert_eq!(fs::read(&heap).unwrap(), image);
+        assert_eq!(rows(db.execute("select * from t").unwrap()), [19]);
+        assert!(
+            db.execute("show vedb_heap")
+                .unwrap()
+                .text
+                .unwrap()
+                .contains("writes=1 reused=0")
+        );
+    }
+    let mut db = open();
+    assert!(
+        db.execute("show vedb_heap")
+            .unwrap()
+            .text
+            .unwrap()
+            .contains("writes=0 reused=1")
+    );
+}

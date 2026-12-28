@@ -1,7 +1,7 @@
 //! SQL and persistence shared by standalone and clustered servers. Only publish a decision after its
 //! proposal has been flushed, committed and applied.
 use crate::{
-    core::{Core, Session, outcome},
+    core::{Core, Session, buffer::SyncPoint, outcome},
     journal::{Journal, Wal, encode},
     sql::{Diagnostic, Query, ResultSet},
     voter::{Output, Voter},
@@ -189,6 +189,7 @@ struct Node<W> {
 impl<W: Wal> Node<W> {
     fn recover(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
         let mut node = Self::campaign(store, journal, core)?;
+        node.core.sync_heap(SyncPoint::EndOfRecovery)?;
         node.abort_unfinished()?;
         Ok(node)
     }
@@ -247,6 +248,7 @@ impl<W: Wal> Node<W> {
                 .apply_committed(entry.index, &entry.data)
                 .map_err(io::Error::other)?;
         }
+        self.core.sync_heap(SyncPoint::AppliedBatch)?;
         self.voter.applied();
         Ok(())
     }

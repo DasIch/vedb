@@ -274,18 +274,31 @@ budget must fit in the heap cache. All SQL sessions share one pool.
 Multi-page scans recycle cold frames first. A pin protects an image while
 the server inspects it and is released before waiting on a client.
 
-On startup each voter creates an anonymous buffered file in its data
-directory and rebuilds the heap from its seed and committed journal.
-Writeback can include provisional rows whose redo has committed to Raft.
-SQL visibility still depends on the transaction outcome. A failed
-writeback leaves the dirty frame resident. An I/O error during apply
-stops the voter and requires restart. A failed scan never completes
-successfully with truncated results. The cache bounds resident heap
-images only. The log, catalog, page directory, slot ownership, kernel
-file cache and offline archive replay consume additional memory.
+Each voter keeps a private buffered `heap.v1` file in the data directory.
+Protect it like the journal. Embedded callers must release streaming
+results before reopening that directory. Startup replays the verified
+seed and committed journal. It reuses exact page matches and rewrites
+missing, stale or torn pages locally before serving. Keep all journal
+segments and any seed, even after a successful heap sync.
+
+Only committed Raft entries can dirty pages, including provisional
+inserts. Follower restart preserves open writers. A new primary replicates
+aborts for unresolved writers before serving SQL. Reloads check the page
+LSN and CRC32 against the committed image. A failed write leaves its dirty
+frame resident. I/O errors during apply stop the voter and require restart.
+A failed scan never completes successfully with truncated results. The
+cache bounds resident heap images only. The log, catalog, page directory,
+slot ownership, kernel file cache and offline archive replay consume
+additional memory.
 
 `SHOW vedb_heap` reports local page counts, current and peak resident
 and dirty frames, current pins, evictions, reads and writes since startup.
+`reused` counts exact matches during recovery. `syncs` counts successful
+heap syncs, grouped at seed restore, end of recovery and each apply batch
+that brings pending page images to at least 256. `first_images` counts the
+first committed image of each page per group, even across evictions.
+[Recovery details](docs/adr/013-recovery-and-torn-writes.md#local-heap-repair)
+describe the file format and restart boundary.
 After building, run `python3 tests/diff_heap.py` with the visibility test
 dependencies. It compares all acknowledged inserts across a process kill
 with a two-frame cache and prints dirty debt and hot-read p99 during scans.

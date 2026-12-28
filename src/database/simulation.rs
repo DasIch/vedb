@@ -19,6 +19,7 @@ pub(super) struct Disk {
     pub(super) remaining: Option<u64>,
     pub(super) limit: Option<u64>,
     buffered: Vec<u8>,
+    syncs: usize,
     fault: Fault,
 }
 
@@ -45,6 +46,7 @@ impl Wal for Disk {
             return Err(io::Error::other("flush failed"));
         }
         self.durable.append(&mut self.buffered);
+        self.syncs += 1;
         if matches!(self.fault, Fault::LostSyncCompletion) {
             return Err(io::Error::other("lost flush completion"));
         }
@@ -247,6 +249,9 @@ fn short_wal_writes_never_release_heap_writeback() {
     };
     struct UnexpectedWrite;
     impl Backing for UnexpectedWrite {
+        fn sync(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
         fn read(&self, _: usize, _: &mut Page) -> Result<(), &'static str> {
             panic!("only the committed table should be resident");
         }
@@ -323,4 +328,28 @@ fn commit_position_survives_fences_but_never_crosses_sessions() {
     node.persist(decision.proposal.unwrap()).unwrap();
     assert_eq!(show(&mut node, &mut Session::default()), "none");
     assert_eq!(show(&mut node, &mut writer), "none");
+}
+
+#[test]
+fn one_sync_covers_all_images_in_a_ready() {
+    // Construct a sequence of eight physical images without driving the
+    // voter between proposals. Normal SQL admission still serializes writes.
+    let mut node = boot(vec![]);
+    let mut source = boot(vec![]);
+    let mut session = Session::default();
+    let before = node.journal.syncs;
+    for i in 0..8 {
+        let sql = format!("create table t{i}(v int)");
+        let redo = source.decide(&session, sql.as_str()).proposal.unwrap();
+        run(&mut source, &mut session, &sql);
+        node.voter.propose(redo).unwrap();
+    }
+    let output = node.flush_ready().unwrap().unwrap();
+    assert_eq!(output.committed.len(), 8);
+    assert_eq!(node.journal.syncs - before, 1);
+    node.apply(output).unwrap();
+    let expected = source.core.checkpoint(65536).unwrap();
+    assert_eq!(node.core.checkpoint(65536).unwrap(), expected);
+    let repaired = boot(node.journal.durable);
+    assert_eq!(repaired.core.applied, node.core.applied + 1);
 }
