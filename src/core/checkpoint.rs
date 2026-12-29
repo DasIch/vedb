@@ -153,6 +153,7 @@ impl Core {
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
+        let mut namespace_active = false;
         let mut access_active = false;
         let mut last_root = None;
         let mut previous = 0;
@@ -165,6 +166,14 @@ impl Core {
             let writer = word(&mut catalog)?;
             let (&len, rest) = catalog.split_first().ok_or_else(invalid)?;
             let (body, rest) = rest.split_at_checked(len as usize).ok_or_else(invalid)?;
+            if writer == u64::MAX {
+                let change = namespace::Change::decode(body).map_err(io::Error::other)?;
+                heap.apply_namespace(version, change, false)
+                    .map_err(io::Error::other)?;
+                namespace_active = true;
+                catalog = rest;
+                continue;
+            }
             let row = Change::decode(body).map_err(io::Error::other)?;
             access_active |= row.has_access();
             if row.before.is_empty() {
@@ -205,6 +214,7 @@ impl Core {
         Ok(Self {
             applied: position,
             activated,
+            namespace_active,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
             typed_active,

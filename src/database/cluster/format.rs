@@ -6,6 +6,7 @@ use raft::eraftpb::MessageType;
 
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
 const CATALOG: u32 = 1001;
+const NAMESPACE: u32 = 1005;
 const TYPED: u32 = 1003;
 const ACCESS: u32 = 1002;
 const READER: u64 = 1;
@@ -18,6 +19,7 @@ pub(super) struct Rollout {
     // One acknowledgment per physical slot, scoped to the complete member
     // identity, leader term and exact pre-activation prefix.
     access_readers: [Option<(u64, u64)>; 3],
+    namespace_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
     catalog_readers: [Option<(u64, u64)>; 3],
     acknowledgments: [Option<(u64, u64, u64)>; 3],
@@ -72,7 +74,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, TYPED) == Some(PROTECTED) {
+    if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
+        b"VEDA"
+    } else if catalog_support(msg, TYPED) == Some(PROTECTED) {
         b"VED8"
     } else if catalog_support(msg, ACCESS) == Some(PROTECTED) {
         b"VED7"
@@ -106,6 +110,10 @@ impl<W: Wal> Replica<W> {
             return false;
         };
         let core = &self.node.core;
+        if matches!(cmd, Command::Database(..)) {
+            return core.namespace_active
+                || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
         if cmd.typed()
             && !core.typed_active
             && !self.readers_ready(term, &self.rollout.typed_readers)
@@ -144,12 +152,21 @@ impl<W: Wal> Replica<W> {
         } else {
             READER
         };
+        use crate::core::redo::{Command, decode};
+        let namespace = self.node.core.namespace_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| matches!(decode(&e.data), Ok(Command::Database(..))));
+        msg.mut_unknown_fields().remove(NAMESPACE);
+        msg.mut_unknown_fields()
+            .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
         let typed =
             self.node.core.typed_active || msg.entries.iter().any(|e| typed_change(&e.data));
         msg.mut_unknown_fields().remove(TYPED);
         msg.mut_unknown_fields()
             .add_varint(TYPED, if typed { PROTECTED } else { READER });
-        let mut catalog_active = self.node.core.catalog_active;
+        let mut catalog_active = namespace || self.node.core.catalog_active;
         let mut access_active = self.node.core.access_active;
         for change in msg.entries.iter().filter_map(|e| catalog_change(&e.data)) {
             catalog_active = true;
@@ -177,6 +194,11 @@ impl<W: Wal> Replica<W> {
                 ACCESS,
                 self.node.core.access_active,
                 &mut self.rollout.access_readers,
+            ),
+            (
+                NAMESPACE,
+                self.node.core.namespace_active,
+                &mut self.rollout.namespace_readers,
             ),
             (
                 TYPED,

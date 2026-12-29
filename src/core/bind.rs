@@ -10,6 +10,7 @@ pub(super) enum Bound {
     Begin,
     Commit,
     Rollback,
+    Database(namespace::Change),
     Catalog(Change),
     Empty,
     Scalar(sql::Value, String),
@@ -59,7 +60,8 @@ impl Heap {
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
-            Statement::Access(..)
+            Statement::Database(..)
+            | Statement::Access(..)
             | Statement::Drop(..)
             | Statement::Rename(..)
             | Statement::Create(..)
@@ -119,6 +121,11 @@ impl Heap {
                 let bytes = tuple::Encoded::new(&last, &fields, row)?;
                 Bound::Insert(id, last, bytes)
             }
+            Statement::Database(t, create) => Bound::Database(self.namespaces.bind(
+                session,
+                query[t].to_ascii_lowercase(),
+                create,
+            )?),
             Statement::Create(t, c) => {
                 let after = query[t.clone()].to_ascii_lowercase();
                 if self.lookup(database, &after, owner).is_some() {

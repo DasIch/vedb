@@ -62,6 +62,7 @@ pub mod simple;
 pub(crate) use expression::Value;
 
 pub(crate) enum Statement {
+    Database(Span, bool),
     Access(Access),
     Lock(Span, Mode, bool),
     Blockers(u32),
@@ -166,6 +167,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         }
         ["grant" | "revoke" | "alter", ..] => {
             access::parse(sql, &tokens, &spans).ok_or_else(|| unsupported(&span))?
+        }
+        ["create" | "drop", "database", t] if typed::identifier(t) => {
+            Statement::Database(at(2), tokens[0] == "create")
         }
         ["drop", "table", t] if name(t) => Statement::Drop(at(2)),
         ["select", "$1"] => Statement::Parameter(at(1), false),

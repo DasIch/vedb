@@ -167,3 +167,16 @@ to standalone databases.
 Replace legacy `VEDB_ARCHIVE_*_NETRC` settings with [AWS SDK credentials](backups.md#s3-access).
 Older binaries ignore the [SQL authentication marker](server.md#rotate-credentials)
 and cannot open TLS peer identity files. Keep clients disconnected during a rollback.
+
+## Database namespaces
+
+Upgrade every voter and recovery reader before issuing `CREATE DATABASE`.
+The first proposal requires namespace reader acknowledgments from both peers
+in the current term. A missing acknowledgment can cause `0A000`. The first
+append and subsequent traffic after application use VEDA. Catalog checkpoints
+record database creation and retirement in commit order.
+
+The last safe downgrade point precedes that first proposal, including on
+standalone installations. Dropping every new database does not reverse the
+switch. Keep the upgraded tools, verify restore across the first CREATE and
+publish a fresh base.

@@ -25,7 +25,7 @@ async fn operator_socket_transfers_between_live_voters() {
         }
         break (temp, paths, nodes);
     };
-    let database = DatabaseId::default();
+    let database = vedb::DatabaseId::default();
     let check = async {
         let (old, mut idle) = 'election: loop {
             for (i, db) in nodes.iter().enumerate() {

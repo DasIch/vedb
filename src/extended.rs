@@ -377,7 +377,12 @@ impl Extended {
                 if portal.result.is_some()
                     && matches!(
                         kind,
-                        Kind::Ddl | Kind::Insert | Kind::Begin | Kind::Lock | Kind::Setting
+                        Kind::Database
+                            | Kind::Ddl
+                            | Kind::Insert
+                            | Kind::Begin
+                            | Kind::Lock
+                            | Kind::Setting
                     )
                 {
                     return Err(error("55000", "portal cannot be run again").into());

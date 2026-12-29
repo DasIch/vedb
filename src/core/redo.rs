@@ -6,11 +6,13 @@ const AUTO: u8 = 1;
 const PROVISIONAL: u8 = 2;
 const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
+const DATABASE: u8 = 34;
 const CATALOG: u8 = 32;
 const PENDING_CATALOG: u8 = 33;
 
 pub(crate) enum Command<'a> {
     Noop,
+    Database(super::namespace::Change),
     Catalog(Change, Option<u64>),
     Outcome(u64, bool),
     Image(DatabaseId, u64, &'a [u8], Option<u64>),
@@ -32,13 +34,21 @@ impl Command<'_> {
     pub(crate) fn is_commit(&self) -> bool {
         matches!(
             self,
-            Self::Catalog(_, None) | Self::Outcome(_, true) | Self::Image(_, _, _, None)
+            Self::Database(_)
+                | Self::Catalog(_, None)
+                | Self::Outcome(_, true)
+                | Self::Image(_, _, _, None)
         )
     }
 
     pub(super) fn encode(self) -> Vec<u8> {
         match self {
             Self::Noop => vec![],
+            Self::Database(change) => {
+                let mut data = vec![VERSION, DATABASE];
+                change.encode(&mut data);
+                data
+            }
             Self::Catalog(change, writer) => {
                 let mut data = vec![
                     VERSION,
@@ -124,7 +134,7 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         } else {
             inner
         };
-        if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT | CATALOG, ..]) {
+        if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT | CATALOG | DATABASE, ..]) {
             return Err("invalid timed commit");
         }
         return Ok((Some(word(time)), inner));
@@ -139,6 +149,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
         [] | ACTIVATE => Ok(Command::Noop),
+        [VERSION, DATABASE, body @ ..] => {
+            Ok(Command::Database(super::namespace::Change::decode(body)?))
+        }
         [VERSION, CATALOG, body @ ..] => Ok(Command::Catalog(Change::decode(body)?, None)),
         [VERSION, PENDING_CATALOG, body @ ..] if body.len() >= 8 => Ok(Command::Catalog(
             Change::decode(&body[8..])?,

@@ -167,6 +167,7 @@ impl<W: Wal> Replica<W> {
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
             let was_active = self.node.core.activated;
+            let had_namespace = self.node.core.namespace_active;
             let had_typed = self.node.core.typed_active;
             let had_catalog = self.node.core.catalog_active;
             let had_access = self.node.core.access_active;
@@ -199,6 +200,7 @@ impl<W: Wal> Replica<W> {
             }
             if !was_active && self.node.core.activated
                 || !had_catalog && self.node.core.catalog_active
+                || !had_namespace && self.node.core.namespace_active
                 || !had_typed && self.node.core.typed_active
                 || !had_access && self.node.core.access_active
             {
@@ -291,10 +293,16 @@ struct Client {
     _gate: OwnedMutexGuard<()>,
 }
 
+struct Admission {
+    epoch: (u64, u64),
+    database: Option<(crate::DatabaseId, Arc<()>)>,
+}
+
 enum Event {
     Admit {
         replica: bool,
-        reply: oneshot::Sender<Option<(u64, u64)>>,
+        name: String,
+        reply: oneshot::Sender<Option<Admission>>,
     },
     Transfer(u64, oneshot::Sender<transfer::ResultCode>),
     Handoff(oneshot::Sender<io::Result<Vec<u8>>>),
@@ -523,17 +531,17 @@ impl Cluster {
     }
 
     pub fn admit_in(&self, replica: bool, database: crate::DatabaseId) -> Option<Session> {
-        self.admission(replica)?
+        self.admission(replica, "postgres".into())?
             .blocking_recv()
             .ok()?
-            .map(|epoch| Self::session(replica, database, epoch))
+            .map(|admitted| Self::session(replica, database, admitted.epoch))
     }
 
     pub async fn admit_async(&self, replica: bool, database: crate::DatabaseId) -> Option<Session> {
-        self.admission(replica)?
+        self.admission(replica, "postgres".into())?
             .await
             .ok()?
-            .map(|epoch| Self::session(replica, database, epoch))
+            .map(|admitted| Self::session(replica, database, admitted.epoch))
     }
 
     fn session(replica: bool, database: crate::DatabaseId, epoch: (u64, u64)) -> Session {
@@ -543,11 +551,34 @@ impl Cluster {
         session
     }
 
-    fn admission(&self, replica: bool) -> Option<oneshot::Receiver<Option<(u64, u64)>>> {
+    pub async fn connect(&self, replica: bool, name: String) -> Option<Option<Session>> {
+        // A successful DROP must apply before a new lease can be issued.
+        let _gate = if name == "postgres" {
+            None
+        } else {
+            Some(self.gate.lock().await)
+        };
+        let admitted = self.admission(replica, name)?.await.ok()??;
+        Some(admitted.database.map(|(id, lease)| {
+            let mut session = Self::session(replica, id, admitted.epoch);
+            session.lease = Some(lease);
+            session
+        }))
+    }
+
+    fn admission(
+        &self,
+        replica: bool,
+        name: String,
+    ) -> Option<oneshot::Receiver<Option<Admission>>> {
         let (reply, rx) = oneshot::channel();
         self.events
             .as_ref()?
-            .try_send(Event::Admit { replica, reply })
+            .try_send(Event::Admit {
+                replica,
+                name,
+                reply,
+            })
             .ok()?;
         Some(rx)
     }
@@ -629,7 +660,11 @@ impl Replica<Journal> {
                 None
             } else {
                 match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                    Ok(Event::Admit { replica, reply }) => {
+                    Ok(Event::Admit {
+                        replica,
+                        name,
+                        reply,
+                    }) => {
                         let voter = &self.node.voter;
                         let available = if replica {
                             voter.is_follower() && voter.has_leader()
@@ -638,8 +673,12 @@ impl Replica<Journal> {
                         };
                         let epoch = (voter.leader_term().unwrap_or_default(), self.generation);
                         let _ = reply.send(
-                            (available && !self.joining() && !voter.retired(voter.id()))
-                                .then_some(epoch),
+                            (available && !self.joining() && !voter.retired(voter.id())).then(
+                                || Admission {
+                                    epoch,
+                                    database: self.node.core.connect(&name),
+                                },
+                            ),
                         );
                         None
                     }
@@ -690,7 +729,10 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let magic = length;
-    if !matches!(&magic, b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8") {
+    if !matches!(
+        &magic,
+        b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8" | b"VEDA"
+    ) {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;
