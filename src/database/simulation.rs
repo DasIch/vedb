@@ -5,7 +5,7 @@ use crate::journal::replay_segment;
 use hegel::{TestCase, generators as gs};
 
 #[derive(Clone, Copy, Debug, Default)]
-enum Fault {
+pub(super) enum Fault {
     #[default]
     None,
     TornAppend(usize),
@@ -20,7 +20,7 @@ pub(super) struct Disk {
     pub(super) limit: Option<u64>,
     buffered: Vec<u8>,
     syncs: usize,
-    fault: Fault,
+    pub(super) fault: Fault,
 }
 
 impl Wal for Disk {
