@@ -37,6 +37,8 @@ pub struct Locks {
     owner: Owner,
     auth: Option<Arc<crate::auth::Auth>>,
     pub pending: Cursor<Vec<u8>>,
+    #[cfg(test)]
+    after_update_page: Option<Box<dyn FnMut(bool) + Send + Sync>>,
 }
 
 impl Locks {
@@ -46,6 +48,8 @@ impl Locks {
             auth: None,
             owner: Owner(pid),
             pending: Cursor::default(),
+            #[cfg(test)]
+            after_update_page: None,
         }
     }
 
@@ -251,7 +255,19 @@ impl Locks {
             let mut previous = set;
             let result = loop {
                 let batch = query.clone().update_batch(previous);
-                match db.execute_cancellable(state, batch, cancel.clone()).await {
+                let result = db.execute_cancellable(state, batch, cancel.clone()).await;
+                #[cfg(test)]
+                if let Ok(page) = &result
+                    && let Some(hook) = &mut self.after_update_page
+                {
+                    hook(page.has_update_candidates());
+                }
+                // A provisional page is durable but the outcome is still
+                // undecided. Honor cancellation until we submit COMMIT.
+                if result.is_ok() && state.status() == b'T' && *cancel.borrow() {
+                    break Err(state.cancel_statement());
+                }
+                match result {
                     Ok(next) if next.has_update_candidates() => previous = next,
                     result => break result,
                 }

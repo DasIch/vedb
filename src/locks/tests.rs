@@ -610,3 +610,92 @@ async fn batched_update_returns_one_tag_and_one_outcome() {
     }
     task.abort();
 }
+
+#[tokio::test]
+async fn batched_update_interruptions_preserve_one_outcome() {
+    use crate::cancel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut local = Database::open(dir.path()).unwrap();
+    local.execute("create table t(v int)").unwrap();
+    for i in 0..66 {
+        local
+            .execute(&format!("insert into t values({i})"))
+            .unwrap();
+    }
+    let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(local))));
+    let (backend, key) = cancel::Backend::register().unwrap();
+    let mut locks = Locks::new(Manager::default(), backend.pid());
+    let mut state = Session::default();
+    let sql = "update t set v=100";
+    for (statement, cancel_at, code, pages) in [
+        (sql, Some(1), "57014", 1),
+        (sql, Some(2), "57014", 2),
+        // The first page holds 64 rows. Row 65 triggers the split and
+        // row 66 fails only when the second page is produced.
+        ("update t set v=100/(65-v)", None, "22012", 1),
+    ] {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        locks.after_update_page = Some(Box::new(move |more| {
+            let page = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(more, page == 1);
+            if cancel_at == Some(page) {
+                cancel::request(key);
+            }
+        }));
+        let error = locks
+            .execute(
+                &mut tokio::io::empty(),
+                &db,
+                &mut state,
+                statement.into(),
+                backend.begin(),
+                false,
+            )
+            .await
+            .err()
+            .unwrap();
+        backend.finish();
+        assert_eq!(error.code, code);
+        assert_eq!(seen.load(Ordering::SeqCst), pages);
+        assert_eq!(state.status(), b'I');
+        assert!(!locks.manager.graph.lock().unwrap().release(locks.owner));
+        for session in [&mut state, &mut Session::default()] {
+            let mut rows = db
+                .execute_in(session, "select v from t order by v")
+                .await
+                .unwrap();
+            let mut values = [0; 66];
+            assert_eq!(rows.pull(&mut values).unwrap(), values.len());
+            assert!(values.into_iter().eq(0..66));
+        }
+    }
+
+    // Drop the receiving socket. No bytes are emitted for UPDATE until
+    // COMMIT has applied, so the first failed write loses CommandComplete.
+    locks.after_update_page = None;
+    let (mut client, peer) = tokio::io::duplex(1);
+    drop(peer);
+    let error = crate::query(
+        &mut client,
+        sql,
+        db.clone(),
+        &mut state,
+        &backend,
+        &mut locks,
+        &Arc::new(Semaphore::new(0)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(state.status(), b'I');
+    assert!(!locks.manager.graph.lock().unwrap().release(locks.owner));
+    drop(db);
+    let mut reopened = Database::open(dir.path()).unwrap();
+    let mut rows = reopened.execute("select v from t order by v").unwrap();
+    let mut values = [0; 66];
+    assert_eq!(rows.pull(&mut values).unwrap(), 66);
+    assert_eq!(values, [100; 66]);
+}
