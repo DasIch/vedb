@@ -24,11 +24,13 @@ mod plan;
 mod scan;
 mod sequence;
 mod session;
+mod snapshot;
 use bind::Bound;
 pub(crate) use scan::Rows;
 use scan::Scan;
 pub use session::Session;
 use session::State;
+use snapshot::Snapshot;
 
 type InvalidRedo = &'static str;
 
@@ -115,6 +117,7 @@ pub(crate) struct Core {
 struct Heap {
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
+    snapshots: Vec<std::sync::Weak<Snapshot>>,
     updates: update::Versions,
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
     open: BTreeSet<u64>,
@@ -359,6 +362,9 @@ impl Heap {
             self.writers
                 .insert((database, id, count(&page) - 1), writer);
         }
+        if writer.is_none() && !new && count(&page) > prior_count {
+            self.record_append(id, prior_count);
+        }
         if new {
             self.register_page(database, id, &page)?;
         }
@@ -374,7 +380,8 @@ impl Heap {
     ) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
-        if self.namespaces.expired(current.database)
+        if current.snapshot.as_ref().is_some_and(|s| s.expired(core))
+            || self.namespaces.expired(current.database)
             || current
                 .state
                 .writer()
@@ -382,6 +389,8 @@ impl Heap {
         {
             return Decision {
                 session: Session {
+                    snapshot: None,
+                    repeatable: false,
                     last_commit: None,
                     state: State::Idle,
                     lease: current.lease.clone(),
@@ -418,6 +427,8 @@ impl Heap {
                 };
                 Decision {
                     session: Session {
+                        snapshot: None,
+                        repeatable: false,
                         last_commit: None,
                         state,
                         term: 0,

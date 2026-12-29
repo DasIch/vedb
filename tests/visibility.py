@@ -1,4 +1,4 @@
-"""Differential READ COMMITTED schedules using libpq's simple query protocol."""
+"""Differential transaction isolation schedules using libpq's simple query protocol."""
 
 import itertools
 import json
@@ -77,7 +77,8 @@ def execute(conn, sql):
 
 
 def compare(targets, trace, table, seed=None):
-    records = [dict(target=name, isolation="READ COMMITTED", seed=seed, build=BUILD, events=[])
+    isolation = "REPEATABLE READ" if any(q == RR for _, q in trace) else "READ COMMITTED"
+    records = [dict(target=name, isolation=isolation, seed=seed, build=BUILD, events=[])
                for name in ("postgres", "vedb")]
     connections = []
     try:
@@ -159,6 +160,30 @@ def small_schedules():
         yield trace
 
 
+RR = "BEGIN ISOLATION LEVEL REPEATABLE READ"
+
+
+def repeatable():
+    yield 0, "INSERT INTO {} VALUES (1)"
+    yield 1, "INSERT INTO {} VALUES (2)"
+    for who in (0, 1):
+        yield who, RR
+        yield who, READ
+    # Both transactions observe both rows, then change disjoint rows.
+    yield 0, "UPDATE {} SET v=3 WHERE v=1"
+    yield 1, "UPDATE {} SET v=4 WHERE v=2"
+    yield 1, "COMMIT"
+    yield 0, READ + " WHERE v=2"
+    yield 0, "COMMIT"
+    yield 1, READ
+    yield 0, RR
+    yield 0, READ
+    yield 1, "UPDATE {} SET v=5 WHERE v=3"
+    yield 0, "UPDATE {} SET v=6 WHERE v=3"
+    yield 0, "ROLLBACK"
+    yield 0, READ
+
+
 def reverse_commit():
     return [(0, BEGIN), (0, "INSERT INTO {} VALUES (1)"),
             (1, BEGIN), (1, "INSERT INTO {} VALUES (2)"),
@@ -169,6 +194,9 @@ if __name__ == "__main__":
     BUILD = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     with servers() as targets:
         check_relation_errors(targets)
+        check(targets, "repeatable", list(repeatable()))
+        check(targets, "rrreverse", [(who, RR if query == BEGIN else query)
+                                     for who, query in reverse_commit()])
         check(targets, "reverse", reverse_commit())
         for index, trace in enumerate(small_schedules()):
             check(targets, f"small{index}", trace)

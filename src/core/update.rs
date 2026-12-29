@@ -25,14 +25,26 @@ pub(super) struct Write {
 impl Heap {
     // Resolve at the statement frontier, including for own writes made
     // after a suspended portal began. A rollback hides the whole batch.
-    pub(super) fn version(&self, home: Home, owner: Option<u64>, frontier: u64) -> Home {
+    pub(super) fn version(
+        &self,
+        home: Home,
+        owner: Option<u64>,
+        frontier: u64,
+        command: u64,
+    ) -> Home {
         if let Some(chain) = self.updates.targets.get(&home) {
             for &(id, slot) in chain.iter().rev() {
                 let batch = &self.updates.batches[&id];
                 let lsn = self.pages.lsn(id);
-                if lsn <= frontier && batch.writer.is_none_or(|writer| {
-                    owner == Some(writer) || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
-                }) {
+                if lsn <= command
+                    && match batch.writer {
+                        None => lsn <= frontier,
+                        Some(writer) => {
+                            owner == Some(writer)
+                                || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
+                        }
+                    }
+                {
                     return (id, slot);
                 }
             }
@@ -43,7 +55,7 @@ impl Heap {
     pub(super) fn update(
         &mut self,
         table: Relation,
-        owner: Option<u64>,
+        session: &Session,
         request: &sql::Query,
         mut plan: sql::typed::Plan,
     ) -> Result<Write, Diagnostic> {
@@ -53,6 +65,9 @@ impl Heap {
             position: 0,
         };
         let db = table.0;
+        let owner = session.state.writer();
+        let pin = session.snapshot.as_deref();
+        let frontier = pin.map_or(u64::MAX, |s| s.frontier);
         let mut page = Box::new([0; SIZE]);
         page[10..HEADER].copy_from_slice(
             &self.pages.pin(db, table.1, true).map_err(storage_error)?[10..HEADER],
@@ -60,11 +75,10 @@ impl Heap {
         page[9] = 0x80;
         let mut homes = Vec::new();
         let mut visit = |heap: &mut Self, home: Home| -> Result<(), Diagnostic> {
-            let (id, slot) = home;
-            if !heap.visible_version(heap.writers.get(&(db, id, slot)).copied(), owner) {
+            if !heap.visible_insert(db, home, owner, frontier, pin) {
                 return Ok(());
             }
-            let (target, i) = heap.version(home, owner, u64::MAX);
+            let (target, i) = heap.version(home, owner, frontier, u64::MAX);
             let pin = heap.pages.pin(db, target, true).map_err(storage_error)?;
             let row = tuple::read(&pin, i, &plan.output).map_err(storage_error)?;
             if request.probe {
@@ -75,6 +89,15 @@ impl Heap {
                 let Some(row) = plan.project(&row)? else {
                     return Ok(());
                 };
+                if session.snapshot.is_some()
+                    && (target, i) != heap.version(home, owner, u64::MAX, u64::MAX)
+                {
+                    return Err(Diagnostic {
+                        code: "40001",
+                        message: "could not serialize access due to concurrent update",
+                        position: 0,
+                    });
+                }
                 // Synchronous embedded calls have no asynchronous lock
                 // manager. Fail closed if a different writer owns this row.
                 if request.candidates.is_none()

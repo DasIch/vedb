@@ -58,7 +58,7 @@ fn command(text: &str, offset: usize) -> Result<Command<'_>, Diagnostic> {
         begin: false,
     };
     match parse(text) {
-        Ok(syntax) => item.begin = matches!(syntax.statement, Statement::Begin),
+        Ok(syntax) => item.begin = matches!(syntax.statement, Statement::Begin(_)),
         // Invalid setting values are runtime failures. Preserve successful
         // earlier tags and the effects of any intervening COMMIT.
         Err(e) if e.code == "22023" => (),

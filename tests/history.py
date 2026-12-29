@@ -10,7 +10,67 @@ class Violation(AssertionError):
         super().__init__(reason)
 
 
+def check_repeatable(history):
+    # Row identity is the insertion event. Keep the last modifying event
+    # even when an UPDATE writes the same value again.
+    committed = {}
+    pending = {}
+    snapshots = {}
+    failed = set()
+    end = -1
+    for i, event in enumerate(history["events"]):
+        if event["ambiguous"] or not end < event["invoke"] < event["complete"]:
+            raise ValueError("repeatable schedules require ordered, definite results")
+        end = event["complete"]
+        who, sql = event["session"], event["sql"].upper()
+        if sql.startswith("BEGIN"):
+            pending.setdefault(who, {})
+            continue
+        if sql in ("ROLLBACK", "COMMIT"):
+            if sql == "COMMIT" and who not in failed:
+                committed.update(pending.get(who, {}))
+            pending.pop(who, None)
+            snapshots.pop(who, None)
+            failed.discard(who)
+            continue
+        if who in failed:
+            if event["sqlstate"] != "25P02":
+                raise Violation(i, "expected aborted transaction")
+            continue
+        view = committed
+        writes = committed
+        if who in pending:
+            writes = pending[who]
+            view = snapshots.setdefault(who, committed.copy()) | writes
+        expected = None
+        changes = {}
+        if sql.startswith("INSERT"):
+            changes[i] = (i, int(re.search(r"VALUES *\((-?\d+)\)", sql)[1]))
+        elif sql.startswith("UPDATE"):
+            value, old = map(int, re.fullmatch(r"UPDATE T SET V=(-?\d+) WHERE V=(-?\d+)", sql).groups())
+            for key, row in view.items():
+                if row[1] == old:
+                    if key not in writes and committed[key] != row:
+                        expected = "40001"
+                    changes[key] = (i, value)
+        elif sql.startswith("SELECT"):
+            predicate = re.fullmatch(r"SELECT V FROM T(?: WHERE V=(-?\d+))?", sql)[1]
+            rows = sorted(v for _, v in view.values() if predicate is None or v == int(predicate))
+            if rows != sorted(event["rows"]):
+                raise Violation(i, f"impossible read by {who}, expected {rows}")
+        else:
+            raise ValueError(sql)
+        if expected != event["sqlstate"]:
+            raise Violation(i, f"unexpected SQLSTATE, expected {expected}")
+        if expected:
+            failed.add(who)
+        else:
+            writes.update(changes)
+
+
 def check(history):
+    if history["isolation"] == "REPEATABLE READ":
+        return check_repeatable(history)
     if history["isolation"] != "READ COMMITTED":
         raise ValueError("unsupported isolation")
     # Keep every still possible committed multiset. A lost COMMIT branches

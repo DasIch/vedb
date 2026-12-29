@@ -2453,3 +2453,36 @@ fn grouping_diagnostics_point_to_offending_token() {
         assert_eq!((diagnostic.code, diagnostic.position), (code, position));
     }
 }
+
+#[test]
+fn repeatable_read_retains_old_versions_and_own_commands() {
+    let mut core = Core::default();
+    let mut r = Session::default();
+    let mut w = Session::default();
+    step(&mut core, &mut w, "create table t(v int)").unwrap();
+    step(&mut core, &mut r, "begin isolation level repeatable read").unwrap();
+    step(&mut core, &mut w, "insert into t values(1)").unwrap();
+    step(&mut core, &mut w, "begin").unwrap();
+    step(&mut core, &mut w, "insert into t values(2)").unwrap();
+    let select = "select * from t";
+    assert_eq!(step(&mut core, &mut r, select).unwrap().collect_rows(), [1]);
+    let pin = Arc::downgrade(r.snapshot.as_ref().unwrap());
+    step(&mut core, &mut w, "commit").unwrap();
+    step(&mut core, &mut w, "insert into t values(3)").unwrap();
+    step(&mut core, &mut w, "update t set v=5 where v=1").unwrap();
+    step(&mut core, &mut r, "insert into t values(4)").unwrap();
+    let portal = step(&mut core, &mut r, select).unwrap();
+    step(&mut core, &mut r, "update t set v=6 where v=4").unwrap();
+    assert_eq!(portal.collect_rows(), [1, 4]);
+    assert_eq!(rows(&core, &r), [1, 6]);
+    assert_eq!(
+        step(&mut core, &mut r, "update t set v=7 where v=1")
+            .err()
+            .unwrap()
+            .code,
+        "40001"
+    );
+    assert!(pin.upgrade().is_none());
+    step(&mut core, &mut r, "rollback").unwrap();
+    assert_eq!(rows(&core, &r), [2, 3, 5]);
+}

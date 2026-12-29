@@ -119,7 +119,7 @@ pub(crate) enum Statement {
     HeapStats,
     AppliedIndex,
     LastCommit,
-    Begin,
+    Begin(bool),
     Commit,
     Rollback,
     Create(Span, Vec<Field>, Option<Sequence>),
@@ -221,7 +221,10 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
         | ["begin", modes @ ..] => match modes {
-            [] | ["isolation", "level", "read", "committed" | "uncommitted"] => Statement::Begin,
+            [] | ["isolation", "level", "read", "committed" | "uncommitted"] => {
+                Statement::Begin(false)
+            }
+            ["isolation", "level", "repeatable", "read"] => Statement::Begin(true),
             _ => return Err(unsupported(&span)),
         },
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
