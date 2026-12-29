@@ -87,6 +87,19 @@ impl Database {
         })
     }
 
+    pub fn connect(&self, name: &str) -> Option<Session> {
+        self.node
+            .lock()
+            .unwrap()
+            .core
+            .connect(name)
+            .map(|(id, lease)| {
+                let mut session = Session::new(id);
+                session.lease = Some(lease);
+                session
+            })
+    }
+
     pub fn execute(&mut self, query: impl Into<Query>) -> Result<ResultSet, Diagnostic> {
         self.node
             .lock()
@@ -306,6 +319,7 @@ impl<W: Wal> Node<W> {
         use crate::core::redo::{Command, decode};
         let writer = match decode(redo) {
             Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) => writer,
+            Ok(Command::Database(_)) => None,
             Ok(Command::Outcome(..)) => return true, // spend the existing reservation
             _ => return false,
         };

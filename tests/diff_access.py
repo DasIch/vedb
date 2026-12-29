@@ -39,8 +39,8 @@ def compare(pg, clients, sql, *, prepared=False):
 
 
 def exercise(root, postgres, connections):
-    def connect(target, user):
-        conn = pq.PGconn.connect(f"{target} user={user} dbname=postgres connect_timeout=3".encode())
+    def connect(target, user, database="postgres"):
+        conn = pq.PGconn.connect(f"{target} user={user} dbname={database} connect_timeout=3".encode())
         connections.callback(conn.finish)
         assert conn.status == pq.ConnStatus.OK, conn.error_message
         return conn
@@ -140,12 +140,63 @@ def exercise(root, postgres, connections):
     catch_up()
     assert compare(pg_reader, readers, scan, prepared=True) is None
     assert compare(pg_owner, [owner], scan) == b"42501"
+    def namespace_round(endpoint):
+        def command(conn, sql):
+            result = conn.exec_(sql)
+            assert result.status == pq.ExecStatus.COMMAND_OK, (sql, result.error_message)
+
+        def warm(conn, value):
+            assert conn.prepare(b"warm", scan).status == pq.ExecStatus.COMMAND_OK
+            assert conn.exec_prepared(b"warm", []).get_value(0, 0) == value
+
+        control = connect(endpoint, "postgres")
+        untouched = connect(endpoint, "reader")
+        warm(untouched, b"9")
+        command(control, b"CREATE DATABASE sandbox")
+        other = connect(endpoint, "app", "sandbox")
+        peer = connect(endpoint, "reader", "sandbox")
+        command(other, b"CREATE TABLE t(v int)")
+        command(other, b"INSERT INTO t VALUES (7)")
+        command(other, b"GRANT SELECT ON t TO reader")
+        warm(peer, b"7")
+        command(untouched, b"BEGIN")
+        command(untouched, b"LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+        command(other, b"BEGIN")
+        command(other, b"LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT")
+        command(other, b"ROLLBACK")
+        command(untouched, b"ROLLBACK")
+        drop = b"DROP DATABASE sandbox"
+        assert control.exec_(drop).error_field(pq.DiagnosticField.SQLSTATE) == b"55006"
+        other.finish()
+        peer.finish()
+
+        def disconnected():
+            result = control.exec_(drop)
+            if result.error_field(pq.DiagnosticField.SQLSTATE) == b"55006":
+                return False
+            assert result.command_status == b"DROP DATABASE", result.error_message
+            return True
+
+        wait(disconnected)
+        command(control, b"CREATE DATABASE sandbox")
+        fresh = connect(endpoint, "app", "sandbox")
+        denied = connect(endpoint, "reader", "sandbox")
+        command(fresh, b"CREATE TABLE t(v int)")
+        assert denied.exec_(scan).error_field(pq.DiagnosticField.SQLSTATE) == b"42501"
+        assert untouched.exec_prepared(b"warm", []).get_value(0, 0) == b"9"
+        fresh.finish()
+        denied.finish()
+        wait(disconnected)
+
+    namespace_round(target(leader))
     subprocess.run([BINARY, "transfer-leadership", str(leader), str(follower+1)],
                    cwd=root, timeout=10, check=True)
     for i in (follower, leader + 3):
         wait(lambda: ready(i))
         assert compare(pg_reader, [connect(target(i), "reader")], scan) is None
         assert compare(pg_owner, [connect(target(i), "app")], scan) == b"42501"
+
+    namespace_round(target(follower))
 
 
 if __name__ == "__main__":

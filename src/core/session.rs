@@ -8,6 +8,7 @@ pub struct Session {
     pub(super) role: Option<RoleId>,
     pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     pub(super) database: DatabaseId,
+    pub(crate) lease: Option<Arc<()>>,
     pub(super) state: State,
     pub(crate) replica: bool,
     pub(crate) term: u64,

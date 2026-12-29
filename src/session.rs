@@ -27,10 +27,10 @@ pub(super) async fn session(
         return reject(&mut conn, b"SFATAL\0C53300\0Mtoo many connections\0\0").await;
     };
     let admitted = match &*db {
-        Server::Cluster(cluster) => cluster.admit_async(replica, database).await,
-        Server::Local(_) => Some(Session::new(database)),
+        Server::Cluster(cluster) => cluster.connect(replica, database).await,
+        Server::Local(local) => Some(local.lock().await.connect(&database)),
     };
-    let Some(mut state) = admitted else {
+    let Some(resolved) = admitted else {
         let error: &[u8] = if replica {
             b"SFATAL\0C57P03\0Mreplica unavailable\0\0"
         } else {
@@ -38,6 +38,9 @@ pub(super) async fn session(
         };
         send(&mut conn, b'E', error).await?;
         return conn.flush().await;
+    };
+    let Some(mut state) = resolved else {
+        return reject(&mut conn, b"SFATAL\0C3D000\0Mdatabase does not exist\0\0").await;
     };
     if let Some(identity) = role {
         state = if identity.admin {

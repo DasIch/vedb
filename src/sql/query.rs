@@ -37,6 +37,7 @@ pub enum Kind {
     Read,
     Insert,
     Ddl,
+    Database,
     Begin,
     End,
     Empty,
@@ -66,6 +67,7 @@ impl Query {
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
             Statement::Insert(..) => (Kind::Insert, None),
+            Statement::Database(..) => (Kind::Database, None),
             Statement::Access(..)
             | Statement::Create(..)
             | Statement::Rename(..)

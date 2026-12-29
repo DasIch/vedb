@@ -1,6 +1,6 @@
 use super::*;
 struct Startup<'a> {
-    database: Option<DatabaseId>,
+    database: &'a str,
     user: &'a str,
     replication: bool,
 }
@@ -34,7 +34,7 @@ fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
         .or(user)
         .unwrap_or_default();
     Ok(Startup {
-        database: DatabaseId::resolve(name),
+        database: std::str::from_utf8(name).map_err(|_| invalid())?,
         user: std::str::from_utf8(user.unwrap_or_default()).map_err(|_| invalid())?,
         replication,
     })
@@ -48,7 +48,7 @@ pub(super) async fn reject(conn: &mut Connection, fields: &[u8]) -> io::Result<(
 pub(super) async fn negotiate(
     socket: TcpStream,
     auth: Option<&auth::Auth>,
-) -> io::Result<Option<(Connection, DatabaseId, Option<auth::Identity>)>> {
+) -> io::Result<Option<(Connection, String, Option<auth::Identity>)>> {
     let mut conn: Connection = BufWriter::new(Box::new(socket));
     let mut secure = false;
     for _ in 0..3 {
@@ -101,11 +101,7 @@ pub(super) async fn negotiate(
                 } else {
                     None
                 };
-                let Some(database) = startup.database else {
-                    reject(&mut conn, b"SFATAL\0C3D000\0Mdatabase does not exist\0\0").await?;
-                    return Ok(None);
-                };
-                return Ok(Some((conn, database, role)));
+                return Ok(Some((conn, startup.database.into(), role)));
             }
             _ => break,
         }
