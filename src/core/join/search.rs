@@ -122,3 +122,70 @@ fn compare_search_error_under_identical_cardinalities() {
         }
     }
 }
+
+#[test]
+fn every_four_source_graph_matches_permutation_oracle() {
+    // Enumerate all six undirected edges and all 24 permutations independently
+    // of the planner's mask traversal, including disconnected graphs.
+    let pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    for bits in 0..64 {
+        let mut edges = [[false; 4]; 4];
+        let mut adjacent = vec![0; 4];
+        for (i, (a, b)) in pairs.into_iter().enumerate() {
+            if bits & (1 << i) != 0 {
+                edges[a][b] = true;
+                edges[b][a] = true;
+                adjacent[a] |= 1 << b;
+                adjacent[b] |= 1 << a;
+            }
+        }
+        let mut graph = Graph {
+            adjacent,
+            scan_cost: vec![3, 17, 5, 121],
+            rows: vec![1, 3, 17, 10, 5, 40, 9, 37, 121, 1, 2, 45, 17, 10, 11, 19],
+            ordered: None,
+            sort_cost: 5000,
+        };
+        for required in [None, Some(0), Some(1), Some(2), Some(3)] {
+            graph.ordered = required;
+            let mut legal = BTreeMap::new();
+            for a in 0..4 {
+                for b in 0..4 {
+                    if !edges[a][b] {
+                        continue;
+                    }
+                    for c in 0..4 {
+                        if c == a || c == b || !(edges[a][c] || edges[b][c]) {
+                            continue;
+                        }
+                        let d = 6 - a - b - c;
+                        if !(edges[a][d] || edges[b][d] || edges[c][d]) {
+                            continue;
+                        }
+                        let cost = graph.scan_cost[a]
+                            + graph.rows[1 << a] * graph.scan_cost[b]
+                            + graph.rows[(1 << a) + (1 << b)] * graph.scan_cost[c]
+                            + graph.rows[15 - (1 << d)] * graph.scan_cost[d]
+                            + if required.is_some_and(|r| r != a) {
+                                graph.sort_cost
+                            } else {
+                                0
+                            };
+                        legal.insert(vec![a, b, c, d], cost);
+                    }
+                }
+            }
+            for width in [None, Some(1), Some(3)] {
+                let (plan, n) = graph.search(width, 512);
+                assert!(n <= 512);
+                assert_eq!(plan.is_none(), legal.is_empty());
+                if let Some(plan) = plan {
+                    assert_eq!(legal.get(&plan.order), Some(&plan.cost));
+                    if width.is_none() {
+                        assert_eq!(Some(&plan.cost), legal.values().min());
+                    }
+                }
+            }
+        }
+    }
+}
