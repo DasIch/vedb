@@ -118,12 +118,14 @@ impl Core {
             pages: frames,
             ..Heap::default()
         };
+        let mut numeric_active = false;
         let mut typed_active = false;
         let mut databases = Vec::new();
         for expected in 0..pages {
             let (image, rest) = input.split_at_checked(19 + SIZE).ok_or_else(invalid)?;
             input = rest;
             let command = redo::decode(image).map_err(io::Error::other)?;
+            numeric_active |= command.numeric();
             typed_active |= command.typed();
             let Command::Image(db, id, mut page, None) = command else {
                 return Err(invalid());
@@ -207,6 +209,7 @@ impl Core {
             activated,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
+            numeric_active,
             typed_active,
             last_time,
             fenced,

@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current and ved1 != "--typed":
+            if binary == current and ved1 not in ("--typed", "--numeric"):
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory() as root:
             proc.wait()
 
     try:
-        if ved1 == "--typed":
+        if ved1 in ("--typed", "--numeric"):
+            numeric = ved1 == "--numeric"
             for i in members:
                 start(i, current if i else previous, bootstrap=True)
             primary = leader()
@@ -74,7 +75,8 @@ with tempfile.TemporaryDirectory() as root:
             sql(0, "create table t(v int)").check_returncode()
             sql(0, "insert into t values(1)").check_returncode()
             transfer(0, 1)
-            create = "create table typed(a int, b text)"
+            create = "create table typed(a int, b numeric)" if numeric else "create table typed(a int, b text)"
+            value = "0.30" if numeric else "new"
             denied = sql(1, create)
             assert denied.returncode and "all voters must support" in denied.stderr, denied
             sql(1, "insert into t values(2)").check_returncode()
@@ -91,20 +93,20 @@ with tempfile.TemporaryDirectory() as root:
                 time.sleep(.05)
             else:
                 raise AssertionError("typed catalog not enabled after upgrade")
-            sql(1, "insert into typed values(NULL,'new')").check_returncode()
+            sql(1, f"insert into typed values(NULL,'{value}')").check_returncode()
             transfer(1, 0)
-            assert sql(0, "select * from typed").stdout == "|new\n"
+            assert sql(0, "select * from typed").stdout == f"|{value}\n"
             stop(0)
             start(0, previous)
             refused()
             log = (root / "0.log").read_text()
-            assert "invalid catalog change" in log, log
+            assert ("invalid table descriptor" if numeric else "invalid catalog change") in log, log
             start(0, current)
             primary = leader()
             if primary != 0:
                 transfer(primary, 0)
             assert sql(0, "select * from t").stdout == "1\n2\n"
-            assert sql(0, "select * from typed").stdout == "|new\n"
+            assert sql(0, "select * from typed").stdout == f"|{value}\n"
             sys.exit(0)
 
         # Interrupt after a complete source frame. Verify both histories

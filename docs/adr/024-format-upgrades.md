@@ -210,3 +210,18 @@ little-endian u64 cluster role ID. Zero denotes PUBLIC on grants and
 revocations. Authenticated CREATE includes an owner. Later access changes
 use identical old and new names, scoped by database, root and version.
 The previous encodings remain valid for unowned CREATE, rename and drop.
+
+## Numeric columns
+
+The [numeric cutover](../upgrades.md#numeric-columns) extends typed
+descriptors with `n` for numeric. A non-NULL numeric uses a little-endian
+u16 byte length followed by canonical decimal text, retaining fractional
+zeros, or the three bytes `NaN`. The catalog, page and VEC5 framing remain
+unchanged. The first numeric descriptor activates a separate capability.
+Peer field 1004 advertises a reader (1) or protected traffic (3). VED9
+protects the first append and subsequent traffic after committed application.
+Older voters reject the frame and cannot decode the new descriptor.
+
+Run `python3 tests/upgrade.py --numeric PREVIOUS CURRENT` with a previous
+binary built from a2a388e. This checks mixed-reader leadership transfers,
+refusal before upgrade, activation, downgrade refusal and restart.

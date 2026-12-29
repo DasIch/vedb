@@ -96,6 +96,7 @@ pub(crate) struct Core {
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
+    pub(crate) numeric_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) access_active: bool,
     fenced: bool,
@@ -199,6 +200,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let numeric = command.numeric();
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let catalog = matches!(command, Command::Catalog(..));
@@ -211,6 +213,7 @@ impl Core {
             self.fenced = redo::is_fence(data);
         }
         self.catalog_active |= catalog;
+        self.numeric_active |= numeric;
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
