@@ -10,6 +10,8 @@ pub enum Type {
     Int2 = 21,
     Int4 = 23,
     Text = 25,
+    Timestamp = 1114,
+    Timestamptz = 1184,
 }
 
 impl Type {
@@ -18,7 +20,7 @@ impl Type {
             Self::Bool => 1,
             Self::Int2 => 2,
             Self::Int4 => 4,
-            Self::Int8 => 8,
+            Self::Int8 | Self::Timestamp | Self::Timestamptz => 8,
             _ => -1,
         }
     }
@@ -29,6 +31,8 @@ impl Type {
             "smallint" | "int2" => Self::Int2,
             "integer" | "int" | "int4" => Self::Int4,
             "bigint" | "int8" => Self::Int8,
+            "timestamp" => Self::Timestamp,
+            "timestamptz" => Self::Timestamptz,
             "text" => Self::Text,
             "bytea" => Self::Bytea,
             _ => return None,
@@ -46,6 +50,8 @@ impl Type {
             Self::Int2 => "int2",
             Self::Int4 => "int4",
             Self::Int8 => "int8",
+            Self::Timestamp => "timestamp",
+            Self::Timestamptz => "timestamptz",
             Self::Text => "text",
         }
     }
@@ -62,6 +68,8 @@ pub enum Scalar {
     Null,
     Bool(bool),
     Integer(i64),
+    Timestamp(chrono::NaiveDateTime),
+    Timestamptz(chrono::DateTime<chrono_tz::Tz>),
     Text(String),
     Bytea(Vec<u8>),
 }
@@ -130,6 +138,12 @@ impl Scalar {
             Self::Null => "NULL".into(),
             Self::Bool(v) => if *v { "t" } else { "f" }.into(),
             Self::Integer(n) => n.to_string(),
+            Self::Timestamp(t) => super::temporal::display(*t),
+            Self::Timestamptz(t) => format!(
+                "{}{}",
+                super::temporal::display(t.naive_local()),
+                t.format("%:z").to_string().trim_end_matches(":00")
+            ),
             Self::Text(s) => s.clone(),
             Self::Bytea(b) => {
                 use std::fmt::Write;
@@ -147,15 +161,29 @@ impl Scalar {
         match self {
             Self::Bool(b) => vec![*b as u8],
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
+            Self::Timestamp(t) => super::temporal::binary(*t),
+            Self::Timestamptz(t) => super::temporal::binary(t.naive_utc()),
             Self::Text(s) => s.as_bytes().to_vec(),
             Self::Bytea(b) => b.clone(),
             Self::Null => vec![],
         }
     }
 
-    pub(super) fn cast(self, ty: Type) -> Result<Self, Diagnostic> {
+    pub(super) fn cast(self, ty: Type, zone: chrono_tz::Tz) -> Result<Self, Diagnostic> {
         let overflow = || error("22003", "integer out of range");
         Ok(match (self, ty) {
+            (Self::Timestamp(t), Type::Timestamptz) => {
+                Self::Timestamptz(super::temporal::instant(t, zone)?)
+            }
+            (Self::Timestamptz(t), Type::Timestamp) => {
+                Self::Timestamp(t.with_timezone(&zone).naive_local())
+            }
+            (Self::Timestamptz(t), Type::Text) => {
+                Self::Text(Self::Timestamptz(t.with_timezone(&zone)).text())
+            }
+            (Self::Text(s), Type::Timestamp | Type::Timestamptz) => {
+                super::temporal::parse(&s, ty, zone)?
+            }
             (Self::Null, _) => Self::Null,
             (Self::Bool(v), Type::Text) => Self::Text(v.to_string()),
             (v, Type::Text) => Self::Text(v.text()),
@@ -178,7 +206,7 @@ impl Scalar {
                     }
                     _ => error("22P02", "invalid integer"),
                 })?;
-                return Self::Integer(n).cast(ty);
+                return Self::Integer(n).cast(ty, zone);
             }
             (Self::Bool(b), Type::Int4) => Self::Integer(i64::from(b)),
             (Self::Integer(n), Type::Bool) => Self::Bool(n != 0),

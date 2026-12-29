@@ -46,6 +46,15 @@ impl Parser<'_> {
         let ty = Type::parse(self.peek())
             .ok_or_else(|| diagnostic(self.sql, &self.span(), "42704", "unknown type"))?;
         self.at += 1;
+        if ty == Type::Timestamp && matches!(self.peek(), "with" | "without") {
+            let with = self.take("with");
+            if !with {
+                self.require("without")?;
+            }
+            self.require("time")?;
+            self.require("zone")?;
+            return Ok(if with { Type::Timestamptz } else { ty });
+        }
         Ok(ty)
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr, Diagnostic> {
@@ -64,6 +73,23 @@ impl Parser<'_> {
             let ty = self.ty()?;
             self.require(")")?;
             Expr::Cast(Box::new(inner), ty)
+        } else if matches!(self.peek(), "timestamp" | "timestamptz")
+            && self
+                .words
+                .get(self.at + 1)
+                .is_some_and(|s| matches!(*s, "with" | "without") || s.starts_with(['\'', '$']))
+        {
+            let ty = self.ty()?;
+            if !self.peek().starts_with('\'')
+                && !(self.peek().starts_with('$')
+                    && self.peek().ends_with('$')
+                    && self.peek().len() > 1)
+            {
+                return Err(self.syntax());
+            }
+            let text = scan::text(&self.sql[self.span()]);
+            self.at += 1;
+            Expr::Cast(Box::new(Expr::Literal(Scalar::Text(text), None)), ty)
         } else if self.take("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.take("null") {

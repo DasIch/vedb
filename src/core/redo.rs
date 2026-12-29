@@ -23,6 +23,19 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn temporal(&self) -> bool {
+        let descriptor = match self {
+            Self::Image(_, _, page, _) => {
+                super::name((*page).try_into().expect("decoded page"), 74).unwrap_or_default()
+            }
+            Self::Catalog(change, _) => &change.descriptor,
+            _ => return false,
+        };
+        descriptor
+            .strip_prefix('!')
+            .is_some_and(|fields| fields.split(',').any(|field| field.starts_with(['d', 'u'])))
+    }
+
     pub(crate) fn typed(&self) -> bool {
         match self {
             Self::Image(_, _, page, _) => super::tuple::typed(page),

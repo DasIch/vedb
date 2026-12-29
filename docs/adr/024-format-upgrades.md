@@ -210,3 +210,18 @@ little-endian u64 cluster role ID. Zero denotes PUBLIC on grants and
 revocations. Authenticated CREATE includes an owner. Later access changes
 use identical old and new names, scoped by database, root and version.
 The previous encodings remain valid for unowned CREATE, rename and drop.
+
+## Timestamp fields
+
+The typed descriptor bytes `d` and `u` denote timestamp and timestamptz.
+Both use signed big-endian i64 microseconds since 2000-01-01. The first
+stores the local date and time and the second stores an instant in UTC.
+Recovery never needs session settings or time zone data to interpret
+stored bytes.
+
+The first temporal descriptor requires reader capability 1007 from every
+voter. The first append and subsequent traffic use protected value 3 and
+VEDC framing. Checkpoint restore recognizes the descriptor in page images.
+Run `python3 tests/upgrade.py --temporal PREVIOUS CURRENT` with the
+pre-temporal typed server and current binary to test mixed readers,
+leadership transfer and downgrade refusal.

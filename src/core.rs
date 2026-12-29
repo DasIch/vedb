@@ -97,6 +97,7 @@ pub(crate) struct Core {
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
+    pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
     pub(crate) access_active: bool,
@@ -202,6 +203,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let temporal = command.temporal();
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let namespace = matches!(command, Command::Database(..));
@@ -216,6 +218,7 @@ impl Core {
         }
         self.namespace_active |= namespace;
         self.catalog_active |= catalog;
+        self.temporal_active |= temporal;
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
@@ -350,6 +353,11 @@ impl Heap {
                 proposal: None,
             };
         }
+        let mut request = request;
+        request.zone = current
+            .local_zone
+            .or(current.pending_zone)
+            .unwrap_or(current.zone);
         let result = sql::parse(&request.sql)
             .and_then(|syntax| self.bind(current, &request, syntax))
             .map(|statement| self.plan(core, current, statement, &request, index));

@@ -180,3 +180,16 @@ The last safe downgrade point precedes that first proposal, including on
 standalone installations. Dropping every new database does not reverse the
 switch. Keep the upgraded tools, verify restore across the first CREATE and
 publish a fresh base.
+
+## Timestamps
+
+Upgrade recovery tools and all voters before the first CREATE containing
+`timestamp` or `timestamptz`. Voters require the temporal reader capability
+even if typed tables already exist. During a rolling upgrade the new
+primary rejects incompatible CREATE with `0A000`. Existing typed tables
+remain usable. Standalone servers activate the format on first use.
+
+Treat the first temporal CREATE proposal as the downgrade boundary,
+even if the transaction rolls back. Earlier binaries cannot read the new
+descriptors or join an activated cluster. Keep a verified pre-activation
+backup for rollback, which loses later writes. Prefer a forward fix.
