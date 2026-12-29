@@ -1,5 +1,5 @@
 //! Connected left-deep enumeration. The caller supplies cardinalities and scan costs.
-//! The executor currently supports two sources only.
+
 use std::collections::BTreeMap;
 
 pub(super) struct Graph {
@@ -40,8 +40,31 @@ impl Graph {
         Some(plan)
     }
 
+    // A dense graph visits every proper subset (including the empty root).
+    // An ordering adds one alternative for each non-singleton proper subset
+    // containing the ordered input. Every retained prefix costs n attempts.
+    pub(super) fn plan(&self, budget: usize) -> (Option<Plan>, usize) {
+        let n = self.adjacent.len();
+        if n == 0 || n > u64::BITS as usize || budget < n * n {
+            return (None, 0);
+        }
+        let subsets = (1u128 << n) - 1;
+        let extra = if self.ordered.is_some() {
+            (1u128 << (n - 1)).saturating_sub(2)
+        } else {
+            0
+        };
+        let width = if (subsets + extra) * n as u128 <= budget as u128 {
+            None
+        } else {
+            // Reserve the root, then split the rest evenly across depths.
+            Some((budget - n) / (n * (n - 1)))
+        };
+        self.search(width, budget)
+    }
+
     // None selects dynamic programming. Width one is greedy.
-    pub(super) fn search(&self, width: Option<usize>, budget: usize) -> (Option<Plan>, usize) {
+    fn search(&self, width: Option<usize>, budget: usize) -> (Option<Plan>, usize) {
         let mut frontier = vec![empty()];
         let mut expanded = 0;
         for _ in 0..self.adjacent.len() {
@@ -187,5 +210,27 @@ fn every_four_source_graph_matches_permutation_oracle() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn budget_selects_exact_beam_and_greedy_search() {
+    let mut graph = Graph {
+        adjacent: vec![14, 13, 11, 7],
+        scan_cost: vec![11, 5, 3, 7],
+        rows: vec![1; 16],
+        ordered: None,
+        sort_cost: 100,
+    };
+    assert_eq!(graph.plan(15), (None, 0));
+    for (budget, width) in [(16, Some(1)), (28, Some(2)), (60, None)] {
+        assert_eq!(graph.plan(budget), graph.search(width, budget));
+    }
+    graph.ordered = Some(0);
+    assert_eq!(graph.plan(84), (graph.exhaustive(empty()), 84));
+    for budget in 16..84 {
+        let (plan, attempts) = graph.plan(budget);
+        assert!(plan.is_some() && attempts <= budget);
+        assert_eq!(graph.plan(budget), (plan, attempts));
     }
 }

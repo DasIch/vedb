@@ -167,34 +167,37 @@ impl Locks {
         let mut update = None;
         if state.status() != b'E' {
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
-                Some(Action::Join(tables)) => {
-                    tables.map(|name| Some((Key::relation(scope, name), Mode::AccessShare, false)))
-                }
+                Some(Action::Join(tables)) => tables
+                    .into_iter()
+                    .map(|name| Some((Key::relation(scope, name), Mode::AccessShare, false)))
+                    .collect::<Vec<_>>(),
                 Some(Action::Update(table, probe)) => {
                     update = Some(probe);
-                    [
-                        Some((Key::relation(scope, table), Mode::RowExclusive, false)),
-                        None,
-                    ]
+                    vec![Some((
+                        Key::relation(scope, table),
+                        Mode::RowExclusive,
+                        false,
+                    ))]
                 }
                 Some(Action::Acquire(table, mode, nowait)) => {
-                    [Some((Key::relation(scope, table), mode, nowait)), None]
+                    vec![Some((Key::relation(scope, table), mode, nowait))]
                 }
                 Some(Action::Reserve(source, target)) => [
                     source.map(|name| Key::relation(scope, name)),
                     Some(Key::reservation(scope, &target)),
                 ]
-                .map(|key| key.map(|k| (k, Mode::AccessExclusive, false))),
+                .map(|key| key.map(|k| (k, Mode::AccessExclusive, false)))
+                .into(),
                 Some(Action::Blockers(pid)) => {
                     inspect = Some(Owner(pid));
-                    [None, None]
+                    vec![]
                 }
-                None => [None, None],
+                None => vec![],
             };
             // An unauthorized exclusive waiter would block subsequent
             // readers even if the table holder never released its lock.
             if state.role().is_some()
-                && requests[0].is_some()
+                && requests.first().is_some_and(Option::is_some)
                 && let Some(check) = query.before_wait()
                 && let Err(error) = db
                     .execute_cancellable(state, self.resolve(check).await, cancel.clone())

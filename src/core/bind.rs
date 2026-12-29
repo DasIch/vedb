@@ -152,7 +152,7 @@ impl Heap {
                 Bound::View(view, select.bind(request, &view.fields())?)
             }
             Statement::Join(join) => {
-                let mut source = |span: sql::Span| -> Result<_, Diagnostic> {
+                let source = |span: sql::Span| -> Result<_, Diagnostic> {
                     let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;
                     Ok(join::Source {
                         relation: binding.relation,
@@ -162,11 +162,20 @@ impl Heap {
                         name: sql::relation_parts(&query[span]).1.to_ascii_lowercase(),
                     })
                 };
-                let [a, b] = join.tables.clone();
-                let sources = [source(a)?, source(b)?];
+                let sources = join
+                    .tables
+                    .iter()
+                    .cloned()
+                    .map(source)
+                    .collect::<Result<Vec<_>, _>>()?;
                 let analyze = join.analyze;
-                let (keys, plan) =
-                    join.bind(request, sources.each_ref().map(|s| s.fields.as_slice()))?;
+                let (keys, plan) = join.bind(
+                    request,
+                    &sources
+                        .iter()
+                        .map(|s| s.fields.as_slice())
+                        .collect::<Vec<_>>(),
+                )?;
                 Bound::Join(Box::new(join::Logical {
                     sources,
                     keys,

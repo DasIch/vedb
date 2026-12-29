@@ -491,8 +491,9 @@ a fresh root. See the [upgrade procedure](upgrades.md#sequences).
 
 ## Inner joins
 
-Use unquoted table names or aliases. Qualify columns that appear on both
-sides. Keys must have matching types or both be numeric (including integers) or temporal. Mixed timestamp and timestamptz keys use the session time zone at Bind. Each matching
+Join up to eight tables using unquoted names or aliases. Each ON clause
+must equate a column of the new input with one from an earlier input.
+Qualify ambiguous columns. Keys must have matching types or both be numeric (including integers) or temporal. Mixed timestamp and timestamptz keys use the session time zone at Bind. Each matching
 pair produces a row. A NULL key never matches, including another NULL.
 
 ```sql
@@ -502,16 +503,18 @@ SELECT c.region, o.amount FROM customers c JOIN orders o ON c.id = o.customer_id
 EXPLAIN ANALYZE SELECT * FROM orders INNER JOIN customers ON customer_id = id;
 ```
 
-For these joins, `EXPLAIN ANALYZE` executes the query and returns three
-VEDB-specific lines. The nested loop reports output rows after filtering.
+For these joins, `EXPLAIN ANALYZE` executes the query and returns one
+VEDB-specific line for the join and one per input. The nested loop reports output rows after filtering.
 The outer and inner scans count visible rows across all passes. An outer NULL
 skips its inner pass. The planner estimates 128 rows for each older page,
 uses the final page's physical slot count and assumes 1% equality selectivity.
 Estimates ignore visibility, NULL frequency, skew and WHERE selectivity.
 
-The planner compares both loop orders, charging 100 units per page and one
-per scanned row. Ties use FROM order. The executor retains one outer row
-and restarts the inner scan at its original snapshot, so work can grow with
+The planner considers connected loop orders, charging 100 units per page
+and one per scanned row. Ties use FROM order. It uses dynamic programming
+through six inputs and deterministic beam search for seven or eight, with
+at most 512 candidate attempts. The executor retains one row per outer
+input and restarts inner scans at the original snapshot. Work can grow with
 the product of the input sizes. No output order is guaranteed.
 
 ## SQL schemas and search paths
