@@ -193,7 +193,30 @@ def test_relation_errors(shared_targets):
     check_relation_errors(shared_targets)
 
 
+def pinned_writes(modes):
+    yield 0, RR
+    yield 1, "INSERT INTO {} VALUES (0)"
+    yield 0, READ
+    for value, mode in enumerate(modes, 1):
+        insert = "INSERT INTO {} VALUES (%d)" % value
+        if mode in ("COMMIT", "ROLLBACK"):
+            yield 1, RR
+            yield 1, insert
+            yield 0, READ
+            yield 1, mode
+        else:
+            yield (0 if mode == "own" else 1), insert
+        yield 0, READ
+        yield 1, READ
+    yield 0, "COMMIT"
+    yield 1, READ
+
+
 def schedules():
+    # Cover every ordered pair of write modes while a reader stays pinned.
+    modes = ("auto", "own", "COMMIT", "ROLLBACK")
+    for pair in itertools.product(modes, repeat=2):
+        yield "writes" + "".join(pair).lower(), list(pinned_writes(pair))
     yield "repeatable", list(repeatable())
     yield "lateconflict", list(late_conflict())
     yield "rrreverse", [(who, RR if query == BEGIN else query) for who, query in reverse_commit()]
