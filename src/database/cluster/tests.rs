@@ -723,6 +723,7 @@ fn paused_apply_reaches_a_bound_and_catches_up() {
 }
 
 mod schedules {
+    mod commit;
     use super::*;
     use hegel::{Hegel, Settings, TestCase, generators as gs};
     use raft::eraftpb::{Entry, MessageType};
@@ -762,18 +763,19 @@ mod schedules {
             );
         }
 
-        fn tick(&mut self, i: usize, timeout: usize) {
+        fn tick(&mut self, i: usize, timeout: usize) -> Option<Reply> {
             if self.down[i] {
-                return;
+                return None;
             }
             let r = &mut self.sim.members[i];
             r.node.voter.set_timeout(timeout);
             r.tick(|m| self.sim.messages.push_back(m));
-            assert!(self.sim.drive(i).is_none());
+            let reply = self.sim.drive(i);
             self.check();
+            reply
         }
 
-        fn deliver(&mut self, n: usize) -> Option<Reply> {
+        fn receive(&mut self, n: usize) -> Option<usize> {
             let m = self.sim.messages.remove(n).unwrap();
             let i = slot(m.to);
             if self.down[i]
@@ -784,6 +786,11 @@ mod schedules {
                 return None;
             }
             self.sim.members[i].receive(m).unwrap();
+            Some(i)
+        }
+
+        fn deliver(&mut self, n: usize) -> Option<Reply> {
+            let i = self.receive(n)?;
             let reply = self.sim.drive(i);
             self.check();
             reply
@@ -791,7 +798,7 @@ mod schedules {
 
         fn round(&mut self) {
             for i in 0..3 {
-                self.tick(i, 20 + 3 * i)
+                assert!(self.tick(i, 20 + 3 * i).is_none());
             }
             for _ in 0..512 {
                 if self.sim.messages.is_empty() {
@@ -825,30 +832,40 @@ mod schedules {
 
         // Each byte selects a fault or a queue offset. Keep this mapping stable
         // so a minimized trace can be pasted directly into a regression.
+        fn fault(&mut self, step: u8) -> Option<Reply> {
+            let mut reply = None;
+            let i = usize::from(step % 3);
+            match step {
+                0..=23 => {
+                    for _ in 0..=step / 3 {
+                        reply = self.tick(i, 20 + usize::from(step / 3)).or(reply);
+                    }
+                }
+                24..=26 => self.sim.cut = Some(i),
+                27 => self.sim.cut = None,
+                28..=30 => {
+                    self.restart(i);
+                    self.down[i] = true
+                }
+                31..=33 => self.restart(i),
+                _ if !self.sim.messages.is_empty() => {
+                    let n = usize::from(step - 34) % self.sim.messages.len();
+                    reply = self.deliver(n);
+                }
+                _ => {}
+            }
+            self.check();
+            reply
+        }
+
         fn faults(&mut self, steps: &[u8]) {
             for &step in steps {
-                let i = usize::from(step % 3);
-                match step {
-                    0..=23 => {
-                        for _ in 0..=step / 3 {
-                            self.tick(i, 20 + usize::from(step / 3))
-                        }
-                    }
-                    24..=26 => self.sim.cut = Some(i),
-                    27 => self.sim.cut = None,
-                    28..=30 => {
-                        self.restart(i);
-                        self.down[i] = true
-                    }
-                    31..=33 => self.restart(i),
-                    _ if !self.sim.messages.is_empty() => {
-                        let n = usize::from(step - 34) % self.sim.messages.len();
-                        self.deliver(n);
-                    }
-                    _ => {}
-                }
-                self.check();
+                assert!(self.fault(step).is_none());
             }
+            self.heal();
+        }
+
+        fn heal(&mut self) {
             self.sim.cut = None;
             for i in 0..3 {
                 if self.down[i] {
@@ -857,7 +874,7 @@ mod schedules {
             }
         }
 
-        fn run(replace: bool, steps: &[u8]) {
+        fn baseline() -> Self {
             let mut s = Self {
                 sim: Sim::new(),
                 down: [false; 3],
@@ -873,8 +890,13 @@ mod schedules {
             s.acknowledged = s.sim.members[0].node.core.applied as usize;
             s.check();
             s.round();
+            s
+        }
+
+        fn run(replace: bool, steps: &[u8]) {
+            let mut s = Self::baseline();
             // Hold a real response from voter 2 across the transition.
-            s.tick(0, 20);
+            assert!(s.tick(0, 20).is_none());
             let n = s
                 .sim
                 .messages
@@ -897,7 +919,7 @@ mod schedules {
             s.check();
             let (before, after) = steps.split_at(steps.len() / 2);
             if replace {
-                s.tick(1, 23)
+                assert!(s.tick(1, 23).is_none());
             }
             s.faults(before);
             if !replace {
