@@ -35,3 +35,7 @@ hegeltest = "0.54.10"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[features]
+# Compile-time strategy selection for tests/join_search.py only.
+join-bench = []

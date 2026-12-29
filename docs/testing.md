@@ -330,3 +330,35 @@ the overall check applies when no such lines changed. The report in
 `target/coverage.info` feeds the [coverage script](../.github/coverage.py),
 which excludes tests and simulations. The psql, election and PostgreSQL
 comparison suites run separately.
+
+## Compare join search strategies
+
+With the PostgreSQL 18 test environment active, run
+`python tests/join_search.py` from the repository root. Leave Cargo's target
+directory at its default and avoid concurrent builds in this checkout. The
+script rebuilds the debug server with greedy, width-two beam and exact search,
+then repeats the cases with the default build. After an interrupted run,
+`cargo build --locked` restores the default binary. Strategy selection happens
+at compile time under the `join-bench` feature and creates no SQL setting.
+
+Each build runs the same four- and seven-input star joins. Each table fits
+one page and contributes two rows with the same hot key. Compare the ordered
+rows and descriptors with PostgreSQL 18. The plan report omits the final sort
+because EXPLAIN ANALYZE only supports unordered joins. The search uses heap
+scans with no guaranteed ordering. The Rust permutation tests cover synthetic
+ordering requirements.
+
+- `search_excess` compares the chosen order with exhaustive enumeration under
+  identical estimates. Compare estimated and actual rows separately on each
+  EXPLAIN line to see errors from the selectivity model.
+- `plan_payload_bound_64bit` estimates the maximum bytes of logical plans in
+  the current and next frontiers on a 64-bit target. Each plan contributes
+  two 64-bit fields, a three-word vector header and one word per input.
+  It excludes spare capacity, temporary clones, map overhead, statistics
+  and allocator overhead. Process RSS and peak allocated bytes require
+  separate profiling.
+- `bind_us` and `execute_us` are medians of nine local wire round trips after
+  Parse. Bind includes planning, locking and snapshot setup. Execute includes
+  sorting, row delivery and client reads. Use these as workload diagnostics
+  only. Compare optimized builds under controlled load before changing the
+  production budget.

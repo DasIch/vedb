@@ -66,7 +66,16 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
         ordered: None,
         sort_cost: 0,
     };
-    let (plan, expansions) = graph.plan(512);
+    let budget = 512;
+    // Keep strategy selection out of the SQL interface and executor.
+    #[cfg(feature = "join-bench")]
+    let budget = match option_env!("VEDB_JOIN_BENCH") {
+        Some("greedy") => n * n,
+        Some("beam") => n + 2 * n * (n - 1),
+        Some("exact") => n * ((1 << n) - 1),
+        _ => budget,
+    };
+    let (plan, expansions) = graph.plan(budget);
     let order = plan.expect("connected join of at most eight inputs").order;
     let mut estimates = vec![0; n + 1];
     let mut mask = 0;
