@@ -1683,6 +1683,21 @@ fn sequence_replay_validates_ranges_and_checkpoint() {
 }
 
 #[test]
+fn sequence_restore_requires_an_aligned_endpoint() {
+    for start in [1, -1] {
+        let descriptor = format!("!@0/{start}/{}/1;!sv", 5 * start);
+        let mut valid = sequence::Allocator::new(&descriptor).unwrap();
+        valid.restore(11 * start).unwrap();
+        assert_eq!(valid.reservation(), Some((16 * start, 16 * start)));
+
+        let mut fresh = sequence::Allocator::new(&descriptor).unwrap();
+        assert!(fresh.restore(12 * start).is_err());
+        assert_eq!(fresh.last, None);
+        assert_eq!(fresh.reservation(), Some((start, start)));
+    }
+}
+
+#[test]
 fn sequence_and_update_checkpoints_restore_together() {
     let mut core = Core::default();
     let mut s = Session::default();
