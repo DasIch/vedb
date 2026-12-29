@@ -76,7 +76,10 @@ impl Scan {
                     buffer[written] = row;
                     written += 1;
                     if written == buffer.len() {
-                        break;
+                        // A narrow output buffer must not force a scheduler
+                        // yield before the normal page or evaluation bound.
+                        self.plan.as_mut().unwrap().consume_groups(buffer)?;
+                        written = 0;
                     }
                     continue;
                 }
@@ -94,7 +97,7 @@ impl Scan {
                     return Ok(Some(written));
                 }
             }
-            if batch {
+            if batch && written != 0 {
                 self.plan
                     .as_mut()
                     .unwrap()
