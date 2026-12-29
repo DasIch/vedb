@@ -1,0 +1,104 @@
+# VEDB ubiquitous language
+
+Use these terms in issues, design discussions, code and reviews. The model
+describes current behavior. A box represents a domain concept and an arrow
+reads as a sentence. For example, a session connects to one database.
+The arrows describe relationships, not execution order.
+
+```mermaid
+classDiagram
+    Session --> "1" Database : connects to
+    Session --> "0..1" Transaction : has open
+    Session --> Portal : binds
+    Portal --> PreparedStatement : executes
+    Transaction --> Snapshot : reads through
+    Transaction --> "0..1" Writer : writes as
+    Database --> Catalog : scopes
+    Catalog --> Relation : binds names to
+    Relation --> Home : contains
+    Home --> RowVersion : tracks
+    Snapshot --> RowVersion : bounds visibility of
+    Writer --> ProvisionalChange : owns
+    Outcome --> Writer : resolves
+    Session --> Decision : supplies state for
+    Decision --> "0..1" Proposal : produces
+    Proposal --> RedoCommand : encodes
+    RedoCommand <|-- ProvisionalChange
+    RedoCommand <|-- Outcome
+    LogEntry --> RedoCommand : may carry
+    Cluster --> Voter : includes
+    Voter --> Journal : persists Raft state in
+    Journal --> LogEntry : records
+    Voter --> LogEntry : applies committed
+    Voter --> Checkpoint : saves
+    Checkpoint --> AppliedIndex : records
+    Voter --> AppliedIndex : reports
+    ArchiveHistory --> Base : contains
+    ArchiveHistory --> LogEntry : preserves committed
+    Restore --> Base : starts from
+    Restore --> LogEntry : replays later
+```
+
+## Sessions and SQL
+
+| Term | Meaning in VEDB |
+| --- | --- |
+| Session | SQL state for one connection, including the selected database, role, settings and transaction state. |
+| Database | Named SQL namespace selected at connection time. Several databases can share one replicated log. |
+| Prepared statement | SQL saved for reuse within a connection. |
+| Portal | A prepared statement bound to parameter values and result formats. Execution can pause and resume here. |
+| Transaction | Unit of SQL work that commits or rolls back together. An explicit transaction can remain open in a failed state. |
+| Writer | Identity assigned to group an open transaction's provisional writes. A read-only transaction needs none. |
+| Snapshot | A local view that bounds which versions a reader can see. Read Committed refreshes the view per statement. Repeatable Read can retain it across statements. |
+
+See [session state](../src/core/session.rs), [extended queries](../src/extended.rs)
+and [snapshot pins](../src/core/snapshot.rs).
+
+## Names and rows
+
+| Term | Meaning in VEDB |
+| --- | --- |
+| Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
+| Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
+| Home | The original page and slot of an inserted row. Updates keep this address even when the new values live elsewhere. |
+| Row version | A row's values at one point in its history. A deletion marker tells readers when the row disappears. |
+
+See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/update.rs).
+
+## From SQL to replication
+
+| Term | Meaning in VEDB |
+| --- | --- |
+| Decision | The SQL engine's candidate next session state, reply and optional proposal. Discarding it leaves the session and heap unchanged. |
+| Proposal | Encoded work submitted for replication. Submission alone gives no guarantee of commitment. |
+| Redo command | An instruction that each voter can apply deterministically without running the original SQL again. |
+| Provisional change | Redo associated with a writer. Other transactions cannot see the change while the writer is open. |
+| Outcome | Redo that commits or aborts a writer's provisional changes together. |
+| Log entry | One indexed position in the Raft log. An entry can carry redo or serve as a barrier for a primary read. |
+| Cluster | Servers replicating one ordered history through Raft. In the three-voter deployment, two votes form a majority. |
+| Voter | A voting Raft member. The leader serves primary SQL traffic. Followers can serve read-only replica sessions using local state. |
+| Applied index | Highest log position processed locally through the committed prefix. A follower's applied index can lag the leader's. |
+
+**Raft commit and SQL commit answer different questions.** Consider
+`BEGIN`, then `INSERT`, then `ROLLBACK`. Raft can commit the insert's
+log entry, fixing its place in the replicated history. Applying it makes
+the row available to its writer. The abort outcome leaves the row invisible
+to other transactions. A SQL commit instead allows later snapshots to see
+the row once the voter has applied the commit outcome.
+
+See [decisions](../src/core.rs), [redo commands](../src/core/redo.rs),
+[read routing](cluster.md#route-queries) and the [failover model](../specs/commit/README.md).
+
+## Restart and restore
+
+| Term | Meaning in VEDB |
+| --- | --- |
+| Journal | A voter's local write-ahead log (WAL). It persists Raft state and entries, including entries whose commitment is still undecided. |
+| Checkpoint | Local restart state at an applied index. Recovery loads it and replays the required journal suffix. |
+| Archive history | One independent lineage of archived data identified by cluster and history IDs. Uploads can lag Raft commitment. |
+| Base | A full backup at one log position in an archive history. |
+| Restore | Building a new cluster from a base and the contiguous committed entries needed to reach the recovery target. |
+
+Use a [checkpoint](server.md#local-restart-checkpoints) to restart the same
+voter. Use a [base](backups.md) to restore a cluster. A reader's snapshot
+serves neither recovery purpose.
