@@ -202,6 +202,8 @@ each round, 161 swaps the order of the two writers and 162 makes the
 second writer commit first. Each trace runs under both isolation levels.
 
 For local dependency analysis, install JDK 21 and Clojure CLI 1.12.0.1530.
+On headless Linux install `xvfb` and `xauth` and prefix each `clojure`
+command below with `xvfb-run -a` for the AWT dependencies.
 The first run downloads the dependencies in `tests/elle/deps.edn`.
 After that, the checker can run offline against saved register histories.
 
