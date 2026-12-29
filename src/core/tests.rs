@@ -1440,3 +1440,129 @@ fn update_rechecks_grants_and_restores_database_scoped_targets() {
     assert_eq!(rows(&restored, &owner), [2]);
     assert!(restored.namespace_active && restored.update_active);
 }
+
+#[test]
+fn numeric_redo_rejects_noncanonical_values_before_publication() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table n(x numeric)").unwrap();
+    let insert = core
+        .decide(&session, "insert into n values(1.0)", 2)
+        .proposal
+        .unwrap();
+    for payload in [b"01.", b"1e0", b"nan", b"1.x", b"1.\xff"] {
+        let mut bad = insert.clone();
+        bad[19 + SIZE - 3..19 + SIZE].copy_from_slice(payload);
+        assert!(core.apply_committed(2, &bad).is_err());
+        assert_eq!(core.applied, 1);
+    }
+    core.apply_committed(2, &insert).unwrap();
+    let restored = Core::restore(2, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(restored.numeric_active);
+}
+
+#[test]
+fn numeric_projection_arithmetic_and_wire_values() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (expr, expected) in [
+        ("0.1+0.2", "0.3"),
+        ("1.2e3 - .5", "1199.5"),
+        ("1.23e-2 * 10", "0.1230"),
+        ("1.0/3", "0.33333333333333333333"),
+        ("-1.0/6", "-0.16666666666666666667"),
+        ("15.5%2", "1.5"),
+        ("round(-1.235,2)", "-1.24"),
+        ("round(25.0,-1)", "30"),
+        ("round(1.0,3)", "1.000"),
+        ("round(1.5)", "2"),
+        ("round('NaN'::numeric)", "NaN"),
+        ("'NaN'::numeric+1", "NaN"),
+        ("'NaN'::numeric='NaN'::numeric", "t"),
+        ("'NaN'::numeric>100", "t"),
+        ("0.00100=1e-3", "t"),
+        ("-(1.2+2)", "-3.2"),
+        ("(-1.5)::int", "-2"),
+        ("cast(3 as decimal)", "3"),
+        (
+            "'123456789012345678901234567890.00'::numeric",
+            "123456789012345678901234567890.00",
+        ),
+        (
+            "1::int2 + 2::int4 * 3::int8 - 7::int / 2::int % 2::int",
+            "6",
+        ),
+    ] {
+        let mut set = step(&mut core, &mut session, &format!("select {expr}")).unwrap();
+        let mut rows = [vec![]];
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(1), "{expr}");
+        assert_eq!(rows[0][0].text(), expected, "{expr}");
+    }
+    for (expr, words) in [
+        ("-12345.6700", vec![3u16, 1, 0x4000, 4, 1, 2345, 6700]),
+        ("0.00", vec![0, 0, 0, 2]),
+        ("'NaN'::numeric", vec![0, 0, 0xc000, 0]),
+        ("0.00001", vec![1, 65534, 0, 5, 1000]),
+    ] {
+        let mut set = step(&mut core, &mut session, &format!("select {expr}")).unwrap();
+        let mut rows = [vec![]];
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(1));
+        assert_eq!(
+            rows[0][0].binary(sql::Type::Numeric),
+            words
+                .into_iter()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn numeric_errors_preserve_sqlstate() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (expr, code) in [
+        ("1.0/0", "22012"),
+        ("1.0%0", "22012"),
+        ("1e+", "42601"),
+        ("'NaN'::numeric::int", "0A000"),
+        ("'x'::numeric", "22P02"),
+        ("'1efoo'::numeric", "22P02"),
+        ("'1e99999999999999'::numeric", "22003"),
+        ("32767.5::int2", "22003"),
+        ("1e131073", "22003"),
+        ("1e131072", "22003"),
+        ("true+true", "42883"),
+        ("1::int/0", "22012"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, &format!("select {expr}"))
+                .err()
+                .unwrap()
+                .code,
+            code,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn numeric_updates_keep_exact_values_across_checkpoint() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table n(x numeric)").unwrap();
+    step(&mut core, &mut session, "insert into n values(0.10)").unwrap();
+    let update = core
+        .decide(&session, "update n set x=x+0.20 where x=0.1", 3)
+        .proposal
+        .unwrap();
+    assert!(redo::decode(&update).unwrap().numeric());
+    core.apply_committed(3, &update).unwrap();
+    let mut restored = Core::restore(3, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(restored.numeric_active && restored.update_active);
+    let mut result = step(&mut restored, &mut session, "select x from n where x=0.3").unwrap();
+    let mut rows = [vec![]];
+    assert_eq!(result.pull_rows(&mut rows).unwrap(), Some(1));
+    assert_eq!(rows[0][0].text(), "0.30");
+}

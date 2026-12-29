@@ -42,7 +42,7 @@ stronger isolation or
 
 Before creating a typed table or storing NULL, check the
 [upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
-`integer`, `bigint`, `boolean`, UTF8 `text` and `bytea` fields inline.
+`integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields inline.
 Use one VALUES row per INSERT. Omitted columns default to NULL.
 
 ```sql
@@ -57,13 +57,30 @@ or `CAST(... AS ...)`. The typed subset supports decimal integers, boolean
 input, hex or escaped bytea, conversions through text and integer width
 changes. Text comparison is bytewise. Use `AND`, `OR`, `NOT`, comparisons
 and `IS [NOT] NULL` to filter rows. WHERE keeps only true results.
-Arithmetic remains limited to standalone int4 expressions.
+Use unconstrained `numeric` (also `decimal`) for exact decimal arithmetic.
+Decimal points, exponent notation and integer literals outside bigint range
+select numeric. Arithmetic supports `+`, `-`, `*`, `/` and `%`. Use
+`round(x)` or `round(x, scale)` for ties away from zero. Explicit integer
+casts round before checking range. Numeric equality ignores trailing zeros,
+while text retains scale. Numeric NaN compares equal to itself and above
+finite numbers. Precision and scale declarations, infinity, floating-point
+types and numeric bind parameters remain outside this subset.
+
+```sql
+CREATE TABLE prices (amount numeric);
+INSERT INTO prices VALUES (0.1 + 0.2);
+SELECT amount, round(amount * 1.25, 2) FROM prices WHERE amount = 0.30;
+```
+
+See the [libpq comparisons](../tests/diff_numeric.py) and the
+[numeric upgrade procedure](upgrades.md#numeric-columns).
 
 The table descriptor allows 63 bytes. For a typed table count each column
 name plus two bytes per column. A single int4 column keeps its original
 63-byte name limit. Each stored tuple has 3,956 bytes available, including
 one NULL bit per field rounded up to whole bytes, non-NULL fixed-width
-values and two length bytes for each non-NULL text or bytea value. A single
+values and two length bytes for each non-NULL text, numeric or bytea value.
+Numeric payloads use the bytes of their decimal text. A single
 text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
 32 output fields and 32 KiB plus twice the SQL length in variable-width
 output per row before wire formatting. Exceeding these limits raises `54000`.

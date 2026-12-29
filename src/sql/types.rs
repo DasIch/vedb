@@ -1,5 +1,5 @@
 //! SQL value and output contract shared by the heap, executor and protocol.
-use super::Diagnostic;
+use super::{Diagnostic, numeric::Numeric};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -10,6 +10,7 @@ pub enum Type {
     Int2 = 21,
     Int4 = 23,
     Text = 25,
+    Numeric = 1700,
 }
 
 impl Type {
@@ -29,12 +30,16 @@ impl Type {
             "smallint" | "int2" => Self::Int2,
             "integer" | "int" | "int4" => Self::Int4,
             "bigint" | "int8" => Self::Int8,
+            "decimal" | "numeric" => Self::Numeric,
             "text" => Self::Text,
             "bytea" => Self::Bytea,
             _ => return None,
         })
     }
 
+    pub(super) fn numeric(self) -> bool {
+        self.integer() || self == Self::Numeric
+    }
     pub(super) fn integer(self) -> bool {
         matches!(self, Self::Int2 | Self::Int4 | Self::Int8)
     }
@@ -47,6 +52,7 @@ impl Type {
             Self::Int4 => "int4",
             Self::Int8 => "int8",
             Self::Text => "text",
+            Self::Numeric => "numeric",
         }
     }
 }
@@ -62,6 +68,7 @@ pub enum Scalar {
     Null,
     Bool(bool),
     Integer(i64),
+    Numeric(Numeric),
     Text(String),
     Bytea(Vec<u8>),
 }
@@ -125,11 +132,21 @@ fn bytea(s: &str) -> Result<Vec<u8>, Diagnostic> {
 }
 
 impl Scalar {
+    pub(crate) fn decode_numeric(data: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(data).ok()?;
+        if s.contains(['e', 'E']) {
+            return None;
+        }
+        let n = Numeric::parse(s).ok()?;
+        (n.text() == s).then_some(Self::Numeric(n))
+    }
+
     pub fn text(&self) -> String {
         match self {
             Self::Null => "NULL".into(),
             Self::Bool(v) => if *v { "t" } else { "f" }.into(),
             Self::Integer(n) => n.to_string(),
+            Self::Numeric(n) => n.text(),
             Self::Text(s) => s.clone(),
             Self::Bytea(b) => {
                 use std::fmt::Write;
@@ -146,6 +163,7 @@ impl Scalar {
     pub fn binary(&self, ty: Type) -> Vec<u8> {
         match self {
             Self::Bool(b) => vec![*b as u8],
+            Self::Numeric(n) => n.binary(),
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Text(s) => s.as_bytes().to_vec(),
             Self::Bytea(b) => b.clone(),
@@ -159,6 +177,8 @@ impl Scalar {
             (Self::Null, _) => Self::Null,
             (Self::Bool(v), Type::Text) => Self::Text(v.to_string()),
             (v, Type::Text) => Self::Text(v.text()),
+            (v, Type::Numeric) => Self::Numeric(Numeric::parse(&v.text())?),
+            (Self::Numeric(n), ty) if ty.integer() => return Self::Integer(n.integer()?).cast(ty),
             (Self::Text(s), Type::Bytea) => Self::Bytea(bytea(&s)?),
             (Self::Text(s), Type::Bool) => {
                 let s = s.trim_ascii().to_ascii_lowercase();
