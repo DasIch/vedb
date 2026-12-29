@@ -180,6 +180,20 @@ impl ResultSet {
                 } else {
                     pull(buffer)?
                 };
+                // Each input step has now dropped its heap guard and page pins.
+                // Flush a sealed group directory before requesting more input.
+                if step.is_none() {
+                    match &mut self.rows {
+                        Rows::Scan(scan) => {
+                            if let Some(plan) = &mut scan.plan {
+                                plan.flush_groups()?;
+                            }
+                        }
+                        Rows::View(_, plan, _) => plan.flush_groups()?,
+                        Rows::Join(join) => join.plan.flush_groups()?,
+                        _ => unreachable!(),
+                    }
+                }
                 return Ok(self.progress(step));
             }
         }))

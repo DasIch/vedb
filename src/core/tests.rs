@@ -2411,7 +2411,7 @@ fn grouped_counts_match_filtered_multisets(tc: TestCase) {
 }
 
 #[test]
-fn grouping_limits_charge_distinct_keys_and_release_on_error() {
+fn grouping_spills_distinct_keys_and_combines_repeated_counts() {
     use sql::Scalar::{Integer, Text};
     let mut core = Core::default();
     let mut session = Session::default();
@@ -2438,9 +2438,16 @@ fn grouping_limits_charge_distinct_keys_and_release_on_error() {
     assert_eq!(rows.len(), 128);
     assert_eq!(rows[0], [Text("0".repeat(256)), Integer(257)]);
     run("insert into t values('x',128)").unwrap();
-    for query in [q, "select v from t group by v"] {
-        assert_eq!(grouped(run(query).unwrap()).unwrap_err().code, "54000");
-    }
+    run(&format!("insert into t values('{:0256}',0)", 0)).unwrap();
+    let rows = grouped(run(q).unwrap()).unwrap();
+    assert_eq!(rows.len(), 129);
+    assert_eq!(rows[0], [Text("0".repeat(256)), Integer(258)]);
+    assert_eq!(
+        grouped(run("select v from t group by v").unwrap())
+            .unwrap()
+            .len(),
+        129
+    );
     assert_eq!(
         grouped(run("select k from t where v=128 group by k").unwrap()).unwrap(),
         [vec![Text("x".into())]]
@@ -2448,7 +2455,7 @@ fn grouping_limits_charge_distinct_keys_and_release_on_error() {
 }
 
 #[test]
-fn grouping_rejects_excess_key_bytes_even_with_few_groups() {
+fn grouping_spills_excess_key_bytes_even_with_few_groups() {
     let mut core = Core::default();
     let mut session = Session::default();
     let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
@@ -2457,7 +2464,10 @@ fn grouping_rejects_excess_key_bytes_even_with_few_groups() {
         run(&format!("insert into t values('{n:02048}')"));
     }
     let q = "select count(*) from t group by k";
-    assert_eq!(grouped(run(q)).unwrap_err().code, "54000");
+    assert_eq!(
+        grouped(run(q)).unwrap(),
+        vec![vec![sql::Scalar::Integer(1)]; 17]
+    );
 }
 
 #[test]
@@ -2474,7 +2484,10 @@ fn grouping_numeric_keys_uses_value_equality_and_charges_text_length() {
     for n in 10..27 {
         run(&format!("insert into t values('{n}{}')", "0".repeat(2046)));
     }
-    assert_eq!(grouped(run(q)).unwrap_err().code, "54000");
+    run("insert into t values(1.000)");
+    let mut expected = vec![vec![sql::Scalar::Integer(1)]; 17];
+    expected.push(vec![sql::Scalar::Integer(4)]);
+    assert_eq!(grouped(run(q)).unwrap(), expected);
 }
 
 #[test]

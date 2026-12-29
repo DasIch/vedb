@@ -795,6 +795,13 @@ impl Plan {
         Ok(())
     }
 
+    pub(crate) fn flush_groups(&mut self) -> Result<(), Diagnostic> {
+        if let Some(groups) = &mut self.groups {
+            groups.flush()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn drain_groups(&mut self, buffer: &mut [Row]) -> Result<usize, Diagnostic> {
         match &mut self.groups {
             Some(groups) => groups.drain(buffer, self.projection_budget, self.zone),

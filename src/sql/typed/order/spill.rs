@@ -18,14 +18,15 @@ struct Run {
     head: Option<Row>,
 }
 
-pub(super) struct Runs {
+pub(in super::super) struct Runs {
     pool: Arc<Semaphore>,
     runs: Vec<Run>,
     head_bytes: usize,
+    scratch: Vec<u8>,
 }
 
 fn io_error(_: std::io::Error) -> Diagnostic {
-    error("58030", "ORDER BY temporary file I/O failed")
+    error("58030", "query temporary file I/O failed")
 }
 
 impl Default for Runs {
@@ -34,12 +35,13 @@ impl Default for Runs {
             pool: DISK.clone(),
             runs: vec![],
             head_bytes: 0,
+            scratch: vec![],
         }
     }
 }
 
 impl Runs {
-    pub(super) fn is_empty(&self) -> bool {
+    pub(in super::super) fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }
 
@@ -51,28 +53,42 @@ impl Runs {
     ) -> Result<(), Diagnostic> {
         rows.sort_unstable_by(|a, b| compare(keys, a, b));
         rows.truncate(limit);
-        // Keep only one head per run during the merge. Reserve for the
-        // widest row of each run, even if it is not the first one.
-        self.head_bytes += rows.iter().map(row_bytes).max().unwrap_or(0);
-        if self.runs.len() == MAX_RUNS || self.head_bytes > PAYLOAD {
-            return Err(error("54000", "ORDER BY exceeds merge capacity"));
+        self.write_sorted(rows.drain(..))
+    }
+
+    pub(in super::super) fn write_sorted(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = Row>,
+    ) -> Result<(), Diagnostic> {
+        if self.runs.len() == MAX_RUNS {
+            return Err(error("54000", "spill exceeds merge capacity"));
         }
         let credit = self
             .pool
             .clone()
             .try_acquire_many_owned(MAX_BYTES as u32)
-            .map_err(|_| error("53100", "ORDER BY temporary disk credits exhausted"))?;
+            .map_err(|_| error("53100", "query temporary disk credits exhausted"))?;
         let mut file = tempfile::tempfile().map_err(io_error)?;
         let mut remaining = MAX_BYTES;
-        let mut record = Vec::with_capacity(MAX_RECORD);
+        self.scratch.clear();
+        self.scratch.reserve_exact(MAX_RECORD);
+        let record = &mut self.scratch;
         let count = rows.len();
-        for row in rows.drain(..) {
-            encode(row, &mut record)?;
+        // Keep one head per run. Reserve for the widest row of each
+        // run, even when it is not the first one.
+        let mut widest = 0;
+        for row in rows {
+            widest = widest.max(row_bytes(&row));
+            if self.head_bytes + widest > PAYLOAD {
+                return Err(error("54000", "spill exceeds merge capacity"));
+            }
+            encode(row, record)?;
             remaining = remaining
                 .checked_sub(record.len())
-                .ok_or_else(|| error("54000", "ORDER BY exceeds run size"))?;
-            file.write_all(&record).map_err(io_error)?;
+                .ok_or_else(|| error("54000", "spill exceeds run size"))?;
+            file.write_all(record).map_err(io_error)?;
         }
+        self.head_bytes += widest;
         file.rewind().map_err(io_error)?;
         self.runs.push(Run {
             file,
@@ -83,16 +99,15 @@ impl Runs {
         Ok(())
     }
 
-    pub(super) fn merge(
+    pub(in super::super) fn merge(
         &mut self,
         keys: &[SortKey],
         output: &mut [Row],
     ) -> Result<usize, Diagnostic> {
-        let mut scratch = Vec::with_capacity(MAX_RECORD);
         for (i, dest) in output.iter_mut().enumerate() {
             for run in &mut self.runs {
                 if run.head.is_none() && run.remaining > 0 {
-                    run.head = Some(read(&mut run.file, &mut scratch)?);
+                    run.head = Some(read(&mut run.file, &mut self.scratch)?);
                     run.remaining -= 1;
                 }
             }
@@ -128,7 +143,7 @@ fn encode(row: Row, record: &mut Vec<u8>) -> Result<(), Diagnostic> {
             Scalar::Bytea(v) => (7, v),
         };
         if record.len() + 3 + data.len() > MAX_RECORD {
-            return Err(error("54000", "ORDER BY spill row too wide"));
+            return Err(error("54000", "spill row too wide"));
         }
         record.push(tag);
         record.extend((data.len() as u16).to_le_bytes());
@@ -142,7 +157,7 @@ fn encode(row: Row, record: &mut Vec<u8>) -> Result<(), Diagnostic> {
 }
 
 fn read(file: &mut File, scratch: &mut Vec<u8>) -> Result<Row, Diagnostic> {
-    let invalid = || error("58030", "invalid ORDER BY temporary record");
+    let invalid = || error("58030", "invalid query temporary record");
     let mut header = [0; 8];
     file.read_exact(&mut header).map_err(io_error)?;
     let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;

@@ -47,6 +47,13 @@ def run(target, seed):
             submit(f"insert into t values({k},{rng.choice(['null', 1, 2])})")
         submit("commit")
         yield from compare(query)
+        # Keys repeated across multiple runs must coalesce, including NULL.
+        submit("begin")
+        for k in list(range(129, 390)) + [1, 200, "null", 350, 1]:
+            submit(f"insert into t values({k},{rng.choice(['null', 1, 2])})")
+        submit("commit")
+        yield from compare(query)
+        yield from compare(query + " order by k desc nulls last limit 140")
         # Compare batch-eligible predicates with equivalent scalar expressions.
         for predicate in ("v is not null", "v is not null or k <> k", "k is null"):
             yield from compare(f"select k,count(*),count(v) from t where {predicate} group by k")

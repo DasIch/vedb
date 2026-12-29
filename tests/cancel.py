@@ -21,16 +21,19 @@ def run(target, reference):
     if reference:
         assert conn.exec_(b"insert into t select generate_series(1,500000)").status == pq.ExecStatus.COMMAND_OK
     else:
-        for _ in range(4096):
-            assert conn.exec_(b"insert into t values(123456789)").status == pq.ExecStatus.COMMAND_OK
+        for i in range(4096):
+            insert = f"insert into t values({123456789 + i})".encode()
+            assert conn.exec_(insert).status == pq.ExecStatus.COMMAND_OK
     with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     assert conn.exec_(b"commit").status == pq.ExecStatus.COMMAND_OK
     assert conn.exec_(b"create table marker(v int)").status == pq.ExecStatus.COMMAND_OK
-    for extended, spill in [(False, False), (True, False), (False, True), (True, True)]:
+    queries = [b"select * from t", b"select * from t order by v",
+               b"select v,count(*) from t group by v"]
+    for query, extended in [(q, e) for q in queries for e in (False, True)]:
         assert conn.exec_(b"begin").status == pq.ExecStatus.COMMAND_OK
         assert conn.exec_(b"insert into marker values(1)").status == pq.ExecStatus.COMMAND_OK
-        query = b"select * from t order by v" if spill else b"select * from t"
+        spill = query != queries[0]
         if extended:
             conn.send_query_params(query, [])
         else:

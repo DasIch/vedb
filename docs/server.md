@@ -133,9 +133,10 @@ behind. Heartbeats and retries continue.
   A heap sort reserves another 128 KiB for the statement or bound portal,
   including suspension. If that reservation fails the statement returns
   `53300`. Close unused portals to release their reservations.
-  Sorts that spill reserve 128 KiB per run from a process-wide 64 MiB pool
-  before opening anonymous files in the system temporary directory.
-  Exhaustion returns `53100`. Closing the sort releases the files and credits.
+  Sorts and grouped counts that spill reserve 128 KiB per run from a
+  process-wide 64 MiB pool before opening anonymous files in the system
+  temporary directory. Exhaustion returns `53100`. Closing the portal
+  releases the files and credits.
   Allow separate space for filesystem overhead and recovery. These credits
   do not measure free space or reserve blocks on the underlying volume.
 - The engine estimates four times projected journal bytes plus 512 bytes

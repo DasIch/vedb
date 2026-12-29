@@ -105,7 +105,7 @@ const MAX_ROWS: usize = 1024;
 const MAX_BYTES: usize = 128 * 1024;
 
 mod spill;
-use spill::Runs;
+pub(super) use spill::Runs;
 
 // Leave space for the row directory, run metadata and one codec buffer.
 const PAYLOAD: usize = 80 * 1024;
