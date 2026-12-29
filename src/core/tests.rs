@@ -1244,3 +1244,23 @@ fn legacy_requires_explicit_assignment_and_invalid_access_fails_closed() {
         }
     }
 }
+
+#[test]
+fn numeric_redo_rejects_noncanonical_values_before_publication() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table n(x numeric)").unwrap();
+    let insert = core
+        .decide(&session, "insert into n values(1.0)", 2)
+        .proposal
+        .unwrap();
+    for payload in [b"01.", b"1e0", b"nan", b"1.x", b"1.\xff"] {
+        let mut bad = insert.clone();
+        bad[19 + SIZE - 3..19 + SIZE].copy_from_slice(payload);
+        assert!(core.apply_committed(2, &bad).is_err());
+        assert_eq!(core.applied, 1);
+    }
+    core.apply_committed(2, &insert).unwrap();
+    let restored = Core::restore(2, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(restored.numeric_active);
+}

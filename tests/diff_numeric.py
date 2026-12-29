@@ -52,6 +52,7 @@ def run(pg, data):
         rng = random.Random(69)
         for _ in range(50):
             a, b = [f"{rng.randrange(-10**30, 10**30)}e-{rng.randrange(40)}" for _ in range(2)]
+            check([pg, db], f"SELECT {a} + )", 69)
             for op in ["+", "-", "*", "/", "%", "<", "="]:
                 check([pg, db], f"SELECT {a} {op} {b}", 69)
         # Keep each minimal error independent of table setup and transaction state.
