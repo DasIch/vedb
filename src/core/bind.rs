@@ -19,6 +19,7 @@ pub(super) enum Bound {
     Setting(&'static str, &'static str),
     Update(update::Write),
     Insert(usize, buffer::Pin, tuple::Encoded),
+    Join(Box<join::Logical>),
     Scan(
         Relation,
         usize,
@@ -137,6 +138,29 @@ impl Heap {
                 Bound::Scalar(value, alias)
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
+            Statement::Join(join) => {
+                let mut source = |span: sql::Span| -> Result<_, Diagnostic> {
+                    let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;
+                    Ok(join::Source {
+                        relation: binding.relation,
+                        fields: tuple::fields(&binding.descriptor).map_err(storage_error)?,
+                        pages,
+                        last_count: count(&last),
+                        name: query[span].to_ascii_lowercase(),
+                    })
+                };
+                let [a, b] = join.tables.clone();
+                let sources = [source(a)?, source(b)?];
+                let analyze = join.analyze;
+                let (keys, plan) =
+                    join.bind(request, sources.each_ref().map(|s| s.fields.as_slice()))?;
+                Bound::Join(Box::new(join::Logical {
+                    sources,
+                    keys,
+                    plan,
+                    analyze,
+                }))
+            }
             Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
             Statement::Scan(Some(t), select) => {
                 let (_, pages, last, binding) = resolve(t, Usage::Read)?;

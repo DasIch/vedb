@@ -141,6 +141,9 @@ impl Locks {
         let mut update = None;
         if state.status() != b'E' {
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
+                Some(Action::Join(tables)) => {
+                    tables.map(|name| Some((Key(scope, name), Mode::AccessShare, false)))
+                }
                 Some(Action::Update(table, probe)) => {
                     update = Some(probe);
                     [Some((Key(scope, table), Mode::RowExclusive, false)), None]

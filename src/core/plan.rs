@@ -31,10 +31,23 @@ impl Heap {
         let mut result = ResultSet::empty();
         let mut column = None;
         match &statement {
+            Bound::Join(join) => {
+                result
+                    .relations
+                    .extend(join.sources.iter().map(|s| s.relation));
+                result.fields = if join.analyze {
+                    vec![sql::Field {
+                        name: "QUERY PLAN".into(),
+                        ty: sql::Type::Text,
+                    }]
+                } else {
+                    join.plan.output.clone()
+                };
+            }
             Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
                 result.fields = plan.output.clone();
                 if let Bound::Scan(table, ..) = &statement {
-                    result.relation = Some(*table);
+                    result.relations.push(*table);
                 }
             }
             Bound::Scalar(sql::Value::Bigint(_), alias) => {
@@ -191,6 +204,11 @@ impl Heap {
                 result.rows = Rows::Constant(Box::new(plan));
                 return success(session, result, None);
             }
+            Bound::Join(join) => {
+                result.tag = if join.analyze { "EXPLAIN" } else { "SELECT" }.into();
+                result.rows = Rows::Join(Box::new(join.open(core, session.writer())));
+                return success(session, result, None);
+            }
             Bound::Scan(table, pages, last, fields, plan) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
@@ -198,7 +216,7 @@ impl Heap {
                     heap: core.heap.clone(),
                     table,
                     fields,
-                    plan,
+                    plan: Some(plan),
                     pages,
                     last_count: count(&last),
                     frontier: core.applied,

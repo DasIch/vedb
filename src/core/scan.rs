@@ -4,13 +4,14 @@ pub(crate) enum Rows {
     Single(sql::Row),
     Constant(Box<sql::typed::Plan>),
     Scan(Box<Scan>),
+    Join(Box<join::Join>),
 }
 
 pub(crate) struct Scan {
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) table: Relation,
     pub(super) fields: Vec<sql::Field>,
-    pub(super) plan: sql::typed::Plan,
+    pub(super) plan: Option<sql::typed::Plan>,
     pub(super) pages: usize,
     pub(super) last_count: usize,
     pub(super) frontier: u64,
@@ -65,8 +66,13 @@ impl Scan {
                 }
                 let (_, p) = pinned.as_ref().unwrap();
                 let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
-                let Some(row) = self.plan.project(&row)? else {
-                    continue;
+                let row = if let Some(plan) = &self.plan {
+                    let Some(projected) = plan.project(&row)? else {
+                        continue;
+                    };
+                    projected
+                } else {
+                    row
                 };
                 buffer[written] = row;
                 written += 1;
