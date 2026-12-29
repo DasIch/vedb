@@ -269,3 +269,50 @@ fn damaged_recycle_generation_preserves_old_segments() {
     assert!(Database::open(path).is_err());
     assert!(old.exists());
 }
+
+#[test]
+fn update_relocation_repairs_torn_target_from_open_checkpoint_and_suffix() {
+    for commit in [false, true] {
+        for base_after_move in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut db = Database::open(path).unwrap();
+            db.execute("create table t(k int,v text)").unwrap();
+            db.execute("insert into t values(1,'old')").unwrap();
+            db.execute("insert into t values(2,'other')").unwrap();
+            if !base_after_move {
+                publish(&db, None).unwrap();
+            }
+            db.execute("begin").unwrap();
+            let wide = "x".repeat(3900);
+            db.execute(&format!("update t set v='{wide}' where k=1"))
+                .unwrap();
+            if base_after_move {
+                publish(&db, None).unwrap();
+            }
+            if commit {
+                db.execute("commit").unwrap();
+            }
+            drop(db);
+            // Simulate persistence of a home and just the first sector of its new target.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path.join("heap.v1"))
+                .unwrap()
+                .set_len(4096 + 512)
+                .unwrap();
+            let mut db = Database::open(path).unwrap();
+            let expected = if commit { &wide } else { "old" };
+            assert_eq!(
+                db.execute(&format!("select k from t where v='{expected}'"))
+                    .unwrap()
+                    .collect_rows(),
+                [1]
+            );
+            assert_eq!(
+                db.execute("select k from t").unwrap().collect_rows(),
+                [1, 2]
+            );
+        }
+    }
+}

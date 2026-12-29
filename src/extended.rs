@@ -380,6 +380,7 @@ impl Extended {
                         Kind::Database
                             | Kind::Ddl
                             | Kind::Insert
+                            | Kind::Update
                             | Kind::Begin
                             | Kind::Lock
                             | Kind::Setting
@@ -389,8 +390,10 @@ impl Extended {
                 }
                 if portal.result.is_none() {
                     // Hold pipeline writes until Sync so later errors roll back the group.
-                    if matches!(kind, Kind::Ddl | Kind::Insert | Kind::Setting)
-                        && state.status() == b'I'
+                    if matches!(
+                        kind,
+                        Kind::Ddl | Kind::Insert | Kind::Update | Kind::Setting
+                    ) && state.status() == b'I'
                     {
                         db.execute_cancellable(state, "BEGIN", cancel.clone())
                             .await?;
