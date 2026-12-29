@@ -272,6 +272,10 @@ impl Heap {
         if validate_only {
             return Ok(());
         }
+        if change.before.is_empty() && change.descriptor.starts_with("!@") {
+            self.sequences
+                .insert(relation, sequence::Allocator::new(&change.descriptor)?);
+        }
         if !restoring && writer == Some(lsn) {
             self.open.insert(lsn);
             self.outcomes.insert(lsn, Outcome::Open);

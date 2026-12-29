@@ -45,6 +45,7 @@ impl Mode {
 }
 
 pub enum Action {
+    Join([String; 2]),
     Update(String, Query),
     Acquire(String, Mode, bool),
     Reserve(Option<String>, String),
@@ -59,7 +60,7 @@ impl Query {
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
-            Create(t, _) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
+            Create(t, ..) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
             Access(a) => (
                 a.table,
                 if matches!(a.operation, super::Operation::Owner) {
@@ -76,6 +77,11 @@ impl Query {
                 return Some(Action::Reserve(
                     Some(self.sql[t].to_ascii_lowercase()),
                     self.sql[new].to_ascii_lowercase(),
+                ));
+            }
+            Join(join) => {
+                return Some(Action::Join(
+                    join.tables.map(|span| self.sql[span].to_ascii_lowercase()),
                 ));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),

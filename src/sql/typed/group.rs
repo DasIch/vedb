@@ -42,15 +42,21 @@ impl Groups {
             return Err(error("0A000", "wildcard in grouped projection"));
         };
         let (output, mut field) = match target {
-            Target::Value(Expr::Column(s)) => {
-                if slot(sql, fields, s)? != self.key {
+            Target::Value(Expr::Column(q, s)) => {
+                if slot(sql, fields, q, s)? != self.key {
                     return Err(error("42803", "column must appear in GROUP BY"));
                 }
-                (Output::Key, fields[self.key].clone())
+                (
+                    Output::Key,
+                    Field {
+                        name: fields[self.key].name.rsplit('.').next().unwrap().into(),
+                        ty: fields[self.key].ty,
+                    },
+                )
             }
             Target::Value(_) => return Err(error("0A000", "unsupported grouped expression")),
             Target::Count(s) => (
-                Output::Count(s.map(|s| slot(sql, fields, s)).transpose()?),
+                Output::Count(s.map(|(q, s)| slot(sql, fields, q, s)).transpose()?),
                 Field {
                     name: "count".into(),
                     ty: Type::Int8,
