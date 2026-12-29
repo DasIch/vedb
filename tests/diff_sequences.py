@@ -5,11 +5,36 @@ from psycopg import pq
 from comparison import observe
 
 
+def smallint_limits(conn):
+    for case, step, values in [
+            ("up", 1, [32765, 32766, 32767]),
+            ("down", -1, [-32766, -32767, -32768]),
+            ("skip", 2, [32764, 32766])]:
+        for cache in [1, 2]:
+            name = f"edge_{case}_{cache}"
+            create = (f"create sequence {name} as smallint start {values[0]} "
+                      f"increment by {step} cache {cache} no cycle")
+            yield create, observe(conn.exec_(create.encode()))
+            nxt = f"select nextval('{name}')"
+            cur = f"select currval('{name}')"
+            for query, expected in [(nxt, v) for v in values] + [(nxt, None), (cur, values[-1])]:
+                result = observe(conn.exec_(query.encode()))
+                status, _, sqlstate, fields, rows = result
+                if expected is None:
+                    assert (status, sqlstate) == (pq.ExecStatus.FATAL_ERROR, b"2200H"), (query, result)
+                else:
+                    assert status == pq.ExecStatus.TUPLES_OK, (query, result)
+                    assert [field[1] for field in fields] == [20], (query, result)  # bigint
+                    assert rows == [[str(expected).encode()]], (query, result)
+                yield query, result
+
+
 def run(target):
     dsn = f"{target} user=postgres dbname=postgres sslmode=disable".encode()
     a, b = pq.PGconn.connect(dsn), pq.PGconn.connect(dsn)
     try:
         assert a.server_version // 10000 == 18
+        yield from smallint_limits(a)
         for sign in [1, -1]:
             for cache in [1, 4]:
                 name = f"s{cache}_{'up' if sign > 0 else 'down'}"
