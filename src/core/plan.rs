@@ -238,6 +238,18 @@ impl Heap {
                 };
                 return success(session, result, Some(redo));
             }
+            Bound::Update(update::Write { homes, mut page }) => {
+                result.tag = format!("UPDATE {}", homes.len());
+                if request.probe || homes.is_empty() {
+                    result.candidates = homes;
+                    return success(session, result, None);
+                }
+                page[..8].copy_from_slice(&index.to_le_bytes());
+                let writer = session.begin_write(index);
+                let redo =
+                    Command::Update(database, self.pages.len(), &page, writer, homes).encode();
+                return success(session, result, Some(redo));
+            }
             Bound::Insert(mut id, last, value) => {
                 let mut page = *last;
                 if value.append(&mut page) {

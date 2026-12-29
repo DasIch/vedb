@@ -169,6 +169,7 @@ impl<W: Wal> Replica<W> {
             let was_active = self.node.core.activated;
             let had_namespace = self.node.core.namespace_active;
 
+            let had_update = self.node.core.update_active;
             let had_temporal = self.node.core.temporal_active;
             let had_typed = self.node.core.typed_active;
             let had_catalog = self.node.core.catalog_active;
@@ -191,7 +192,12 @@ impl<W: Wal> Replica<W> {
                         // Only a successful append can advance matched.
                         self.node.voter.probe_after_snapshot(msg.to);
                     } else {
-                        send(self.advertise(msg));
+                        let mut msg = self.advertise(msg);
+                        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat {
+                            msg.mut_unknown_fields()
+                                .add_varint(1004, self.node.voter.replicated());
+                        }
+                        send(msg);
                     }
                 }
                 if paused {
@@ -200,9 +206,15 @@ impl<W: Wal> Replica<W> {
                     self.node.apply(output)?;
                 }
             }
+            if !paused {
+                self.node
+                    .journal
+                    .checkpoint(&self.node.core, &self.node.voter)?;
+            }
             if !was_active && self.node.core.activated
                 || !had_catalog && self.node.core.catalog_active
                 || !had_namespace && self.node.core.namespace_active
+                || !had_update && self.node.core.update_active
                 || !had_temporal && self.node.core.temporal_active
                 || !had_typed && self.node.core.typed_active
                 || !had_access && self.node.core.access_active
@@ -458,9 +470,12 @@ impl Cluster {
             index,
             installed,
         } = snapshot::Volume::open(path, &identity, cluster)?;
+        let (image, installed) = journal.archive_seed(image, installed)?;
+        let index = journal.recycle.index.max(index);
         let pages = heap_file::open(journal.path())?;
         let core = journal.restore(pages, image.as_deref().map(|bytes| (index, bytes)))?;
         let archive = crate::archive::start(&store, Some(cluster), image, installed)?;
+        journal.recycle.attach(archive.as_ref());
         let mut replica = Replica::recover(id, store, journal)?;
         if let Some(uploader) = &archive {
             replica.node.archive_source = Some(uploader.source);
@@ -734,7 +749,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let magic = length;
     if !matches!(
         &magic,
-        b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8" | b"VEDA" | b"VEDC"
+        b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8" | b"VEDA" | b"VEDB" | b"VEDC"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

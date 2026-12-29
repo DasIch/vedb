@@ -42,7 +42,9 @@ impl Database {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let mut journal = Journal::open(path, &store)?;
         let replayed = raft::Storage::last_index(&store).map_err(io::Error::other)?;
-        let archive = crate::archive::start(&store, None, None, None)?;
+        let (seed, base) = journal.archive_seed(None, None)?;
+        let archive = crate::archive::start(&store, None, seed, base)?;
+        journal.recycle.attach(archive.as_ref());
         let core = journal.restore(heap_file::open(path)?, None)?;
         let origin = core.applied;
         let mut recovered = Node::recover(store, journal, core)?;
@@ -318,7 +320,11 @@ impl<W: Wal> Node<W> {
     fn admit(&self, redo: &[u8]) -> bool {
         use crate::core::redo::{Command, decode};
         let writer = match decode(redo) {
-            Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) => writer,
+            Ok(
+                Command::Image(_, _, _, writer)
+                | Command::Catalog(_, writer)
+                | Command::Update(_, _, _, writer, _),
+            ) => writer,
             Ok(Command::Database(_)) => None,
             Ok(Command::Outcome(..)) => return true, // spend the existing reservation
             _ => return false,
@@ -361,6 +367,11 @@ impl<W: Wal> Node<W> {
             position: 1,
         };
         if self.failed {
+            return Err(unavailable("storage unavailable"));
+        }
+        if let Err(error) = self.journal.checkpoint(&self.core, &self.voter) {
+            self.failed = true;
+            eprintln!("Storage failure {error}");
             return Err(unavailable("storage unavailable"));
         }
         let decision = self.decide(session, query);

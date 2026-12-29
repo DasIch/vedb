@@ -195,6 +195,23 @@ async fn schedule(extended: bool) {
     assert_eq!(a.query("COMMIT").await, "COMMIT");
     assert_eq!(b.finish().await, "42P01");
     assert_eq!(b.query("DROP TABLE d").await, "DROP TABLE");
+    assert_eq!(a.query("create table u(v int)").await, "CREATE TABLE");
+    assert_eq!(a.query("insert into u values (1)").await, "INSERT 0 1");
+    assert_eq!(a.query("insert into u values (4)").await, "INSERT 0 1");
+    assert_eq!(
+        a.query("begin isolation level read uncommitted").await,
+        "BEGIN"
+    );
+    assert_eq!(a.query("update u set v=2 where v=1").await, "UPDATE 1");
+    assert_eq!(b.query("update u set v=5 where v=4").await, "UPDATE 1");
+    assert_eq!(b.query("set lock_timeout='2ms'").await, "SET");
+    assert_eq!(b.query("update u set v=3 where v=1").await, "55P03");
+    assert_eq!(b.query("reset lock_timeout").await, "RESET");
+    b.start("update u set v=3 where v=1").await;
+    observer.wait_for(b.pid, &a.pid.to_string()).await;
+    assert_eq!(a.query("commit").await, "COMMIT");
+    assert_eq!(b.finish().await, "UPDATE 0");
+    assert_eq!(b.query("update u set v=1 where v=5").await, "UPDATE 1");
     assert_eq!(a.query("LOCK TABLE a").await, "25P01");
     assert_eq!(a.query("SHOW lock_timeout").await, "0");
     assert_eq!(a.query("SET lock_timeout = '1s'").await, "SET");

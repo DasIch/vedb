@@ -8,6 +8,7 @@ const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
 const CATALOG: u32 = 1001;
 const NAMESPACE: u32 = 1005;
 
+const UPDATE: u32 = 1006;
 const TEMPORAL: u32 = 1007;
 const TYPED: u32 = 1003;
 const ACCESS: u32 = 1002;
@@ -23,6 +24,7 @@ pub(super) struct Rollout {
     access_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
+    update_readers: [Option<(u64, u64)>; 3],
     temporal_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
     catalog_readers: [Option<(u64, u64)>; 3],
@@ -80,6 +82,8 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
     if catalog_support(msg, TEMPORAL) == Some(PROTECTED) {
         b"VEDC"
+    } else if catalog_support(msg, UPDATE) == Some(PROTECTED) {
+        b"VEDB"
     } else if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
         b"VEDA"
     } else if catalog_support(msg, TYPED) == Some(PROTECTED) {
@@ -123,6 +127,12 @@ impl<W: Wal> Replica<W> {
         if cmd.temporal()
             && !core.temporal_active
             && !self.readers_ready(term, &self.rollout.temporal_readers)
+        {
+            return false;
+        }
+        if matches!(cmd, Command::Update(..))
+            && !core.update_active
+            && !self.readers_ready(term, &self.rollout.update_readers)
         {
             return false;
         }
@@ -173,6 +183,15 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(NAMESPACE);
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
+
+        let update = self.node.core.update_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| matches!(decode(&e.data), Ok(Command::Update(..))));
+        msg.mut_unknown_fields().remove(UPDATE);
+        msg.mut_unknown_fields()
+            .add_varint(UPDATE, if update { PROTECTED } else { READER });
         let temporal = self.node.core.temporal_active
             || msg
                 .entries
@@ -224,6 +243,11 @@ impl<W: Wal> Replica<W> {
                 TEMPORAL,
                 self.node.core.temporal_active,
                 &mut self.rollout.temporal_readers,
+            ),
+            (
+                UPDATE,
+                self.node.core.update_active,
+                &mut self.rollout.update_readers,
             ),
             (
                 TYPED,

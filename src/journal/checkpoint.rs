@@ -1,5 +1,5 @@
-//! Local snapshots accelerate committed apply only. The retained journal
-//! still populates MemStorage for replication, format validation and archive.
+//! VLC1 accelerates apply. VLR1 is a mandatory restart boundary that
+//! additionally identifies the first retained segment and Raft hard state.
 use super::*;
 use crate::{
     core::{Core, buffer::Pages},
@@ -27,6 +27,7 @@ fn word(bytes: &mut &[u8]) -> io::Result<u64> {
 }
 
 struct Pending {
+    boundary: Option<[u64; 4]>,
     remaining: u64,
     prefix: [u8; 32],
     bytes: Vec<u8>,
@@ -60,15 +61,31 @@ impl Pending {
         if Sha256::digest(payload).as_slice() != digest {
             return Err(invalid());
         }
-        let mut fields = payload.strip_prefix(b"VLC1").ok_or_else(invalid)?;
-        let remaining = word(&mut fields)?;
-        if remaining == 0 {
-            return Err(invalid());
-        }
+        let mut fields = payload.get(4..).ok_or_else(invalid)?;
+        let (remaining, boundary) = match &payload[..4] {
+            b"VLC1" => {
+                let n = word(&mut fields)?;
+                if n == 0 {
+                    return Err(invalid());
+                }
+                (n, None)
+            }
+            b"VLR1" => (
+                0,
+                Some([
+                    word(&mut fields)?,
+                    word(&mut fields)?,
+                    word(&mut fields)?,
+                    word(&mut fields)?,
+                ]),
+            ),
+            _ => return Err(invalid()),
+        };
         let mut prefix = [0; 32];
         fields.read_exact(&mut prefix)?;
         bytes.truncate(bytes.len() - 32);
         Ok(Self {
+            boundary,
             remaining,
             prefix,
             bytes,
@@ -79,6 +96,7 @@ impl Pending {
 
 #[derive(Default)]
 pub(super) struct Checkpoints {
+    identity: [u8; 32],
     hash: Sha256,
     pending: Option<Pending>,
     resume: Resume,
@@ -102,6 +120,7 @@ impl Checkpoints {
         hash.update((identity.len() as u64).to_le_bytes());
         hash.update(identity.as_bytes());
         Ok(Self {
+            identity: hash.clone().finalize().into(),
             hash,
             interval,
             budget,
@@ -127,7 +146,57 @@ impl Checkpoints {
         Ok(())
     }
 
+    pub(super) fn bootstrap(&mut self, path: &Path, store: &MemStorage) -> io::Result<Recycle> {
+        let mut recycle = Recycle {
+            threshold: byte_setting("VEDB_RECYCLE_BYTES", u64::MAX)?,
+            lag_limit: match std::env::var("VEDB_ARCHIVE_LAG_ENTRIES") {
+                Err(std::env::VarError::NotPresent) => None,
+                value => Some(
+                    value
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            io::Error::other("expected positive VEDB_ARCHIVE_LAG_ENTRIES")
+                        })?,
+                ),
+            },
+            index: store.first_index().map_err(io::Error::other)? - 1,
+            ..Default::default()
+        };
+        if let Some(pending) = &self.pending
+            && let Some([first, term, vote, base]) = pending.boundary
+        {
+            if first == 0 || first == u64::MAX || pending.prefix != self.identity {
+                return Err(invalid());
+            }
+            let mut anchor = [0; 32];
+            let mut file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(segment(path, first).with_extension("anchor"))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() != 32 {
+                return Err(invalid());
+            }
+            file.read_exact(&mut anchor)?;
+            if Sha256::digest(&pending.bytes).as_slice() != anchor {
+                return Err(invalid());
+            }
+            recycle.first = first;
+            recycle.base = Some(base);
+            self.load(store, Some((term, vote)))?;
+            recycle.index = self.resume.index;
+        }
+        Ok(recycle)
+    }
     pub(super) fn validate(&mut self, store: &MemStorage) -> io::Result<()> {
+        if self.pending.as_ref().is_some_and(|p| p.boundary.is_some()) {
+            return Ok(());
+        }
+        self.load(store, None)
+    }
+    fn load(&mut self, store: &MemStorage, hard: Option<(u64, u64)>) -> io::Result<()> {
         let committed = store.rl().hard_state().commit;
         self.next = committed.saturating_add(1);
         let Some(pending) = &mut self.pending else {
@@ -137,11 +206,12 @@ impl Checkpoints {
             return Err(invalid());
         }
         // Pending::decode verified the fixed prefix through the WAL hash.
-        let mut fields = &pending.bytes[4 + 8 + 32..];
+        let mut fields = &pending.bytes[4 + if hard.is_some() { 32 } else { 8 } + 32..];
         let index = word(&mut fields)?;
         let term = word(&mut fields)?;
-        if index < store.first_index().map_err(io::Error::other)?
-            || store.term(index).map_err(io::Error::other)? != term
+        if hard.is_none()
+            && (index < store.first_index().map_err(io::Error::other)?
+                || store.term(index).map_err(io::Error::other)? != term)
         {
             return Err(invalid());
         }
@@ -160,6 +230,19 @@ impl Checkpoints {
         // A single voter's light Ready can advance the committed frontier
         // before the next HardState frame. The synced snapshot proves it.
         let mut storage = store.wl();
+        if let Some((current, vote)) = hard {
+            if current < term || term == 0 || index == u64::MAX || index <= committed {
+                return Err(invalid());
+            }
+            let mut snapshot = raft::eraftpb::Snapshot::default();
+            let meta = snapshot.mut_metadata();
+            meta.index = index;
+            meta.term = term;
+            meta.set_conf_state(conf.clone());
+            storage.apply_snapshot(snapshot).map_err(io::Error::other)?;
+            storage.mut_hard_state().term = current;
+            storage.mut_hard_state().vote = vote;
+        }
         storage.mut_hard_state().commit = committed.max(index);
         storage.set_conf_state(conf);
         Ok(())
@@ -187,6 +270,18 @@ impl Journal {
         voter: &Voter,
         mut after: impl FnMut(Step) -> io::Result<()>,
     ) -> io::Result<()> {
+        if self.recycle.first > 0 {
+            return Err(invalid());
+        }
+        self.write_image(core, voter, None, &mut after)
+    }
+    fn write_image(
+        &self,
+        core: &Core,
+        voter: &Voter,
+        boundary: Option<u64>,
+        mut after: impl FnMut(Step) -> io::Result<()>,
+    ) -> io::Result<()> {
         let budget = self.checkpoints.budget;
         let size = core.checkpoint_size().saturating_add(METADATA);
         // Every unapplied entry could add a new rollback obligation.
@@ -207,9 +302,25 @@ impl Journal {
         if 128 + conf.len() as u64 + retired.len() as u64 * 8 > METADATA {
             return Err(io::Error::other("local checkpoint metadata exceeds budget"));
         }
-        let mut header = b"VLC1".to_vec();
-        header.extend(self.used.to_le_bytes());
-        header.extend(self.checkpoints.hash.clone().finalize());
+        let mut header = Vec::new();
+        if let Some(first) = boundary {
+            header.extend(b"VLR1");
+            let store = voter.storage().rl();
+            let hs = store.hard_state();
+            for n in [
+                first,
+                hs.term,
+                hs.vote,
+                self.recycle.base.unwrap_or_default(),
+            ] {
+                header.extend(n.to_le_bytes())
+            }
+            header.extend(self.checkpoints.identity);
+        } else {
+            header.extend(b"VLC1");
+            header.extend(self.used.to_le_bytes());
+            header.extend(self.checkpoints.hash.clone().finalize());
+        }
         for n in [
             core.applied,
             voter.term_at(core.applied)?,
@@ -245,6 +356,12 @@ impl Journal {
         after(Step::Digest)?;
         file.sync_all()?;
         after(Step::Sync)?;
+        if let Some(first) = boundary {
+            let mut anchor = File::create_new(segment(&self.path, first).with_extension("anchor"))?;
+            anchor.write_all(&digest)?;
+            anchor.sync_all()?;
+            self.dir.sync_all()?;
+        }
         fs::rename(temp, self.path.join(NAME))?;
         after(Step::Rename)?;
         self.dir.sync_all()?;
@@ -252,6 +369,30 @@ impl Journal {
     }
 
     pub(super) fn periodic(&mut self, core: &Core, voter: &Voter) -> io::Result<()> {
+        if self.used > 0 && self.used >= self.recycle.threshold {
+            let size = core.checkpoint_size().saturating_add(METADATA);
+            let blocked = size > self.checkpoints.budget
+                || self.room_for_snapshot(size, core.open_count()).is_err();
+            if blocked && !self.recycle.staging_blocked {
+                eprintln!(
+                    "Journal recycling needs checkpoint staging space at {}",
+                    core.applied
+                );
+            }
+            self.recycle.staging_blocked = blocked;
+        }
+        if self.used > 0
+            && self.used >= self.recycle.threshold
+            && !self.recycle.staging_blocked
+            && core.applied > self.recycle.index
+            && voter.next_index() == core.applied + 1
+            && self.recycle.covered(voter, core.applied)
+        {
+            return self.rotate(core, voter, |_| Ok(()));
+        }
+        if self.recycle.first != 0 {
+            return Ok(());
+        }
         let interval = self.checkpoints.interval;
         if interval == 0 || core.applied < self.checkpoints.next.max(interval) {
             return Ok(());
@@ -300,4 +441,116 @@ fn damaged_envelope_never_reaches_restore(tc: hegel::TestCase) {
     assert!(Pending::decode(bytes[..offset].to_vec()).is_err());
     bytes[offset] ^= 1;
     assert!(Pending::decode(bytes).is_err());
+}
+
+#[derive(Default)]
+pub(crate) struct Recycle {
+    pub(super) first: u64,
+    pub(crate) index: u64,
+    threshold: u64,
+    lag_limit: Option<u64>,
+    staging_blocked: bool,
+    base: Option<u64>,
+    archive: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl Recycle {
+    #[cfg(test)]
+    pub(crate) fn test_limits(
+        &mut self,
+        threshold: u64,
+        archive: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        self.threshold = threshold;
+        self.lag_limit = Some(16);
+        self.archive = archive;
+    }
+
+    pub(crate) fn attach(&mut self, archive: Option<&crate::archive::Uploader>) {
+        self.archive = archive.map(|a| a.verified.clone());
+    }
+    pub(super) fn permits(&self, index: u64) -> bool {
+        if self.staging_blocked {
+            return false;
+        }
+        let (Some(frontier), Some(limit)) = (&self.archive, self.lag_limit) else {
+            return true;
+        };
+        let verified = frontier.load(std::sync::atomic::Ordering::Acquire);
+        verified != u64::MAX && index.saturating_sub(verified) <= limit
+    }
+
+    fn covered(&self, voter: &Voter, index: u64) -> bool {
+        match &self.archive {
+            Some(frontier) => {
+                let verified = frontier.load(std::sync::atomic::Ordering::Acquire);
+                verified != u64::MAX
+                    && verified >= index
+                    && (voter.membership().voters.len() == 1
+                        || self.base.is_some_and(|n| n != 0 && n <= index))
+            }
+            None => voter.replicated() >= index,
+        }
+    }
+}
+
+impl Journal {
+    pub(crate) fn archive_seed(
+        &mut self,
+        image: Option<Vec<u8>>,
+        installed: Option<u64>,
+    ) -> io::Result<(Option<Vec<u8>>, Option<u64>)> {
+        if std::env::var_os("VEDB_ARCHIVE_BUCKET").is_none() {
+            return Ok((image, installed));
+        }
+        self.recycle.base = crate::archive::configured_base()?
+            .or(installed)
+            .or(self.recycle.base);
+        if self.recycle.first == 0 {
+            return Ok((image, installed));
+        }
+        let pending = self.checkpoints.pending.as_ref().ok_or_else(invalid)?;
+        Ok((
+            Some(pending.bytes[pending.image_offset..].to_vec()),
+            self.recycle.base,
+        ))
+    }
+
+    pub(crate) fn rotate(
+        &mut self,
+        core: &Core,
+        voter: &Voter,
+        after: impl FnMut(Step) -> io::Result<()>,
+    ) -> io::Result<()> {
+        core.sync_heap(crate::core::buffer::SyncPoint::Checkpoint)?;
+        let index = core.applied;
+        let mut snapshot = raft::eraftpb::Snapshot::default();
+        let meta = snapshot.mut_metadata();
+        meta.index = index;
+        meta.term = voter.term_at(index)?;
+        meta.set_conf_state(voter.membership());
+        let first = self.number.checked_add(1).ok_or_else(invalid)?;
+        // Before the atomic rename the extra empty segment is a valid
+        // continuation of the old WAL. After it, lower files are garbage.
+        let file = File::create_new(segment(&self.path, first))?;
+        file.sync_all()?;
+        self.dir.sync_all()?;
+        self.write_image(core, voter, Some(first), after)?;
+        {
+            let mut storage = voter.storage().wl();
+            let hard = storage.hard_state().clone();
+            *storage = Default::default();
+            storage.apply_snapshot(snapshot).map_err(io::Error::other)?;
+            storage.set_hardstate(hard);
+        }
+        self.file = file;
+        self.number = first;
+        self.used = 0;
+        self.recycle.index = index;
+        let old = std::mem::replace(&mut self.recycle.first, first);
+        for n in old..first {
+            remove_obsolete(&segment(&self.path, n))?;
+        }
+        self.dir.sync_all()
+    }
 }

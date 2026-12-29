@@ -16,6 +16,7 @@ pub(super) enum Bound {
     Empty,
     Scalar(sql::Value, String),
     Setting(&'static str, &'static str),
+    Update(update::Write),
     Insert(usize, buffer::Pin, tuple::Encoded),
     Scan(
         Relation,
@@ -66,6 +67,7 @@ impl Heap {
             | Statement::Drop(..)
             | Statement::Rename(..)
             | Statement::Create(..)
+            | Statement::Update(..)
             | Statement::Insert(..)
                 if session.replica =>
             {
@@ -116,6 +118,17 @@ impl Heap {
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let plan = select.bind(request, &fields)?;
                 Bound::Scan(binding.relation, pages, last, fields, plan)
+            }
+            Statement::Update(t, update) => {
+                let (_, _, last, binding) = resolve(t, Usage::Update)?;
+                drop(last);
+                let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
+                let plan = update.bind(request, &fields)?;
+                if matches!(request.phase, sql::Phase::Describe) {
+                    Bound::Empty
+                } else {
+                    Bound::Update(self.update(binding.relation, owner, request, plan)?)
+                }
             }
             Statement::Insert(t, cols, values) => {
                 let (id, _, last, binding) = resolve(t, Usage::Insert)?;

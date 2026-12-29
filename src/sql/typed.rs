@@ -35,6 +35,43 @@ pub(crate) enum Expr {
     Binary(Op, Box<Self>, Box<Self>),
 }
 
+pub(crate) struct Update {
+    assignments: Vec<(Span, Expr)>,
+    filter: Option<Expr>,
+}
+
+impl Update {
+    pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
+        let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
+        let mut seen = vec![false; fields.len()];
+        for (span, expr) in self.assignments {
+            let i = slot(&request.sql, fields, span)?;
+            if seen[i] {
+                return Err(error("42601", "multiple assignments to same column"));
+            }
+            seen[i] = true;
+            let ty = fields[i].ty;
+            projection[i] =
+                expr.bind(request, fields)?
+                    .coerce(ty, ty == Type::Text, request.zone)?;
+        }
+        let filter = self
+            .filter
+            .map(|e| {
+                e.bind(request, fields)?
+                    .coerce(Type::Bool, false, request.zone)
+            })
+            .transpose()?;
+        Ok(Plan {
+            zone: request.zone,
+            projection_budget: 32 * 1024 + 2 * request.sql.len(),
+            output: fields.to_vec(),
+            projection,
+            filter,
+        })
+    }
+}
+
 pub(crate) struct Select {
     projection: Vec<Option<(Expr, Option<String>)>>,
     filter: Option<Expr>,
@@ -363,10 +400,15 @@ impl Plan {
         }
     }
 
+    pub(crate) fn matches(&self, row: &[Scalar]) -> Result<bool, Diagnostic> {
+        Ok(match &self.filter {
+            None => true,
+            Some(filter) => filter.eval(row)? == Scalar::Bool(true),
+        })
+    }
+
     pub(crate) fn project(&self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
-        if let Some(filter) = &self.filter
-            && filter.eval(row)? != Scalar::Bool(true)
-        {
+        if !self.matches(row)? {
             return Ok(None);
         }
         // A projection may repeat one wide value many times. Stop before

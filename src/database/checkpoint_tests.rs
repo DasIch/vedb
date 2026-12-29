@@ -119,3 +119,200 @@ fn reject_torn_damaged_and_foreign_checkpoints() {
     fs::write(&name, &image).unwrap();
     assert!(Database::open(path).is_err());
 }
+
+#[test]
+fn recycle_across_archive_stall_restart_and_open_writer() {
+    use raft::Storage;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = Database::open(path).unwrap();
+    let frontier = Arc::new(AtomicU64::new(u64::MAX));
+    db.node
+        .lock()
+        .unwrap()
+        .journal
+        .recycle
+        .test_limits(1, Some(frontier.clone()));
+    assert!(!db.node.lock().unwrap().journal.permits(1, 0, 2));
+    frontier.store(0, Ordering::Release);
+    assert!(!db.node.lock().unwrap().journal.permits(1, 0, 17));
+    db.execute("create table t(v int)").unwrap();
+    publish(&db, None).unwrap();
+    assert!(path.join("0000000000000000.wal").exists());
+    drop(db);
+    let mut db = Database::open(path).unwrap();
+    for i in 1..=6 {
+        db.node
+            .lock()
+            .unwrap()
+            .journal
+            .recycle
+            .test_limits(1, Some(frontier.clone()));
+        db.execute("begin").unwrap();
+        db.execute(format!("insert into t values({i})").as_str())
+            .unwrap();
+        {
+            let mut node = db.node.lock().unwrap();
+            let Node {
+                journal,
+                core,
+                voter,
+                ..
+            } = &mut *node;
+            let first = voter.storage().first_index().unwrap();
+            frontier.store(core.applied - 1, Ordering::Release);
+            journal.checkpoint(core, voter).unwrap();
+            assert_eq!(voter.storage().first_index().unwrap(), first);
+            frontier.store(core.applied, Ordering::Release);
+            journal.checkpoint(core, voter).unwrap();
+            assert_eq!(voter.storage().first_index().unwrap(), core.applied + 1);
+            assert!(journal.permits(8192, 8192, voter.next_index()));
+        }
+        db.execute("commit").unwrap();
+        drop(db);
+        // Simulate a crash after durable publication but before unlink.
+        fs::write(path.join("0000000000000000.wal"), b"obsolete").unwrap();
+        db = Database::open(path).unwrap();
+        assert!(!path.join("0000000000000000.wal").exists());
+        assert_eq!(
+            db.execute("select * from t").unwrap().collect_rows(),
+            (1..=i).collect::<Vec<_>>()
+        );
+    }
+    db.node.lock().unwrap().journal.recycle.test_limits(1, None);
+    for _ in 0..6 {
+        db.execute("insert into t values(7)").unwrap();
+    }
+    drop(db);
+    assert_eq!(
+        Database::open(path)
+            .unwrap()
+            .execute("select * from t")
+            .unwrap()
+            .collect_rows()
+            .len(),
+        12
+    );
+    fs::remove_file(path.join("checkpoint.v1")).unwrap();
+    assert!(Database::open(path).is_err());
+}
+
+#[test]
+fn crash_at_each_recycle_publication_step() {
+    for cut in CUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut db = Database::open(path).unwrap();
+        db.execute("create table t(v int)").unwrap();
+        db.execute("insert into t values(54)").unwrap();
+        {
+            let mut node = db.node.lock().unwrap();
+            let Node {
+                journal,
+                core,
+                voter,
+                ..
+            } = &mut *node;
+            assert_eq!(
+                journal
+                    .rotate(core, voter, interrupt(Some(cut)))
+                    .unwrap_err()
+                    .to_string(),
+                "crash"
+            );
+        }
+        drop(db);
+        let mut db = Database::open(path).unwrap();
+        assert_eq!(db.execute("select * from t").unwrap().collect_rows(), [54]);
+        assert_eq!(
+            path.join("0000000000000000.wal").exists(),
+            !matches!(cut, Step::Rename | Step::Directory)
+        );
+        db.node.lock().unwrap().journal.recycle.test_limits(1, None);
+        db.execute("insert into t values(55)").unwrap();
+        drop(db);
+        assert_eq!(
+            Database::open(path)
+                .unwrap()
+                .execute("select * from t")
+                .unwrap()
+                .collect_rows(),
+            [54, 55]
+        );
+    }
+}
+
+#[test]
+fn damaged_recycle_generation_preserves_old_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = Database::open(path).unwrap();
+    db.node.lock().unwrap().journal.recycle.test_limits(1, None);
+    db.execute("create table t(v int)").unwrap();
+    drop(db);
+    let old = path.join("0000000000000000.wal");
+    fs::write(&old, b"obsolete").unwrap();
+    let anchor = fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|s| s == "anchor"))
+        .unwrap();
+    let original = fs::read(&anchor).unwrap();
+    for damage in [vec![0; 32], vec![0; 31]] {
+        fs::write(&anchor, damage).unwrap();
+        assert!(Database::open(path).is_err());
+        assert!(old.exists());
+    }
+    fs::write(&anchor, original).unwrap();
+    fs::remove_file(anchor.with_extension("wal")).unwrap();
+    assert!(Database::open(path).is_err());
+    assert!(old.exists());
+}
+
+#[test]
+fn update_relocation_repairs_torn_target_from_open_checkpoint_and_suffix() {
+    for commit in [false, true] {
+        for base_after_move in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut db = Database::open(path).unwrap();
+            db.execute("create table t(k int,v text)").unwrap();
+            db.execute("insert into t values(1,'old')").unwrap();
+            db.execute("insert into t values(2,'other')").unwrap();
+            if !base_after_move {
+                publish(&db, None).unwrap();
+            }
+            db.execute("begin").unwrap();
+            let wide = "x".repeat(3900);
+            db.execute(&format!("update t set v='{wide}' where k=1"))
+                .unwrap();
+            if base_after_move {
+                publish(&db, None).unwrap();
+            }
+            if commit {
+                db.execute("commit").unwrap();
+            }
+            drop(db);
+            // Simulate persistence of a home and just the first sector of its new target.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path.join("heap.v1"))
+                .unwrap()
+                .set_len(4096 + 512)
+                .unwrap();
+            let mut db = Database::open(path).unwrap();
+            let expected = if commit { &wide } else { "old" };
+            assert_eq!(
+                db.execute(&format!("select k from t where v='{expected}'"))
+                    .unwrap()
+                    .collect_rows(),
+                [1]
+            );
+            assert_eq!(
+                db.execute("select k from t").unwrap().collect_rows(),
+                [1, 2]
+            );
+        }
+    }
+}

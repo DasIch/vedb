@@ -115,6 +115,11 @@ def run(pg, data):
         for stamp in ["2024-03-31 02:30", "2024-10-27 02:30", "2024-10-27 02:30+02",
                       "2024-10-27 02:30:01.123456+01:00", "1999-12-31 23:59:59.9Z"]:
             assert compare(pg, db, f"insert into moments values(timestamp '{stamp}', timestamptz '{stamp}')") is None
+        # UPDATE must use the same session zone for matching and assignment.
+        for query in ["create table changed (wall timestamp, instant timestamptz)",
+                      "insert into changed values ('2024-10-27 02:30', '2024-03-31 02:30')",
+                      "update changed set instant=wall::timestamptz where instant='2024-03-31 02:30'"]:
+            assert compare(pg, db, query) is None
         rng = random.Random(108)
         for day in ["2024-03-31", "2024-10-27"]:
             for _ in range(32):
@@ -132,7 +137,7 @@ def run(pg, data):
 
 
 def verify(pg, db):
-    for query in ["select * from moments",
+    for query in ["select * from moments", "select * from changed",
                   "select instant::timestamp,wall::timestamptz,instant::text from moments",
                   "select instant from moments where instant='2024-10-27 01:30+00'",
                   "select timestamp '2024-01-02', timestamptz '2024-10-27 02:30 Europe/Berlin'",
