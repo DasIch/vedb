@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-1000}
-export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-12345}}
+export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
+echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
 
 quality() {
     python3 -m pytest tests/test_backlog.py
@@ -52,7 +53,7 @@ coverage() {
     # CI passes an empty base for pushes to main, where only the overall floor applies.
     base=${VEDB_COVERAGE_BASE-$(git merge-base origin/main HEAD)}
     mkdir -p target
-    HEGEL_SEED=12345 bash tests/archive.sh cargo llvm-cov --locked --lcov \
+    bash tests/archive.sh cargo llvm-cov --locked --lcov \
         --output-path target/coverage.info -- --include-ignored --test-threads=1
     python3 .github/coverage.py target/coverage.info "$base"
 }
