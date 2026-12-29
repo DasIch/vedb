@@ -725,6 +725,7 @@ fn paused_apply_reaches_a_bound_and_catches_up() {
 mod schedules {
     mod commit;
     mod registers;
+    mod waiting_writer;
     use super::*;
     use hegel::{Hegel, Settings, TestCase, generators as gs};
     use raft::eraftpb::{Entry, MessageType};
