@@ -1,0 +1,36 @@
+"""Small PG18 oracle for relation shadowing, casts and overload ambiguity."""
+from diff_locks import session
+from psycopg import pq
+from visibility import servers
+
+
+def observe(conn, sql):
+    result = conn.exec_(sql.encode())
+    code = result.error_field(pq.DiagnosticField.SQLSTATE)
+    if code:
+        return code, result.error_field(pq.DiagnosticField.STATEMENT_POSITION)
+    return (tuple(result.ftype(i) for i in range(result.nfields)),
+            [tuple(result.get_value(r, i) for i in range(result.nfields))
+             for r in range(result.ntuples)])
+
+
+def run(target):
+    with session(target) as conn:
+        for i, schema in enumerate(("east", "west")):
+            for stmt in (f"create schema {schema}", f"create table {schema}.t(v integer)",
+                         f"insert into {schema}.t values ({i})"):
+                assert observe(conn, stmt) == ((), []), (target, stmt)
+        for i, path in enumerate(("east, west", "missing, west, east")):
+            assert observe(conn, f"set search_path = {path}") == ((), [])
+            assert observe(conn, "select v from t") == ((23,), [(str(i).encode(),)])
+            assert observe(conn, "select v from east.t") == ((23,), [(b"0",)])
+            assert observe(conn, "select abs(-1::integer), abs(-1::numeric)") == (
+                (23, 1700), [(b"1", b"1")])
+            assert observe(conn, "select round(null, null)") == ((1700,), [(None,)])
+            assert observe(conn, "select generate_series(null, null)") == (b"42725", b"8")
+
+
+if __name__ == "__main__":
+    with servers() as targets:
+        for target in targets:
+            run(target)
