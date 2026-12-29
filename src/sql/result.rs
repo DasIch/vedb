@@ -268,12 +268,34 @@ fn resumed_spills_watch_the_current_execute() {
     for query in [
         "select v from t order by v",
         "select v,count(*) from t group by v",
+        "select x.v,count(*) from t x join t y on x.v=y.v group by x.v",
+        "select pid,count(*) from pg_locks group by pid",
     ] {
         let mut result = db.execute(query).unwrap();
+        result
+            .observe(|_| {
+                Ok((0..129)
+                    .map(|pid| {
+                        vec![
+                            Scalar::Text("relation".into()),
+                            Scalar::Text("t".into()),
+                            Scalar::Integer(pid),
+                            Scalar::Text("AccessShareLock".into()),
+                            Scalar::Bool(true),
+                        ]
+                    })
+                    .collect())
+            })
+            .unwrap();
         let (old, first) = tokio::sync::watch::channel(false);
         result.set_spill_cancel(&first);
         let mut row = [vec![]];
-        while result.pull_rows(&mut row).unwrap().is_none() {}
+        let first_row = loop {
+            if let Some(n) = result.pull_rows(&mut row).unwrap() {
+                break n;
+            }
+        };
+        assert_eq!(first_row, 1);
         old.send_replace(true);
         let (active, next) = tokio::sync::watch::channel(false);
         result.set_spill_cancel(&next);
