@@ -98,6 +98,11 @@ impl Heap {
                 if commit && let Some(ms) = current.pending_timeout {
                     end.session.timeout = ms;
                 }
+                if commit && let Some(zone) = current.pending_zone {
+                    end.session.zone = zone;
+                }
+                end.session.pending_zone = None;
+                end.session.local_zone = None;
                 end.session.local_timeout = None;
                 end.session.pending_timeout = None;
                 return end;
@@ -106,6 +111,22 @@ impl Heap {
             Bound::Lock => {
                 result.tag = "LOCK TABLE".into();
                 return success(session, result, None);
+            }
+            Bound::Zone(zone, local) => {
+                result.tag = if zone.is_some() { "SET" } else { "RESET" }.into();
+                let mut change = success(session, result, None);
+                let zone = zone.unwrap_or_default();
+                if matches!(session, State::Idle) {
+                    if !local {
+                        change.session.zone = zone;
+                    }
+                } else if local {
+                    change.session.local_zone = Some(zone);
+                } else {
+                    change.session.pending_zone = Some(zone);
+                    change.session.local_zone = None;
+                }
+                return change;
             }
             Bound::Timeout(..) | Bound::ResetTimeout => {
                 let (ms, local) = if let Bound::Timeout(ms, local) = statement {

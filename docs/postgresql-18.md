@@ -42,7 +42,7 @@ stronger isolation or
 
 Before creating a typed table or storing NULL, check the
 [upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
-`integer`, `bigint`, `boolean`, UTF8 `text` and `bytea` fields inline.
+`integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields inline.
 Use one VALUES row per INSERT. Omitted columns default to NULL.
 
 ```sql
@@ -57,13 +57,30 @@ or `CAST(... AS ...)`. The typed subset supports decimal integers, boolean
 input, hex or escaped bytea, conversions through text and integer width
 changes. Text comparison is bytewise. Use `AND`, `OR`, `NOT`, comparisons
 and `IS [NOT] NULL` to filter rows. WHERE keeps only true results.
-Arithmetic remains limited to standalone int4 expressions.
+Use unconstrained `numeric` (also `decimal`) for exact decimal arithmetic.
+Decimal points, exponent notation and integer literals outside bigint range
+select numeric. Arithmetic supports `+`, `-`, `*`, `/` and `%`. Use
+`round(x)` or `round(x, scale)` for ties away from zero. Explicit integer
+casts round before checking range. Numeric equality ignores trailing zeros,
+while text retains scale. Numeric NaN compares equal to itself and above
+finite numbers. Precision and scale declarations, infinity, floating-point
+types and numeric bind parameters remain outside this subset.
+
+```sql
+CREATE TABLE prices (amount numeric);
+INSERT INTO prices VALUES (0.1 + 0.2);
+SELECT amount, round(amount * 1.25, 2) FROM prices WHERE amount = 0.30;
+```
+
+See the [libpq comparisons](../tests/diff_numeric.py) and the
+[numeric upgrade procedure](upgrades.md#numeric-columns).
 
 The table descriptor allows 63 bytes. For a typed table count each column
 name plus two bytes per column. A single int4 column keeps its original
 63-byte name limit. Each stored tuple has 3,956 bytes available, including
 one NULL bit per field rounded up to whole bytes, non-NULL fixed-width
-values and two length bytes for each non-NULL text or bytea value. A single
+values and two length bytes for each non-NULL text, numeric or bytea value.
+Numeric payloads use the bytes of their decimal text. A single
 text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
 32 output fields and 32 KiB plus twice the SQL length in variable-width
 output per row before wire formatting. Exceeding these limits raises `54000`.
@@ -87,6 +104,39 @@ aborted inserts. Up to 64 matching rows must fit together on one new
 4 KiB page. Exceeding these bounds returns `54000` before writing.
 Every nonempty update allocates a page. VEDB retains all older versions,
 including those from aborted writers.
+
+## Timestamps
+
+Upgrade all voters and recovery tools [before writing temporal tables](upgrades.md#timestamps).
+Sessions start in UTC. Use `SET TIME ZONE`, `SET LOCAL TIME ZONE`,
+`SHOW TimeZone` and `RESET TimeZone` to select any IANA name or alias in
+the bundled chrono-tz database (2025b). Lookup ignores case. For example,
+`SET TIME ZONE 'Asia/Kathmandu'` displays modern instants at +05:45.
+Time zone rules come from the server binary and may differ from PostgreSQL
+installations using another release of the time zone database.
+
+```sql
+SET TIME ZONE 'Europe/Berlin';
+CREATE TABLE moments (wall timestamp, instant timestamptz);
+INSERT INTO moments VALUES ('2024-03-31 02:30', '2024-03-31 02:30');
+SELECT wall, instant FROM moments;
+SET TIME ZONE 'UTC';
+SELECT instant::timestamp FROM moments;
+```
+
+The wall clock stays at 02:30. PostgreSQL resolves the spring gap using
+the earlier offset, so the instant displays as 03:30+02 in Berlin and
+01:30+00 in UTC. For the autumn fold, 02:30 resolves to the later occurrence.
+Use an explicit offset to choose the other occurrence.
+
+Both types support ISO dates, hours and minutes, optional seconds with
+up to six fractional digits, and optional IANA zone names, Z or numeric
+offsets. A plain timestamp ignores the offset. Use typed literals,
+`CAST` or `::`. Binary results use PostgreSQL microseconds since 2000.
+The tests cover modern transitions in both hemispheres and selected
+historical offsets. POSIX zone specifications, arbitrary abbreviations,
+BC dates, infinities, precision modifiers and timestamp
+bind parameters are outside this subset.
 
 ## Expressions and transactions
 

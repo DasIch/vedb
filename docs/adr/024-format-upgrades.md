@@ -236,3 +236,33 @@ for all versions. Target pages never enter the table scan list.
 Run `python3 tests/upgrade.py --update PREVIOUS CURRENT` with executable
 paths for a2a388e and the new build to exercise mixed-reader gating,
 transfer, downgrade refusal and restart.
+
+## Numeric columns
+
+The [numeric cutover](../upgrades.md#numeric-columns) extends typed
+descriptors with `n` for numeric. A non-NULL numeric uses a little-endian
+u16 byte length followed by canonical decimal text, retaining fractional
+zeros, or the three bytes `NaN`. The catalog, page and VEC5 framing remain
+unchanged. The first numeric descriptor activates a separate capability.
+Peer field 1009 advertises a reader (1) or protected traffic (3). VED9
+protects the first append and subsequent traffic after committed application.
+Older voters reject the frame and cannot decode the new descriptor.
+
+Run `python3 tests/upgrade.py --numeric PREVIOUS CURRENT` with a previous
+binary built from f867db9. This checks mixed-reader leadership transfers,
+refusal before upgrade, activation, downgrade refusal and restart.
+
+## Timestamp fields
+
+The typed descriptor bytes `d` and `u` denote timestamp and timestamptz.
+Both use signed big-endian i64 microseconds since 2000-01-01. The first
+stores the local date and time and the second stores an instant in UTC.
+Recovery never needs session settings or time zone data to interpret
+stored bytes.
+
+The first temporal descriptor requires reader capability 1007 from every
+voter. The first append and subsequent traffic use protected value 3 and
+VEDC framing. Checkpoint restore recognizes the descriptor in page images.
+Run `python3 tests/upgrade.py --temporal PREVIOUS CURRENT` with the
+pre-temporal typed server and current binary to test mixed readers,
+leadership transfer and downgrade refusal.

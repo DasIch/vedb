@@ -59,6 +59,7 @@ mod expression;
 pub(crate) use access::{Access, Operation, Rights};
 mod scan;
 pub mod simple;
+mod temporal;
 pub(crate) use expression::Value;
 
 #[derive(Clone, Copy)]
@@ -104,6 +105,8 @@ pub(crate) enum Statement {
     Lock(Span, Mode, bool),
     Blockers(u32),
     Timeout(u32, bool),
+    Zone(Option<chrono_tz::Tz>, bool),
+    ShowZone,
     ResetTimeout,
     ShowTimeout,
     HeapStats,
@@ -157,6 +160,23 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         }
         ["select", "vedb_blocking_pids", "(", pid, ")"] => {
             Statement::Blockers(pid.parse().map_err(|_| unsupported(&span))?)
+        }
+        ["show", "timezone"] | ["show", "time", "zone"] => Statement::ShowZone,
+        ["reset", "timezone"] => Statement::Zone(None, false),
+        ["set", "time", "zone", value]
+        | ["set", "timezone", "=" | "to", value]
+        | ["set", "session" | "local", "time", "zone", value]
+        | ["set", "session" | "local", "timezone", "=" | "to", value] => {
+            let value = if *value == "default" {
+                "utc".to_owned()
+            } else if value.starts_with('\'') {
+                scan::text(value)
+            } else {
+                value.to_string()
+            };
+            let zone = temporal::zone(&value)
+                .ok_or_else(|| diagnostic(sql, &span, "22023", "invalid value for TimeZone"))?;
+            Statement::Zone(Some(zone), tokens[1] == "local")
         }
         ["show", "lock_timeout"] => Statement::ShowTimeout,
         ["reset", "lock_timeout"] => Statement::ResetTimeout,
@@ -216,24 +236,28 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         }
         ["select", ..]
             if tokens.iter().any(|t| {
-                matches!(
-                    *t,
-                    "from"
-                        | "null"
-                        | "true"
-                        | "false"
-                        | "where"
-                        | "cast"
-                        | ":"
-                        | ","
-                        | "is"
-                        | "and"
-                        | "or"
-                        | "not"
-                        | "="
-                        | "<"
-                        | ">"
-                )
+                numeric::literal(t)
+                    || *t == "round"
+                    || matches!(
+                        *t,
+                        "from"
+                            | "null"
+                            | "true"
+                            | "false"
+                            | "where"
+                            | "cast"
+                            | "timestamp"
+                            | "timestamptz"
+                            | ":"
+                            | ","
+                            | "is"
+                            | "and"
+                            | "or"
+                            | "not"
+                            | "="
+                            | "<"
+                            | ">"
+                    )
             }) =>
         {
             typed::parse(sql, &tokens, &spans, boundary)?
@@ -315,6 +339,7 @@ mod tests {
     }
 }
 
+mod numeric;
 mod types;
 pub use types::{Field, Row, Scalar, Type};
 pub(crate) mod typed;

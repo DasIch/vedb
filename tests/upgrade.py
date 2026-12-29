@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current and ved1 not in ("--typed", "--update"):
+            if binary == current and ved1 not in ("--typed", "--update", "--numeric", "--temporal"):
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -65,7 +65,10 @@ with tempfile.TemporaryDirectory() as root:
             proc.wait()
 
     try:
-        if ved1 in ("--typed", "--update"):
+        if ved1 in ("--typed", "--update", "--numeric", "--temporal"):
+            temporal = ved1 == "--temporal"
+            numeric = ved1 == "--numeric"
+            value = "0.30" if numeric else "new"
             update = ved1 == "--update"
             for i in members:
                 start(i, current if i else previous, bootstrap=True)
@@ -76,6 +79,11 @@ with tempfile.TemporaryDirectory() as root:
             sql(0, "insert into t values(1)").check_returncode()
             transfer(0, 1)
             change = "update t set v=3 where v=1" if update else "create table typed(a int, b text)"
+            if temporal:
+                change = "create table typed(a int, b timestamptz)"
+                value = "2024-01-01 00:00:00+00"
+            if numeric:
+                change = "create table typed(a int, b numeric)"
             denied = sql(1, change)
             assert denied.returncode and "all voters must support" in denied.stderr, denied
             sql(1, "insert into t values(2)").check_returncode()
@@ -93,16 +101,16 @@ with tempfile.TemporaryDirectory() as root:
             else:
                 raise AssertionError("new format not enabled after upgrade")
             if not update:
-                sql(1, "insert into typed values(NULL,'new')").check_returncode()
+                sql(1, f"insert into typed values(NULL,'{value}')").check_returncode()
             probe = "select v from t where v=3" if update else "select * from typed"
-            expected = "3\n" if update else "|new\n"
+            expected = "3\n" if update else f"|{value}\n"
             transfer(1, 0)
             assert sql(0, probe).stdout == expected
             stop(0)
             start(0, previous)
             refused()
             log = (root / "0.log").read_text()
-            assert ("invalid timed commit" if update else "invalid catalog change") in log, log
+            assert ("invalid timed commit" if update else "invalid table descriptor" if numeric or temporal else "invalid catalog change") in log, log
             start(0, current)
             primary = leader()
             if primary != 0:

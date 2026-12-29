@@ -1667,6 +1667,53 @@ fn promotion_replays_catalog_and_rows_with_one_outcome() {
 }
 
 #[test]
+fn temporal_capability_is_separate_from_typed_tables() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table old(v text)");
+    sim.tick();
+    let mut old = Message {
+        from: 3,
+        to: 1,
+        term: sim.members[leader].node.voter.leader_term().unwrap(),
+        ..Default::default()
+    };
+    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+    old.mut_unknown_fields().add_varint(1001, 1);
+    old.mut_unknown_fields().add_varint(1003, 3);
+    sim.cut = Some(2);
+    assert!(sim.members[leader].compatible(&old));
+    let create = "create table n(x timestamptz)";
+    assert_eq!(
+        sim.try_sql(leader, &mut session, create).unwrap_err().code,
+        "0A000"
+    );
+    sim.cut = None;
+    sim.sql(leader, &mut session, "insert into old values('ok')");
+    sim.tick();
+    sim.sql(leader, &mut session, create);
+    assert!(!sim.members[leader].compatible(&old));
+    sim.sql(leader, &mut session, "set time zone 'Europe/Berlin'");
+    sim.sql(
+        leader,
+        &mut session,
+        "insert into n values('2024-03-31 02:30')",
+    );
+    sim.tick();
+    sim.crash(leader);
+    let promoted = sim.elect();
+    assert_eq!(
+        sim.sql(
+            promoted,
+            &mut Session::default(),
+            "select 1 from n where x='2024-03-31 01:30+00'"
+        ),
+        [1]
+    );
+}
+
+#[test]
 fn typed_tables_require_capable_peers_and_survive_promotion() {
     let mut sim = Sim::new();
     let leader = sim.elect();
@@ -1879,4 +1926,46 @@ fn update_rollout_and_relocation_across_promotion() {
         let promoted = sim.elect();
         assert_eq!(sim.sql(promoted, &mut Session::default(), scan), expected);
     }
+}
+
+#[test]
+fn numeric_capability_is_separate_from_typed_tables() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(leader, &mut session, "create table old(v text)");
+    sim.tick();
+    let mut old = Message {
+        from: 3,
+        to: 1,
+        term: sim.members[leader].node.voter.leader_term().unwrap(),
+        ..Default::default()
+    };
+    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+    old.mut_unknown_fields().add_varint(1001, 1);
+    old.mut_unknown_fields().add_varint(1003, 3);
+    sim.cut = Some(2);
+    assert!(sim.members[leader].compatible(&old));
+    let create = "create table n(x numeric)";
+    assert_eq!(
+        sim.try_sql(leader, &mut session, create).unwrap_err().code,
+        "0A000"
+    );
+    sim.cut = None;
+    sim.sql(leader, &mut session, "insert into old values('ok')");
+    sim.tick();
+    sim.sql(leader, &mut session, create);
+    assert!(!sim.members[leader].compatible(&old));
+    sim.sql(leader, &mut session, "insert into n values(0.1+0.2)");
+    sim.tick();
+    sim.crash(leader);
+    let promoted = sim.elect();
+    assert_eq!(
+        sim.sql(
+            promoted,
+            &mut Session::default(),
+            "select 1 from n where x=0.30"
+        ),
+        [1]
+    );
 }

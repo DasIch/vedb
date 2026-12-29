@@ -31,6 +31,9 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             Type::Int2 => 's',
             Type::Int4 => 'i',
             Type::Int8 => 'l',
+            Type::Numeric => 'n',
+            Type::Timestamp => 'd',
+            Type::Timestamptz => 'u',
             Type::Bool => 'b',
             Type::Text => 't',
             Type::Bytea => 'x',
@@ -53,6 +56,9 @@ pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
                 "s" => Type::Int2,
                 "i" => Type::Int4,
                 "l" => Type::Int8,
+                "n" => Type::Numeric,
+                "d" => Type::Timestamp,
+                "u" => Type::Timestamptz,
                 "b" => Type::Bool,
                 "t" => Type::Text,
                 "x" => Type::Bytea,
@@ -102,7 +108,11 @@ impl Encoded {
                 bytes[i / 8] |= 1 << (i % 8);
                 continue;
             }
-            let data = v.binary(field.ty);
+            let data = if field.ty == Type::Numeric {
+                v.text().into_bytes()
+            } else {
+                v.binary(field.ty)
+            };
             let prefix = if field.ty.size() < 0 { 2 } else { 0 };
             if bytes.len() + data.len() + prefix > SIZE - slot(1) {
                 return Err(Diagnostic {
@@ -188,6 +198,10 @@ pub(super) fn read(page: &Page, i: usize, fields: &[Field]) -> Result<Row, Inval
             Type::Int2 => Scalar::Integer(i16::from_be_bytes(data.try_into().unwrap()).into()),
             Type::Int4 => Scalar::Integer(i32::from_be_bytes(data.try_into().unwrap()).into()),
             Type::Int8 => Scalar::Integer(i64::from_be_bytes(data.try_into().unwrap())),
+            Type::Numeric => Scalar::decode_numeric(data).ok_or(invalid)?,
+            Type::Timestamp | Type::Timestamptz => {
+                Scalar::decode_timestamp(field.ty, data).ok_or(invalid)?
+            }
             Type::Text => Scalar::Text(std::str::from_utf8(data).map_err(|_| invalid)?.into()),
             Type::Bytea => Scalar::Bytea(data.to_vec()),
         });

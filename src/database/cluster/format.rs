@@ -6,9 +6,11 @@ use raft::eraftpb::MessageType;
 
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
 const CATALOG: u32 = 1001;
+const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const UPDATE: u32 = 1006;
+const TEMPORAL: u32 = 1007;
 const TYPED: u32 = 1003;
 const ACCESS: u32 = 1002;
 const READER: u64 = 1;
@@ -21,9 +23,11 @@ pub(super) struct Rollout {
     // One acknowledgment per physical slot, scoped to the complete member
     // identity, leader term and exact pre-activation prefix.
     access_readers: [Option<(u64, u64)>; 3],
+    numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
     update_readers: [Option<(u64, u64)>; 3],
+    temporal_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
     catalog_readers: [Option<(u64, u64)>; 3],
     acknowledgments: [Option<(u64, u64, u64)>; 3],
@@ -78,7 +82,11 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, UPDATE) == Some(PROTECTED) {
+    if catalog_support(msg, TEMPORAL) == Some(PROTECTED) {
+        b"VEDC"
+    } else if catalog_support(msg, NUMERIC) == Some(PROTECTED) {
+        b"VED9"
+    } else if catalog_support(msg, UPDATE) == Some(PROTECTED) {
         b"VEDB"
     } else if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
         b"VEDA"
@@ -116,9 +124,21 @@ impl<W: Wal> Replica<W> {
             return false;
         };
         let core = &self.node.core;
+        if cmd.numeric()
+            && !core.numeric_active
+            && !self.readers_ready(term, &self.rollout.numeric_readers)
+        {
+            return false;
+        }
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.temporal()
+            && !core.temporal_active
+            && !self.readers_ready(term, &self.rollout.temporal_readers)
+        {
+            return false;
         }
         if matches!(cmd, Command::Update(..))
             && !core.update_active
@@ -164,6 +184,14 @@ impl<W: Wal> Replica<W> {
         } else {
             READER
         };
+        let numeric = self.node.core.numeric_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| crate::core::redo::decode(&e.data).is_ok_and(|cmd| cmd.numeric()));
+        msg.mut_unknown_fields().remove(NUMERIC);
+        msg.mut_unknown_fields()
+            .add_varint(NUMERIC, if numeric { PROTECTED } else { READER });
         use crate::core::redo::{Command, decode};
         let namespace = self.node.core.namespace_active
             || msg
@@ -182,6 +210,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(UPDATE);
         msg.mut_unknown_fields()
             .add_varint(UPDATE, if update { PROTECTED } else { READER });
+        let temporal = self.node.core.temporal_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.temporal()));
+        msg.mut_unknown_fields().remove(TEMPORAL);
+        msg.mut_unknown_fields()
+            .add_varint(TEMPORAL, if temporal { PROTECTED } else { READER });
         let typed =
             self.node.core.typed_active || msg.entries.iter().any(|e| typed_change(&e.data));
         msg.mut_unknown_fields().remove(TYPED);
@@ -217,9 +253,19 @@ impl<W: Wal> Replica<W> {
                 &mut self.rollout.access_readers,
             ),
             (
+                NUMERIC,
+                self.node.core.numeric_active,
+                &mut self.rollout.numeric_readers,
+            ),
+            (
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                TEMPORAL,
+                self.node.core.temporal_active,
+                &mut self.rollout.temporal_readers,
             ),
             (
                 UPDATE,
