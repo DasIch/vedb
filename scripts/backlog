@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Plan parallel VEDB work from GitHub issue relationships."""
+import argparse
+from graphlib import CycleError, TopologicalSorter
+import json
+import re
+import subprocess
+
+BLOCK = "Blocked by"
+PAIRS = ("Conflicts with", "Shares interface with")
+
+
+def fetch():
+    result = subprocess.run([
+        "gh", "api", "--paginate", "repos/{owner}/{repo}/issues?state=all&per_page=100",
+        "--jq", ".[] | select(.pull_request == null) | {number,title,state,body}",
+    ], check=True, stdout=subprocess.PIPE, text=True)
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+def links(body, label):
+    values = re.findall(rf"^- \*\*{label}\*\*\s*[—:-][ \t]*(.*)$", body, re.M)
+    if len(values) == 1 and values[0].strip().lower() in ("none", "none."):
+        return set()
+    if not values:
+        raise ValueError("missing field")
+    targets = set()
+    for value in values:
+        # Pair bullets name the peer before the explanation, which can cite other issues.
+        refs = re.findall(r"(?<![\w/])#(\d+)\b", value if label == BLOCK else value.split(".", 1)[0])
+        if not refs:
+            raise ValueError("expected #number or None")
+        targets.update(map(int, refs))
+    return targets
+
+
+def plan(issues):
+    known = {i["number"]: i for i in issues}
+    opened = {n: i for n, i in sorted(known.items()) if i["state"].lower() == "open"}
+    warnings, invalid = [], set()
+    graph = {label: {} for label in (BLOCK, *PAIRS)}
+    for n, issue in opened.items():
+        for label, edges in graph.items():
+            try:
+                refs = links(issue["body"] or "", label)
+            except ValueError as error:
+                warnings.append(f"#{n} {label} — {error}")
+                invalid.add(n)
+                refs = set()
+            for peer in sorted(refs):
+                if peer == n or peer not in known:
+                    warnings.append(f"#{n} {label} — invalid reference #{peer}")
+                    invalid.add(n)
+                elif peer not in opened and label == BLOCK:
+                    warnings.append(f"#{n} references closed blocker #{peer}")
+            edges[n] = refs & opened.keys()
+
+    blockers = graph[BLOCK]
+    try:
+        TopologicalSorter(blockers).prepare()
+    except CycleError as error:
+        warnings.append("Blocker cycle " + " → ".join(f"#{n}" for n in error.args[1]))
+
+    pairs = {}
+    neighbors = {n: set() for n in opened}
+    for label in PAIRS:
+        edges = graph[label]
+        pairs[label] = sorted({tuple(sorted((n, p))) for n in opened for p in edges[n] if n != p})
+        for a, b in pairs[label]:
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+            if a not in edges[b] or b not in edges[a]:
+                missing, peer = (b, a) if a not in edges[b] else (a, b)
+                warnings.append(f"#{missing} missing reciprocal {label} link to #{peer}")
+
+    batches = []
+    ready = [n for n in opened if not blockers[n] and n not in invalid]
+    for n in ready:
+        for batch in batches:
+            if neighbors[n].isdisjoint(batch):
+                batch.append(n)
+                break
+        else:
+            batches.append([n])
+    return dict(titles={n: i["title"] for n, i in opened.items()}, unblocked=ready,
+                blockers={n: sorted(refs) for n, refs in blockers.items() if refs},
+                unresolved=sorted(invalid), relationships=pairs, batches=batches, warnings=warnings)
+
+
+def report(data):
+    def numbers(items):
+        return " ".join(f"#{n}" for n in items) or "None"
+
+    print(f"{len(data['titles'])} open, {len(data['unblocked'])} unblocked")
+    for n in data["unblocked"]:
+        print(f"  #{n} {data['titles'][n]}")
+    for index, batch in enumerate(data["batches"], 1):
+        print(f"Suggested batch {index}  {numbers(batch)}")
+    for n, refs in data["blockers"].items():
+        print(f"#{n} blocked by {numbers(refs)}")
+    print("Unresolved", numbers(data["unresolved"]))
+    for label, pairs in data["relationships"].items():
+        print(label, ", ".join(f"#{a} ↔ #{b}" for a, b in pairs) or "None")
+    for warning in data["warnings"]:
+        print("Warning", warning)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="emit the plan as JSON")
+    args = parser.parse_args()
+    data = plan(fetch())
+    if args.json:
+        print(json.dumps(data))
+    else:
+        report(data)

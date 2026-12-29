@@ -6,6 +6,7 @@ export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-1000}
 export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-12345}}
 
 quality() {
+    python3 tests/test_backlog.py
     cargo fmt --all -- --check
     cargo clippy --locked --all-targets --all-features -- -D warnings
 }
