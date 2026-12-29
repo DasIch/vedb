@@ -42,6 +42,14 @@ impl Parser<'_> {
         self.at += 1;
         Ok(span)
     }
+    fn relation(&mut self) -> Result<Span, Diagnostic> {
+        let first = self.ident()?;
+        if self.take(".") {
+            Ok(first.start..self.ident()?.end)
+        } else {
+            Ok(first)
+        }
+    }
     fn number(&mut self) -> Result<i64, Diagnostic> {
         let negative = self.take("-");
         if !negative {
@@ -124,6 +132,13 @@ impl Parser<'_> {
             let ty = self.ty()?;
             self.require(")")?;
             Expr::Cast(Box::new(inner), ty)
+        } else if matches!(self.peek(), "abs" | "generate_series")
+            && self.words.get(self.at + 1) == Some(&"(")
+        {
+            self.at += 2;
+            let args = self.list(|p| p.expr(0, depth + 1))?;
+            self.require(")")?;
+            Expr::Call(span, args)
         } else if self.peek() == "round" && self.words.get(self.at + 1) == Some(&"(") {
             self.at += 2;
             let n = self.expr(0, depth + 1)?;
@@ -514,17 +529,16 @@ impl Parser<'_> {
     }
 
     fn source(&mut self) -> Result<(Option<View>, Span), Diagnostic> {
-        // Keep same-named user tables reachable via public.<name>.
-        let schema = if self.words.get(self.at + 1) == Some(&".")
-            && matches!(self.peek(), "pg_catalog" | "public")
-        {
+        if self.words.get(self.at + 1) == Some(&".") && self.peek() != "pg_catalog" {
+            return Ok((None, self.relation()?));
+        }
+        let schema = if self.words.get(self.at + 1) == Some(&".") && self.peek() == "pg_catalog" {
             self.at += 2;
             Some(self.words[self.at - 2])
         } else {
             None
         };
         let view = match self.peek() {
-            _ if schema == Some("public") => None,
             "pg_stat_activity" => Some(View::Activity),
             "pg_locks" => Some(View::Locks),
             _ if schema.is_some() => {
@@ -588,9 +602,11 @@ impl Parser<'_> {
         if let Some(left) = table.as_ref()
             && !matches!(self.peek(), "" | "where" | "group" | "order" | "limit")
         {
-            let a = self
-                .alias()?
-                .unwrap_or_else(|| self.sql[left.clone()].to_ascii_lowercase());
+            let a = self.alias()?.unwrap_or_else(|| {
+                crate::sql::relation_parts(&self.sql[left.clone()])
+                    .1
+                    .to_ascii_lowercase()
+            });
             self.take("inner");
             if !self.take("join") {
                 return Err(diagnostic(
@@ -604,9 +620,11 @@ impl Parser<'_> {
             if view.is_some() || right_view.is_some() {
                 return Err(error("0A000", "system views require separate queries"));
             }
-            let b = self
-                .alias()?
-                .unwrap_or_else(|| self.sql[right.clone()].to_ascii_lowercase());
+            let b = self.alias()?.unwrap_or_else(|| {
+                crate::sql::relation_parts(&self.sql[right.clone()])
+                    .1
+                    .to_ascii_lowercase()
+            });
             self.require("on")?;
             let Expr::Binary(Op::Eq, x, y) = self.expr(0, 0)? else {
                 return Err(error("0A000", "expected inner equijoin"));
@@ -677,7 +695,7 @@ pub(crate) fn parse(
     };
     let stmt = match words[0] {
         "create" if p.take("sequence") => {
-            let t = p.ident()?;
+            let t = p.relation()?;
             let ty = if p.take("as") { p.ty()? } else { Type::Int8 };
             Statement::Create(
                 t,
@@ -690,7 +708,7 @@ pub(crate) fn parse(
         }
         "create" => {
             p.require("table")?;
-            let t = p.ident()?;
+            let t = p.relation()?;
             p.require("(")?;
             let mut seq = None;
             let mut col = 0;
@@ -720,7 +738,7 @@ pub(crate) fn parse(
             Statement::Create(t, fields, seq)
         }
         "update" => {
-            let t = p.ident()?;
+            let t = p.relation()?;
             p.require("set")?;
             let assignments = p.list(|p| {
                 let col = p.ident()?;
@@ -742,7 +760,7 @@ pub(crate) fn parse(
         }
         "insert" => {
             p.require("into")?;
-            let t = p.ident()?;
+            let t = p.relation()?;
             let cols = if p.take("(") {
                 let cols = p.list(|p| p.ident())?;
                 p.require(")")?;

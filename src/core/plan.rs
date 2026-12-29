@@ -40,6 +40,8 @@ impl Heap {
                         snapshot: None,
                         lease: current.lease.clone(),
                         values: current.values.clone(),
+                        search_path: current.search_path.clone(),
+                        pending_path: current.pending_path.clone(),
                         ..*current
                     },
                     reply: Err(Diagnostic {
@@ -58,6 +60,8 @@ impl Heap {
                 state,
                 term: 0,
                 lease: current.lease.clone(),
+                search_path: current.search_path.clone(),
+                pending_path: current.pending_path.clone(),
 
                 values: current.values.clone(),
                 ..*current
@@ -155,6 +159,11 @@ impl Heap {
                 if commit && let Some(zone) = current.pending_zone {
                     end.session.zone = zone;
                 }
+                if let Some(path) = end.session.pending_path.take()
+                    && commit
+                {
+                    end.session.search_path = Some(path);
+                }
                 end.session.snapshot = None;
                 end.session.repeatable = false;
                 end.session.pending_zone = None;
@@ -174,6 +183,17 @@ impl Heap {
             Bound::Lock => {
                 result.tag = "LOCK TABLE".into();
                 return success(session, result, None);
+            }
+            Bound::SearchPath(path) => {
+                result.tag = if path.is_some() { "SET" } else { "RESET" }.into();
+                let path = path.unwrap_or_else(|| "public".into());
+                let mut change = success(session, result, None);
+                if matches!(session, State::Idle) {
+                    change.session.search_path = Some(path.into());
+                } else {
+                    change.session.pending_path = Some(path.into());
+                }
+                return change;
             }
             Bound::Zone(zone, local) => {
                 result.tag = if zone.is_some() { "SET" } else { "RESET" }.into();
@@ -292,7 +312,9 @@ impl Heap {
                 return success(session, result, Some(Command::Database(change).encode()));
             }
             Bound::Catalog(change) => {
-                result.tag = if change.descriptor.starts_with("!@0/") {
+                result.tag = if change.after.starts_with('.') {
+                    "CREATE SCHEMA"
+                } else if change.descriptor.starts_with("!@0/") {
                     "CREATE SEQUENCE"
                 } else if change.before.is_empty() {
                     "CREATE TABLE"
@@ -311,6 +333,7 @@ impl Heap {
                 // until the first catalog operation switches the history.
                 let redo = if writer.is_none()
                     && !change.has_access()
+                    && !change.qualified()
                     && change.before.is_empty()
                     && !change.descriptor.starts_with('!')
                     && self.catalog.records.is_empty()

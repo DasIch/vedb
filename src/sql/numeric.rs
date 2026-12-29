@@ -93,6 +93,11 @@ impl Numeric {
         rounded(n, ten(self.scale)).to_i64().ok_or_else(overflow)
     }
 
+    pub(super) fn abs(mut self) -> Self {
+        self.coefficient = self.coefficient.map(|value| value.abs());
+        self
+    }
+
     pub(super) fn negate(mut self) -> Self {
         self.coefficient = self.coefficient.map(std::ops::Neg::neg);
         self

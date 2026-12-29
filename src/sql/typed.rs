@@ -38,6 +38,7 @@ pub(crate) enum Expr {
     Parameter(Span),
     Boolean(Box<Self>),
     Sign(Box<Self>, bool),
+    Call(Span, Vec<Self>),
     Literal(Scalar, Option<Type>),
     Cast(Box<Self>, Type),
     Is(Box<Self>, Scalar, bool),
@@ -113,6 +114,7 @@ enum Bound {
     Literal(Scalar),
     Slot(usize),
     Negate(Box<Self>, Type),
+    Abs(Box<Self>, Type),
     Cast(Box<Self>, Type, chrono_tz::Tz),
     Is(Box<Self>, Scalar, bool),
     Not(Box<Self>),
@@ -245,6 +247,7 @@ impl Term {
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
+            Self::Call(s, _) => sql[s.clone()].to_ascii_lowercase(),
             Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Binary(Op::Round, ..) => "round".into(),
             Self::Cast(child, ty) => {
@@ -265,6 +268,60 @@ impl Expr {
     fn bind(self, request: &Query, fields: &[Field]) -> Result<Term, Diagnostic> {
         let boolean = Some(Type::Bool);
         Ok(match self {
+            Self::Call(name, args) => {
+                let function = request.sql[name.clone()].to_ascii_lowercase();
+                let mut args = args
+                    .into_iter()
+                    .map(|arg| arg.bind(request, fields))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let failure = |code, msg| diagnostic(&request.sql, &name, code, msg);
+                // Each supported signature takes a single common argument type.
+                // Discard narrowing conversions, then prefer exact matches.
+                let signatures: &[Type] = match (function.as_str(), args.len()) {
+                    ("abs", 1) => &[Type::Int2, Type::Int4, Type::Int8, Type::Numeric],
+                    ("generate_series", 2 | 3) => &[Type::Int4, Type::Int8, Type::Numeric],
+                    _ => return Err(failure("42883", "function does not exist")),
+                };
+                let mut best = Vec::new();
+                let mut score = 0;
+                for &candidate in signatures {
+                    if args.iter().any(|arg| {
+                        arg.1.is_some_and(|ty| {
+                            !ty.numeric()
+                                || (candidate != Type::Numeric
+                                    && (ty == Type::Numeric || ty.size() > candidate.size()))
+                        })
+                    }) {
+                        continue;
+                    }
+                    let exact = args.iter().filter(|arg| arg.1 == Some(candidate)).count();
+                    if exact > score {
+                        best.clear();
+                        score = exact;
+                    }
+                    if exact == score {
+                        best.push(candidate);
+                    }
+                }
+                let ty = match best.as_slice() {
+                    [] => return Err(failure("42883", "function does not exist")),
+                    [ty] => *ty,
+                    _ if function == "abs" => {
+                        return Err(failure("0A000", "floating point overload unsupported"));
+                    }
+                    _ => return Err(failure("42725", "function is not unique")),
+                };
+                if function == "generate_series" {
+                    return Err(failure("0A000", "set-returning functions unsupported"));
+                }
+                Term(
+                    Bound::Abs(
+                        Box::new(args.remove(0).coerce(ty, false, request.zone)?),
+                        ty,
+                    ),
+                    Some(ty),
+                )
+            }
             Self::Sign(child, negative) => {
                 let term = child.bind(request, fields)?;
                 let Some(ty) = term.1.filter(|ty| ty.numeric()) else {
@@ -397,7 +454,8 @@ impl Bound {
         let constant = match self {
             Self::Literal(_) => return Ok(true),
             Self::Slot(_) => return Ok(false),
-            Self::Negate(child, _)
+            Self::Abs(child, _)
+            | Self::Negate(child, _)
             | Self::Cast(child, ..)
             | Self::Is(child, ..)
             | Self::Not(child) => child.fold()?,
@@ -430,6 +488,15 @@ impl Bound {
         use Scalar::{Bool, Null};
         Ok(match self {
             Self::Slot(i) => row[*i].clone(),
+            Self::Abs(child, ty) => match child.eval(row)? {
+                Scalar::Numeric(n) => Scalar::Numeric(n.abs()),
+                Scalar::Integer(n) => Scalar::Integer(
+                    n.checked_abs()
+                        .ok_or_else(|| error("22003", "integer out of range"))?,
+                )
+                .cast(*ty, chrono_tz::Tz::UTC)?,
+                _ => Null,
+            },
             Self::Negate(child, ty) => match child.eval(row)? {
                 Scalar::Numeric(n) => Scalar::Numeric(n.negate()),
                 Scalar::Integer(n) => Scalar::Integer(

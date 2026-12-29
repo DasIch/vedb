@@ -65,9 +65,10 @@ impl Query {
             Statement::Begin(_) => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
             Statement::Lock(..) => (Kind::Lock, None),
-            Statement::Zone(..) | Statement::ResetTimeout | Statement::Timeout(..) => {
-                (Kind::Setting, None)
-            }
+            Statement::SearchPath(_)
+            | Statement::Zone(..)
+            | Statement::ResetTimeout
+            | Statement::Timeout(..) => (Kind::Setting, None),
             Statement::ShowZone
             | Statement::ShowTimeout
             | Statement::View(..)
@@ -84,7 +85,8 @@ impl Query {
             Statement::Update(..) => (Kind::Update, None),
             Statement::Insert(..) => (Kind::Insert, None),
             Statement::Database(..) => (Kind::Database, None),
-            Statement::Access(..)
+            Statement::Schema(_)
+            | Statement::Access(..)
             | Statement::Create(..)
             | Statement::Rename(..)
             | Statement::Drop(..) => (Kind::Ddl, None),

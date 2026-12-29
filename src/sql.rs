@@ -108,6 +108,8 @@ impl View {
 pub(crate) enum Statement {
     View(View, typed::Select),
     Database(Span, bool),
+    Schema(Span),
+    SearchPath(Option<String>),
     Access(Access),
     Lock(Span, Mode, bool),
     Blockers(u32),
@@ -134,6 +136,16 @@ pub(crate) enum Statement {
     Parameter(Span, bool),
     Scalar(expression::Expression),
     Setting(&'static str, &'static str),
+}
+
+// Input is a parsed relation span. Preserve the identifier tokens and
+// discard whitespace and comments, including dots inside comments.
+pub(crate) fn relation_parts(text: &str) -> (Option<&str>, &str) {
+    if !text.contains('.') {
+        return (None, text);
+    }
+    let tokens = scan::tokens(text).expect("parsed relation");
+    (Some(&text[tokens[0].clone()]), &text[tokens[2].clone()])
 }
 
 pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
@@ -170,6 +182,27 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["select", "vedb_blocking_pids", "(", pid, ")"] => {
             Statement::Blockers(pid.parse().map_err(|_| unsupported(&span))?)
         }
+        ["create", "schema", s] if typed::identifier(s) => Statement::Schema(at(2)),
+        ["set", "search_path", "=" | "to", path @ ..]
+        | ["set", "session", "search_path", "=" | "to", path @ ..] => {
+            if path.len() % 2 == 0
+                || !path.iter().enumerate().all(|(i, name)| {
+                    if i % 2 == 0 {
+                        typed::identifier(name)
+                    } else {
+                        *name == ","
+                    }
+                })
+            {
+                return Err(diagnostic(sql, &span, "42601", "invalid search path"));
+            }
+            Statement::SearchPath(Some(if path == ["default"] {
+                "public".into()
+            } else {
+                path.concat()
+            }))
+        }
+        ["reset", "search_path"] => Statement::SearchPath(None),
         ["show", "timezone"] | ["show", "time", "zone"] => Statement::ShowZone,
         ["reset", "timezone"] => Statement::Zone(None, false),
         ["set", "time", "zone", value]
@@ -251,6 +284,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["create" | "drop", "database", t] if typed::identifier(t) => {
             Statement::Database(at(2), tokens[0] == "create")
         }
+        ["drop", "table", s, ".", t] if typed::identifier(s) && typed::identifier(t) => {
+            Statement::Drop(at(2).start..at(4).end)
+        }
         ["drop", "table", t] if name(t) => Statement::Drop(at(2)),
         ["select", "$1"] => Statement::Parameter(at(1), false),
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
@@ -259,7 +295,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["select", ..]
             if tokens.iter().any(|t| {
                 numeric::literal(t)
-                    || *t == "round"
+                    || matches!(*t, "round" | "abs" | "generate_series")
                     || matches!(
                         *t,
                         "from"
