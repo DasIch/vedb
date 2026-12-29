@@ -48,7 +48,10 @@ def run(target, seed):
         submit("commit")
         yield from compare(query)
         # Compare batch-eligible predicates with equivalent scalar expressions.
-        for predicate in ("v is not null", "v is not null or k <> k", "k is null"):
+        for predicate in ("v is not null", "v + 0 is not null", "k is null",
+                          "v > 1 and (k is null or k <= 3)",
+                          "v + 0 > 1 and (k is null or k <= 3)",
+                          "not (k = 1 or v <> 2)", "not (k + 0 = 1 or v <> 2)"):
             yield from compare(f"select k,count(*),count(v) from t where {predicate} group by k")
         for _ in range(24):
             key = rng.choice(["k", "v"])
