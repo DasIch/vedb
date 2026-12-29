@@ -747,6 +747,38 @@ impl Plan {
             .collect()
     }
 
+    // Only batch filters that cannot fail or observe evaluation order.
+    // Other expressions retain the interleaved filter/aggregate scalar path.
+    pub(crate) fn batch_groups(&self) -> bool {
+        self.groups.is_some()
+            && self.limit != 0
+            && match &self.filter {
+                None | Some(Bound::Slot(_) | Bound::Literal(_)) => true,
+                Some(Bound::Is(value, _, _)) => matches!(**value, Bound::Slot(_)),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn consume_groups(&mut self, rows: &mut [Row]) -> Result<(), Diagnostic> {
+        debug_assert!(self.batch_groups());
+        let mut selected = [0u8; 128];
+        let mut count = 0;
+        for (i, row) in rows.iter().enumerate() {
+            if self.matches(row)? {
+                selected[count] = i as u8;
+                count += 1;
+            }
+        }
+        let groups = self.groups.as_mut().unwrap();
+        for &i in &selected[..count] {
+            groups.add(&rows[usize::from(i)])?;
+        }
+        for row in rows {
+            *row = Row::new();
+        }
+        Ok(())
+    }
+
     pub(crate) fn consume(&mut self, row: Row) -> Result<Option<Row>, Diagnostic> {
         if self.groups.is_none() && !self.order.is_empty() {
             return Ok(self.matches(&row)?.then_some(row));

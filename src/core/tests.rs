@@ -2341,6 +2341,32 @@ fn grouped(mut set: ResultSet) -> Result<Vec<sql::Row>, Diagnostic> {
     Ok(rows)
 }
 
+#[test]
+fn nullable_group_batches_flush_partial_buffers_without_early_yields() {
+    use sql::Scalar::Integer;
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create table t(k int,v int)");
+    for pair in ["1,null", "2,3", "1,4", "2,null", "1,5"] {
+        run(&format!("insert into t values({pair})"));
+    }
+    let query = "select k,count(*) from t where v is not null group by k";
+    let expected = vec![vec![Integer(1), Integer(2)], vec![Integer(2), Integer(1)]];
+    // Two full buffers and one remaining row all fit in one page step.
+    let mut result = run(query);
+    let mut buffer = [vec![], vec![]];
+    assert_eq!(result.pull_rows(&mut buffer).unwrap(), Some(2));
+    buffer.sort();
+    assert_eq!(buffer.as_slice(), expected);
+    assert_eq!(result.pull_rows(&mut buffer).unwrap(), Some(0));
+    assert_eq!(grouped(run(query)).unwrap(), expected);
+    assert_eq!(
+        grouped(run("select k,count(*) from t where v>0 group by k")).unwrap(),
+        expected
+    );
+}
+
 #[hegel::test]
 fn grouped_counts_match_filtered_multisets(tc: TestCase) {
     use sql::Scalar::{Integer, Null};

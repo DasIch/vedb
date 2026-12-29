@@ -45,6 +45,7 @@ impl Scan {
             let mut pinned = None;
             // Bound expensive predicates even if no row matches.
             let mut evaluated = 0;
+            let batch = self.plan.as_ref().is_some_and(|p| p.batch_groups());
             while self.slot < end && evaluated < 128 {
                 let i = self.slot;
                 self.slot += 1;
@@ -71,6 +72,17 @@ impl Scan {
                 }
                 let (_, p) = pinned.as_ref().unwrap();
                 let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
+                if batch {
+                    buffer[written] = row;
+                    written += 1;
+                    if written == buffer.len() {
+                        // A narrow output buffer must not force a scheduler
+                        // yield before the normal page or evaluation bound.
+                        self.plan.as_mut().unwrap().consume_groups(buffer)?;
+                        written = 0;
+                    }
+                    continue;
+                }
                 let row = if let Some(plan) = &mut self.plan {
                     let Some(projected) = plan.consume(row)? else {
                         continue;
@@ -84,6 +96,13 @@ impl Scan {
                 if written == buffer.len() {
                     return Ok(Some(written));
                 }
+            }
+            if batch && written != 0 {
+                self.plan
+                    .as_mut()
+                    .unwrap()
+                    .consume_groups(&mut buffer[..written])?;
+                written = 0;
             }
             if self.slot == end {
                 self.page += 1;
