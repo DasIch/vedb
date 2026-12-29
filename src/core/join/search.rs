@@ -1,19 +1,20 @@
-//! Synthetic connected left-deep search oracle for ADR 016.
+//! Connected left-deep enumeration. The caller supplies cardinalities and scan costs.
 //! The executor currently supports two sources only.
 use std::collections::BTreeMap;
 
-struct Graph {
-    adjacent: Vec<u64>,
+pub(super) struct Graph {
+    pub adjacent: Vec<u64>,
+    pub scan_cost: Vec<u64>,
     // Estimated output cardinality by subset, independent of join order.
-    rows: Vec<u64>,
-    ordered: Option<usize>,
-    sort_cost: u64,
+    pub rows: Vec<u64>,
+    pub ordered: Option<usize>,
+    pub sort_cost: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct Plan {
+pub(super) struct Plan {
     cost: u64,
-    order: Vec<usize>,
+    pub order: Vec<usize>,
     mask: u64,
 }
 
@@ -29,7 +30,7 @@ impl Graph {
         let scans = self.rows[prefix.mask as usize];
         plan.cost = plan
             .cost
-            .saturating_add(scans.saturating_mul(self.rows[bit as usize]));
+            .saturating_add(scans.saturating_mul(self.scan_cost[input]));
         if plan.order.len() == self.adjacent.len()
             && self.ordered.is_some()
             && self.ordered != plan.order.first().copied()
@@ -40,7 +41,7 @@ impl Graph {
     }
 
     // None selects dynamic programming. Width one is greedy.
-    fn search(&self, width: Option<usize>, budget: usize) -> (Option<Plan>, usize) {
+    pub(super) fn search(&self, width: Option<usize>, budget: usize) -> (Option<Plan>, usize) {
         let mut frontier = vec![empty()];
         let mut expanded = 0;
         for _ in 0..self.adjacent.len() {
@@ -71,6 +72,7 @@ impl Graph {
         (frontier.into_iter().next(), expanded)
     }
 
+    #[cfg(test)]
     fn exhaustive(&self, plan: Plan) -> Option<Plan> {
         if plan.order.len() == self.adjacent.len() {
             return Some(plan);
@@ -94,6 +96,7 @@ fn empty() -> Plan {
 fn compare_search_error_under_identical_cardinalities() {
     for ordered in [None, Some(2)] {
         let graph = Graph {
+            scan_cost: vec![2, 10, 300, 17],
             adjacent: vec![6, 13, 11, 6],
             rows: vec![1, 2, 10, 90, 300, 3, 5, 6, 17, 7, 40, 100, 5, 12, 4, 8],
             ordered,

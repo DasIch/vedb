@@ -1,6 +1,7 @@
 //! Two-input inner equijoin. Binding fixes FROM order and validates equality.
 //! Search only chooses which input to restart, never the projection layout.
 use super::*;
+mod search;
 
 pub(super) struct Source {
     pub relation: Relation,
@@ -30,6 +31,7 @@ impl Source {
 }
 
 struct Physical {
+    expansions: usize,
     outer: usize,
     // Total tuples across rescans, indexed by logical input, then join.
     estimates: [u64; 3],
@@ -40,29 +42,36 @@ fn estimate(inputs: &[Stats; 2], outer: usize) -> Physical {
     estimates[1 - outer] = inputs[0].rows.saturating_mul(inputs[1].rows);
     // One percent equality selectivity in the absence of distinct counts.
     estimates[2] = estimates[1 - outer].div_ceil(100);
-    Physical { outer, estimates }
-}
-
-fn cost(inputs: &[Stats; 2], plan: &Physical) -> u64 {
-    let outer = &inputs[plan.outer];
-    let inner = &inputs[1 - plan.outer];
-    let pages = outer
-        .pages
-        .saturating_add(outer.rows.saturating_mul(inner.pages));
-    pages
-        .saturating_mul(100)
-        .saturating_add(outer.rows)
-        .saturating_add(plan.estimates[1 - plan.outer])
+    Physical {
+        outer,
+        estimates,
+        expansions: 0,
+    }
 }
 
 fn search(inputs: &[Stats; 2]) -> Physical {
-    let left = estimate(inputs, 0);
-    let right = estimate(inputs, 1);
-    if cost(inputs, &right) < cost(inputs, &left) {
-        right
-    } else {
-        left
-    }
+    // One page costs 100 tuple visits. The inner scan is restarted once
+    // per outer tuple. Neither input currently promises useful ordering.
+    let graph = search::Graph {
+        adjacent: vec![2, 1],
+        scan_cost: inputs
+            .iter()
+            .map(|s| s.pages.saturating_mul(100).saturating_add(s.rows))
+            .collect(),
+        rows: vec![
+            1,
+            inputs[0].rows,
+            inputs[1].rows,
+            estimate(inputs, 0).estimates[2],
+        ],
+        ordered: None,
+        sort_cost: 0,
+    };
+    // Two roots and two attempts per root, including self edges.
+    let (plan, expansions) = graph.search(None, 6);
+    let mut physical = estimate(inputs, plan.expect("connected two-input join").order[0]);
+    physical.expansions = expansions;
+    physical
 }
 
 pub(super) struct Logical {
@@ -126,7 +135,7 @@ impl Join {
             }
             let i = [2, outer, inner][line];
             let label = match line {
-                0 => "Nested Loop".to_owned(),
+                0 => format!("Nested Loop expansions={}", self.physical.expansions),
                 1 => format!("Outer Scan on {}", self.names[i]),
                 _ => format!("Inner Scan on {}", self.names[i]),
             };
