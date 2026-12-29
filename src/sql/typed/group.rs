@@ -97,7 +97,12 @@ impl Groups {
         Ok(())
     }
 
-    pub(super) fn drain(&mut self, buffer: &mut [Row], budget: usize) -> Result<usize, Diagnostic> {
+    pub(super) fn drain(
+        &mut self,
+        buffer: &mut [Row],
+        budget: usize,
+        zone: chrono_tz::Tz,
+    ) -> Result<usize, Diagnostic> {
         let mut n = 0;
         for out in buffer.iter_mut().take(128) {
             let Some(group) = self.entries.pop() else {
@@ -109,7 +114,7 @@ impl Groups {
                 out.push(match output {
                     Output::Key => {
                         charge_projection(&mut remaining, &group.key)?;
-                        group.key.clone()
+                        in_zone(group.key.clone(), zone)
                     }
                     Output::Count(_) => Scalar::Integer(count),
                 });

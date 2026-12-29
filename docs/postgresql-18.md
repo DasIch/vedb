@@ -117,9 +117,44 @@ no rows. Project the key and any combination of `count(*)` for all rows
 and `count(column)` for non-NULL values. Counts have type `bigint`.
 Each scan admits 128 distinct keys with up to 32 KiB of combined text,
 bytea and numeric key data. Numeric keys use their text length for this
-limit. Equal values such as 1.2 and 1.20 form one group. Duplicate keys consume no extra group space. Exceeding
+limit. Equal values such as 1.2 and 1.20 form one group. Timestamptz keys
+group by instant and display in the session zone. Duplicate keys consume
+no extra group space. Exceeding
 either limit raises `54000` before any group is returned. The server
 does not spill groups to disk.
+
+## Timestamps
+
+Upgrade all voters and recovery tools [before writing temporal tables](upgrades.md#timestamps).
+Sessions start in UTC. Use `SET TIME ZONE`, `SET LOCAL TIME ZONE`,
+`SHOW TimeZone` and `RESET TimeZone` to select any IANA name or alias in
+the bundled chrono-tz database (2025b). Lookup ignores case. For example,
+`SET TIME ZONE 'Asia/Kathmandu'` displays modern instants at +05:45.
+Time zone rules come from the server binary and may differ from PostgreSQL
+installations using another release of the time zone database.
+
+```sql
+SET TIME ZONE 'Europe/Berlin';
+CREATE TABLE moments (wall timestamp, instant timestamptz);
+INSERT INTO moments VALUES ('2024-03-31 02:30', '2024-03-31 02:30');
+SELECT wall, instant FROM moments;
+SET TIME ZONE 'UTC';
+SELECT instant::timestamp FROM moments;
+```
+
+The wall clock stays at 02:30. PostgreSQL resolves the spring gap using
+the earlier offset, so the instant displays as 03:30+02 in Berlin and
+01:30+00 in UTC. For the autumn fold, 02:30 resolves to the later occurrence.
+Use an explicit offset to choose the other occurrence.
+
+Both types support ISO dates, hours and minutes, optional seconds with
+up to six fractional digits, and optional IANA zone names, Z or numeric
+offsets. A plain timestamp ignores the offset. Use typed literals,
+`CAST` or `::`. Binary results use PostgreSQL microseconds since 2000.
+The tests cover modern transitions in both hemispheres and selected
+historical offsets. POSIX zone specifications, arbitrary abbreviations,
+BC dates, infinities, precision modifiers and timestamp
+bind parameters are outside this subset.
 
 ## Expressions and transactions
 

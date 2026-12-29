@@ -1567,6 +1567,102 @@ fn numeric_updates_keep_exact_values_across_checkpoint() {
     assert_eq!(rows[0][0].text(), "0.30");
 }
 
+#[test]
+fn civil_time_and_instants_survive_checkpoint_and_zone_changes() {
+    let mut core = Core::default();
+    let mut client = Session::default();
+    for sql in [
+        "create table moments (wall timestamp without time zone, moment timestamp with time zone)",
+        "begin",
+        "set time zone 'Europe/Berlin'",
+        "set local timezone to UTC",
+        "commit",
+        "insert into moments values(timestamp '2024-03-31 02:30',timestamptz '2024-03-31 02:30')",
+        "insert into moments values('2024-10-27 02:30:00.1', timestamp $$2024-10-27 02:30:00.1$$::timestamptz)",
+        "begin",
+        "reset timezone",
+        "rollback",
+    ] {
+        step(&mut core, &mut client, sql).unwrap();
+    }
+    assert!(core.temporal_active);
+    let mut core = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(core.temporal_active);
+    let mut other = Session::default();
+    for (session, zone, expected) in [
+        (
+            &mut client,
+            "Europe/Berlin",
+            ["2024-03-31 03:30:00+02", "2024-10-27 02:30:00.1+01"],
+        ),
+        (
+            &mut other,
+            "UTC",
+            ["2024-03-31 01:30:00+00", "2024-10-27 01:30:00.1+00"],
+        ),
+    ] {
+        assert_eq!(
+            step(&mut core, session, "show timezone")
+                .unwrap()
+                .text
+                .as_deref(),
+            Some(zone)
+        );
+        let mut set = step(
+            &mut core,
+            session,
+            "select wall,moment,moment::text,moment::timestamp from moments",
+        )
+        .unwrap();
+        let mut rows = [vec![], vec![]];
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(2));
+        for ((row, local), instant) in rows
+            .iter()
+            .zip(["2024-03-31 02:30:00", "2024-10-27 02:30:00.1"])
+            .zip(expected)
+        {
+            assert_eq!(row[0].text(), local);
+            assert_eq!(row[1].text(), instant);
+            assert_eq!(row[2].text(), instant);
+            assert_eq!(row[3].text(), &instant[..instant.len() - 3]);
+        }
+    }
+}
+
+#[test]
+fn timestamp_input_and_diagnostics() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    step(&mut core, &mut s, "set timezone='UTC'").unwrap();
+    for suffix in ["Z", " UTC", "+00", "+00:00", "+0000"] {
+        let q = format!("select '2000-01-01 00:00{suffix}'::text::timestamptz");
+        let mut set = step(&mut core, &mut s, &q).unwrap();
+        let mut row = [vec![]];
+        set.pull_rows(&mut row).unwrap();
+        assert_eq!(row[0][0].binary(sql::Type::Timestamptz), [0; 8]);
+    }
+    for (sql, code) in [
+        ("select timestamp '2024-02-30'", "22008"),
+        ("select timestamptz 'bad'", "22007"),
+        ("select timestamptz '2024-10-27 02:30+16'", "22009"),
+        (
+            "select timestamptz '2024-10-27 02:30 Europe/Nowhere'",
+            "22007",
+        ),
+        ("select timestamptz '2024-10-27 02:30:00.1234567'", "0A000"),
+        ("select timestamp '2024-10-27 02:30:00.x'", "22007"),
+        ("select timestamp '0000-01-01'", "22008"),
+        ("select timestamp with time zone 1", "42601"),
+        ("set time zone 'No/Zone'", "22023"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut s, sql).err().unwrap().code,
+            code,
+            "{sql}"
+        );
+    }
+}
+
 fn grouped(mut set: ResultSet) -> Result<Vec<sql::Row>, Diagnostic> {
     let mut rows = vec![];
     let mut buf = [vec![]];

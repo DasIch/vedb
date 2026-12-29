@@ -1,6 +1,9 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(super) zone: chrono_tz::Tz,
+    pub(super) pending_zone: Option<chrono_tz::Tz>,
+    pub(super) local_zone: Option<chrono_tz::Tz>,
     pub(super) timeout: u32,
     pub(super) pending_timeout: Option<u32>,
     pub(super) local_timeout: Option<u32>,

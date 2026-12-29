@@ -23,6 +23,13 @@ def run(target, seed):
                 *metadata, rows = observe(result)
                 yield query, metadata, Counter(map(tuple, rows))
 
+        submit("create table times(wall timestamp, instant timestamptz)")
+        for stamp in ["2024-11-03 01:30-04", "2024-11-03 05:30+00", "2024-11-03 01:30-05"]:
+            submit(f"insert into times values(timestamp '{stamp}', timestamptz '{stamp}')")
+        for zone in ["America/New_York", "Asia/Kathmandu", "UTC"]:
+            submit(f"set time zone '{zone}'")
+            for key in ["wall", "instant"]:
+                yield from compare(f"select {key}, count(*) from times group by {key}")
         submit("create table amounts(k numeric,v numeric)")
         for k, v in [("1.2", "NULL"), ("1.20", "2.5"), ("'NaN'", "NULL"),
                      ("'NaN'", "3"), ("NULL", "4"), ("-7.03", "0")]:
