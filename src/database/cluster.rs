@@ -174,6 +174,7 @@ impl<W: Wal> Replica<W> {
 
             let had_sequence = self.node.core.sequence_active;
             let had_update = self.node.core.update_active;
+            let had_temporal = self.node.core.temporal_active;
             let had_typed = self.node.core.typed_active;
             let had_catalog = self.node.core.catalog_active;
             let had_access = self.node.core.access_active;
@@ -220,6 +221,7 @@ impl<W: Wal> Replica<W> {
                 || !had_namespace && self.node.core.namespace_active
                 || !had_sequence && self.node.core.sequence_active
                 || !had_update && self.node.core.update_active
+                || !had_temporal && self.node.core.temporal_active
                 || !had_typed && self.node.core.typed_active
                 || !had_access && self.node.core.access_active
             {
@@ -760,7 +762,16 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let magic = length;
     if !matches!(
         &magic,
-        b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8" | b"VEDA" | b"VEDB" | b"VED9" | b"VEDD"
+        b"VED4"
+            | b"VED5"
+            | b"VED6"
+            | b"VED7"
+            | b"VED8"
+            | b"VEDA"
+            | b"VEDB"
+            | b"VED9"
+            | b"VEDC"
+            | b"VEDD"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

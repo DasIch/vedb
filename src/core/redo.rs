@@ -41,6 +41,12 @@ impl Command<'_> {
             || matches!(self,Self::Catalog(c,_) if c.descriptor.starts_with("!@"))
     }
     pub(crate) fn numeric(&self) -> bool {
+        self.has_field(&['n'])
+    }
+    pub(crate) fn temporal(&self) -> bool {
+        self.has_field(&['d', 'u'])
+    }
+    fn has_field(&self, codes: &[char]) -> bool {
         let descriptor = match self {
             Self::Update(_, _, page, ..) => super::name(page, 74).unwrap_or_default(),
             Self::Image(_, _, page, _) => {
@@ -55,7 +61,7 @@ impl Command<'_> {
             .map_or(descriptor, |(_, fields)| fields);
         descriptor
             .strip_prefix('!')
-            .is_some_and(|fields| fields.split(',').any(|field| field.starts_with('n')))
+            .is_some_and(|fields| fields.split(',').any(|field| field.starts_with(codes)))
     }
 
     pub(crate) fn typed(&self) -> bool {

@@ -207,6 +207,19 @@ Use upgraded binaries to restart after interruption. Restore earlier bases
 with a contiguous suffix and the new reader in the same recovery chain.
 Verify a fresh backup after activation.
 
+## Timestamps
+
+Upgrade recovery tools and all voters before the first CREATE containing
+`timestamp` or `timestamptz`. Voters require the temporal reader capability
+even if typed tables already exist. During a rolling upgrade the new
+primary rejects incompatible CREATE with `0A000`. Existing typed tables
+remain usable. Standalone servers activate the format on first use.
+
+Treat the first temporal CREATE proposal as the downgrade boundary,
+even if the transaction rolls back. Earlier binaries cannot read the new
+descriptors or join an activated cluster. Keep a verified pre-activation
+backup for rollback, which loses later writes. Prefer a forward fix.
+
 ## Sequences
 
 Follow the [typed heap procedure](#typed-rows) and withhold

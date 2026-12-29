@@ -252,6 +252,21 @@ Run `python3 tests/upgrade.py --numeric PREVIOUS CURRENT` with a previous
 binary built from f867db9. This checks mixed-reader leadership transfers,
 refusal before upgrade, activation, downgrade refusal and restart.
 
+## Timestamp fields
+
+The typed descriptor bytes `d` and `u` denote timestamp and timestamptz.
+Both use signed big-endian i64 microseconds since 2000-01-01. The first
+stores the local date and time and the second stores an instant in UTC.
+Recovery never needs session settings or time zone data to interpret
+stored bytes.
+
+The first temporal descriptor requires reader capability 1007 from every
+voter. The first append and subsequent traffic use protected value 3 and
+VEDC framing. Checkpoint restore recognizes the descriptor in page images.
+Run `python3 tests/upgrade.py --temporal PREVIOUS CURRENT` with the
+pre-temporal typed server and current binary to test mixed readers,
+leadership transfer and downgrade refusal.
+
 ## Sequence reservations
 
 The [sequence rollout](../upgrades.md#sequences) uses field 1008 with
@@ -271,7 +286,7 @@ prefix stores the u64 number of allocators followed in database and root
 order by those two u64 IDs, a one-byte endpoint presence flag, and the
 last reserved i64 or zero when absent. Restoring requires a matching
 entry for every sequence root, including aborted and dropped roots.
-When both formats are active, VECU wraps VES1. VEDD carries all active capabilities, including numeric support for tables with an identity and numeric fields.
+When both formats are active, VECU wraps VES1. VEDD carries all active capabilities, including numeric and timestamp support for tables with an identity.
 Session ranges and currval are volatile.
 
 Run `python3 tests/upgrade.py --sequence PREVIOUS CURRENT` with executable
