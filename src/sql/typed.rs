@@ -119,12 +119,19 @@ fn slot(
             return Err(diagnostic(sql, &span, "42702", "ambiguous column"));
         }
     }
-    if let Some(q) = qualifier
+    if let Some(q) = &qualifier
         && !known
     {
-        return Err(diagnostic(sql, &q, "42P01", "unknown table"));
+        return Err(diagnostic(sql, q, "42P01", "unknown table"));
     }
-    found.ok_or_else(|| diagnostic(sql, &span, "42703", "unknown column"))
+    found.ok_or_else(|| {
+        diagnostic(
+            sql,
+            qualifier.as_ref().unwrap_or(&span),
+            "42703",
+            "unknown column",
+        )
+    })
 }
 
 pub(crate) struct Join {

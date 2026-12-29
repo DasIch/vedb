@@ -2140,3 +2140,26 @@ fn joins_read_identity_values_without_advancing_the_sequence() {
         [1]
     );
 }
+
+#[test]
+fn join_diagnostics_mark_the_reference_or_invalid_alias() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for q in ["create table a(k int)", "create table b(k int)"] {
+        step(&mut core, &mut user, q).unwrap();
+    }
+    for (q, code, position) in [
+        ("select a.id from a join b on a.k=b.k", "42703", 8),
+        ("select a.k from a join b on a.missing=b.k", "42703", 29),
+        ("select * from a as left join b on left.k=b.k", "42601", 20),
+        ("select * from a order join b on order.k=b.k", "42601", 23),
+        ("select * from a user join b on user.k=b.k", "42601", 17),
+    ] {
+        let diagnostic = step(&mut core, &mut user, q).err().unwrap();
+        assert_eq!(
+            (diagnostic.code, diagnostic.position),
+            (code, position),
+            "{q}"
+        );
+    }
+}

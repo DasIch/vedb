@@ -44,6 +44,19 @@ def portal(conn, query):
     return Counter(rows)
 
 
+def malformed():
+    for order in ["a join b", "b inner join a"]:
+        for projection, key in [("k", "a.k"), ("z.k", "a.k"),
+                                ("a.id", "a.k"), ("a.k", "a.missing")]:
+            yield f"select {projection} from {order} on {key}=b.k"
+    for prefix in ["", "/* π */ "]:
+        for keyword in ["select", "user", "and", "distinct", "is", "null", "order", "group"]:
+            yield f"{prefix}select * from a {keyword} join b on {keyword}.k=b.k"
+        for keyword in ["left", "inner", "join", "on", "where", "order", "group", "right"]:
+            yield f"{prefix}select * from a as {keyword} join b on {keyword}.k=b.k"
+            yield f"{prefix}select * from a join b as {keyword} on a.k={keyword}.k"
+
+
 def run(target, pg):
     conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
     try:
@@ -65,15 +78,14 @@ def run(target, pg):
                 for i, key in enumerate(keys):
                     val = [4, "NULL", 7, 9][i] if case == 4 and name == "b" else i
                     command(f"insert into {name} values({key if key else 'NULL'},{val})")
+            if case == 0:
+                for sql in malformed():
+                    result = conn.exec_(sql.encode())
+                    assert result.status == pq.ExecStatus.FATAL_ERROR, sql
+                    yield (sql, result.error_field(pq.DiagnosticField.SQLSTATE),
+                           result.error_field(pq.DiagnosticField.STATEMENT_POSITION))
             for order in ["a inner join b", "b join a"]:
                 query = f"select a.k,a.v,b.v from {order} on b.k=a.k".encode()
-                if case == 0:
-                    for projection, key in [("k", "a.k"), ("z.k", "a.k"),
-                                            ("a.id", "a.k"), ("a.k", "a.missing")]:
-                        sql = f"select {projection} from {order} on {key}=b.k"
-                        result = conn.exec_(sql.encode())
-                        assert result.status == pq.ExecStatus.FATAL_ERROR
-                        yield sql, result.error_field(pq.DiagnosticField.SQLSTATE)
                 for binary in (False, True):
                     result = conn.exec_params(query, [], result_format=1) if binary else conn.exec_(query)
                     assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message

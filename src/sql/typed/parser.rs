@@ -305,24 +305,131 @@ impl Parser<'_> {
         }
     }
     fn alias(&mut self) -> Result<Option<String>, Diagnostic> {
-        if self.take("as")
-            || (identifier(self.peek())
-                && !matches!(
-                    self.peek(),
-                    "inner"
-                        | "join"
-                        | "on"
-                        | "where"
-                        | "left"
-                        | "right"
-                        | "full"
-                        | "cross"
-                        | "natural"
-                ))
-        {
-            return Ok(Some(self.sql[self.ident()?].to_ascii_lowercase()));
+        let explicit = self.take("as");
+        if !explicit {
+            if matches!(
+                self.peek(),
+                "inner" | "join" | "on" | "where" | "left" | "right" | "full" | "cross" | "natural"
+            ) || !identifier(self.peek())
+            {
+                return Ok(None);
+            }
+            // ORDER and GROUP introduce clauses. PostgreSQL diagnoses
+            // the next token when the required BY is missing.
+            if self.take("order") || self.take("group") {
+                self.require("by")?;
+                return Err(error("0A000", "unsupported SQL clause"));
+            }
         }
-        Ok(None)
+        // PostgreSQL 18 ColId excludes reserved and type/function keywords
+        // for unquoted relation aliases, even with an explicit AS.
+        const RESERVED: &[&str] = &[
+            "all",
+            "analyse",
+            "analyze",
+            "and",
+            "any",
+            "array",
+            "as",
+            "asc",
+            "asymmetric",
+            "authorization",
+            "binary",
+            "both",
+            "case",
+            "cast",
+            "check",
+            "collate",
+            "collation",
+            "column",
+            "concurrently",
+            "constraint",
+            "create",
+            "cross",
+            "current_catalog",
+            "current_date",
+            "current_role",
+            "current_schema",
+            "current_time",
+            "current_timestamp",
+            "current_user",
+            "default",
+            "deferrable",
+            "desc",
+            "distinct",
+            "do",
+            "else",
+            "end",
+            "except",
+            "false",
+            "fetch",
+            "for",
+            "foreign",
+            "freeze",
+            "from",
+            "full",
+            "grant",
+            "group",
+            "having",
+            "ilike",
+            "in",
+            "initially",
+            "inner",
+            "intersect",
+            "into",
+            "is",
+            "isnull",
+            "join",
+            "lateral",
+            "leading",
+            "left",
+            "like",
+            "limit",
+            "localtime",
+            "localtimestamp",
+            "natural",
+            "not",
+            "notnull",
+            "null",
+            "offset",
+            "on",
+            "only",
+            "or",
+            "order",
+            "outer",
+            "overlaps",
+            "placing",
+            "primary",
+            "references",
+            "returning",
+            "right",
+            "select",
+            "session_user",
+            "similar",
+            "some",
+            "symmetric",
+            "system_user",
+            "table",
+            "tablesample",
+            "then",
+            "to",
+            "trailing",
+            "true",
+            "union",
+            "unique",
+            "user",
+            "using",
+            "variadic",
+            "verbose",
+            "when",
+            "where",
+            "window",
+            "with",
+        ];
+        if RESERVED.binary_search(&self.peek()).is_ok() {
+            return Err(self.syntax());
+        }
+        Ok(Some(self.sql[self.ident()?].to_ascii_lowercase()))
     }
 
     fn select(&mut self) -> Result<Statement, Diagnostic> {
