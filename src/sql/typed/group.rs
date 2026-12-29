@@ -43,8 +43,14 @@ impl Groups {
         };
         let (output, mut field) = match target {
             Target::Value(Expr::Column(q, s)) => {
+                let start = q.as_ref().unwrap_or(&s).clone();
                 if slot(sql, fields, q, s)? != self.key {
-                    return Err(error("42803", "column must appear in GROUP BY"));
+                    return Err(diagnostic(
+                        sql,
+                        &start,
+                        "42803",
+                        "column must appear in GROUP BY",
+                    ));
                 }
                 (
                     Output::Key,

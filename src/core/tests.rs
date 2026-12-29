@@ -2320,3 +2320,19 @@ fn aggregate_join_keeps_duplicate_pairs_and_skips_null_keys() {
         "42702"
     );
 }
+
+#[test]
+fn grouping_diagnostics_point_to_offending_token() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table t(k int,v int)").unwrap();
+    for (query, code, position) in [
+        ("select count( from t group by k", "42601", 15),
+        ("select v,count(*) from t group by k", "42803", 8),
+        ("select count(*) from t group by null", "42601", 33),
+        ("select count(*) from t group by true", "42601", 33),
+    ] {
+        let diagnostic = step(&mut core, &mut session, query).err().unwrap();
+        assert_eq!((diagnostic.code, diagnostic.position), (code, position));
+    }
+}

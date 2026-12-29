@@ -21,7 +21,8 @@ def run(target, seed):
         def compare(query):
             for result in [conn.exec_(query.encode()), conn.exec_params(query.encode(), [], result_format=1)]:
                 *metadata, rows = observe(result)
-                yield query, metadata, Counter(map(tuple, rows))
+                position = result.error_field(pq.DiagnosticField.STATEMENT_POSITION)
+                yield query, metadata, position, Counter(map(tuple, rows))
 
         submit("create table times(wall timestamp, instant timestamptz)")
         for stamp in ["2024-11-03 01:30-04", "2024-11-03 05:30+00", "2024-11-03 01:30-05"]:
@@ -53,6 +54,9 @@ def run(target, seed):
             yield from compare(f"select count({column}) as n,{key} from t where {predicate} group by {key}")
             yield from compare(f"select count(missing{rng.randrange(100)}) from t group by {key}")
         for q in ["select v,count(*) from t group by k", "select k from t group by missing",
+                  "select t.v,count(*) from t join amounts a on a.k=t.k group by t.k",
+                  "/* π */ select count( from t group by k", "select k from t group by where",
+                  "select count(*) from t group by null", "select count(*) from t group by true",
                   "select count( from t group by k", "select count(*) from t group by"]:
             yield from compare(q)
     finally:

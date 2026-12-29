@@ -321,8 +321,11 @@ impl Parser<'_> {
                 return Err(error("0A000", "unsupported SQL clause"));
             }
         }
-        // PostgreSQL 18 ColId excludes reserved and type/function keywords
-        // for unquoted relation aliases, even with an explicit AS.
+        Ok(Some(self.sql[self.col_id()?].to_ascii_lowercase()))
+    }
+
+    fn col_id(&mut self) -> Result<Span, Diagnostic> {
+        // PostgreSQL 18 ColId excludes reserved and type/function keywords.
         const RESERVED: &[&str] = &[
             "all",
             "analyse",
@@ -429,11 +432,11 @@ impl Parser<'_> {
         if RESERVED.binary_search(&self.peek()).is_ok() {
             return Err(self.syntax());
         }
-        Ok(Some(self.sql[self.ident()?].to_ascii_lowercase()))
+        self.ident()
     }
 
     fn column_name(&mut self) -> Result<Column, Diagnostic> {
-        let name = self.ident()?;
+        let name = self.col_id()?;
         if self.take(".") {
             Ok((Some(name), self.ident()?))
         } else {
