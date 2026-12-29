@@ -3037,6 +3037,18 @@ fn schema_redo_rejects_bad_names_and_missing_parents() {
 }
 
 #[test]
+fn function_arguments_count_toward_expression_depth() {
+    let core = Core::default();
+    let session = Session::default();
+    let nested = |n| {
+        let sql = format!("select {}1{}", "abs(".repeat(n), ")".repeat(n));
+        core.decide(&session, sql.as_str(), 1).reply
+    };
+    assert!(nested(31).is_ok());
+    assert_eq!(nested(32).err().unwrap().code, "54001");
+}
+
+#[test]
 fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
     let mut core = Core::default();
     let mut session = Session::default();
