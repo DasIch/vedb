@@ -138,6 +138,16 @@ pub(crate) enum Statement {
     Setting(&'static str, &'static str),
 }
 
+// Input is a parsed relation span. Preserve the identifier tokens and
+// discard whitespace and comments, including dots inside comments.
+pub(crate) fn relation_parts(text: &str) -> (Option<&str>, &str) {
+    if !text.contains('.') {
+        return (None, text);
+    }
+    let tokens = scan::tokens(text).expect("parsed relation");
+    (Some(&text[tokens[0].clone()]), &text[tokens[2].clone()])
+}
+
 pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let lower = sql.to_ascii_lowercase();
     let mut spans = scan::tokens(sql)?;

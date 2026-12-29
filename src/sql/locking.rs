@@ -60,11 +60,8 @@ impl Query {
         // Until lock admission resolves catalog identities, use the same
         // conservative key for all spellings of a relation.
         let key = |span: super::Span| {
-            self.sql[span]
-                .rsplit('.')
-                .next()
-                .unwrap()
-                .trim()
+            crate::sql::relation_parts(&self.sql[span])
+                .1
                 .to_ascii_lowercase()
         };
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {

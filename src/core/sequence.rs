@@ -201,32 +201,39 @@ impl Values {
 
 impl Heap {
     pub(super) fn sequence(&self, session: &Session, name: &str) -> Result<Relation, Diagnostic> {
-        let lookup = |key: &str| {
-            self.resolve_relation(session, key)
-                .map(|(_, binding)| binding)
-        };
-        if let Some(binding) = lookup(name) {
-            if self
-                .sequences
-                .get(&binding.relation)
-                .is_none_or(|s| s.definition.identity.is_some())
-            {
-                return Err(error("42809", "not a sequence"));
-            }
-            binding.check_owner(session)?;
-            return Ok(binding.relation);
-        }
-        // Identity names use the supported table_column_seq spelling.
-        if let Some(prefix) = name.strip_suffix("_seq") {
-            for (at, _) in prefix.match_indices('_') {
-                if let Some(binding) = lookup(&prefix[..at])
-                    && let Some(seq) = self.sequences.get(&binding.relation)
-                    && let Some((col, _)) = seq.definition.identity
-                    && tuple::fields(&binding.descriptor).map_err(storage_error)?[col].name
-                        == prefix[at + 1..]
+        // An identity sequence in an earlier schema shadows even a
+        // standalone sequence with the same spelling later on the path.
+        for schema in session.path() {
+            let lookup = |key: &str| {
+                self.lookup(
+                    session.database,
+                    &catalog::relation_key(schema, key),
+                    session.state.writer(),
+                )
+            };
+            if let Some(binding) = lookup(name) {
+                if self
+                    .sequences
+                    .get(&binding.relation)
+                    .is_none_or(|s| s.definition.identity.is_some())
                 {
-                    binding.check_owner(session)?;
-                    return Ok(binding.relation);
+                    return Err(error("42809", "not a sequence"));
+                }
+                binding.check_owner(session)?;
+                return Ok(binding.relation);
+            }
+            // Identity names use the supported table_column_seq spelling.
+            if let Some(prefix) = name.strip_suffix("_seq") {
+                for (at, _) in prefix.match_indices('_') {
+                    if let Some(binding) = lookup(&prefix[..at])
+                        && let Some(seq) = self.sequences.get(&binding.relation)
+                        && let Some((col, _)) = seq.definition.identity
+                        && tuple::fields(&binding.descriptor).map_err(storage_error)?[col].name
+                            == prefix[at + 1..]
+                    {
+                        binding.check_owner(session)?;
+                        return Ok(binding.relation);
+                    }
                 }
             }
         }

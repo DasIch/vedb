@@ -154,7 +154,7 @@ impl Heap {
                         fields: tuple::fields(&binding.descriptor).map_err(storage_error)?,
                         pages,
                         last_count: count(&last),
-                        name: query[span].to_ascii_lowercase(),
+                        name: sql::relation_parts(&query[span]).1.to_ascii_lowercase(),
                     })
                 };
                 let [a, b] = join.tables.clone();
@@ -171,7 +171,7 @@ impl Heap {
             }
             Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
             Statement::Scan(Some(t), select) => {
-                let name = query[t.clone()].rsplit('.').next().unwrap().trim();
+                let name = sql::relation_parts(&query[t.clone()]).1;
                 let (_, pages, last, binding) = resolve(t, Usage::Read)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.

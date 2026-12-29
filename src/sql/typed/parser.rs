@@ -603,11 +603,8 @@ impl Parser<'_> {
             && !matches!(self.peek(), "" | "where" | "group" | "order" | "limit")
         {
             let a = self.alias()?.unwrap_or_else(|| {
-                self.sql[left.clone()]
-                    .rsplit('.')
-                    .next()
-                    .unwrap()
-                    .trim()
+                crate::sql::relation_parts(&self.sql[left.clone()])
+                    .1
                     .to_ascii_lowercase()
             });
             self.take("inner");
@@ -624,11 +621,8 @@ impl Parser<'_> {
                 return Err(error("0A000", "system views require separate queries"));
             }
             let b = self.alias()?.unwrap_or_else(|| {
-                self.sql[right.clone()]
-                    .rsplit('.')
-                    .next()
-                    .unwrap()
-                    .trim()
+                crate::sql::relation_parts(&self.sql[right.clone()])
+                    .1
                     .to_ascii_lowercase()
             });
             self.require("on")?;

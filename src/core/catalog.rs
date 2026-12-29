@@ -357,7 +357,7 @@ fn valid_key(key: &str) -> bool {
     }
 }
 
-fn relation_key(schema: &str, table: &str) -> String {
+pub(super) fn relation_key(schema: &str, table: &str) -> String {
     if schema == "public" {
         table.into()
     } else {
@@ -376,8 +376,8 @@ impl Heap {
             self.lookup(session.database, &key, session.state.writer())
                 .map(|b| (key, b))
         };
-        if let Some((schema, table)) = name.split_once('.') {
-            find(relation_key(schema.trim(), table.trim()))
+        if let (Some(schema), table) = sql::relation_parts(&name) {
+            find(relation_key(schema, table))
         } else {
             session.path().find_map(|s| find(relation_key(s, &name)))
         }
@@ -387,8 +387,8 @@ impl Heap {
         let name = name.to_ascii_lowercase();
         let schema =
             |s: &str| self.lookup(session.database, &format!(".{s}"), session.state.writer());
-        let (s, table) = if let Some((s, t)) = name.split_once('.') {
-            (s.trim(), t.trim())
+        let (s, table) = if let (Some(s), t) = sql::relation_parts(&name) {
+            (s, t)
         } else {
             (
                 session

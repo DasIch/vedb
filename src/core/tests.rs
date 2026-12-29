@@ -2495,3 +2495,42 @@ fn schema_visibility_and_path_follow_transaction_outcomes_across_restore() {
     step(&mut core, &mut owner, "rollback").unwrap();
     assert_eq!(rows(&core, &owner), [2]);
 }
+
+#[test]
+fn schema_path_orders_identity_and_standalone_sequences_together() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for sql in [
+        "create schema east",
+        "create sequence public.t_v_seq start 81",
+        "create table east /* . */ . /* . */ t(v int generated always as identity (start 41))",
+        "set search_path = east,public",
+    ] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+    let next = "select nextval('t_v_seq')";
+    for (path, value) in [
+        ("east,public", 41),
+        ("public,east", 81),
+        ("east,public", 42),
+    ] {
+        step(&mut core, &mut s, &format!("set search_path = {path}")).unwrap();
+        let first = step(&mut core, &mut s, next).unwrap();
+        let result = if first.tag.is_empty() {
+            step(&mut core, &mut s, next).unwrap()
+        } else {
+            first
+        };
+        assert_eq!(result.collect_rows(), [value]);
+    }
+    let query = "select t.v from east /* . */ . /* . */ t";
+    assert!(
+        matches!(sql::Query::from(query).lock_action(false),Some(sql::Action::Acquire(name,_,_)) if name=="t")
+    );
+    assert!(
+        step(&mut core, &mut s, query)
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+}
