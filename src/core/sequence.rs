@@ -240,3 +240,15 @@ impl Heap {
         Err(error("42P01", "unknown sequence"))
     }
 }
+
+#[test]
+fn sequence_reserves_the_exact_smallint_limit_once() {
+    for (start, step, limit) in [(32765, 1, 32767), (-32766, -1, -32768)] {
+        let mut allocator = Allocator::new(&format!("!@0/{start}/{step}/2;!sv")).unwrap();
+        assert_eq!(allocator.reservation(), Some((start, start + step)));
+        allocator.last = Some(start + step);
+        assert_eq!(allocator.reservation(), Some((limit, limit)));
+        allocator.last = Some(limit);
+        assert_eq!(allocator.reservation(), None);
+    }
+}
