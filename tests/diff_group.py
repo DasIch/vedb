@@ -23,6 +23,11 @@ def run(target, seed):
                 *metadata, rows = observe(result)
                 yield query, metadata, Counter(map(tuple, rows))
 
+        submit("create table amounts(k numeric,v numeric)")
+        for k, v in [("1.2", "NULL"), ("1.20", "2.5"), ("'NaN'", "NULL"),
+                     ("'NaN'", "3"), ("NULL", "4"), ("-7.03", "0")]:
+            submit(f"insert into amounts values({k},{v})")
+        yield from compare("select k,count(*),count(v) from amounts group by k")
         submit("create table t(k int,v int)")
         query = "select k, count(*), count(v) from t group by k"
         yield from compare(query)

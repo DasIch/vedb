@@ -132,6 +132,7 @@ impl Core {
             pages: frames,
             ..Heap::default()
         };
+        let mut numeric_active = false;
         let mut typed_active = false;
         let mut databases = Vec::new();
         for expected in 0..pages {
@@ -140,6 +141,7 @@ impl Core {
                 .ok_or_else(invalid)?;
             input = rest;
             let command = redo::decode(image).map_err(io::Error::other)?;
+            numeric_active |= command.numeric();
             typed_active |= command.typed();
             if let Command::Update(db, id, page, writer, homes) = command {
                 let lsn = redo::word(page);
@@ -261,6 +263,7 @@ impl Core {
             namespace_active,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
+            numeric_active,
             update_active,
             typed_active,
             last_time,

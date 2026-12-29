@@ -96,10 +96,25 @@ pub(super) fn tokens(sql: &str) -> Result<Vec<Span>, Diagnostic> {
         } else if initial(first) {
             rest.find(|c: char| !initial(c) && !c.is_ascii_digit() && c != '$')
                 .unwrap_or(rest.len())
-        } else if first.is_ascii_digit() {
-            let len = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
+        } else if first.is_ascii_digit()
+            || (first == '.' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        {
+            let digits =
+                |start: usize| rest[start..].bytes().take_while(u8::is_ascii_digit).count();
+            let mut len = digits(0);
+            if rest[len..].starts_with('.') && !rest[len..].starts_with("..") {
+                len += 1 + digits(len + 1);
+            }
+            if rest[len..].starts_with(['e', 'E']) {
+                len += 1;
+                if rest[len..].starts_with(['+', '-']) {
+                    len += 1;
+                }
+                if digits(len) == 0 {
+                    return Err(error("invalid exponent"));
+                }
+                len += digits(len);
+            }
             if rest[len..].chars().next().is_some_and(initial) {
                 return Err(error("trailing junk after numeric literal"));
             }

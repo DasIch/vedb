@@ -69,10 +69,11 @@ impl Groups {
         let index = match self.entries.binary_search_by(|g| g.key.cmp(key)) {
             Ok(i) => i,
             Err(i) => {
-                if self.entries.len() == LIMIT || bytes(key) > self.remaining {
+                let charge = bytes(key);
+                if self.entries.len() == LIMIT || charge > self.remaining {
                     return Err(error("54000", "group memory limit exceeded"));
                 }
-                self.remaining -= bytes(key);
+                self.remaining -= charge;
                 self.entries.insert(
                     i,
                     Group {
