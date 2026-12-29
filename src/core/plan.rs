@@ -322,12 +322,26 @@ impl Heap {
                 };
                 return success(session, result, Some(redo));
             }
-            Bound::Update(update::Write { homes, mut page }) => {
-                result.tag = format!("UPDATE {}", homes.len());
+            Bound::Update(update::Write {
+                homes,
+                mut page,
+                remaining,
+            }) => {
+                let affected = request.update_count.unwrap_or(0) + homes.len();
+                result.tag = format!("UPDATE {affected}");
+                if !request.probe {
+                    result.update_count = affected;
+                }
                 if request.probe || homes.is_empty() {
                     result.candidates = homes;
                     return success(session, result, None);
                 }
+                // Keep the one-record fast path for small autocommit writes.
+                // Every non-final page needs an outcome, even in simple SQL.
+                if !remaining.is_empty() && matches!(session, State::Idle) {
+                    session = State::Active(None);
+                }
+                result.candidates = remaining;
                 page[..8].copy_from_slice(&index.to_le_bytes());
                 let writer = session.begin_write(index);
                 let redo =

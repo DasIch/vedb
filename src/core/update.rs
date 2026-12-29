@@ -20,6 +20,7 @@ pub(super) struct Versions {
 pub(super) struct Write {
     pub homes: Vec<Home>,
     pub page: Box<Page>,
+    pub remaining: Vec<Home>,
 }
 
 impl Heap {
@@ -74,20 +75,24 @@ impl Heap {
         );
         page[9] = 0x80;
         let mut homes = Vec::new();
-        let mut visit = |heap: &mut Self, home: Home| -> Result<(), Diagnostic> {
+        let mut remaining = Vec::new();
+        // Keep only stable handles while awaiting admission. The listener
+        // has 128 lock slots, one of which holds the relation lock.
+        let max = if request.probe { 127 } else { MAX_ROWS };
+        let mut visit = |heap: &mut Self, home: Home| -> Result<bool, Diagnostic> {
             if !heap.visible_insert(db, home, owner, frontier, pin) {
-                return Ok(());
+                return Ok(true);
             }
             let (target, i) = heap.version(home, owner, frontier, u64::MAX);
             let pin = heap.pages.pin(db, target, true).map_err(storage_error)?;
             let row = tuple::read(&pin, i, &plan.output).map_err(storage_error)?;
             if request.probe {
                 if !plan.matches(&row)? {
-                    return Ok(());
+                    return Ok(true);
                 }
             } else {
                 let Some(row) = plan.project(&row)? else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 if session.snapshot.is_some()
                     && (target, i) != heap.version(home, owner, u64::MAX, u64::MAX)
@@ -127,26 +132,34 @@ impl Heap {
                         position: 0,
                     });
                 }
-                if tuple::Encoded::new(&page, &plan.output, row)?.append(&mut page) {
-                    return Err(limit());
+                let encoded = tuple::Encoded::new(&page, &plan.output, row)?;
+                if homes.len() == max || !encoded.fits(&page) {
+                    return Ok(false);
                 }
+                encoded.append(&mut page);
             }
-            if homes.len() == MAX_ROWS {
+            if homes.len() == max {
                 return Err(limit());
             }
             homes.push(home);
-            Ok(())
+            Ok(true)
         };
         if let Some(keys) = &request.candidates {
             // Validate membership before dereferencing a returned handle.
             // Appends during a wait cannot change this statement's budget.
-            for &(id, slot) in keys {
+            for (i, &(id, slot)) in keys.iter().enumerate() {
                 if self.tables[&table].binary_search(&id).is_err()
                     || slot >= count(&*self.pages.pin(db, id, true).map_err(storage_error)?)
                 {
                     return Err(storage_error("stale update handle"));
                 }
-                visit(self, (id, slot))?;
+                if !visit(self, (id, slot))? {
+                    if request.update_count.is_none() || i == 0 {
+                        return Err(limit());
+                    }
+                    remaining.extend_from_slice(&keys[i..]);
+                    break;
+                }
             }
         } else {
             // Bound synchronous work inside the proposal gate. Large writers
@@ -164,11 +177,17 @@ impl Heap {
                     return Err(limit());
                 }
                 for slot in 0..n {
-                    visit(self, (id, slot))?;
+                    if !visit(self, (id, slot))? {
+                        return Err(limit());
+                    }
                 }
             }
         }
-        Ok(Write { homes, page })
+        Ok(Write {
+            homes,
+            page,
+            remaining,
+        })
     }
 
     pub(super) fn apply_update(
