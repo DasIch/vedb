@@ -1,11 +1,13 @@
+use super::typed::{Ordered, Plan, SortKey};
 use super::{Diagnostic, Field, Row, Scalar};
 use crate::core::Rows;
 
 pub struct ResultSet {
     pub(crate) candidates: Vec<(usize, usize)>,
     pub fields: Vec<Field>,
-    /// Empty for unordered output. Future ordered plans specify output ordinals.
-    pub ordering: Vec<usize>,
+    /// Empty for unordered output. Keys refer to zero-based output slots.
+    pub ordering: Vec<SortKey>,
+    ordered: Option<Box<(Ordered, Vec<SortKey>)>>,
     pub(crate) relations: Vec<crate::core::Relation>,
     pub text: Option<String>,
     pub(crate) rows: Rows,
@@ -19,6 +21,7 @@ impl ResultSet {
             candidates: vec![],
             fields: vec![],
             ordering: vec![],
+            ordered: None,
             relations: vec![],
             text: None,
             rows: Rows::Empty,
@@ -35,6 +38,20 @@ impl ResultSet {
     /// A bound portal retains rows from a specific database and root.
     pub fn same_relation(&self, current: &Self) -> bool {
         self.relations == current.relations
+    }
+
+    pub(crate) fn set_order(&mut self, plan: &Plan) {
+        self.ordering = plan.ordering();
+        if !plan.order.is_empty() || plan.limit != usize::MAX {
+            self.ordered = Some(Box::new((
+                Ordered::new(&plan.order, &[], plan.limit),
+                plan.order.clone(),
+            )));
+        }
+    }
+
+    pub fn sort_bytes(&self) -> u32 {
+        self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
     }
 
     pub fn is_scan(&self) -> bool {
@@ -98,12 +115,26 @@ impl ResultSet {
                 self.rows = Rows::Empty;
                 1
             }
-            Rows::Scan(scan) => {
-                let step = scan.pull_page(buffer)?;
-                return Ok(self.progress(step));
-            }
-            Rows::Join(join) => {
-                let step = join.pull(buffer)?;
+            Rows::Scan(_) | Rows::Join(_) => {
+                let mut pull = |dest: &mut [Row]| match &mut self.rows {
+                    Rows::Scan(scan) => scan.pull_page(dest),
+                    Rows::Join(join) => join.pull(dest),
+                    _ => unreachable!(),
+                };
+                let step = if let Some((ordered, keys)) = self.ordered.as_deref_mut() {
+                    let step = ordered.pull(keys, buffer, pull)?;
+                    if let Some(n) = step {
+                        let plan = match &self.rows {
+                            Rows::Scan(scan) => scan.plan.as_ref().unwrap(),
+                            Rows::Join(join) => &join.plan,
+                            _ => unreachable!(),
+                        };
+                        plan.finish_sort(&mut buffer[..n])?;
+                    }
+                    step
+                } else {
+                    pull(buffer)?
+                };
                 return Ok(self.progress(step));
             }
         }))
@@ -117,6 +148,7 @@ impl ResultSet {
                 self.tag = format!("SELECT {}", self.returned);
             }
             self.rows = Rows::Empty;
+            self.ordered = None;
         }
         Some(n)
     }

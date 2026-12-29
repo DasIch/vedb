@@ -35,6 +35,7 @@ impl Heap {
                 result
                     .relations
                     .extend(join.sources.iter().map(|s| s.relation));
+                result.set_order(&join.plan);
                 result.fields = if join.analyze {
                     vec![sql::Field {
                         name: "QUERY PLAN".into(),
@@ -45,6 +46,7 @@ impl Heap {
                 };
             }
             Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
+                result.set_order(plan);
                 result.fields = plan.output.clone();
                 if let Bound::Scan(table, ..) = &statement {
                     result.relations.push(*table);

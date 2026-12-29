@@ -11,6 +11,7 @@ may fail before they run your first query.
 | --- | --- | --- |
 | Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields, filter rows and count by group | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py), [grouped counts](../tests/diff_group.py) |
+| Ordering | Sort by nullable columns and limit the result | [Ordering and portals](../tests/diff_order.py) |
 | Sequences | Noncycling sequences, cached allocation and integer identity defaults | [PG18 comparison](../tests/diff_sequences.py) |
 | Joins | Two heap inputs with one column equality and optional WHERE | [Both input orders](../tests/diff_joins.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
@@ -76,6 +77,27 @@ SELECT amount, round(amount * 1.25, 2) FROM prices WHERE amount = 0.30;
 
 See the [libpq comparisons](../tests/diff_numeric.py) and the
 [numeric upgrade procedure](upgrades.md#numeric-columns).
+
+Use unquoted column names or unique aliases of plain columns as sort keys.
+Each key accepts `ASC` (the default) or `DESC`, followed by optional
+`NULLS FIRST` or `NULLS LAST`. Nulls sort last in ascending order and first
+in descending order by default. Include a tie breaker when row identity
+matters. `LIMIT` accepts a nonnegative integer, `ALL` or `NULL`. The latter
+two return every row. Without an explicit order the subset may vary.
+
+```sql
+SELECT label FROM sample ORDER BY active DESC NULLS LAST, id LIMIT 3;
+```
+
+A heap scan has no guaranteed order. Even with a small positive limit,
+sorting needs all qualifying input rows. Sorts allow up to 1,024 rows
+within a 128 KiB buffer per portal, including row slots and all input
+columns. Larger sorts return `54000` before emitting rows. There is no
+disk spill. `LIMIT 0` skips the scan.
+
+For joins, qualify ambiguous columns. With GROUP BY, sort on a projected
+group key or a uniquely named count. The sort budget applies to the
+grouped output. EXPLAIN ANALYZE does not support ORDER BY or LIMIT.
 
 The table descriptor allows 63 bytes. For a typed table count each column
 name plus two bytes per column. A single int4 column keeps its original

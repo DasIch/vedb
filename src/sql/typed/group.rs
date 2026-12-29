@@ -5,6 +5,7 @@ use super::*;
 const LIMIT: usize = 128;
 const KEY_BYTES: usize = 32 * 1024;
 
+#[derive(PartialEq)]
 enum Output {
     Key,
     Count(Option<usize>),
@@ -74,6 +75,20 @@ impl Groups {
         }
         self.output.push(output);
         Ok(field)
+    }
+
+    pub(super) fn same_output(&self, a: usize, b: usize) -> bool {
+        self.output[a] == self.output[b]
+    }
+
+    pub(super) fn key_output(&self, slot: usize) -> Result<usize, Diagnostic> {
+        if self.key != slot {
+            return Err(error("42803", "column must appear in GROUP BY"));
+        }
+        self.output
+            .iter()
+            .position(|o| matches!(o, Output::Key))
+            .ok_or_else(|| error("0A000", "project the grouping key before sorting by it"))
     }
 
     pub(super) fn add(&mut self, row: &[Scalar]) -> Result<(), Diagnostic> {

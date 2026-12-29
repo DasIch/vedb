@@ -921,7 +921,7 @@ fn typed_projections_and_predicates() {
         ("select d = 1 from t", "42883"),
         ("select missing from t", "42703"),
         ("select '1'::int,", "42601"),
-        ("select * from t order by b", "0A000"),
+        ("select * from t order by b offset 2", "0A000"),
         (r"select '\1234\a'::bytea", "22P02"),
         (r"select '\x0'::bytea", "22023"),
     ] {
@@ -1439,6 +1439,88 @@ fn update_rechecks_grants_and_restores_database_scoped_targets() {
     let restored = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
     assert_eq!(rows(&restored, &owner), [2]);
     assert!(restored.namespace_active && restored.update_active);
+}
+#[test]
+fn sort_limit_snapshot_and_budget() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut sql = |query: &str| step(&mut core, &mut session, query);
+    sql("create table t(a int,b text)").unwrap();
+    for x in ["5", "null", "1", "3", "2"] {
+        sql(&format!("insert into t values({x},'{x}')")).unwrap();
+    }
+    let mut scan = sql("select a as k from t order by k asc nulls last limit 3").unwrap();
+    assert_eq!(
+        scan.ordering,
+        [sql::SortKey {
+            slot: 0,
+            descending: false,
+            nulls_first: false
+        }]
+    );
+    sql("insert into t values(0,'0')").unwrap();
+    sql("update t set a=4 where a=1").unwrap();
+    let mut buffer = [0; 4];
+    assert_eq!(scan.pull(&mut buffer).unwrap(), 3);
+    assert_eq!(&buffer[..3], &[1, 2, 3]);
+    assert_eq!(scan.pull(&mut buffer).unwrap(), 0);
+    assert_eq!(scan.tag, "SELECT 3");
+    let scan = sql("select b::int from t order by a desc nulls last limit 2").unwrap();
+    assert!(scan.ordering.is_empty());
+    assert_eq!(scan.collect_rows(), [5, 1]);
+    assert_eq!(sql("select a from t limit 1").unwrap().collect_rows(), [5]);
+    assert!(sql("select 1 limit 0").unwrap().collect_rows().is_empty());
+    assert!(
+        sql("select a from t order by a limit 0")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    for q in [
+        "select a,a from t order by a limit 1",
+        "select a,a from t group by a order by a limit 1",
+        "select t.a,a from t group by t.a order by T.a limit 1",
+    ] {
+        assert_eq!(
+            grouped(sql(q).unwrap()).unwrap(),
+            [vec![sql::Scalar::Integer(0); 2]]
+        );
+    }
+    for (q, code) in [
+        ("select * from t order by a nulls bad", "42601"),
+        ("select * from t order by absent", "42703"),
+        ("select a from t order by other.a", "42P01"),
+        (
+            "select count(*),count(a) from t group by a order by count",
+            "42702",
+        ),
+        ("select * from t limit -9223372036854775808", "2201W"),
+        ("select * from t limit -9223372036854775809", "22003"),
+        ("select a,b as a from t order by a", "42702"),
+        ("select a::text as k from t order by k", "0A000"),
+        ("select * from t limit -1", "2201W"),
+        ("select * from t limit", "42601"),
+        ("select * from t limit 9223372036854775808", "22003"),
+    ] {
+        assert_eq!(sql(q).err().unwrap().code, code);
+    }
+    for i in 1..=35 {
+        sql(&format!("insert into t values({i},'{}')", "a".repeat(3500))).unwrap();
+    }
+    let mut scan = sql("select a from t order by a limit 1").unwrap();
+    let mut buffer = [vec![]];
+    let outcome = (0..100)
+        .map(|_| scan.pull_rows(&mut buffer))
+        .find(|x| !matches!(x, Ok(None)))
+        .expect("sort did not terminate");
+    assert_eq!(outcome.unwrap_err().code, "54000");
+    drop(scan);
+    assert_eq!(
+        sql("select a from t where a=0 order by a nulls first limit all")
+            .unwrap()
+            .collect_rows(),
+        [0]
+    );
 }
 
 #[hegel::test]
@@ -2307,6 +2389,41 @@ fn aggregate_join_keeps_duplicate_pairs_and_skips_null_keys() {
             vec![Integer(1), Integer(4), Integer(2)],
             vec![Integer(2), Integer(1), Integer(1)]
         ]
+    );
+    for (suffix, keys) in [
+        ("order by x.k asc limit 2", vec![1, 2]),
+        ("order by x.k desc limit 1", vec![2]),
+        ("order by k", vec![1, 2]),
+    ] {
+        let mut result = run(&format!("{query} {suffix}")).unwrap();
+        assert_eq!(result.ordering[0].slot, 0);
+        let mut row = [vec![]];
+        let mut actual = vec![];
+        loop {
+            match result.pull_rows(&mut row).unwrap() {
+                None => continue,
+                Some(0) => break,
+                Some(_) => actual.push(row[0][0].clone()),
+            }
+        }
+        assert_eq!(actual, keys.into_iter().map(Integer).collect::<Vec<_>>());
+    }
+    assert_eq!(
+        run(&format!("{query} order by y.v")).err().unwrap().code,
+        "42803"
+    );
+    assert_eq!(
+        run("select count(*) from a group by k order by k")
+            .err()
+            .unwrap()
+            .code,
+        "0A000"
+    );
+    assert_eq!(
+        run("select x.k from a x join b y on x.k=y.k order by y.v desc nulls last limit 1")
+            .unwrap()
+            .collect_rows(),
+        [2]
     );
     assert_eq!(
         run(&format!("explain analyze {query}")).err().unwrap().code,

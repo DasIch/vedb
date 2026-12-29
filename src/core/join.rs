@@ -107,7 +107,7 @@ pub(crate) struct Join {
     names: [String; 2],
     scans: [Scan; 2],
     keys: [usize; 2],
-    plan: sql::typed::Plan,
+    pub(crate) plan: sql::typed::Plan,
     outer: Option<sql::Row>,
     actual: [u64; 3],
     analyze: bool,
@@ -172,7 +172,7 @@ impl Join {
         } else {
             row.extend_from_slice(held);
         }
-        let Some(output) = self.plan.project(&row)? else {
+        let Some(output) = self.plan.consume(row)? else {
             return Ok(None);
         };
         self.actual[2] = self.actual[2].saturating_add(1);

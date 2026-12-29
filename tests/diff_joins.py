@@ -41,7 +41,7 @@ def portal(conn, query, name=b"scan"):
             sock.sendall(packet(b"S"))
             assert stream.read(6) == b"Z\0\0\0\x05T"
     assert conn.exec_(b"rollback").command_status == b"ROLLBACK"
-    return Counter(rows)
+    return rows
 
 
 def malformed():
@@ -94,9 +94,9 @@ def run(target, pg):
                     if case == 3:
                         assert len(rows) == 4 and all(r[0] is not None for r in rows)
                     if case == 4 and not binary and order.startswith("a"):
-                        assert portal(conn, query) == bag
+                        assert Counter(portal(conn, query)) == bag
                         grouped = b"select a.k,count(*),count(b.v) from a join b on a.k=b.k group by a.k"
-                        assert portal(conn, grouped, b"counts") == {
+                        assert Counter(portal(conn, grouped, b"counts")) == {
                             (b"1", b"4", b"2"): 1, (b"2", b"1", b"1"): 1}
                         assert Counter((k, v) for k, _, v in rows) == {
                             (b"1", b"4"): 2, (b"1", None): 2, (b"2", b"7"): 1}
@@ -106,6 +106,16 @@ def run(target, pg):
                     assert counts.status == pq.ExecStatus.TUPLES_OK, counts.error_message
                     *fields, groups = observe(counts)
                     yield case, order, binary, fields, Counter(map(tuple, groups))
+                    if case == 4:
+                        for suffix in [b" order by a.k asc limit 2", b" order by a.k asc"]:
+                            ordered = grouped + suffix
+                            result = conn.exec_params(ordered, [], result_format=int(binary))
+                            assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                            yield order, binary, suffix, observe(result)
+                            if not binary:
+                                expected = [(b"1", b"4", b"2"), (b"2", b"1", b"1")]
+                                assert list(map(tuple, observe(result)[-1])) == expected
+                                assert portal(conn, ordered, order.encode() + suffix) == expected
                 if not pg:
                     report = conn.exec_(b"explain analyze " + query)
                     lines = [report.get_value(i, 0).decode() for i in range(report.ntuples)]

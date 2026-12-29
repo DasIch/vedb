@@ -163,8 +163,13 @@ impl Heap {
             }
             Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
             Statement::Scan(Some(t), select) => {
+                let name = &query[t.clone()];
                 let (_, pages, last, binding) = resolve(t, Usage::Read)?;
-                let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
+                let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
+                // Use the same qualified input layout as join binding.
+                for field in &mut fields {
+                    field.name = format!("{name}.{}", field.name);
+                }
                 let plan = select.bind(request, &fields)?;
                 Bound::Scan(binding.relation, pages, last, fields, plan)
             }

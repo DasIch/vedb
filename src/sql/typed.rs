@@ -2,6 +2,10 @@
 //! field order. An empty ordering key means no guaranteed output ordering.
 use super::{types::error, *};
 
+mod order;
+use order::OrderBy;
+pub(crate) use order::Ordered;
+pub use order::SortKey;
 mod group;
 mod parser;
 pub(crate) use parser::parse;
@@ -14,6 +18,7 @@ pub(crate) fn identifier(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'$'))
 }
 
+#[derive(PartialEq)]
 pub(crate) enum Op {
     Arithmetic(u8),
     Round,
@@ -80,6 +85,8 @@ impl Update {
             zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output: fields.to_vec(),
+            order: vec![],
+            limit: usize::MAX,
             projection,
             filter,
         })
@@ -97,8 +104,11 @@ pub(crate) struct Select {
     group: Option<Column>,
     projection: Vec<Option<(Target, Option<String>)>>,
     filter: Option<Expr>,
+    order: Vec<OrderBy>,
+    limit: usize,
 }
 
+#[derive(PartialEq)]
 enum Bound {
     Literal(Scalar),
     Slot(usize),
@@ -517,6 +527,8 @@ pub(crate) struct Plan {
     pub output: Vec<Field>,
     projection: Vec<Bound>,
     filter: Option<Bound>,
+    pub order: Vec<SortKey>,
+    pub limit: usize,
 }
 
 impl Select {
@@ -539,14 +551,15 @@ impl Select {
                 if let [field] = fields
                     && field.ty == Type::Int4
                     && matches!(
-                        (&expr, field.name.as_str()),
+                        (&expr, field.name.rsplit('.').next().unwrap()),
                         (Expr::Literal(Scalar::Bool(true), _), "true")
                             | (Expr::Literal(Scalar::Bool(false), _), "false")
                             | (Expr::Literal(Scalar::Null, _), "null")
                     )
                 {
                     output.push(Field {
-                        name: alias.unwrap_or_else(|| field.name.clone()),
+                        name: alias
+                            .unwrap_or_else(|| field.name.rsplit('.').next().unwrap().into()),
                         ty: field.ty,
                     });
                     projection.push(Bound::Slot(0));
@@ -578,12 +591,27 @@ impl Select {
                     .coerce(Type::Bool, false, request.zone)
             })
             .transpose()?;
+        let order = self
+            .order
+            .into_iter()
+            .map(|key| {
+                key.bind(
+                    &request.sql,
+                    fields,
+                    &output,
+                    &projection,
+                    groups.as_deref(),
+                )
+            })
+            .collect::<Result<_, _>>()?;
         if !matches!(request.phase, Phase::Describe) {
             for expr in projection.iter_mut().chain(&mut filter) {
                 expr.fold()?;
             }
         }
         Ok(Plan {
+            order,
+            limit: self.limit,
             groups,
             zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
@@ -624,6 +652,8 @@ impl Plan {
             }],
             projection: vec![Bound::Literal(value)],
             filter: None,
+            order: vec![],
+            limit: usize::MAX,
         }
     }
 
@@ -634,6 +664,38 @@ impl Plan {
         })
     }
 
+    pub(crate) fn ordering(&self) -> Vec<SortKey> {
+        if self.groups.is_some() {
+            return self.order.clone();
+        }
+        self.order
+            .iter()
+            .map_while(|key| {
+                let slot = self
+                    .projection
+                    .iter()
+                    .position(|term| matches!(term, Bound::Slot(i) if *i == key.slot))?;
+                Some(SortKey { slot, ..*key })
+            })
+            .collect()
+    }
+
+    pub(crate) fn consume(&mut self, row: Row) -> Result<Option<Row>, Diagnostic> {
+        if self.groups.is_none() && !self.order.is_empty() {
+            return Ok(self.matches(&row)?.then_some(row));
+        }
+        self.project(&row)
+    }
+
+    pub(crate) fn finish_sort(&self, buffer: &mut [Row]) -> Result<(), Diagnostic> {
+        if self.groups.is_none() && !self.order.is_empty() {
+            for row in buffer {
+                *row = self.project_matching(row)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn drain_groups(&mut self, buffer: &mut [Row]) -> Result<usize, Diagnostic> {
         match &mut self.groups {
             Some(groups) => groups.drain(buffer, self.projection_budget, self.zone),
@@ -642,13 +704,17 @@ impl Plan {
     }
 
     pub(crate) fn project(&mut self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
-        if !self.matches(row)? {
+        if self.limit == 0 || !self.matches(row)? {
             return Ok(None);
         }
         if let Some(groups) = &mut self.groups {
             groups.add(row)?;
             return Ok(None);
         }
+        self.project_matching(row).map(Some)
+    }
+
+    fn project_matching(&self, row: &[Scalar]) -> Result<Row, Diagnostic> {
         // A projection may repeat one wide value many times. Stop before
         // retaining an unbounded multiple of the page or SQL text.
         let mut remaining = self.projection_budget;
@@ -658,7 +724,7 @@ impl Plan {
             charge_projection(&mut remaining, &value)?;
             out.push(in_zone(value, self.zone));
         }
-        Ok(Some(out))
+        Ok(out)
     }
 }
 

@@ -452,6 +452,67 @@ impl Parser<'_> {
         self.column_name().map(Some)
     }
 
+    fn order_limit(&mut self) -> Result<(Vec<OrderBy>, usize), Diagnostic> {
+        let order = if self.take("order") {
+            self.require("by")?;
+            self.list(|p| {
+                let (qualifier, name) = p.column_name()?;
+                let descending = p.take("desc");
+                if !descending {
+                    p.take("asc");
+                }
+                let nulls_first = if !p.take("nulls") {
+                    descending
+                } else if p.take("first") {
+                    true
+                } else {
+                    p.require("last")?;
+                    false
+                };
+                if matches!(p.peek(), "asc" | "desc" | "nulls") {
+                    return Err(p.syntax());
+                }
+                Ok(OrderBy {
+                    qualifier,
+                    name,
+                    descending,
+                    nulls_first,
+                })
+            })?
+        } else {
+            vec![]
+        };
+        let limit = if self.take("limit") && !self.take("all") && !self.take("null") {
+            let negative = self.take("-");
+            if !self
+                .peek()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            {
+                return Err(self.syntax());
+            }
+            let signed;
+            let literal = if negative {
+                signed = format!("-{}", self.peek());
+                &signed
+            } else {
+                self.peek()
+            };
+            let count = literal
+                .parse::<i64>()
+                .map_err(|_| error("22003", "LIMIT out of range"))?;
+            self.at += 1;
+            if count < 0 {
+                return Err(error("2201W", "LIMIT must not be negative"));
+            }
+            usize::try_from(count).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        Ok((order, limit))
+    }
+
     fn select(&mut self) -> Result<Statement, Diagnostic> {
         let projection = self.list(|p| {
             if p.take("*") {
@@ -495,7 +556,7 @@ impl Parser<'_> {
             None
         };
         if let Some(left) = table.as_ref()
-            && !matches!(self.peek(), "" | "where" | "group")
+            && !matches!(self.peek(), "" | "where" | "group" | "order" | "limit")
         {
             let a = self
                 .alias()?
@@ -523,14 +584,20 @@ impl Parser<'_> {
                 None
             };
             let group = self.group_by()?;
-            if analyze && group.is_some() {
-                return Err(error("0A000", "EXPLAIN ANALYZE does not support grouping"));
+            if analyze && (group.is_some() || matches!(self.peek(), "order" | "limit")) {
+                return Err(error(
+                    "0A000",
+                    "EXPLAIN ANALYZE does not support grouping, ordering or limits",
+                ));
             }
+            let (order, limit) = self.order_limit()?;
             return Ok(Statement::Join(Box::new(Join {
                 tables: [left.clone(), right],
                 aliases: [a, b],
                 keys: [*x, *y],
                 select: Select {
+                    order,
+                    limit,
                     projection,
                     filter,
                     group,
@@ -547,11 +614,14 @@ impl Parser<'_> {
             None
         };
         let group = self.group_by()?;
+        let (order, limit) = self.order_limit()?;
         Ok(Statement::Scan(
             table,
             Select {
                 projection,
                 filter,
+                order,
+                limit,
                 group,
             },
         ))

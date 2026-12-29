@@ -119,7 +119,7 @@ async fn serve(
                     })?;
                 ready = true;
                 extended
-                    .simple_query(&mut conn, sql, db, state, &backend)
+                    .simple_query(&mut conn, sql, db, state, &backend, &pool)
                     .await
             }
             b'S' if body.is_empty() => {
