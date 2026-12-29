@@ -191,3 +191,18 @@ proposal, even if its transaction rolls back. After that point, recover
 with a current executable or restore an earlier backup to a separate
 history and reconcile subsequent writes. Readers must support both
 [typed pages and update records](adr/024-format-upgrades.md#row-updates).
+
+## Numeric columns
+
+Roll out the new binary to all voters and recovery readers before creating
+numeric columns, even on a cluster already using typed rows. Verify an
+isolated restore of an earlier backup and retain the new reader through the
+retention window. Continue using the old SQL subset until every voter has
+acknowledged replication in the current term. Earlier CREATE attempts on
+an upgraded primary can return `0A000`.
+
+The last safe downgrade point precedes the first numeric CREATE proposal.
+An uncommitted append can preclude downgrade even if SQL later rolls back.
+Use upgraded binaries to restart after interruption. Restore earlier bases
+with a contiguous suffix and the new reader in the same recovery chain.
+Verify a fresh backup after activation.

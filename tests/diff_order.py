@@ -58,6 +58,13 @@ def run(target, seed, postgres):
         for suffix in ["limit -1", "limit", "order by missing", "order by v nulls bad",
                        "order by v asc desc", "limit 9223372036854775808"]:
             yield sql(f"select v from t {suffix}")
+        yield sql("create table prices(amount numeric, id int)")
+        for i, v in enumerate(["NULL", "'NaN'", "1.20", "1.2", "-0.003", "100.0", "0.001"]):
+            yield sql(f"insert into prices values({v},{i})")
+        for order in ["asc nulls last", "desc", "desc nulls last", "asc nulls first"]:
+            q = f"select amount,id from prices order by amount {order}, id limit 6"
+            yield sql(q)
+            yield q, observe(conn.exec_params(q.encode(), [], result_format=1))
         if not postgres:
             assert sql("create table wide(v text)")[1][1] == b"CREATE TABLE"
             for _ in range(35):

@@ -155,6 +155,9 @@ impl Ordered {
                                 .map(|x| match x {
                                     Scalar::Text(s) => s.capacity(),
                                     Scalar::Bytea(v) => v.capacity(),
+                                    // Charge the decimal representation plus two limbs
+                                    // for the heap-decoded integer coefficient.
+                                    Scalar::Numeric(n) => n.text().len() + 16,
                                     _ => 0,
                                 })
                                 .sum::<usize>();
