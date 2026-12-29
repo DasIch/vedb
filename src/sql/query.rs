@@ -62,7 +62,7 @@ impl Query {
         }
         let cast = matches!(syntax.statement, Statement::Parameter(_, true));
         let (kind, slot) = match syntax.statement {
-            Statement::Begin => (Kind::Begin, None),
+            Statement::Begin(_) => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
             Statement::Lock(..) => (Kind::Lock, None),
             Statement::Zone(..) | Statement::ResetTimeout | Statement::Timeout(..) => {

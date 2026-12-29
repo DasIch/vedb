@@ -82,7 +82,12 @@ pub(super) struct Logical {
 }
 
 impl Logical {
-    pub(super) fn open(self, core: &Core, writer: Option<u64>) -> Join {
+    pub(super) fn open(
+        self,
+        core: &Core,
+        writer: Option<u64>,
+        snapshot: Option<Arc<Snapshot>>,
+    ) -> Join {
         let physical = search(&self.sources.each_ref().map(Source::stats));
         let names = self.sources.each_ref().map(|s| s.name.clone());
         let scans = self.sources.map(|source| Scan {
@@ -92,6 +97,7 @@ impl Logical {
             pages: source.pages,
             last_count: source.last_count,
             plan: None,
+            snapshot: snapshot.clone(),
             frontier: core.applied,
             writer,
             page: 0,
