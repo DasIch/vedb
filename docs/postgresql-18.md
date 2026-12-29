@@ -123,11 +123,16 @@ checks the predicate again on the latest committed version. Rows newly
 matching during the wait stay outside the statement. A suspended scan
 continues to see its original versions. See the [PostgreSQL 18 comparison](../tests/diff_update.py).
 
-Small updates scan at most 64 home pages and 4,096 slots, including
-aborted inserts. Up to 64 matching rows must fit together on one new
-4 KiB page. Exceeding these bounds returns `54000` before writing.
-Every nonempty update allocates a page. VEDB retains all older versions,
-including those from aborted writers.
+UPDATE scans at most 64 home pages and 4,096 slots, including aborted
+inserts. Exceeding either bound returns `54000` before writing. The SQL
+listener can update all matching rows in that scan. It records exact row
+locks in one bitmap per home page. A transaction can hold up to 128
+entries across these bitmaps, relation locks and name reservations.
+
+Each redo batch holds up to 64 rows on a new 4 KiB page. A multi-page
+update has one transaction outcome and one command tag. Synchronous
+embedded updates must still fit a single batch or return `54000`.
+VEDB retains older versions, including those from aborted writers.
 
 ## Grouped counts
 

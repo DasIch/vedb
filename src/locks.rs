@@ -168,17 +168,20 @@ impl Locks {
         if state.status() != b'E' {
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
                 Some(Action::Join(tables)) => {
-                    tables.map(|name| Some((Key(scope, name), Mode::AccessShare, false)))
+                    tables.map(|name| Some((Key::relation(scope, name), Mode::AccessShare, false)))
                 }
                 Some(Action::Update(table, probe)) => {
                     update = Some(probe);
-                    [Some((Key(scope, table), Mode::RowExclusive, false)), None]
+                    [
+                        Some((Key::relation(scope, table), Mode::RowExclusive, false)),
+                        None,
+                    ]
                 }
                 Some(Action::Acquire(table, mode, nowait)) => {
-                    [Some((Key(scope, table), mode, nowait)), None]
+                    [Some((Key::relation(scope, table), mode, nowait)), None]
                 }
                 Some(Action::Reserve(source, target)) => [
-                    source.map(|name| Key(scope, name)),
+                    source.map(|name| Key::relation(scope, name)),
                     Some(Key::reservation(scope, &target)),
                 ]
                 .map(|key| key.map(|k| (k, Mode::AccessExclusive, false))),
@@ -232,11 +235,20 @@ impl Locks {
                     return Err(error);
                 }
             };
-            for key in set.row_locks() {
+            for (i, &(page, slot)) in set.update_homes().iter().enumerate() {
+                // Uncontested grants never suspend. Yield between chunks
+                // without dropping earlier locks or refreshing the probe.
+                if i != 0 && i % 128 == 0 {
+                    tokio::task::yield_now().await;
+                    if *cancel.borrow() {
+                        self.release();
+                        return Err(state.cancel_statement());
+                    }
+                }
                 if let Err(error) = self
                     .acquire(
                         conn,
-                        Key(scope, key),
+                        Key::row(scope, page, slot),
                         Mode::Exclusive,
                         false,
                         state.lock_timeout(),

@@ -1,5 +1,35 @@
 use super::*;
 use std::sync::Arc;
+
+// One frozen statement selection, shared by every provisional page.
+// Only the cursor advances. A wide UPDATE must not copy the unconsumed
+// tail on every proposal.
+#[derive(Clone, Default)]
+pub(crate) struct Candidates {
+    homes: Option<Arc<[(usize, usize)]>>,
+    start: usize,
+}
+
+impl Candidates {
+    pub fn new(homes: Vec<(usize, usize)>) -> Self {
+        Self {
+            homes: Some(homes.into()),
+            start: 0,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[(usize, usize)] {
+        &self.homes.as_deref().unwrap_or_default()[self.start..]
+    }
+
+    pub fn skip(&self, n: usize) -> Self {
+        Self {
+            homes: self.homes.clone(),
+            start: self.start + n,
+        }
+    }
+}
+
 /// Dispatch the same SQL through the ordinary admission and quorum gates.
 /// Parameters travel as typed values, never as interpolated SQL.
 #[derive(Clone)]
@@ -7,7 +37,7 @@ pub struct Query {
     pub(crate) text_value: Option<Arc<str>>,
     pub(crate) probe: bool,
     pub(crate) update_count: Option<usize>,
-    pub(crate) candidates: Option<Vec<(usize, usize)>>,
+    pub(crate) candidates: Option<Candidates>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,

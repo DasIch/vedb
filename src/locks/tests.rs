@@ -15,7 +15,7 @@ fn wait_chain(tc: TestCase) {
     let n = tc.draw(gs::integers::<u32>().min_value(2).max_value(16));
     let victim = tc.draw(gs::integers::<u32>().max_value(n - 1));
     let scope = Scope(DatabaseId::default(), Some((1, 0)));
-    let key = |i| Key(scope, format!("t{i}"));
+    let key = |i| Key::relation(scope, format!("t{i}"));
     let mut graph = Graph::default();
     for i in 0..n {
         assert_eq!(graph.acquire(Owner(i), &key(i), AccessExclusive), Granted);
@@ -42,7 +42,7 @@ fn wait_chain(tc: TestCase) {
         use vedb::sql::Scalar::*;
         let pid = (victim + j) % n;
         for (relation, granted) in [(pid, true), ((pid + 1) % n, false)] {
-            assert!(rows.iter().any(|r| r[1] == Text(key(relation).1)
+            assert!(rows.iter().any(|r| r[1] == Text(format!("t{relation}"))
                 && r[2] == Integer(pid.into())
                 && r[4] == Bool(granted)));
         }
@@ -62,8 +62,8 @@ fn queue_upgrades_and_fencing() {
     use Outcome::*;
     let mut graph = Graph::default();
     let scope = Scope(DatabaseId::default(), Some((1, 0)));
-    let table = Key(scope, "a".into());
-    let new_term = Key(Scope(DatabaseId::default(), Some((2, 0))), "a".into());
+    let table = Key::relation(scope, "a".into());
+    let new_term = Key::relation(Scope(DatabaseId::default(), Some((2, 0))), "a".into());
     assert_eq!(graph.acquire(Owner(1), &table, AccessShare), Granted);
     assert_eq!(graph.acquire(Owner(2), &table, AccessExclusive), Waiting);
     assert_eq!(graph.acquire(Owner(3), &table, AccessShare), Waiting);
@@ -73,12 +73,12 @@ fn queue_upgrades_and_fencing() {
     assert_eq!(graph.acquire(Owner(1), &table, RowExclusive), Granted);
     for i in 1..128 {
         assert_eq!(
-            graph.acquire(Owner(1), &Key(scope, i.to_string()), Share),
+            graph.acquire(Owner(1), &Key::relation(scope, i.to_string()), Share),
             Granted
         );
     }
     assert_eq!(
-        graph.acquire(Owner(1), &Key(scope, "more".into()), Share),
+        graph.acquire(Owner(1), &Key::relation(scope, "more".into()), Share),
         Full
     );
 }
@@ -394,7 +394,7 @@ async fn cancel_and_pipeline_limit_remove_waiters() {
     let db = Server::Local(Arc::new(tokio::sync::Mutex::new(local)));
     let manager = Manager::default();
     let scope = Scope(DatabaseId::default(), None);
-    let key = Key(scope, "a".into());
+    let key = Key::relation(scope, "a".into());
     let mut waiter = Locks::new(manager.clone(), 2);
     let mut state = Session::default();
     manager
@@ -553,7 +553,7 @@ fn observation_masks_before_projection_and_excludes_other_epochs() {
             Text("<insufficient privilege>".into())
         ]
     );
-    graph.acquire(Owner(2), &Key(stale, "a".into()), Mode::Share);
+    graph.acquire(Owner(2), &Key::relation(stale, "a".into()), Mode::Share);
     graph.acquire(Owner(1), &Key::reservation(scope, "new"), Mode::Share);
     assert!(
         graph
@@ -563,7 +563,11 @@ fn observation_masks_before_projection_and_excludes_other_epochs() {
     );
     for id in 3..6 {
         for n in 0..128 {
-            graph.acquire(Owner(id), &Key(scope, n.to_string()), Mode::AccessShare);
+            graph.acquire(
+                Owner(id),
+                &Key::relation(scope, n.to_string()),
+                Mode::AccessShare,
+            );
         }
     }
     assert_eq!(
@@ -577,14 +581,40 @@ fn observation_masks_before_projection_and_excludes_other_epochs() {
     );
 }
 
+#[test]
+fn packed_row_grants_preserve_waiters_and_charge_each_page_once() {
+    use Mode::Exclusive;
+    use Outcome::*;
+    let mut graph = Graph::default();
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let row = |page, slot| Key::row(scope, page, slot);
+    let a = Owner(1);
+    let b = Owner(2);
+    for page in 0..128 {
+        assert_eq!(graph.acquire(a, &row(page, 0), Exclusive), Granted);
+    }
+    assert_eq!(graph.acquire(a, &row(128, 0), Exclusive), Full);
+    for slot in [63, 64, 127, 128, 1024, 2047] {
+        assert_eq!(graph.acquire(a, &row(0, slot), Exclusive), Granted);
+    }
+    assert_eq!(graph.acquire(b, &row(0, 129), Exclusive), Granted);
+    assert_eq!(graph.acquire(b, &row(0, 128), Exclusive), Waiting);
+    assert_eq!(graph.blockers(scope, b), [a].into());
+    assert_eq!(graph.acquire(a, &row(0, 128), Exclusive), Granted);
+    assert_eq!(graph.acquire(a, &row(0, 129), Exclusive), Deadlock);
+    assert!(graph.release(a));
+    assert_eq!(graph.acquire(b, &row(0, 128), Exclusive), Granted);
+}
+
 #[tokio::test]
 async fn batched_update_returns_one_tag_and_one_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::open(dir.path()).unwrap();
     db.execute("create table t(v int)").unwrap();
-    for i in 0..65 {
+    for i in 0..193 {
         db.execute(&format!("insert into t values({i})")).unwrap();
     }
+    db.execute("insert into t values(-1)").unwrap();
     let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
     let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listen.local_addr().unwrap();
@@ -599,12 +629,23 @@ async fn batched_update_returns_one_tag_and_one_outcome() {
         let mut writer = Client::connect(addr, extended).await;
         let mut observer = Client::connect(addr, false).await;
         assert_eq!(writer.query("begin").await, "BEGIN");
-        assert_eq!(writer.query("update t set v=42").await, "UPDATE 65");
-        assert_eq!(observer.query("select v from t where v=0").await, "0");
-        assert_eq!(writer.query("rollback").await, "ROLLBACK");
-        assert_eq!(writer.query("update t set v=0").await, "UPDATE 65");
         assert_eq!(
-            observer.query("select v from t where v<>0").await,
+            writer.query("update t set v=42 where v>=0").await,
+            "UPDATE 193"
+        );
+        assert_eq!(observer.query("select v from t where v=0").await, "0");
+        // A disjoint home on the same page can still commit.
+        assert_eq!(
+            observer.query("update t set v=v-1 where v<0").await,
+            "UPDATE 1"
+        );
+        assert_eq!(writer.query("rollback").await, "ROLLBACK");
+        assert_eq!(
+            writer.query("update t set v=0 where v>=0").await,
+            "UPDATE 193"
+        );
+        assert_eq!(
+            observer.query("select v from t where v>0").await,
             "SELECT 0"
         );
     }

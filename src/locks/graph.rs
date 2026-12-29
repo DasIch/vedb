@@ -10,17 +10,57 @@ use vedb::{
 pub struct Scope(pub DatabaseId, pub Option<(u64, u64)>);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key(pub Scope, pub String);
+pub struct Key(Scope, Resource);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Resource {
+    Relation(String),
+    Reservation(String),
+    Row(usize, usize),
+}
 
 impl Key {
-    fn is_relation(&self) -> bool {
-        // Exclude the private name reservations and UPDATE row keys.
-        !self.1.starts_with(['#', '@'])
+    pub fn relation(scope: Scope, name: String) -> Self {
+        Self(scope, Resource::Relation(name))
     }
 
-    // '#' cannot start a supported SQL identifier.
     pub fn reservation(scope: Scope, name: &str) -> Self {
-        Self(scope, format!("#{name}"))
+        Self(scope, Resource::Reservation(name.into()))
+    }
+
+    pub fn row(scope: Scope, page: usize, slot: usize) -> Self {
+        Self(scope, Resource::Row(page, slot))
+    }
+}
+
+// One lock entry per touched home page. Every slot needs at least a
+// two-byte offset on a 4 KiB page. Keep exact row keys in the wait queue
+// so unrelated rows on the same page never conflict.
+#[derive(Default)]
+struct Grants {
+    tables: BTreeMap<Key, Vec<Mode>>,
+    rows: BTreeMap<(Scope, usize), [u64; 32]>,
+}
+
+impl Grants {
+    fn has_row(&self, scope: Scope, page: usize, slot: usize) -> bool {
+        self.rows
+            .get(&(scope, page))
+            .is_some_and(|bits| bits[slot / 64] & (1 << (slot % 64)) != 0)
+    }
+
+    fn full(&self) -> bool {
+        self.tables.len() + self.rows.len() >= 128
+    }
+
+    fn grant(&mut self, key: &Key, mode: Mode) {
+        if let Resource::Row(page, slot) = key.1 {
+            debug_assert!(mode == Mode::Exclusive);
+            let bits = self.rows.entry((key.0, page)).or_default();
+            bits[slot / 64] |= 1 << (slot % 64);
+        } else {
+            self.tables.entry(key.clone()).or_default().push(mode);
+        }
     }
 }
 
@@ -30,7 +70,7 @@ pub struct Owner(pub u32);
 #[derive(Default)]
 pub struct Graph {
     sessions: BTreeMap<Owner, Activity>,
-    held: BTreeMap<Owner, BTreeMap<Key, Vec<Mode>>>,
+    held: BTreeMap<Owner, Grants>,
     queue: Vec<(Owner, Key, Mode)>,
 }
 
@@ -44,10 +84,13 @@ pub enum Outcome {
 
 impl Graph {
     fn conflicts(&self, owner: Owner, key: &Key, mode: Mode) -> bool {
-        self.held
-            .get(&owner)
-            .and_then(|held| held.get(key))
-            .is_some_and(|modes| modes.iter().any(|m| m.conflicts(mode)))
+        self.held.get(&owner).is_some_and(|held| match key.1 {
+            Resource::Row(page, slot) => held.has_row(key.0, page, slot),
+            _ => held
+                .tables
+                .get(key)
+                .is_some_and(|modes| modes.iter().any(|m| m.conflicts(mode))),
+        })
     }
 
     pub fn blockers(&self, scope: Scope, owner: Owner) -> BTreeSet<Owner> {
@@ -83,14 +126,23 @@ impl Graph {
             // The destination is private to this owner. An ordinary
             // relation lock here would make lookups of a never-visible
             // table wait. Any earlier DROP keeps its original grant.
-            if !key.1.starts_with('#') && held.contains_key(&Key::reservation(key.0, &key.1)) {
+            if let Resource::Relation(name) = &key.1
+                && held.tables.contains_key(&Key::reservation(key.0, name))
+            {
                 return Outcome::Granted;
             }
-            if let Some(modes) = held.get(key) {
+            if let Resource::Row(page, slot) = key.1 {
+                if held.has_row(key.0, page, slot) {
+                    return Outcome::Granted;
+                }
+                if held.full() && !held.rows.contains_key(&(key.0, page)) {
+                    return Outcome::Full;
+                }
+            } else if let Some(modes) = held.tables.get(key) {
                 if modes.contains(&mode) {
                     return Outcome::Granted;
                 }
-            } else if held.len() == 128 {
+            } else if held.full() {
                 return Outcome::Full;
             }
         }
@@ -107,12 +159,7 @@ impl Graph {
         let blockers = self.blockers(key.0, owner);
         if blockers.is_empty() {
             self.queue.retain(|(id, ..)| *id != owner);
-            self.held
-                .entry(owner)
-                .or_default()
-                .entry(key.clone())
-                .or_default()
-                .push(mode);
+            self.held.entry(owner).or_default().grant(key, mode);
             return Outcome::Granted;
         }
         // Only a new edge can close a cycle. Choose its requester as victim.
@@ -205,11 +252,9 @@ impl Graph {
                     let visible = observer.can_inspect(session.role);
                     let (kind, event) = if !visible {
                         (Null, Null)
-                    } else if self
-                        .queue
-                        .iter()
-                        .any(|(id, key, _)| *id == owner && key.0 == scope && key.is_relation())
-                    {
+                    } else if self.queue.iter().any(|(id, key, _)| {
+                        *id == owner && key.0 == scope && matches!(key.1, Resource::Relation(_))
+                    }) {
                         (Text("Lock".into()), Text("relation".into()))
                     } else if session.state != "active" {
                         (Text("Client".into()), Text("ClientRead".into()))
@@ -236,7 +281,10 @@ impl Graph {
             }
             View::Locks => {
                 let mut record = |owner: Owner, key: &Key, mode: Mode, granted: bool| {
-                    if key.0 != scope || !key.is_relation() {
+                    let Resource::Relation(name) = &key.1 else {
+                        return Ok(());
+                    };
+                    if key.0 != scope {
                         return Ok(());
                     }
                     if rows.len() == 256 {
@@ -248,15 +296,15 @@ impl Graph {
                     }
                     rows.push(vec![
                         Text("relation".into()),
-                        Text(key.1.clone()),
+                        Text(name.clone()),
                         pid(owner),
                         Text(format!("{mode:?}Lock")),
                         Bool(granted),
                     ]);
                     Ok(())
                 };
-                for (&owner, tables) in &self.held {
-                    for (key, modes) in tables {
+                for (&owner, grants) in &self.held {
+                    for (key, modes) in &grants.tables {
                         for &mode in modes {
                             record(owner, key, mode, true)?;
                         }

@@ -362,12 +362,12 @@ impl Heap {
                     result.update_count = affected;
                 }
                 if request.probe || homes.is_empty() {
-                    result.candidates = homes;
+                    result.candidates = sql::Candidates::new(homes);
                     return success(session, result, None);
                 }
                 // Keep the one-record fast path for small autocommit writes.
                 // Every non-final page needs an outcome, even in simple SQL.
-                if !remaining.is_empty() && matches!(session, State::Idle) {
+                if !remaining.as_slice().is_empty() && matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
                 result.candidates = remaining;
