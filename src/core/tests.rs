@@ -1385,6 +1385,85 @@ fn update_errors_and_corrupt_relocation_leave_the_home_unchanged() {
 }
 
 #[test]
+fn batched_update_replays_relocations_under_one_outcome() {
+    for outcome in ["commit", "rollback"] {
+        let mut core = Core::default();
+        let mut writer = Session::default();
+        let mut other = Session::default();
+        step(&mut core, &mut writer, "create table t(k int,v text)").unwrap();
+        for k in 0..4 {
+            step(
+                &mut core,
+                &mut writer,
+                &format!("insert into t values({k},'old')"),
+            )
+            .unwrap();
+        }
+        let old_keys = |c: &Core| {
+            let mut rows = c
+                .decide(
+                    &Session::default(),
+                    "select k from t where v='old'",
+                    c.applied + 1,
+                )
+                .reply
+                .unwrap()
+                .collect_rows();
+            rows.sort_unstable();
+            rows
+        };
+        let query = sql::Query::from(&format!("update t set v='{}' where k<3", "x".repeat(3000)));
+        let Some(sql::Action::Update(_, probe)) = query.lock_action(false) else {
+            panic!()
+        };
+        let mut batch = core.decide(&writer, probe, core.applied + 1).reply.unwrap();
+        for page in 1..=3 {
+            let index = core.applied + 1;
+            let decision = core.decide(&writer, query.clone().update_batch(batch), index);
+            batch = decision.reply.unwrap();
+            let redo = decision.proposal.unwrap();
+            assert!(redo.len() < SIZE + 128);
+            assert_eq!(batch.tag, format!("UPDATE {page}"));
+            assert_eq!(batch.has_update_candidates(), page < 3);
+            core.apply_committed(index, &redo).unwrap();
+            writer = decision.session;
+            assert_eq!(writer.status(), b'T');
+            if page == 1 {
+                // Commit an unrelated row on the same home page while the
+                // first relocation is provisional.
+                step(&mut core, &mut other, "update t set v='short' where k=3").unwrap();
+            }
+            core = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+            assert_eq!(old_keys(&core), [0, 1, 2]);
+        }
+        let index = core.applied + 1;
+        let end = core.decide(&writer, outcome, index);
+        assert!(end.reply.is_ok());
+        assert_eq!(old_keys(&core), [0, 1, 2]);
+        let record = redo::stamp(end.proposal.unwrap(), 0, 100, false);
+        if outcome == "commit" {
+            assert!(!core.apply_through(index, &record, Some(99)).unwrap());
+            assert_eq!(old_keys(&core), [0, 1, 2]);
+            let mut promoted =
+                Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+            promoted.abort_open();
+            assert!(promoted.unfinished().is_empty());
+            assert_eq!(old_keys(&promoted), [0, 1, 2]);
+        }
+        assert!(core.apply_through(index, &record, Some(100)).unwrap());
+        let restored = Core::restore(index, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+        assert_eq!(
+            old_keys(&restored),
+            if outcome == "commit" {
+                vec![]
+            } else {
+                vec![0, 1, 2]
+            }
+        );
+    }
+}
+
+#[test]
 fn update_batch_limits_and_embedded_conflicts_are_atomic() {
     let mut core = Core::default();
     let mut a = Session::default();
@@ -1989,7 +2068,7 @@ fn join_restarts_only_the_inner_cursor_and_preserves_bind_bounds() {
     assert_eq!(
         rows,
         [
-            "Nested Loop estimated rows=1 actual rows=9",
+            "Nested Loop expansions=6 estimated rows=1 actual rows=9",
             "Outer Scan on b estimated rows=4 actual rows=4",
             "Inner Scan on a estimated rows=20 actual rows=15",
         ]
@@ -2533,4 +2612,193 @@ fn schema_path_orders_identity_and_standalone_sequences_together() {
             .collect_rows()
             .is_empty()
     );
+}
+
+#[test]
+fn repeatable_read_retains_old_versions_and_own_commands() {
+    let mut core = Core::default();
+    let mut r = Session::default();
+    let mut w = Session::default();
+    step(&mut core, &mut w, "create table t(v int)").unwrap();
+    step(&mut core, &mut r, "begin isolation level repeatable read").unwrap();
+    step(&mut core, &mut w, "insert into t values(1)").unwrap();
+    step(&mut core, &mut w, "begin").unwrap();
+    step(&mut core, &mut w, "insert into t values(2)").unwrap();
+    let select = "select * from t";
+    assert_eq!(step(&mut core, &mut r, select).unwrap().collect_rows(), [1]);
+    let pin = Arc::downgrade(r.snapshot.as_ref().unwrap());
+    step(&mut core, &mut w, "commit").unwrap();
+    step(&mut core, &mut w, "insert into t values(3)").unwrap();
+    step(&mut core, &mut w, "update t set v=5 where v=1").unwrap();
+    step(&mut core, &mut r, "insert into t values(4)").unwrap();
+    let portal = step(&mut core, &mut r, select).unwrap();
+    step(&mut core, &mut r, "update t set v=6 where v=4").unwrap();
+    assert_eq!(portal.collect_rows(), [1, 4]);
+    assert_eq!(rows(&core, &r), [1, 6]);
+    assert_eq!(
+        step(&mut core, &mut r, "update t set v=7 where v=1")
+            .err()
+            .unwrap()
+            .code,
+        "40001"
+    );
+    assert!(pin.upgrade().is_none());
+    step(&mut core, &mut r, "rollback").unwrap();
+    assert_eq!(rows(&core, &r), [2, 3, 5]);
+}
+
+#[test]
+fn repeatable_snapshot_budget_returns_on_disconnect() {
+    let mut core = Core::default();
+    let mut readers = Vec::new();
+    for _ in 0..128 {
+        let mut reader = Session::default();
+        step(
+            &mut core,
+            &mut reader,
+            "begin isolation level repeatable read",
+        )
+        .unwrap();
+        step(&mut core, &mut reader, "select 1").unwrap();
+        readers.push(reader);
+    }
+    let mut next = Session::default();
+    step(
+        &mut core,
+        &mut next,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    assert_eq!(
+        step(&mut core, &mut next, "select 1").err().unwrap().code,
+        "53300"
+    );
+    step(&mut core, &mut next, "rollback").unwrap();
+    readers.pop();
+    step(
+        &mut core,
+        &mut next,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    step(&mut core, &mut next, "select 1").unwrap();
+}
+
+#[test]
+fn schema_ddl_errors_and_qualified_rename() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    assert!(
+        matches!(sql::Query::from("create schema east").lock_action(false),Some(sql::Action::Reserve(None, name)) if name==".east")
+    );
+    for sql in [
+        "create schema east",
+        "set search_path = east",
+        "create table t(v int)",
+        "insert into t values(3)",
+    ] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+    let long = "a".repeat(63);
+    for (query, code) in [
+        ("create schema east", "42P06"),
+        ("create schema pg_reserved", "42939"),
+        (&format!("create schema {long}"), "54000"),
+        (&format!("create table {long}(v int)"), "54000"),
+        (&format!("alter table t rename to {long}"), "54000"),
+        ("create table absent.t(v int)", "3F000"),
+        ("grant select on absent to public", "42P01"),
+        ("set search_path = east,", "42601"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut s, query).err().unwrap().code,
+            code,
+            "{query}"
+        );
+    }
+    step(&mut core, &mut s, "alter table t rename to renamed").unwrap();
+    step(&mut core, &mut s, "set search_path = missing").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "create table t(v int)")
+            .err()
+            .unwrap()
+            .code,
+        "3F000"
+    );
+    step(&mut core, &mut s, "set search_path = default").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "reset search_path").unwrap().tag,
+        "RESET"
+    );
+    assert_eq!(
+        step(&mut core, &mut s, "select * from east.renamed")
+            .unwrap()
+            .collect_rows(),
+        [3]
+    );
+    step(&mut core, &mut s, "drop table east.renamed").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "select * from east.renamed")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+}
+
+#[test]
+fn schema_redo_rejects_bad_names_and_missing_parents() {
+    let mut core = Core::default();
+    let mut change = Change {
+        edit: None,
+        relation: Relation(DatabaseId::default(), 0),
+        expected_version: 0,
+        before: String::new(),
+        after: "east..t".into(),
+        descriptor: "v".into(),
+    };
+    let mut bytes = Vec::new();
+    change.encode(&mut bytes);
+    assert!(Change::decode(&bytes).is_err());
+    change.after = "east.t".into();
+    let redo = Command::Catalog(change, None).encode();
+    assert_eq!(core.apply_committed(1, &redo), Err("unknown schema"));
+    assert_eq!(core.applied, 0);
+}
+
+#[test]
+fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut result = step(
+        &mut core,
+        &mut session,
+        "select abs(-7::integer), abs(-3.25::numeric)::text, abs(null::bigint)",
+    )
+    .unwrap();
+    assert_eq!(result.fields[0].name, "abs");
+    let mut buf = [vec![]];
+    assert_eq!(result.pull_rows(&mut buf).unwrap(), Some(1));
+    assert_eq!(
+        buf[0],
+        [
+            sql::Scalar::Integer(7),
+            sql::Scalar::Text("3.25".into()),
+            sql::Scalar::Null
+        ]
+    );
+    for (query, code) in [
+        ("select abs(true)", "42883"),
+        ("select abs(1,2)", "42883"),
+        ("select abs(null)", "0A000"),
+        ("select generate_series(null,null)", "42725"),
+        ("select generate_series(1,2)", "0A000"),
+        ("select abs('-9223372036854775808'::bigint)", "22003"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, query).err().unwrap().code,
+            code,
+            "{query}"
+        );
+    }
 }

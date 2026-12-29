@@ -139,6 +139,7 @@ def run(target, pg):
                     report = conn.exec_(b"explain analyze " + query)
                     lines = [report.get_value(i, 0).decode() for i in range(report.ntuples)]
                     assert len(lines) == 3 and all("estimated rows=" in line for line in lines)
+                    assert "expansions=6 " in lines[0]
                     assert lines[0].endswith(f"actual rows={len(rows)}")
                     if len(left) == len(right):
                         assert lines[1].startswith(f"Outer Scan on {order[0]} ")

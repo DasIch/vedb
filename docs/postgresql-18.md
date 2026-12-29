@@ -16,7 +16,7 @@ may fail before they run your first query.
 | Joins | Two heap inputs with one column equality and optional WHERE | [Both input orders](../tests/diff_joins.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
-| Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
+| Transactions | Read Committed and Repeatable Read, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
 | Extended protocol | Prepared reads, inserts, table definitions, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
 | Replicas | Read-only sessions that may see older data | [Elections](../tests/election.py) |
 
@@ -223,6 +223,13 @@ start. Use `COMMIT` to keep changes. After an error, use `ROLLBACK` before
 continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
 [check the outcome before retrying](cluster.md#failover).
+
+Use `BEGIN ISOLATION LEVEL REPEATABLE READ` on either SQL listener to
+keep the same snapshot of table rows from the first query until transaction
+end. The primary also sees its own writes. If a matching row was updated by
+another transaction after the snapshot, an attempt to update it fails with
+SQLSTATE `40001`. Roll back and retry the whole transaction. Two transactions
+can still read the same rows and change disjoint rows successfully.
 
 ## Transactional table definitions
 
