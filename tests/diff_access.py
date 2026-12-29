@@ -65,6 +65,9 @@ def diagnose(endpoint, holder, waiter, observer, restricted):
         wait(lambda: locks(observer, b) == [(b"AccessShareLock", b"f")])
         assert locks(observer, a) == [(b"AccessExclusiveLock", b"t")]
         assert activity(observer, b)[1:4] == (b"active", b"Lock", b"relation")
+        assert rows(observer, "SELECT granted, count(*) AS n FROM pg_locks "
+                    f"WHERE locktype='relation' AND (pid={a} OR pid={b}) "
+                    "GROUP BY granted ORDER BY granted LIMIT 1") == [(b"f", b"1")]
         # A stock psql client must be able to identify the waiter without a join.
         result = subprocess.check_output(
             ["psql", "-XAt", "-v", "ON_ERROR_STOP=1",

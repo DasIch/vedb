@@ -446,6 +446,9 @@ impl Extended {
                         self.implicit = false;
                     }
                 } else if kind == Kind::Read {
+                    // A suspended portal may resume after Sync or another Bind.
+                    // Refresh only the reported activity, retaining the bound rows.
+                    self.locks.active(state, &portal.statement.query);
                     portal
                         .statement
                         .recheck(db, state, &self.locks, portal.result.as_ref(), cancel)

@@ -72,6 +72,15 @@ impl Locks {
             .register(self.owner, state, user);
     }
 
+    pub fn active(&self, state: &Session, query: &Query) {
+        let (database, epoch) = state.lock_scope();
+        self.manager
+            .graph
+            .lock()
+            .unwrap()
+            .active(self.owner, Scope(database, epoch), query.text());
+    }
+
     pub fn idle(&self, state: &Session) {
         self.manager.graph.lock().unwrap().idle(self.owner, state);
     }
@@ -149,11 +158,7 @@ impl Locks {
     ) -> Result<ResultSet, Diagnostic> {
         let (database, epoch) = state.lock_scope();
         let scope = Scope(database, epoch);
-        self.manager
-            .graph
-            .lock()
-            .unwrap()
-            .active(self.owner, scope, query.text());
+        self.active(state, &query);
         let mut inspect = None;
         let mut update = None;
         if state.status() != b'E' {

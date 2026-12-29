@@ -199,6 +199,45 @@ async fn schedule(extended: bool) {
     let mut a = Client::connect(addr, extended).await;
     let mut b = Client::connect(addr, extended).await;
     let mut observer = Client::connect(addr, extended).await;
+    if extended {
+        assert_eq!(a.query("BEGIN").await, "BEGIN");
+        let sql = "SELECT pid FROM pg_stat_activity";
+        send(&mut a.conn, b'P', format!("\0{sql}\0\0\0").as_bytes())
+            .await
+            .unwrap();
+        send(&mut a.conn, b'B', b"x\0\0\0\0\0\0\0\0").await.unwrap();
+        send(&mut a.conn, b'S', &[]).await.unwrap();
+        a.conn.flush().await.unwrap();
+        for tag in b"12Z" {
+            assert_eq!(a.conn.read_u8().await.unwrap(), *tag);
+            payload(&mut a.conn, 1024).await.unwrap();
+        }
+        for _ in 0..2 {
+            // Interleave a different query, then resume x without rebinding.
+            assert_eq!(a.query("SELECT 42").await, "42");
+            send(&mut a.conn, b'E', b"x\0\0\0\0\x01").await.unwrap();
+            send(&mut a.conn, b'H', &[]).await.unwrap();
+            a.conn.flush().await.unwrap();
+            for tag in b"Ds" {
+                assert_eq!(a.conn.read_u8().await.unwrap(), *tag);
+                payload(&mut a.conn, 1024).await.unwrap();
+            }
+            assert_eq!(
+                observer
+                    .query(&format!(
+                        "SELECT query FROM pg_stat_activity WHERE pid={} AND state='active'",
+                        a.pid
+                    ))
+                    .await,
+                sql
+            );
+            send(&mut a.conn, b'S', &[]).await.unwrap();
+            a.conn.flush().await.unwrap();
+            assert_eq!(a.conn.read_u8().await.unwrap(), b'Z');
+            payload(&mut a.conn, 1024).await.unwrap();
+        }
+        assert_eq!(a.query("COMMIT").await, "COMMIT");
+    }
     assert_eq!(
         a.query("CREATE TABLE pg_locks(v int)").await,
         "CREATE TABLE"
@@ -209,6 +248,16 @@ async fn schedule(extended: bool) {
     assert_eq!(b.query("SELECT * FROM c").await, "42P01");
     assert_eq!(a.query("COMMIT").await, "COMMIT");
     assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(
+        b.query("SELECT c.v FROM c JOIN public.pg_locks p ON c.v=p.v")
+            .await,
+        "SELECT 0"
+    );
+    assert_eq!(
+        b.query("SELECT c.v FROM c JOIN pg_catalog.pg_locks p ON c.v=p.pid")
+            .await,
+        "0A000"
+    );
     assert_eq!(a.query("ALTER TABLE c RENAME TO d").await, "ALTER TABLE");
     b.start("SELECT * FROM c").await;
     observer.wait_for(b.pid, &a.pid.to_string()).await;
