@@ -45,11 +45,12 @@ No path rewriting is required.
 The launcher uses a per-user Unix socket at
 `~/.cache/vedb/sccache.sock` so an unrelated running daemon keeps its
 own configuration. The disk cache at `~/.cache/vedb/sccache` has a
-10 GiB limit. This excludes each worktree's Cargo outputs. Use the
-launcher outside the agent shell to query that same daemon.
+10 GiB limit. This excludes each worktree's Cargo outputs. Select the socket
+explicitly so management commands reach the VEDB daemon even when a
+wrapper variable is already set.
 
 ```sh
-./scripts/with-sccache sccache --show-stats
+SCCACHE_SERVER_UDS="$HOME/.cache/vedb/sccache.sock" sccache --show-stats
 du -sh ~/.cache/vedb/sccache target
 ```
 
@@ -63,7 +64,7 @@ Exit the wrapped shell or omit the prefix to opt out. After all agents
 finish, stop the dedicated daemon if running and remove only its cache.
 
 ```sh
-./scripts/with-sccache sccache --stop-server
+SCCACHE_SERVER_UDS="$HOME/.cache/vedb/sccache.sock" sccache --stop-server
 rm -rf "$HOME/.cache/vedb/sccache"
 ```
 
