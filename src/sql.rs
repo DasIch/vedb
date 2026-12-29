@@ -199,26 +199,28 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         }
         ["select", ..]
             if tokens.iter().any(|t| {
-                matches!(
-                    *t,
-                    "from"
-                        | "null"
-                        | "true"
-                        | "false"
-                        | "where"
-                        | "cast"
-                        | "timestamp"
-                        | "timestamptz"
-                        | ":"
-                        | ","
-                        | "is"
-                        | "and"
-                        | "or"
-                        | "not"
-                        | "="
-                        | "<"
-                        | ">"
-                )
+                numeric::literal(t)
+                    || *t == "round"
+                    || matches!(
+                        *t,
+                        "from"
+                            | "null"
+                            | "true"
+                            | "false"
+                            | "where"
+                            | "cast"
+                            | "timestamp"
+                            | "timestamptz"
+                            | ":"
+                            | ","
+                            | "is"
+                            | "and"
+                            | "or"
+                            | "not"
+                            | "="
+                            | "<"
+                            | ">"
+                    )
             }) =>
         {
             typed::parse(sql, &tokens, &spans, boundary)?
@@ -300,6 +302,7 @@ mod tests {
     }
 }
 
+mod numeric;
 mod types;
 pub use types::{Field, Row, Scalar, Type};
 pub(crate) mod typed;

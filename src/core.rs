@@ -98,6 +98,7 @@ pub(crate) struct Core {
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
+    pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
@@ -206,6 +207,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let numeric = command.numeric();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
         let typed = command.typed();
@@ -222,6 +224,7 @@ impl Core {
         }
         self.namespace_active |= namespace;
         self.catalog_active |= catalog;
+        self.numeric_active |= numeric;
         self.update_active |= updated;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
