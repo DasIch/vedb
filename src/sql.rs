@@ -6,6 +6,7 @@ mod result;
 pub(crate) use query::Phase;
 pub use query::{Kind, Query};
 pub use result::ResultSet;
+pub use typed::SortKey;
 #[derive(Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
@@ -186,6 +187,8 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
                         | "true"
                         | "false"
                         | "where"
+                        | "order"
+                        | "limit"
                         | "cast"
                         | ":"
                         | ","

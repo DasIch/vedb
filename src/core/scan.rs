@@ -7,10 +7,33 @@ pub(crate) enum Rows {
 }
 
 pub(crate) struct Scan {
+    pub(super) source: HeapInput,
+    pub(super) plan: sql::typed::Plan,
+    pub(crate) ordered: sql::typed::Ordered,
+}
+
+impl Scan {
+    pub(crate) fn pull_page(
+        &mut self,
+        buffer: &mut [sql::Row],
+    ) -> Result<Option<usize>, Diagnostic> {
+        let Some(n) = self.ordered.pull(&self.plan.order, buffer, |dest| {
+            self.source.pull_filtered(&self.plan, dest)
+        })?
+        else {
+            return Ok(None);
+        };
+        for row in &mut buffer[..n] {
+            *row = self.plan.project_matching(row)?;
+        }
+        Ok(Some(n))
+    }
+}
+
+pub(super) struct HeapInput {
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) table: Relation,
     pub(super) fields: Vec<sql::Field>,
-    pub(super) plan: sql::typed::Plan,
     pub(super) pages: usize,
     pub(super) last_count: usize,
     pub(super) frontier: u64,
@@ -19,9 +42,10 @@ pub(crate) struct Scan {
     pub(super) slot: usize,
 }
 
-impl Scan {
-    pub(crate) fn pull_page(
+impl HeapInput {
+    fn pull_filtered(
         &mut self,
+        plan: &sql::typed::Plan,
         buffer: &mut [sql::Row],
     ) -> Result<Option<usize>, Diagnostic> {
         let database = self.table.0;
@@ -65,9 +89,9 @@ impl Scan {
                 }
                 let (_, p) = pinned.as_ref().unwrap();
                 let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
-                let Some(row) = self.plan.project(&row)? else {
+                if !plan.matches(&row)? {
                     continue;
-                };
+                }
                 buffer[written] = row;
                 written += 1;
                 if written == buffer.len() {

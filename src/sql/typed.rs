@@ -2,6 +2,10 @@
 //! field order. An empty ordering key means no guaranteed output ordering.
 use super::{types::error, *};
 
+mod order;
+use order::OrderBy;
+pub(crate) use order::Ordered;
+pub use order::SortKey;
 mod parser;
 pub(crate) use parser::parse;
 
@@ -60,6 +64,8 @@ impl Update {
         Ok(Plan {
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output: fields.to_vec(),
+            order: vec![],
+            limit: usize::MAX,
             projection,
             filter,
         })
@@ -69,6 +75,8 @@ impl Update {
 pub(crate) struct Select {
     projection: Vec<Option<(Expr, Option<String>)>>,
     filter: Option<Expr>,
+    order: Vec<OrderBy>,
+    limit: usize,
 }
 
 enum Bound {
@@ -304,6 +312,8 @@ pub(crate) struct Plan {
     pub output: Vec<Field>,
     projection: Vec<Bound>,
     filter: Option<Bound>,
+    pub order: Vec<SortKey>,
+    pub limit: usize,
 }
 
 impl Select {
@@ -355,7 +365,14 @@ impl Select {
                 expr.fold()?;
             }
         }
+        let order = self
+            .order
+            .into_iter()
+            .map(|key| key.bind(&request.sql, fields, &output, &projection))
+            .collect::<Result<_, _>>()?;
         Ok(Plan {
+            order,
+            limit: self.limit,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output,
             projection,
@@ -374,6 +391,8 @@ impl Plan {
             }],
             projection: vec![Bound::Literal(value)],
             filter: None,
+            order: vec![],
+            limit: usize::MAX,
         }
     }
 
@@ -384,10 +403,27 @@ impl Plan {
         })
     }
 
+    pub(crate) fn ordering(&self) -> Vec<SortKey> {
+        self.order
+            .iter()
+            .map_while(|key| {
+                let slot = self
+                    .projection
+                    .iter()
+                    .position(|term| matches!(term, Bound::Slot(i) if *i == key.slot))?;
+                Some(SortKey { slot, ..*key })
+            })
+            .collect()
+    }
+
     pub(crate) fn project(&self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
-        if !self.matches(row)? {
+        if self.limit == 0 || !self.matches(row)? {
             return Ok(None);
         }
+        self.project_matching(row).map(Some)
+    }
+
+    pub(crate) fn project_matching(&self, row: &[Scalar]) -> Result<Row, Diagnostic> {
         // A projection may repeat one wide value many times. Stop before
         // retaining an unbounded multiple of the page or SQL text.
         let mut remaining = self.projection_budget;
@@ -404,7 +440,7 @@ impl Plan {
                 .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
             out.push(value);
         }
-        Ok(Some(out))
+        Ok(out)
     }
 }
 

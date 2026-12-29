@@ -3,8 +3,8 @@ use super::{Diagnostic, Field, Row, Scalar};
 pub struct ResultSet {
     pub(crate) candidates: Vec<(usize, usize)>,
     pub fields: Vec<Field>,
-    /// Empty for unordered output. Future ordered plans specify output ordinals.
-    pub ordering: Vec<usize>,
+    /// Empty for unordered output. Keys refer to zero-based output slots.
+    pub ordering: Vec<super::SortKey>,
     pub(crate) relation: Option<crate::core::Relation>,
     pub text: Option<String>,
     pub(crate) rows: crate::core::Rows,
@@ -36,6 +36,14 @@ impl ResultSet {
         self.relation == current.relation
     }
 
+    /// Reserve through the last pull, including suspended portal lifetime.
+    pub fn sort_bytes(&self) -> u32 {
+        match &self.rows {
+            crate::core::Rows::Scan(scan) => scan.ordered.sort_bytes(),
+            _ => 0,
+        }
+    }
+
     pub fn is_scan(&self) -> bool {
         matches!(self.rows, crate::core::Rows::Scan(_))
     }
@@ -65,7 +73,7 @@ impl ResultSet {
         Ok(n)
     }
 
-    /// Inspect at most one page. None means the page had no visible rows
+    /// Inspect at most one page. None means the operator has no output yet
     /// and the caller should yield before trying again. Some(n) reports
     /// the initialized prefix of the nonempty buffer. Some(0) is permanent EOF.
     ///

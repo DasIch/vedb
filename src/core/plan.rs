@@ -31,6 +31,7 @@ impl Heap {
         match &statement {
             Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
                 result.fields = plan.output.clone();
+                result.ordering = plan.ordering();
                 if let Bound::Scan(table, ..) = &statement {
                     result.relation = Some(*table);
                 }
@@ -165,16 +166,19 @@ impl Heap {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
                 result.rows = Rows::Scan(Box::new(Scan {
-                    heap: core.heap.clone(),
-                    table,
-                    fields,
+                    ordered: sql::typed::Ordered::new(&plan.order, &[], plan.limit),
                     plan,
-                    pages,
-                    last_count: count(&last),
-                    frontier: core.applied,
-                    writer: session.writer(),
-                    page: 0,
-                    slot: 0,
+                    source: scan::HeapInput {
+                        heap: core.heap.clone(),
+                        table,
+                        fields,
+                        pages,
+                        last_count: count(&last),
+                        frontier: core.applied,
+                        writer: session.writer(),
+                        page: 0,
+                        slot: 0,
+                    },
                 }));
                 result.tag = "SELECT".into();
                 return success(session, result, None);

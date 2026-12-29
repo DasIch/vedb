@@ -11,6 +11,7 @@ may fail before they run your first query.
 | --- | --- | --- |
 | Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields and filter rows | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py) |
+| Ordering | Sort by nullable columns and limit the result | [Ordering and portals](../tests/diff_order.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
 | Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
@@ -58,6 +59,23 @@ input, hex or escaped bytea, conversions through text and integer width
 changes. Text comparison is bytewise. Use `AND`, `OR`, `NOT`, comparisons
 and `IS [NOT] NULL` to filter rows. WHERE keeps only true results.
 Arithmetic remains limited to standalone int4 expressions.
+
+Use unquoted column names or unique aliases of plain columns as sort keys.
+Each key accepts `ASC` (the default) or `DESC`, followed by optional
+`NULLS FIRST` or `NULLS LAST`. Nulls sort last in ascending order and first
+in descending order by default. Include a tie breaker when row identity
+matters. `LIMIT` accepts a nonnegative integer, `ALL` or `NULL`. The latter
+two return every row. Without an explicit order the subset may vary.
+
+```sql
+SELECT label FROM sample ORDER BY active DESC NULLS LAST, id LIMIT 3;
+```
+
+A heap scan has no guaranteed order. Even with a small positive limit,
+sorting needs all qualifying input rows. Sorts allow up to 1,024 rows
+within a 128 KiB buffer per portal, including row slots and all input
+columns. Larger sorts return `54000` before emitting rows. There is no
+disk spill. `LIMIT 0` skips the scan.
 
 The table descriptor allows 63 bytes. For a typed table count each column
 name plus two bytes per column. A single int4 column keeps its original

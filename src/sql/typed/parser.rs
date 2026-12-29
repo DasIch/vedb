@@ -234,7 +234,65 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Statement::Scan(table, Select { projection, filter }))
+        let order = if self.take("order") {
+            self.require("by")?;
+            self.list(|p| {
+                let name = p.ident()?;
+                let descending = p.take("desc");
+                if !descending {
+                    p.take("asc");
+                }
+                let nulls_first = if !p.take("nulls") {
+                    descending
+                } else if p.take("first") {
+                    true
+                } else {
+                    p.require("last")?;
+                    false
+                };
+                if matches!(p.peek(), "asc" | "desc" | "nulls") {
+                    return Err(p.syntax());
+                }
+                Ok(OrderBy {
+                    name,
+                    descending,
+                    nulls_first,
+                })
+            })?
+        } else {
+            vec![]
+        };
+        let limit = if self.take("limit") && !self.take("all") && !self.take("null") {
+            let negative = self.take("-");
+            if !self
+                .peek()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            {
+                return Err(self.syntax());
+            }
+            let count = self
+                .peek()
+                .parse::<i64>()
+                .map_err(|_| error("22003", "LIMIT out of range"))?;
+            self.at += 1;
+            if negative && count != 0 {
+                return Err(error("2201W", "LIMIT must not be negative"));
+            }
+            usize::try_from(count).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        Ok(Statement::Scan(
+            table,
+            Select {
+                projection,
+                filter,
+                order,
+                limit,
+            },
+        ))
     }
 }
 

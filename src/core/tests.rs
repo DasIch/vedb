@@ -921,7 +921,7 @@ fn typed_projections_and_predicates() {
         ("select d = 1 from t", "42883"),
         ("select missing from t", "42703"),
         ("select '1'::int,", "42601"),
-        ("select * from t order by b", "0A000"),
+        ("select * from t order by b offset 2", "0A000"),
         (r"select '\1234\a'::bytea", "22P02"),
         (r"select '\x0'::bytea", "22023"),
     ] {
@@ -1439,4 +1439,69 @@ fn update_rechecks_grants_and_restores_database_scoped_targets() {
     let restored = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
     assert_eq!(rows(&restored, &owner), [2]);
     assert!(restored.namespace_active && restored.update_active);
+}
+#[test]
+fn sort_limit_snapshot_and_budget() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut sql = |query: &str| step(&mut core, &mut session, query);
+    sql("create table t(a int,b text)").unwrap();
+    for x in ["5", "null", "1", "3", "2"] {
+        sql(&format!("insert into t values({x},'{x}')")).unwrap();
+    }
+    let mut scan = sql("select a as k from t order by k asc nulls last limit 3").unwrap();
+    assert_eq!(
+        scan.ordering,
+        [sql::SortKey {
+            slot: 0,
+            descending: false,
+            nulls_first: false
+        }]
+    );
+    sql("insert into t values(0,'0')").unwrap();
+    sql("update t set a=4 where a=1").unwrap();
+    let mut buffer = [0; 4];
+    assert_eq!(scan.pull(&mut buffer).unwrap(), 3);
+    assert_eq!(&buffer[..3], &[1, 2, 3]);
+    assert_eq!(scan.pull(&mut buffer).unwrap(), 0);
+    assert_eq!(scan.tag, "SELECT 3");
+    let scan = sql("select b::int from t order by a desc nulls last limit 2").unwrap();
+    assert!(scan.ordering.is_empty());
+    assert_eq!(scan.collect_rows(), [5, 1]);
+    assert_eq!(sql("select a from t limit 1").unwrap().collect_rows(), [5]);
+    assert!(sql("select 1 limit 0").unwrap().collect_rows().is_empty());
+    assert!(
+        sql("select a from t order by a limit 0")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    for (q, code) in [
+        ("select * from t order by a nulls bad", "42601"),
+        ("select * from t order by absent", "42703"),
+        ("select a,b as a from t order by a", "42702"),
+        ("select a::text as k from t order by k", "0A000"),
+        ("select * from t limit -1", "2201W"),
+        ("select * from t limit", "42601"),
+        ("select * from t limit 9223372036854775808", "22003"),
+    ] {
+        assert_eq!(sql(q).err().unwrap().code, code);
+    }
+    for i in 1..=35 {
+        sql(&format!("insert into t values({i},'{}')", "a".repeat(3500))).unwrap();
+    }
+    let mut scan = sql("select a from t order by a limit 1").unwrap();
+    let mut buffer = [vec![]];
+    let outcome = (0..100)
+        .map(|_| scan.pull_rows(&mut buffer))
+        .find(|x| !matches!(x, Ok(None)))
+        .expect("sort did not terminate");
+    assert_eq!(outcome.unwrap_err().code, "54000");
+    drop(scan);
+    assert_eq!(
+        sql("select a from t where a=0 order by a nulls first limit all")
+            .unwrap()
+            .collect_rows(),
+        [0]
+    );
 }
