@@ -6,6 +6,7 @@ use raft::eraftpb::MessageType;
 
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
 const CATALOG: u32 = 1001;
+const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const SEQUENCE: u32 = 1008;
@@ -22,6 +23,7 @@ pub(super) struct Rollout {
     // One acknowledgment per physical slot, scoped to the complete member
     // identity, leader term and exact pre-activation prefix.
     access_readers: [Option<(u64, u64)>; 3],
+    numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
     sequence_readers: [Option<(u64, u64)>; 3],
@@ -82,6 +84,8 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
     if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
         b"VEDD"
+    } else if catalog_support(msg, NUMERIC) == Some(PROTECTED) {
+        b"VED9"
     } else if catalog_support(msg, UPDATE) == Some(PROTECTED) {
         b"VEDB"
     } else if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
@@ -120,6 +124,12 @@ impl<W: Wal> Replica<W> {
             return false;
         };
         let core = &self.node.core;
+        if cmd.numeric()
+            && !core.numeric_active
+            && !self.readers_ready(term, &self.rollout.numeric_readers)
+        {
+            return false;
+        }
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
@@ -174,6 +184,14 @@ impl<W: Wal> Replica<W> {
         } else {
             READER
         };
+        let numeric = self.node.core.numeric_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| crate::core::redo::decode(&e.data).is_ok_and(|cmd| cmd.numeric()));
+        msg.mut_unknown_fields().remove(NUMERIC);
+        msg.mut_unknown_fields()
+            .add_varint(NUMERIC, if numeric { PROTECTED } else { READER });
         use crate::core::redo::{Command, decode};
         let namespace = self.node.core.namespace_active
             || msg
@@ -233,6 +251,11 @@ impl<W: Wal> Replica<W> {
                 ACCESS,
                 self.node.core.access_active,
                 &mut self.rollout.access_readers,
+            ),
+            (
+                NUMERIC,
+                self.node.core.numeric_active,
+                &mut self.rollout.numeric_readers,
             ),
             (
                 NAMESPACE,

@@ -40,6 +40,24 @@ impl Command<'_> {
         matches!(self, Self::Reserve(..))
             || matches!(self,Self::Catalog(c,_) if c.descriptor.starts_with("!@"))
     }
+    pub(crate) fn numeric(&self) -> bool {
+        let descriptor = match self {
+            Self::Update(_, _, page, ..) => super::name(page, 74).unwrap_or_default(),
+            Self::Image(_, _, page, _) => {
+                super::name((*page).try_into().expect("decoded page"), 74).unwrap_or_default()
+            }
+            Self::Catalog(change, _) => &change.descriptor,
+            _ => return false,
+        };
+        // Identity metadata precedes the ordinary field descriptor.
+        let descriptor = descriptor
+            .split_once(';')
+            .map_or(descriptor, |(_, fields)| fields);
+        descriptor
+            .strip_prefix('!')
+            .is_some_and(|fields| fields.split(',').any(|field| field.starts_with('n')))
+    }
+
     pub(crate) fn typed(&self) -> bool {
         match self {
             Self::Update(..) => true,

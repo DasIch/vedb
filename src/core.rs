@@ -100,6 +100,7 @@ pub(crate) struct Core {
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
     pub(crate) sequence_active: bool,
+    pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
@@ -209,6 +210,7 @@ impl Core {
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
         let sequence = command.sequence();
+        let numeric = command.numeric();
         let updated = matches!(command, Command::Update(..));
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
@@ -225,6 +227,7 @@ impl Core {
         self.namespace_active |= namespace;
         self.catalog_active |= catalog;
         self.sequence_active |= sequence;
+        self.numeric_active |= numeric;
         self.update_active |= updated;
         self.typed_active |= typed;
         self.access_active |= access;

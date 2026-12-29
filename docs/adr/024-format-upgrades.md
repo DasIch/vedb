@@ -237,6 +237,21 @@ Run `python3 tests/upgrade.py --update PREVIOUS CURRENT` with executable
 paths for a2a388e and the new build to exercise mixed-reader gating,
 transfer, downgrade refusal and restart.
 
+## Numeric columns
+
+The [numeric cutover](../upgrades.md#numeric-columns) extends typed
+descriptors with `n` for numeric. A non-NULL numeric uses a little-endian
+u16 byte length followed by canonical decimal text, retaining fractional
+zeros, or the three bytes `NaN`. The catalog, page and VEC5 framing remain
+unchanged. The first numeric descriptor activates a separate capability.
+Peer field 1009 advertises a reader (1) or protected traffic (3). VED9
+protects the first append and subsequent traffic after committed application.
+Older voters reject the frame and cannot decode the new descriptor.
+
+Run `python3 tests/upgrade.py --numeric PREVIOUS CURRENT` with a previous
+binary built from f867db9. This checks mixed-reader leadership transfers,
+refusal before upgrade, activation, downgrade refusal and restart.
+
 ## Sequence reservations
 
 The [sequence rollout](../upgrades.md#sequences) uses field 1008 with
@@ -256,7 +271,7 @@ prefix stores the u64 number of allocators followed in database and root
 order by those two u64 IDs, a one-byte endpoint presence flag, and the
 last reserved i64 or zero when absent. Restoring requires a matching
 entry for every sequence root, including aborted and dropped roots.
-When both formats are active, VECU wraps VES1. VEDD carries both capabilities.
+When both formats are active, VECU wraps VES1. VEDD carries all active capabilities, including numeric support for tables with an identity and numeric fields.
 Session ranges and currval are volatile.
 
 Run `python3 tests/upgrade.py --sequence PREVIOUS CURRENT` with executable

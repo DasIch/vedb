@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current and ved1 not in ("--typed", "--update", "--sequence"):
+            if binary == current and ved1 not in ("--typed", "--update", "--numeric", "--sequence"):
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -65,7 +65,9 @@ with tempfile.TemporaryDirectory() as root:
             proc.wait()
 
     try:
-        if ved1 in ("--typed", "--update", "--sequence"):
+        if ved1 in ("--typed", "--update", "--numeric", "--sequence"):
+            numeric = ved1 == "--numeric"
+            value = "0.30" if numeric else "new"
             sequence = ved1 == "--sequence"
             update = ved1 == "--update"
             for i in members:
@@ -79,6 +81,8 @@ with tempfile.TemporaryDirectory() as root:
             change = "update t set v=3 where v=1" if update else "create table typed(a int, b text)"
             if sequence:
                 change = "create sequence s cache 4"
+            if numeric:
+                change = "create table typed(a int, b numeric)"
             denied = sql(1, change)
             assert denied.returncode and "all voters must support" in denied.stderr, denied
             sql(1, "insert into t values(2)").check_returncode()
@@ -98,9 +102,9 @@ with tempfile.TemporaryDirectory() as root:
             if sequence:
                 assert sql(1, "select nextval('s')").stdout == "1\n"
             elif not update:
-                sql(1, "insert into typed values(NULL,'new')").check_returncode()
+                sql(1, f"insert into typed values(NULL,'{value}')").check_returncode()
             probe = "select v from t where v=3" if update else "select * from typed"
-            expected = "3\n" if update else "|new\n"
+            expected = "3\n" if update else f"|{value}\n"
             if sequence:
                 probe, expected = "select nextval('s')", "5\n"
             transfer(1, 0)
@@ -110,7 +114,7 @@ with tempfile.TemporaryDirectory() as root:
             refused()
             log = (root / "0.log").read_text()
             error = "invalid timed commit" if update else "invalid catalog change"
-            assert ("invalid table descriptor" if sequence else error) in log, log
+            assert ("invalid table descriptor" if sequence or numeric else error) in log, log
             start(0, current)
             primary = leader()
             if primary != 0:
