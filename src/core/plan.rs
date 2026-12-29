@@ -304,6 +304,7 @@ impl Heap {
                     writer: session.writer(),
                     page: 0,
                     slot: 0,
+                    candidates: None,
                 }));
                 result.tag = "SELECT".into();
                 return success(session, result, None);

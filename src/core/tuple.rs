@@ -224,18 +224,48 @@ pub(super) fn read(page: &Page, i: usize, fields: &[Field]) -> Result<Row, Inval
     Ok(row)
 }
 
-pub(super) fn validate(page: &Page) -> Result<(), InvalidRedo> {
+// A replacement image may only append slots. The secondary index
+// retains keys for all previously installed homes on this page.
+pub(super) fn extends(previous: &Page, page: &Page) -> bool {
+    let n = count(previous);
+    let at = offset(previous, n);
+    count(page) >= n
+        && previous[HEADER..slot(n)] == page[HEADER..slot(n)]
+        && previous[at..] == page[at..]
+}
+
+// Extract new keys during the validation pass. Only publish them after
+// the image has passed all remaining checks and installation succeeded.
+pub(super) fn validate(page: &Page, first: usize) -> Result<Vec<Option<i64>>, InvalidRedo> {
     let descriptor = name(page, 74)?;
     let fields = fields(descriptor)?;
     if descriptor.starts_with('!') && !typed(page) {
         return Err("missing typed page flag");
     }
+    let column = secondary::column(&fields);
+    let mut keys = Vec::new();
     for i in 0..count(page) {
         if typed(page) {
-            read(page, i, &fields)?;
-        } else if offset(page, i + 1) != SIZE - 4 * (i + 1) {
-            return Err("invalid heap slot");
+            let row = read(page, i, &fields)?;
+            if i >= first
+                && let Some(col) = column
+            {
+                keys.push(match row[col] {
+                    Scalar::Integer(n) => Some(n),
+                    _ => None,
+                });
+            }
+        } else {
+            let at = offset(page, i + 1);
+            if at != SIZE - 4 * (i + 1) {
+                return Err("invalid heap slot");
+            }
+            if i >= first {
+                keys.push(Some(
+                    i32::from_le_bytes(page[at..at + 4].try_into().unwrap()).into(),
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(keys)
 }

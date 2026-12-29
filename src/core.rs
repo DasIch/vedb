@@ -22,6 +22,7 @@ mod bind;
 mod join;
 mod plan;
 mod scan;
+mod secondary;
 mod sequence;
 mod session;
 mod snapshot;
@@ -120,6 +121,7 @@ struct Heap {
     // of the same page includes inserts by several different writers.
     snapshots: Vec<std::sync::Weak<Snapshot>>,
     updates: update::Versions,
+    secondary: secondary::Secondary,
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
     open: BTreeSet<u64>,
     outcomes: BTreeMap<u64, Outcome>,
@@ -341,9 +343,12 @@ impl Heap {
             {
                 return Err("changed relation for page");
             }
+            if !tuple::extends(&previous, &page) {
+                return Err("changed existing heap slot");
+            }
             count(&previous)
         };
-        tuple::validate(&page)?;
+        let keys = tuple::validate(&page, prior_count)?;
         if validate_only {
             debug_assert!(writer.is_none());
             return Ok(());
@@ -357,6 +362,7 @@ impl Heap {
             }
         }
         self.pages.install(database, id, page)?;
+        self.secondary.append(id, prior_count, keys);
         if let Some(writer) = writer {
             if writer == lsn {
                 self.open.insert(writer);

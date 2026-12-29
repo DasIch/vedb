@@ -1,4 +1,5 @@
 mod discovery;
+mod secondary;
 use super::*;
 use hegel::{TestCase, generators as gs};
 
@@ -969,7 +970,7 @@ fn nullable_row_codec_round_trip(tc: TestCase) {
         );
         out.push(row);
     }
-    tuple::validate(&page).unwrap();
+    tuple::validate(&page, 0).unwrap();
     for (i, row) in out.iter().enumerate() {
         assert_eq!(&tuple::read(&page, i, &fields).unwrap(), row);
     }
