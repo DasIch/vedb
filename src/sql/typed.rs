@@ -14,6 +14,8 @@ pub(crate) fn identifier(name: &str) -> bool {
 }
 
 pub(crate) enum Op {
+    Arithmetic(u8),
+    Round,
     And,
     Or,
     Eq,
@@ -25,6 +27,7 @@ pub(crate) enum Op {
 }
 pub(crate) enum Expr {
     Column(Option<Span>, Span),
+    String(Span),
     Parameter(Span),
     Boolean(Box<Self>),
     Sign(Box<Self>, bool),
@@ -148,7 +151,7 @@ impl Join {
             return Err(error("0A000", "join must compare both inputs"));
         }
         let (x, y) = (fields[left].ty, fields[right].ty);
-        if x != y && !(x.integer() && y.integer()) {
+        if x != y && !(x.numeric() && y.numeric()) {
             return Err(error("42883", "operator does not exist"));
         }
         Ok(([left, right - split], self.select.bind(request, &fields)?))
@@ -163,7 +166,7 @@ impl Term {
             return Ok(expr);
         }
         if let Some(from) = from
-            && !(from.integer() && ty.integer())
+            && !(from.numeric() && ty.numeric())
         {
             if !explicit {
                 return Err(error("42804", "type mismatch"));
@@ -191,6 +194,7 @@ impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
             Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
+            Self::Binary(Op::Round, ..) => "round".into(),
             Self::Cast(child, ty) => {
                 let mut expr = child.as_ref();
                 while let Self::Cast(inner, _) = expr {
@@ -211,7 +215,7 @@ impl Expr {
         Ok(match self {
             Self::Sign(child, negative) => {
                 let term = child.bind(request, fields)?;
-                let Some(ty) = term.1.filter(|ty| ty.integer()) else {
+                let Some(ty) = term.1.filter(|ty| ty.numeric()) else {
                     return Err(error("42883", "operator does not exist"));
                 };
                 if negative {
@@ -243,6 +247,18 @@ impl Expr {
                 };
                 Term(Bound::Literal(request.parameter(s)?), Some(Type::Int4))
             }
+            Self::String(span) => Term(
+                Bound::Literal(Scalar::Text(scan::text(&request.sql[span]))),
+                None,
+            ),
+            Self::Cast(child, Type::Numeric) if matches!(*child, Self::String(_)) => {
+                let Self::String(span) = *child else {
+                    unreachable!()
+                };
+                let n = numeric::Numeric::parse(&scan::text(&request.sql[span.clone()]))
+                    .map_err(|e| diagnostic(&request.sql, &span, e.code, e.message))?;
+                Term(Bound::Literal(Scalar::Numeric(n)), Some(Type::Numeric))
+            }
             Self::Literal(v, ty) => Term(Bound::Literal(v), ty),
             Self::Cast(expr, ty) => Term(expr.bind(request, fields)?.coerce(ty, true)?, Some(ty)),
             Self::Not(expr) => Term(
@@ -263,25 +279,51 @@ impl Expr {
             Self::Binary(op, l, r) => {
                 let a = l.bind(request, fields)?;
                 let b = r.bind(request, fields)?;
+                if matches!(op, Op::Round) {
+                    return Ok(Term(
+                        Bound::Binary(
+                            op,
+                            Box::new(a.coerce(Type::Numeric, false)?),
+                            Box::new(b.coerce(Type::Int4, false)?),
+                        ),
+                        Some(Type::Numeric),
+                    ));
+                }
                 let ty = if matches!(op, Op::And | Op::Or) {
                     Type::Bool
                 } else if let (Some(x), Some(y)) = (a.1, b.1)
                     && x != y
                 {
-                    if !(x.integer() && y.integer()) {
+                    if !(x.numeric() && y.numeric()) {
                         return Err(error("42883", "operator does not exist"));
                     }
-                    Type::Int8
+                    if x == Type::Numeric || y == Type::Numeric {
+                        Type::Numeric
+                    } else if x.size() > y.size() {
+                        x
+                    } else {
+                        y
+                    }
                 } else {
                     a.1.or(b.1).unwrap_or(Type::Text)
                 };
+                let arithmetic = matches!(op, Op::Arithmetic(_));
+                if arithmetic && !ty.numeric() {
+                    return Err(error("42883", "operator does not exist"));
+                }
+                let result = if arithmetic { Some(ty) } else { boolean };
+                let expr = Bound::Binary(
+                    op,
+                    Box::new(a.coerce(ty, false)?),
+                    Box::new(b.coerce(ty, false)?),
+                );
                 Term(
-                    Bound::Binary(
-                        op,
-                        Box::new(a.coerce(ty, false)?),
-                        Box::new(b.coerce(ty, false)?),
-                    ),
-                    boolean,
+                    if arithmetic && ty.integer() {
+                        Bound::Cast(Box::new(expr), ty)
+                    } else {
+                        expr
+                    },
+                    result,
                 )
             }
         })
@@ -329,6 +371,7 @@ impl Bound {
         Ok(match self {
             Self::Slot(i) => row[*i].clone(),
             Self::Negate(child, ty) => match child.eval(row)? {
+                Scalar::Numeric(n) => Scalar::Numeric(n.negate()),
                 Scalar::Integer(n) => Scalar::Integer(
                     n.checked_neg()
                         .ok_or_else(|| error("22003", "integer out of range"))?,
@@ -360,6 +403,32 @@ impl Bound {
                     Op::Gt => Bool(a > b),
                     Op::Le => Bool(a <= b),
                     Op::Ge => Bool(a >= b),
+                    Op::Round => match (a, b) {
+                        (Scalar::Numeric(n), Scalar::Integer(s)) => {
+                            Scalar::Numeric(n.round(s as i32)?)
+                        }
+                        _ => unreachable!(),
+                    },
+                    Op::Arithmetic(op) => match (a, b) {
+                        (Scalar::Numeric(x), Scalar::Numeric(y)) => {
+                            Scalar::Numeric(x.arithmetic(*op, &y)?)
+                        }
+                        (Scalar::Integer(x), Scalar::Integer(y)) => Scalar::Integer(
+                            match *op {
+                                b'+' => x.checked_add(y),
+                                b'-' => x.checked_sub(y),
+                                b'*' => x.checked_mul(y),
+                                b'/' | b'%' if y == 0 => {
+                                    return Err(error("22012", "division by zero"));
+                                }
+                                b'/' => x.checked_div(y),
+                                b'%' => Some(x.wrapping_rem(y)),
+                                _ => unreachable!(),
+                            }
+                            .ok_or_else(|| error("22003", "integer out of range"))?,
+                        ),
+                        _ => unreachable!(),
+                    },
                 }
             }
         })
@@ -465,6 +534,7 @@ impl Plan {
         for term in &self.projection {
             let value = term.eval(row)?;
             let bytes = match &value {
+                Scalar::Numeric(n) => n.text().len(),
                 Scalar::Text(s) => s.len(),
                 Scalar::Bytea(b) => b.len(),
                 _ => 0,

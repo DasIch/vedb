@@ -33,6 +33,20 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn numeric(&self) -> bool {
+        let descriptor = match self {
+            Self::Update(_, _, page, ..) => super::name(page, 74).unwrap_or_default(),
+            Self::Image(_, _, page, _) => {
+                super::name((*page).try_into().expect("decoded page"), 74).unwrap_or_default()
+            }
+            Self::Catalog(change, _) => &change.descriptor,
+            _ => return false,
+        };
+        descriptor
+            .strip_prefix('!')
+            .is_some_and(|fields| fields.split(',').any(|field| field.starts_with('n')))
+    }
+
     pub(crate) fn typed(&self) -> bool {
         match self {
             Self::Update(..) => true,

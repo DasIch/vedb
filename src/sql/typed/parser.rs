@@ -64,6 +64,16 @@ impl Parser<'_> {
             let ty = self.ty()?;
             self.require(")")?;
             Expr::Cast(Box::new(inner), ty)
+        } else if self.peek() == "round" && self.words.get(self.at + 1) == Some(&"(") {
+            self.at += 2;
+            let n = self.expr(0, depth + 1)?;
+            let scale = if self.take(",") {
+                self.expr(0, depth + 1)?
+            } else {
+                Expr::Literal(Scalar::Integer(0), Some(Type::Int4))
+            };
+            self.require(")")?;
+            Expr::Binary(Op::Round, Box::new(n), Box::new(scale))
         } else if self.take("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.take("null") {
@@ -78,48 +88,52 @@ impl Parser<'_> {
             || (self.peek().starts_with('$') && self.peek().ends_with('$') && self.peek().len() > 1)
         {
             self.at += 1;
-            Expr::Literal(Scalar::Text(scan::text(&self.sql[span])), None)
-        } else if matches!(self.peek(), "+" | "-") && self.words.get(self.at + 2) == Some(&":") {
-            // PostgreSQL applies a postfix cast before the leading sign.
-            let negative = self.take("-");
-            if !negative {
-                self.require("+")?;
-            }
-            Expr::Sign(Box::new(self.expr(6, depth + 1)?), negative)
+            Expr::String(span)
+        } else if matches!(self.peek(), "+" | "-")
+            && (self.words.get(self.at + 2) == Some(&":")
+                || !self
+                    .words
+                    .get(self.at + 1)
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit() || c == '.')))
+        {
+            let negative = self.peek() == "-";
+            self.at += 1;
+            Expr::Sign(Box::new(self.expr(8, depth + 1)?), negative)
         } else if self
             .peek()
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit)
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
             || matches!(self.peek(), "+" | "-")
         {
             let negative = self.take("-");
             if !negative {
                 self.take("+");
             }
-            if !self
-                .peek()
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_digit)
-            {
-                return Err(self.syntax());
-            }
-            let magnitude = self
-                .peek()
-                .parse::<i128>()
-                .map_err(|_| error("22003", "integer out of range"))?;
+            let literal_span = self.span();
+            let token = self.words[self.at];
             self.at += 1;
-            let n = i64::try_from(if negative { -magnitude } else { magnitude })
-                .map_err(|_| error("22003", "integer out of range"))?;
-            Expr::Literal(
-                Scalar::Integer(n),
-                Some(if i32::try_from(n).is_ok() {
-                    Type::Int4
-                } else {
-                    Type::Int8
-                }),
-            )
+            let signed = if negative {
+                format!("-{token}")
+            } else {
+                token.into()
+            };
+            if let Ok(n) = signed.parse::<i64>() {
+                Expr::Literal(
+                    Scalar::Integer(n),
+                    Some(if i32::try_from(n).is_ok() {
+                        Type::Int4
+                    } else {
+                        Type::Int8
+                    }),
+                )
+            } else {
+                Expr::Literal(
+                    Scalar::Numeric(
+                        numeric::Numeric::parse(&signed)
+                            .map_err(|e| diagnostic(self.sql, &literal_span, e.code, e.message))?,
+                    ),
+                    Some(Type::Numeric),
+                )
+            }
         } else {
             let name = self.ident()?;
             if self.take(".") {
@@ -156,6 +170,8 @@ impl Parser<'_> {
                 continue;
             }
             let prec = match self.peek() {
+                "+" | "-" => 6,
+                "*" | "/" | "%" => 7,
                 "or" => 1,
                 "and" => 2,
                 "=" | "<" | ">" | "!" => 5,
@@ -168,7 +184,11 @@ impl Parser<'_> {
                 return Err(self.syntax());
             }
             compared = prec == 5;
-            let op = if self.take("or") {
+            let op = if prec >= 6 {
+                let op = self.peek().as_bytes()[0];
+                self.at += 1;
+                Op::Arithmetic(op)
+            } else if self.take("or") {
                 Op::Or
             } else if self.take("and") {
                 Op::And

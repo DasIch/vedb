@@ -346,8 +346,8 @@ fn restore_typed_rows_across_format_boundary() {
     let session = Session::default();
     for sql in [
         "create table old(v int)",
-        "create table t(a int,b text,c bytea,d bool)",
-        r"insert into t values(68,'π','\xff',null)",
+        "create table t(a int,b text,c bytea,d bool,e numeric)",
+        r"insert into t values(68,'π','\xff',null,0.1+0.2)",
         "insert into t values(69)",
     ] {
         let index = core.applied + 1;
@@ -371,8 +371,9 @@ fn restore_typed_rows_across_format_boundary() {
             replay_to(&archive, archive.load(start).unwrap(), Cut::Commit(4)).unwrap();
         assert_eq!(position, 4);
         assert!(restored.typed_active);
+        assert!(restored.numeric_active);
         for (predicate, n) in [
-            (r"b='π' and c='\xff' and d is null", 68),
+            (r"b='π' and c='\xff' and d is null and e=0.30", 68),
             ("b is null and c is null", 69),
         ] {
             let result =

@@ -97,6 +97,21 @@ def run(target, pg):
                     print(case, order, lines)
             command("drop table a")
             command("drop table b")
+        command("create table n(k numeric)")
+        command("create table i(k bigint)")
+        for key in ["1.00", "1.01", "'NaN'", "NULL"]:
+            command(f"insert into n values({key})")
+        for key in [1, 2, 3, 4]:
+            command(f"insert into i values({key})")
+        for query in [b"select n.k,i.k,round(n.k) from n join i on n.k=i.k",
+                      b"select n.k,i.k,round(n.k) from i join n on i.k=n.k",
+                      b"select x.k,y.k from n x join n y on x.k=y.k"]:
+            for binary in (False, True):
+                result = conn.exec_params(query, [], result_format=int(binary))
+                assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                *meta, rows = observe(result)
+                assert len(rows) == (3 if b"n x" in query else 1)
+                yield query, binary, meta, Counter(map(tuple, rows))
     finally:
         conn.finish()
 
