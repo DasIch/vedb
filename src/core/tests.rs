@@ -1440,3 +1440,110 @@ fn update_rechecks_grants_and_restores_database_scoped_targets() {
     assert_eq!(rows(&restored, &owner), [2]);
     assert!(restored.namespace_active && restored.update_active);
 }
+
+fn grouped(mut set: ResultSet) -> Result<Vec<sql::Row>, Diagnostic> {
+    let mut rows = vec![];
+    let mut buf = [vec![]];
+    loop {
+        match set.pull_rows(&mut buf)? {
+            Some(0) => break,
+            Some(1) => rows.push(buf[0].clone()),
+            None => continue,
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(set.tag, format!("SELECT {}", rows.len()));
+    rows.sort();
+    Ok(rows)
+}
+
+#[hegel::test]
+fn grouped_counts_match_filtered_multisets(tc: TestCase) {
+    use sql::Scalar::{Integer, Null};
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create table t(k int,v int)");
+    let mut rows = vec![];
+    for value in tc.draw(gs::vecs(gs::integers::<u8>().max_value(15)).max_size(32)) {
+        let k = match value % 4 {
+            0 => "NULL".into(),
+            n => n.to_string(),
+        };
+        let v = match value / 4 {
+            0 => "NULL".into(),
+            n => n.to_string(),
+        };
+        run(&format!("insert into t values({k},{v})"));
+        rows.push((value % 4, value / 4));
+    }
+    let old = run(
+        "select k as key,count(*),count(v) as n,count(k) from t where v is null or v > 1 group by k",
+    );
+    run("insert into t values(99,99)");
+    let mut expected = vec![];
+    for k in 0..4 {
+        let matches = rows.iter().filter(|&&(key, v)| key == k && v != 1);
+        let all = matches.clone().count() as i64;
+        if all > 0 {
+            let present = matches.filter(|&&(_, v)| v != 0).count() as i64;
+            expected.push(vec![
+                if k == 0 { Null } else { Integer(k.into()) },
+                Integer(all),
+                Integer(present),
+                Integer(if k == 0 { 0 } else { all }),
+            ]);
+        }
+    }
+    assert_eq!(grouped(old).unwrap(), expected);
+}
+
+#[test]
+fn grouping_limits_charge_distinct_keys_and_release_on_error() {
+    use sql::Scalar::{Integer, Text};
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql);
+    run("create table t(k text, v int)").unwrap();
+    for (q, code) in [
+        ("select * from t group by k", "0A000"),
+        ("select k::int from t group by k", "0A000"),
+        ("select count(*) from t", "0A000"),
+        ("select count(true) from t group by k", "0A000"),
+        ("select v from t group by k", "42803"),
+        ("select count(x) from t group by k", "42703"),
+    ] {
+        assert_eq!(run(q).err().unwrap().code, code);
+    }
+    let q = "select k,count(*) from t group by k";
+    for n in (0..128).chain(std::iter::repeat_n(0, 256)) {
+        run(&format!("insert into t values('{n:0256}',{n})")).unwrap();
+    }
+    let mut partial = run(q).unwrap();
+    assert_eq!(partial.pull_rows(&mut [vec![]]).unwrap(), None);
+    drop(partial);
+    let rows = grouped(run(q).unwrap()).unwrap();
+    assert_eq!(rows.len(), 128);
+    assert_eq!(rows[0], [Text("0".repeat(256)), Integer(257)]);
+    run("insert into t values('x',128)").unwrap();
+    for query in [q, "select v from t group by v"] {
+        assert_eq!(grouped(run(query).unwrap()).unwrap_err().code, "54000");
+    }
+    assert_eq!(
+        grouped(run("select k from t where v=128 group by k").unwrap()).unwrap(),
+        [vec![Text("x".into())]]
+    );
+}
+
+#[test]
+fn grouping_rejects_excess_key_bytes_even_with_few_groups() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create table t(k bytea)");
+    for n in 0..=16 {
+        run(&format!("insert into t values('{n:02048}')"));
+    }
+    let q = "select count(*) from t group by k";
+    assert_eq!(grouped(run(q)).unwrap_err().code, "54000");
+}

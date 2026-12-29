@@ -45,7 +45,7 @@ impl Heap {
         table: Relation,
         owner: Option<u64>,
         request: &sql::Query,
-        plan: sql::typed::Plan,
+        mut plan: sql::typed::Plan,
     ) -> Result<Write, Diagnostic> {
         let limit = || Diagnostic {
             code: "54000",

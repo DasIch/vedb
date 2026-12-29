@@ -79,6 +79,9 @@ impl Scan {
                 self.slot = 0;
             }
         }
-        Ok((written != 0 || self.page == self.pages).then_some(written))
+        if written == 0 && self.page == self.pages {
+            return self.plan.drain_groups(buffer).map(Some);
+        }
+        Ok((written != 0).then_some(written))
     }
 }

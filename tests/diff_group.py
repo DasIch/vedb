@@ -1,0 +1,55 @@
+"""Compare unordered grouped results and descriptors through libpq."""
+import random
+import sys
+from collections import Counter
+
+from psycopg import pq
+from diff_typed import observe
+from visibility import servers
+
+
+def run(target, seed):
+    rng = random.Random(seed)
+    conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
+    try:
+        assert conn.server_version // 10000 == 18
+
+        def submit(query):
+            result = conn.exec_(query.encode())
+            assert result.status == pq.ExecStatus.COMMAND_OK, (query, result.error_message)
+
+        def compare(query):
+            for result in [conn.exec_(query.encode()), conn.exec_params(query.encode(), [], result_format=1)]:
+                *metadata, rows = observe(result)
+                yield query, metadata, Counter(map(tuple, rows))
+
+        submit("create table t(k int,v int)")
+        query = "select k, count(*), count(v) from t group by k"
+        yield from compare(query)
+        for k, v in [(1, 4), (1, "null"), ("null", 7)] * 2:
+            submit(f"insert into t values({k},{v})")
+        yield from compare(query)
+        submit("begin")
+        for k in list(range(2, 128)) + [1] * 256:
+            submit(f"insert into t values({k},{rng.choice(['null', 1, 2])})")
+        submit("commit")
+        yield from compare(query)
+        for _ in range(24):
+            key = rng.choice(["k", "v"])
+            column = rng.choice(["k", "v", "*"])
+            predicate = rng.choice(["k is null", "v is not null", "k > 5", "v = 1 or k is null"])
+            yield from compare(f"select count({column}) as n,{key} from t where {predicate} group by {key}")
+            yield from compare(f"select count(missing{rng.randrange(100)}) from t group by {key}")
+        for q in ["select v,count(*) from t group by k", "select k from t group by missing",
+                  "select count( from t group by k", "select count(*) from t group by"]:
+            yield from compare(q)
+    finally:
+        conn.finish()
+
+
+if __name__ == "__main__":
+    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 103
+    with servers() as targets:
+        streams = [run(t, seed) for t in targets]
+        for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
+            assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"

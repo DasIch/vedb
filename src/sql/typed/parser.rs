@@ -207,7 +207,21 @@ impl Parser<'_> {
             if p.take("*") {
                 return Ok(None);
             }
-            let expr = p.expr(0, 0)?;
+            let target = if p.peek() == "count" && p.words.get(p.at + 1) == Some(&"(") {
+                p.at += 2;
+                let column = if p.take("*") {
+                    None
+                } else {
+                    if matches!(p.peek(), "null" | "true" | "false") {
+                        return Err(error("0A000", "count requires a column or *"));
+                    }
+                    Some(p.ident()?)
+                };
+                p.require(")")?;
+                Target::Count(column)
+            } else {
+                Target::Value(p.expr(0, 0)?)
+            };
             let alias = if p.take("as") {
                 if p.peek().starts_with('"') {
                     let r = p.span();
@@ -222,7 +236,7 @@ impl Parser<'_> {
             } else {
                 None
             };
-            Ok(Some((expr, alias)))
+            Ok(Some((target, alias)))
         })?;
         let table = if self.take("from") {
             Some(self.ident()?)
@@ -234,7 +248,20 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Statement::Scan(table, Select { projection, filter }))
+        let group = if self.take("group") {
+            self.require("by")?;
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(Statement::Scan(
+            table,
+            Select {
+                projection,
+                filter,
+                group,
+            },
+        ))
     }
 }
 

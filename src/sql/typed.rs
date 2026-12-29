@@ -2,6 +2,7 @@
 //! field order. An empty ordering key means no guaranteed output ordering.
 use super::{types::error, *};
 
+mod group;
 mod parser;
 pub(crate) use parser::parse;
 
@@ -58,6 +59,7 @@ impl Update {
             .map(|e| e.bind(request, fields)?.coerce(Type::Bool, false))
             .transpose()?;
         Ok(Plan {
+            groups: None,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output: fields.to_vec(),
             projection,
@@ -66,8 +68,14 @@ impl Update {
     }
 }
 
+enum Target {
+    Value(Expr),
+    Count(Option<Span>),
+}
+
 pub(crate) struct Select {
-    projection: Vec<Option<(Expr, Option<String>)>>,
+    group: Option<Span>,
+    projection: Vec<Option<(Target, Option<String>)>>,
     filter: Option<Expr>,
 }
 
@@ -299,7 +307,25 @@ impl Bound {
     }
 }
 
+const MAX_OUTPUT: usize = 32;
+
+fn bytes(key: &Scalar) -> usize {
+    match key {
+        Scalar::Text(s) => s.len(),
+        Scalar::Bytea(b) => b.len(),
+        _ => 0,
+    }
+}
+
+fn charge_projection(remaining: &mut usize, value: &Scalar) -> Result<(), Diagnostic> {
+    *remaining = remaining
+        .checked_sub(bytes(value))
+        .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
+    Ok(())
+}
+
 pub(crate) struct Plan {
+    groups: Option<Box<group::Groups>>,
     projection_budget: usize,
     pub output: Vec<Field>,
     projection: Vec<Bound>,
@@ -310,8 +336,17 @@ impl Select {
     pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
         let mut projection = vec![];
         let mut output = vec![];
+        let mut groups = self
+            .group
+            .map(|s| slot(&request.sql, fields, s).map(group::Groups::new))
+            .transpose()?;
         for item in self.projection {
-            if let Some((expr, alias)) = item {
+            if let Some(groups) = &mut groups {
+                output.push(groups.bind(item, &request.sql, fields)?);
+            } else if let Some((target, alias)) = item {
+                let Target::Value(expr) = target else {
+                    return Err(error("0A000", "count requires GROUP BY"));
+                };
                 // Before typed literals, a lone TRUE, FALSE or NULL in a
                 // legacy single-column projection named the stored field.
                 if let [field] = fields
@@ -342,7 +377,7 @@ impl Select {
                 output.extend_from_slice(fields);
                 projection.extend((0..fields.len()).map(Bound::Slot));
             }
-            if output.len() > 32 {
+            if output.len() > MAX_OUTPUT {
                 return Err(error("54000", "too many projected fields"));
             }
         }
@@ -356,6 +391,7 @@ impl Select {
             }
         }
         Ok(Plan {
+            groups,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output,
             projection,
@@ -367,6 +403,7 @@ impl Select {
 impl Plan {
     pub(crate) fn parameter(value: Scalar, cast: bool) -> Self {
         Self {
+            groups: None,
             projection_budget: 0,
             output: vec![Field {
                 name: if cast { "int4" } else { "?column?" }.into(),
@@ -384,8 +421,19 @@ impl Plan {
         })
     }
 
-    pub(crate) fn project(&self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
+    pub(crate) fn drain_groups(&mut self, buffer: &mut [Row]) -> Result<usize, Diagnostic> {
+        match &mut self.groups {
+            Some(groups) => groups.drain(buffer, self.projection_budget),
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) fn project(&mut self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
         if !self.matches(row)? {
+            return Ok(None);
+        }
+        if let Some(groups) = &mut self.groups {
+            groups.add(row)?;
             return Ok(None);
         }
         // A projection may repeat one wide value many times. Stop before
@@ -394,14 +442,7 @@ impl Plan {
         let mut out = Row::with_capacity(self.projection.len());
         for term in &self.projection {
             let value = term.eval(row)?;
-            let bytes = match &value {
-                Scalar::Text(s) => s.len(),
-                Scalar::Bytea(b) => b.len(),
-                _ => 0,
-            };
-            remaining = remaining
-                .checked_sub(bytes)
-                .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
+            charge_projection(&mut remaining, &value)?;
             out.push(value);
         }
         Ok(Some(out))

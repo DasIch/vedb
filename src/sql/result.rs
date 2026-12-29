@@ -65,7 +65,7 @@ impl ResultSet {
         Ok(n)
     }
 
-    /// Inspect at most one page. None means the page had no visible rows
+    /// Inspect at most one page. None means the step yielded no output
     /// and the caller should yield before trying again. Some(n) reports
     /// the initialized prefix of the nonempty buffer. Some(0) is permanent EOF.
     ///

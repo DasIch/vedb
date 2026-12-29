@@ -10,7 +10,7 @@ may fail before they run your first query.
 | Feature | Supported behavior | Tests |
 | --- | --- | --- |
 | Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
-| Tables | Create, rename and drop tables, insert one row, project nullable fields and filter rows | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py) |
+| Tables | Create, rename and drop tables, insert one row, project nullable fields, filter rows and count by group | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py), [grouped counts](../tests/diff_group.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
 | Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
@@ -87,6 +87,21 @@ aborted inserts. Up to 64 matching rows must fit together on one new
 4 KiB page. Exceeding these bounds returns `54000` before writing.
 Every nonempty update allocates a page. VEDB retains all older versions,
 including those from aborted writers.
+
+## Grouped counts
+
+```sql
+SELECT active, count(*), count(label) AS labeled FROM sample GROUP BY active;
+```
+
+Group by one input column. After WHERE filtering, all NULL keys form one
+group. Each group yields one row in unspecified order. Empty input yields
+no rows. Project the key and any combination of `count(*)` for all rows
+and `count(column)` for non-NULL values. Counts have type `bigint`.
+Each scan admits 128 distinct keys with up to 32 KiB of combined text
+or bytea key data. Duplicate keys consume no extra group space. Exceeding
+either limit raises `54000` before any group is returned. The server
+does not spill groups to disk.
 
 ## Expressions and transactions
 
