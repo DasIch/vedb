@@ -98,6 +98,10 @@ impl Pages {
         }
     }
 
+    pub(super) fn lsn(&self, id: usize) -> u64 {
+        self.directory[id].lsn
+    }
+
     pub(super) fn len(&self) -> usize {
         self.directory.len()
     }

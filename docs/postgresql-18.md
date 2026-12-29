@@ -34,7 +34,7 @@ catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 256 tokens and
-expressions allow 32 levels of nesting. Applications that need updates, deletes,
+expressions allow 32 levels of nesting. Applications that need deletes,
 stronger isolation or
 [PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
 
@@ -85,6 +85,26 @@ text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
 32 output fields and 32 KiB plus twice the SQL length in variable-width
 output per row before wire formatting. Exceeding these limits raises `54000`.
 
+## Row updates
+
+Check the [upgrade boundary](upgrades.md#row-updates) first.
+Use typed expressions for SET and WHERE. For example, on the sample table
+above, run `UPDATE sample SET label = 'ready', active = true WHERE id = 42`.
+All assignments read the previous row. Authenticated users need the
+privileges included in ALL, including SELECT. Separate UPDATE grants
+and RETURNING are unsupported.
+
+An UPDATE locks matching rows until transaction end. After a wait it
+checks the predicate again on the latest committed version. Rows newly
+matching during the wait stay outside the statement. A suspended scan
+continues to see its original versions. See the [PostgreSQL 18 comparison](../tests/diff_update.py).
+
+Small updates scan at most 64 home pages and 4,096 slots, including
+aborted inserts. Up to 64 matching rows must fit together on one new
+4 KiB page. Exceeding these bounds returns `54000` before writing.
+Every nonempty update allocates a page. VEDB retains all older versions,
+including those from aborted writers.
+
 ## Expressions and transactions
 
 Scalar queries accept unary signs, parentheses, `+`, `-`, `*`, `/` and `%`.
@@ -121,8 +141,8 @@ ROLLBACK;
 SELECT * FROM numbers;
 ```
 
-Plain `BEGIN` uses the same isolation level. Each statement sees earlier
-inserts in its transaction and other sessions' commits as of statement
+Plain `BEGIN` and `BEGIN ISOLATION LEVEL READ UNCOMMITTED` use the same isolation level. Each statement sees earlier
+inserts and updates in its transaction and other sessions' commits as of statement
 start. Use `COMMIT` to keep changes. After an error, use `ROLLBACK` before
 continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
@@ -196,10 +216,10 @@ SELECT * FROM numbers;
 COMMIT;
 ```
 
-Scans request ACCESS SHARE and inserts request ROW EXCLUSIVE. In the example
+Scans request ACCESS SHARE. Inserts and updates request ROW EXCLUSIVE. In the example
 other sessions can read while their inserts wait. Locks last until transaction
 end, failure or disconnect. A session can hold locks on up to 128 distinct
-keys, including name reservations. During a wait, the server buffers up to 4 KiB of subsequent frontend
+keys, including row locks and name reservations. During a wait, the server buffers up to 4 KiB of subsequent frontend
 messages to detect disconnects. Exceeding that limit cancels the wait with
 `53300`. Lock waits consume no database execution slot.
 

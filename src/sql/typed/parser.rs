@@ -288,6 +288,27 @@ pub(crate) fn parse(
             p.require(")")?;
             Statement::Create(t, fields)
         }
+        "update" => {
+            let t = p.ident()?;
+            p.require("set")?;
+            let assignments = p.list(|p| {
+                let col = p.ident()?;
+                p.require("=")?;
+                Ok((col, p.expr(0, 0)?))
+            })?;
+            let filter = if p.take("where") {
+                Some(p.expr(0, 0)?)
+            } else {
+                None
+            };
+            Statement::Update(
+                t,
+                Update {
+                    assignments,
+                    filter,
+                },
+            )
+        }
         "insert" => {
             p.require("into")?;
             let t = p.ident()?;

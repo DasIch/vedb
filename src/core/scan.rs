@@ -30,15 +30,12 @@ impl Scan {
             // Even a long run of invisible rows releases the lock between pages.
             let mut heap = self.heap.lock().unwrap();
             let id = heap.tables[&self.table][self.page];
-            let p = heap
-                .pages
-                .pin(database, id, self.pages > 1)
-                .map_err(storage_error)?;
             let end = if self.page + 1 == self.pages {
                 self.last_count
             } else {
-                count(&p)
+                count(&*heap.pages.pin(database, id, true).map_err(storage_error)?)
             };
+            let mut pinned = None;
             // Bound expensive predicates even if no row matches.
             let mut evaluated = 0;
             while self.slot < end && evaluated < 128 {
@@ -51,7 +48,23 @@ impl Scan {
                     continue;
                 }
                 evaluated += 1;
-                let row = tuple::read(&p, i, &self.fields).map_err(storage_error)?;
+                let (target, slot) = heap.version((id, i), self.writer, self.frontier);
+                // Yield when the direct target changes. A one-frame pool
+                // can evict the home before fetching a relocated tuple.
+                if pinned.as_ref().is_some_and(|(page, _)| *page != target) {
+                    self.slot -= 1;
+                    break;
+                }
+                if pinned.is_none() {
+                    pinned = Some((
+                        target,
+                        heap.pages
+                            .pin(database, target, self.pages > 1 || target != id)
+                            .map_err(storage_error)?,
+                    ));
+                }
+                let (_, p) = pinned.as_ref().unwrap();
+                let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
                 let Some(row) = self.plan.project(&row)? else {
                     continue;
                 };

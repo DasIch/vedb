@@ -13,6 +13,7 @@ mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
 mod tuple;
+mod update;
 pub(crate) use catalog::Relation;
 use catalog::{Binding, Catalog, Change};
 pub(crate) mod redo;
@@ -98,6 +99,7 @@ pub(crate) struct Core {
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
     pub(crate) numeric_active: bool,
+    pub(crate) update_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
     pub(crate) access_active: bool,
@@ -109,6 +111,7 @@ pub(crate) struct Core {
 struct Heap {
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
+    updates: update::Versions,
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
     open: BTreeSet<u64>,
     outcomes: BTreeMap<u64, Outcome>,
@@ -204,6 +207,7 @@ impl Core {
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
         let numeric = command.numeric();
+        let updated = matches!(command, Command::Update(..));
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let namespace = matches!(command, Command::Database(..));
@@ -219,6 +223,7 @@ impl Core {
         self.namespace_active |= namespace;
         self.catalog_active |= catalog;
         self.numeric_active |= numeric;
+        self.update_active |= updated;
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
@@ -251,6 +256,21 @@ impl Heap {
                 return self.apply_catalog(lsn, change, writer, mode);
             }
             Command::Database(change) => return self.apply_namespace(lsn, change, validate_only),
+
+            Command::Update(db, id, page, writer, homes) => {
+                return self.apply_update(
+                    lsn,
+                    db,
+                    id,
+                    page,
+                    update::Batch { writer, homes },
+                    if validate_only {
+                        catalog::Apply::Validate
+                    } else {
+                        catalog::Apply::Redo
+                    },
+                );
+            }
             Command::Noop => return Ok(()),
             Command::Outcome(writer, commit) => {
                 let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
@@ -287,6 +307,9 @@ impl Heap {
             self.validate_new_page(database, id, &page)?;
             0
         } else {
+            if self.updates.batches.contains_key(&id) {
+                return Err("immutable update page");
+            }
             let previous = self.pages.pin(database, id, false)?;
             if previous[10..HEADER] != page[10..HEADER]
                 || tuple::typed(&*previous) != tuple::typed(&page)
