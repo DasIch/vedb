@@ -71,7 +71,52 @@ def schedule(target, driver):
             yield from check(peer, "renamed" if end == "COMMIT" else "discovery")
 
 
+def shadowed_rename(target):
+    """The driver follows shadowing while pg_dump selects a specific namespace."""
+    with session(target) as writer, session(target) as peer:
+        for schema in ("east", "west"):
+            assert run(writer, f"create schema {schema}") == b"CREATE SCHEMA"
+            assert run(writer, f"create table {schema}.t(v int)") == b"CREATE TABLE"
+        for conn in (writer, peer):
+            assert run(conn, "set search_path = east, west") == b"SET"
+
+        def identity(conn, schema, name):
+            dump = DUMP.replace("^(public)$", f"^({schema})$").format(name)
+            relation = conn.exec_(dump.encode())
+            composite = conn.exec_params(DRIVER.encode(), [f"{schema}.{name}".encode()])
+            for result in (relation, composite):
+                assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                assert result.ntuples == 1, (schema, name)
+            return relation.get_value(0, 0), composite.get_value(0, 1)
+
+        east, west = (identity(peer, schema, "t") for schema in ("east", "west"))
+        assert len(set(east + west)) == 4
+
+        def check(conn, renamed):
+            name = "renamed" if renamed else "t"
+            assert identity(conn, "east", name) == east
+            assert identity(conn, "west", "t") == west
+            visible = conn.exec_params(DRIVER.encode(), [b"t"])
+            assert visible.ntuples == 1 and visible.get_value(0, 1) == (west if renamed else east)[1]
+            hidden = "t" if renamed else "renamed"
+            dump = DUMP.replace("^(public)$", "^(east)$").format(hidden)
+            result = conn.exec_(dump.encode())
+            assert result.status == pq.ExecStatus.TUPLES_OK and result.ntuples == 0
+
+        for end in ("rollback", "commit"):
+            assert run(writer, "begin") == b"BEGIN"
+            r = writer.exec_(b"alter table east.t rename to renamed")
+            assert r.command_status == b"ALTER TABLE", (target, r.error_message)
+            check(writer, True)
+            check(peer, False)
+            assert run(writer, end) == end.upper().encode()
+            check(peer, end == "commit")
+
+
 if __name__ == "__main__":
+    with servers() as targets:
+        for target in targets:
+            shadowed_rename(target)
     failed = False
     for driver in (True, False):
         with servers() as (pg, vedb):

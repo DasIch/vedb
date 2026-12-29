@@ -392,7 +392,9 @@ subset.
 type lookup and the table-selection query captured from
 `pg_dump -t public.discovery` against PostgreSQL 18. The lookup accepts
 one text parameter to `to_regtype($1)`. The dump query supports literal
-names in anchored patterns. Full dump generation is untested.
+names in anchored patterns. Both lookups cover a schema-qualified rename
+with a same-named table later in the search path, including rollback and
+commit from a second session. Full dump generation is untested.
 
 ## Prepared statements
 

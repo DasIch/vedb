@@ -321,3 +321,24 @@ fn discovery_joins_each_table_to_its_own_namespace() {
     assert_eq!(table[1], namespace[0]);
     assert_ne!(table[1], "2200");
 }
+
+#[test]
+fn qualified_rename_overrides_search_path_and_keeps_the_source_schema() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    for sql in [
+        "create schema east",
+        "create schema west",
+        "create table east.t(v int)",
+        "create table west.t(v int)",
+        "insert into east.t values(1)",
+        "insert into west.t values(2)",
+        "set search_path = west, east",
+        "alter table east.t rename to renamed",
+    ] {
+        run(sql);
+    }
+    assert_eq!(run("select v from t").collect_rows(), [2]);
+    assert_eq!(run("select v from east.renamed").collect_rows(), [1]);
+}
