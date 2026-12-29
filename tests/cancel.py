@@ -28,8 +28,12 @@ def run(target, reference):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     assert conn.exec_(b"commit").status == pq.ExecStatus.COMMAND_OK
     assert conn.exec_(b"create table marker(v int)").status == pq.ExecStatus.COMMAND_OK
-    queries = [b"select * from t", b"select * from t order by v",
-               b"select v,count(*) from t group by v"]
+    # Keep output larger than the socket and TLS buffers even on loopback.
+    # Widen the projection without adding input rows or more spill runs.
+    columns = b",".join([b"v"] * 16)
+    queries = [b"select " + columns + b" from t",
+               b"select " + columns + b" from t order by v",
+               b"select " + columns + b",count(*) from t group by v"]
     for query, extended in [(q, e) for q in queries for e in (False, True)]:
         assert conn.exec_(b"begin").status == pq.ExecStatus.COMMAND_OK
         assert conn.exec_(b"insert into marker values(1)").status == pq.ExecStatus.COMMAND_OK
@@ -51,7 +55,8 @@ def run(target, reference):
         result = conn.get_result()
         while spill and result.status == pq.ExecStatus.SINGLE_TUPLE:
             result = conn.get_result()
-        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", result.status
+        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", (
+            query, extended, result.status, result.error_message)
         assert conn.get_result() is None
         assert conn.transaction_status == pq.TransactionStatus.INERROR
         error = conn.exec_(b"select 1")
