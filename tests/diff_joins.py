@@ -125,6 +125,18 @@ def run(target, pg):
                 result = conn.exec_params(query, [], result_format=int(binary))
                 assert result.ntuples == 1, result.error_message
                 yield query, binary, observe(result)
+        command("create table items(id bigint generated always as identity, v int)")
+        command("create table refs(k int)")
+        command("insert into items(v) values(42)")
+        command("insert into refs values(1)")
+        command("insert into refs values(null)")
+        for order in ["items join refs", "refs join items"]:
+            query = f"select items.id,items.v from {order} on items.id=refs.k".encode()
+            for binary in (False, True):
+                result = conn.exec_params(query, [], result_format=int(binary))
+                assert result.ntuples == 1, result.error_message
+                yield query, binary, observe(result)
+        yield "currval", observe(conn.exec_(b"select currval('items_id_seq')"))
     finally:
         conn.finish()
 

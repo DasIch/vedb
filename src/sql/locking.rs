@@ -60,7 +60,7 @@ impl Query {
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
-            Create(t, _) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
+            Create(t, ..) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
             Access(a) => (
                 a.table,
                 if matches!(a.operation, super::Operation::Owner) {

@@ -70,6 +70,7 @@ impl Query {
             | Statement::ShowTimeout
             | Statement::Blockers(_)
             | Statement::Join(_)
+            | Statement::Sequence(..)
             | Statement::Scan(..)
             | Statement::HeapStats
             | Statement::LastCommit

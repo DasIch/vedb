@@ -15,7 +15,9 @@ fn word(input: &mut &[u8]) -> io::Result<u64> {
 
 fn encoded_size(heap: &Heap) -> usize {
     let catalog = &heap.catalog.records;
-    usize::from(!catalog.is_empty()) * 12
+    usize::from(!heap.sequences.is_empty()) * 12
+        + heap.sequences.len() * 25
+        + usize::from(!catalog.is_empty()) * 12
         + catalog.len()
         + 36
         + heap.pages.len() * (19 + SIZE)
@@ -46,6 +48,16 @@ impl Core {
             bytes.extend(b"VECU");
         }
         let catalog = &heap.catalog.records;
+        if !heap.sequences.is_empty() {
+            bytes.extend(b"VES1");
+            bytes.extend((heap.sequences.len() as u64).to_le_bytes());
+            for (Relation(db, id), seq) in &heap.sequences {
+                bytes.extend(db.0.to_le_bytes());
+                bytes.extend((*id as u64).to_le_bytes());
+                bytes.push(u8::from(seq.last.is_some()));
+                bytes.extend(seq.last.unwrap_or_default().to_le_bytes());
+            }
+        }
         if !catalog.is_empty() {
             bytes.extend(b"VEC5");
             bytes.extend((catalog.len() as u64).to_le_bytes());
@@ -102,6 +114,17 @@ impl Core {
         let invalid = || io::Error::other("invalid checkpoint");
         let update_active = bytes.starts_with(b"VECU");
         let bytes = bytes.strip_prefix(b"VECU").unwrap_or(bytes);
+        let (mut sequences, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VES1") {
+            let n = usize::try_from(word(&mut input)?).map_err(|_| invalid())?;
+            if n == 0 {
+                return Err(invalid());
+            }
+            input
+                .split_at_checked(n.checked_mul(25).ok_or_else(invalid)?)
+                .ok_or_else(invalid)?
+        } else {
+            (&[][..], bytes)
+        };
         let (mut catalog, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VEC5") {
             let len = usize::try_from(word(&mut input)?).map_err(|_| invalid())?;
             if len == 0 {
@@ -239,6 +262,22 @@ impl Core {
             .map_err(io::Error::other)?;
             catalog = rest;
         }
+        if sequences.len() != heap.sequences.len() * 25 {
+            return Err(invalid());
+        }
+        for (Relation(db, id), seq) in &mut heap.sequences {
+            if word(&mut sequences)? != db.0 || word(&mut sequences)? != *id as u64 {
+                return Err(invalid());
+            }
+            let (&present, rest) = sequences.split_first().ok_or_else(invalid)?;
+            sequences = rest;
+            let last = word(&mut sequences)? as i64;
+            match present {
+                0 if last == 0 => (),
+                1 => seq.restore(last).map_err(io::Error::other)?,
+                _ => return Err(invalid()),
+            }
+        }
         if roots != heap.tables.len() {
             return Err(invalid());
         }
@@ -265,6 +304,7 @@ impl Core {
             namespace_active,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
+            sequence_active: !heap.sequences.is_empty(),
             numeric_active,
             update_active,
             temporal_active,

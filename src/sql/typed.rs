@@ -26,6 +26,7 @@ pub(crate) enum Op {
     Gt,
 }
 pub(crate) enum Expr {
+    Default,
     Column(Option<Span>, Span),
     String(Span),
     Parameter(Span),
@@ -44,11 +45,19 @@ pub(crate) struct Update {
 }
 
 impl Update {
-    pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
+    pub(crate) fn bind(
+        self,
+        request: &Query,
+        fields: &[Field],
+        identity: Option<(usize, bool)>,
+    ) -> Result<Plan, Diagnostic> {
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
         let mut seen = vec![false; fields.len()];
         for (span, expr) in self.assignments {
             let i = slot(&request.sql, fields, None, span)?;
+            if identity == Some((i, true)) {
+                return Err(error("428C9", "cannot update an ALWAYS identity column"));
+            }
             if seen[i] {
                 return Err(error("42601", "multiple assignments to same column"));
             }
@@ -246,6 +255,7 @@ impl Expr {
                     .coerce(Type::Bool, false, request.zone)?,
                 boolean,
             ),
+            Self::Default => return Err(error("42601", "unexpected DEFAULT")),
             Self::Column(qualifier, span) => {
                 let i = slot(&request.sql, fields, qualifier, span)?;
                 Term(Bound::Slot(i), Some(fields[i].ty))
@@ -603,10 +613,12 @@ pub(crate) fn insert(
     fields: &[Field],
     cols: Vec<Span>,
     exprs: Vec<Expr>,
-) -> Result<Row, Diagnostic> {
+    identity: Option<(usize, bool)>,
+) -> Result<(Row, bool), Diagnostic> {
     if exprs.len() > fields.len() || !cols.is_empty() && cols.len() != exprs.len() {
         return Err(error("42601", "INSERT column count mismatch"));
     }
+    let mut generate = identity.is_some();
     let mut row = vec![Scalar::Null; fields.len()];
     let mut seen = vec![false; fields.len()];
     for (pos, expr) in exprs.into_iter().enumerate() {
@@ -619,6 +631,20 @@ pub(crate) fn insert(
             return Err(error("42701", "duplicate column"));
         }
         seen[i] = true;
+        if matches!(expr, Expr::Default) {
+            continue;
+        }
+        if let Some((col, always)) = identity
+            && col == i
+        {
+            if always {
+                return Err(error(
+                    "428C9",
+                    "cannot insert into an ALWAYS identity column",
+                ));
+            }
+            generate = false;
+        }
         let ty = fields[i].ty;
         if ty == Type::Int4
             && let Expr::Parameter(s) = expr
@@ -629,5 +655,12 @@ pub(crate) fn insert(
         let term = expr.bind(request, &[])?;
         row[i] = term.coerce(ty, ty == Type::Text, request.zone)?.eval(&[])?;
     }
-    Ok(row)
+    if let Some((col, _)) = identity
+        && !generate
+        && row[col] == Scalar::Null
+        && !matches!(request.phase, Phase::Describe)
+    {
+        return Err(error("23502", "null value in identity column"));
+    }
+    Ok((row, generate))
 }

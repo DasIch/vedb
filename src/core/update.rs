@@ -92,6 +92,18 @@ impl Heap {
                         position: 0,
                     });
                 }
+                if let Some((col, _)) = heap
+                    .sequences
+                    .get(&table)
+                    .and_then(|s| s.definition.identity)
+                    && row[col] == sql::Scalar::Null
+                {
+                    return Err(Diagnostic {
+                        code: "23502",
+                        message: "null value in identity column",
+                        position: 0,
+                    });
+                }
                 if tuple::Encoded::new(&page, &plan.output, row)?.append(&mut page) {
                     return Err(limit());
                 }

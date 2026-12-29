@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current and ved1 not in ("--typed", "--update", "--numeric", "--temporal"):
+            if binary == current and ved1 not in ("--typed", "--update", "--numeric", "--temporal", "--sequence"):
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -65,10 +65,11 @@ with tempfile.TemporaryDirectory() as root:
             proc.wait()
 
     try:
-        if ved1 in ("--typed", "--update", "--numeric", "--temporal"):
+        if ved1 in ("--typed", "--update", "--numeric", "--temporal", "--sequence"):
             temporal = ved1 == "--temporal"
             numeric = ved1 == "--numeric"
             value = "0.30" if numeric else "new"
+            sequence = ved1 == "--sequence"
             update = ved1 == "--update"
             for i in members:
                 start(i, current if i else previous, bootstrap=True)
@@ -79,6 +80,8 @@ with tempfile.TemporaryDirectory() as root:
             sql(0, "insert into t values(1)").check_returncode()
             transfer(0, 1)
             change = "update t set v=3 where v=1" if update else "create table typed(a int, b text)"
+            if sequence:
+                change = "create sequence s cache 4"
             if temporal:
                 change = "create table typed(a int, b timestamptz)"
                 value = "2024-01-01 00:00:00+00"
@@ -100,23 +103,28 @@ with tempfile.TemporaryDirectory() as root:
                 time.sleep(.05)
             else:
                 raise AssertionError("new format not enabled after upgrade")
-            if not update:
+            if sequence:
+                assert sql(1, "select nextval('s')").stdout == "1\n"
+            elif not update:
                 sql(1, f"insert into typed values(NULL,'{value}')").check_returncode()
             probe = "select v from t where v=3" if update else "select * from typed"
             expected = "3\n" if update else f"|{value}\n"
+            if sequence:
+                probe, expected = "select nextval('s')", "5\n"
             transfer(1, 0)
             assert sql(0, probe).stdout == expected
             stop(0)
             start(0, previous)
             refused()
             log = (root / "0.log").read_text()
-            assert ("invalid timed commit" if update else "invalid table descriptor" if numeric or temporal else "invalid catalog change") in log, log
+            error = "invalid timed commit" if update else "invalid catalog change"
+            assert ("invalid table descriptor" if sequence or numeric or temporal else error) in log, log
             start(0, current)
             primary = leader()
             if primary != 0:
                 transfer(primary, 0)
             assert sql(0, "select * from t").stdout == ("3\n2\n" if update else "1\n2\n")
-            assert sql(0, probe).stdout == expected
+            assert sql(0, probe).stdout == ("9\n" if sequence else expected)
             sys.exit(0)
 
         # Interrupt after a complete source frame. Verify both histories
