@@ -139,11 +139,7 @@ impl Scalar {
             Self::Bool(v) => if *v { "t" } else { "f" }.into(),
             Self::Integer(n) => n.to_string(),
             Self::Timestamp(t) => super::temporal::display(*t),
-            Self::Timestamptz(t) => format!(
-                "{}{}",
-                super::temporal::display(t.naive_local()),
-                t.format("%:z").to_string().trim_end_matches(":00")
-            ),
+            Self::Timestamptz(t) => super::temporal::display_instant(t),
             Self::Text(s) => s.clone(),
             Self::Bytea(b) => {
                 use std::fmt::Write;

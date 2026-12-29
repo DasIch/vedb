@@ -14,11 +14,17 @@ fn range() -> Diagnostic {
 }
 
 pub(super) fn zone(s: &str) -> Option<Tz> {
-    match s {
-        "utc" | "default" => Some(Tz::UTC),
-        "europe/berlin" => Some(chrono_tz::Europe::Berlin),
-        _ => None,
-    }
+    Tz::from_str_insensitive(s).ok()
+}
+
+pub(super) fn display_instant(t: &DateTime<Tz>) -> String {
+    // Historical local mean times may have a seconds component.
+    let offset = t.format("%::z").to_string();
+    format!(
+        "{}{}",
+        display(t.naive_local()),
+        offset.trim_end_matches(":00")
+    )
 }
 
 pub(super) fn instant(local: NaiveDateTime, zone: Tz) -> Result<DateTime<Tz>, Diagnostic> {
@@ -55,11 +61,12 @@ fn offset(s: &str) -> Result<FixedOffset, Diagnostic> {
         }
         v.parse::<i32>().map_err(|_| invalid())
     };
-    let (h, m) = (number(h)?, number(m)?);
-    if h > 15 || m > 59 {
+    let (m, sec) = m.split_once(':').unwrap_or((m, "00"));
+    let (h, m, sec) = (number(h)?, number(m)?, number(sec)?);
+    if h > 15 || m > 59 || sec > 59 {
         return Err(bad());
     }
-    FixedOffset::east_opt(sign * (h * 3600 + m * 60)).ok_or_else(bad)
+    FixedOffset::east_opt(sign * (h * 3600 + m * 60 + sec)).ok_or_else(bad)
 }
 
 pub(super) fn parse(s: &str, ty: Type, session: Tz) -> Result<Scalar, Diagnostic> {
@@ -100,11 +107,7 @@ pub(super) fn parse(s: &str, ty: Type, session: Tz) -> Result<Scalar, Diagnostic
             .single()
             .ok_or_else(range)?
             .with_timezone(&session),
-        s => instant(
-            local,
-            zone(s).filter(|_| s != "default").ok_or_else(invalid)?,
-        )?
-        .with_timezone(&session),
+        s => instant(local, zone(s).ok_or_else(invalid)?)?.with_timezone(&session),
     };
     Ok(if ty == Type::Timestamp {
         Scalar::Timestamp(local)
@@ -139,5 +142,24 @@ impl Scalar {
         } else {
             Self::Timestamptz(dt.with_timezone(&Tz::UTC))
         })
+    }
+}
+
+#[test]
+fn all_iana_names_resolve_and_round_trip() {
+    for tz in chrono_tz::TZ_VARIANTS {
+        assert_eq!(zone(&tz.name().to_ascii_lowercase()), Some(tz));
+        for timestamp in ["1900-01-01 00:00Z", "2020-06-02 12:34:56.123456Z"] {
+            let Scalar::Timestamptz(value) = parse(timestamp, Type::Timestamptz, tz).unwrap()
+            else {
+                unreachable!()
+            };
+            let text = display_instant(&value);
+            assert_eq!(
+                parse(&text, Type::Timestamptz, Tz::UTC).unwrap(),
+                Scalar::Timestamptz(value),
+                "{tz}: {text}"
+            );
+        }
     }
 }

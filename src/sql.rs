@@ -129,7 +129,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         | ["set", "timezone", "=" | "to", value]
         | ["set", "session" | "local", "time", "zone", value]
         | ["set", "session" | "local", "timezone", "=" | "to", value] => {
-            let value = if value.starts_with('\'') {
+            let value = if *value == "default" {
+                "utc".to_owned()
+            } else if value.starts_with('\'') {
                 scan::text(value)
             } else {
                 value.to_string()

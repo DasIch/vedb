@@ -72,7 +72,11 @@ output per row before wire formatting. Exceeding these limits raises `54000`.
 
 Upgrade all voters and recovery tools [before writing temporal tables](upgrades.md#timestamps).
 Sessions start in UTC. Use `SET TIME ZONE`, `SET LOCAL TIME ZONE`,
-`SHOW TimeZone` and `RESET TimeZone` to work in UTC or Europe/Berlin.
+`SHOW TimeZone` and `RESET TimeZone` to select any IANA name or alias in
+the bundled chrono-tz database (2025b). Lookup ignores case. For example,
+`SET TIME ZONE 'Asia/Kathmandu'` displays modern instants at +05:45.
+Time zone rules come from the server binary and may differ from PostgreSQL
+installations using another release of the time zone database.
 
 ```sql
 SET TIME ZONE 'Europe/Berlin';
@@ -89,11 +93,12 @@ the earlier offset, so the instant displays as 03:30+02 in Berlin and
 Use an explicit offset to choose the other occurrence.
 
 Both types support ISO dates, hours and minutes, optional seconds with
-up to six fractional digits, and optional UTC, Europe/Berlin, Z or numeric
+up to six fractional digits, and optional IANA zone names, Z or numeric
 offsets. A plain timestamp ignores the offset. Use typed literals,
 `CAST` or `::`. Binary results use PostgreSQL microseconds since 2000.
-The tested range covers modern Berlin transitions. Historical offsets,
-other zones, BC dates, infinities, precision modifiers and timestamp
+The tests cover modern transitions in both hemispheres and selected
+historical offsets. POSIX zone specifications, arbitrary abbreviations,
+BC dates, infinities, precision modifiers and timestamp
 bind parameters are outside this subset.
 
 ## Expressions and transactions

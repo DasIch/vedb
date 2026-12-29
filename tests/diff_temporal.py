@@ -1,9 +1,10 @@
-"""Compare Berlin civil time, instants and restart behavior with PG18."""
+"""Compare IANA civil time, instants and restart behavior with PG18."""
 import os
 import random
 import subprocess
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 from psycopg import pq
 from diff_typed import observe
@@ -42,8 +43,69 @@ def compare(pg, db, sql, binary=False):
     return expected[2]
 
 
+def transitions(pg):
+    # Ask the reference server for the local interval skipped or repeated.
+    # Narrow each UTC day containing a change to the first changed minute.
+    query = b"""
+        WITH days AS (
+            SELECT t, extract(timezone FROM t) AS off
+            FROM generate_series(timestamptz '2019-12-31 00:00+00',
+                                 timestamptz '2021-01-01 00:00+00', interval '24 hours') t
+        ), changes AS (
+            SELECT t, off, lag(off) OVER (ORDER BY t) AS prev FROM days
+        )
+        SELECT (first_change AT TIME ZONE 'UTC') + least(off, prev) * interval '1 second',
+               abs(off - prev)::integer
+        FROM changes CROSS JOIN LATERAL (
+            SELECT min(v) AS first_change
+            FROM generate_series(t - interval '24 hours', t, interval '1 minute') v
+            WHERE extract(timezone FROM v) = off
+        ) edge
+        WHERE off <> prev ORDER BY t
+    """
+    result = pg.exec_(query)
+    assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+    for i in range(result.ntuples):
+        yield (datetime.fromisoformat(result.get_value(i, 0).decode()),
+               int(result.get_value(i, 1)))
+
+
+def zone_properties(pg, db, seed):
+    rng = random.Random(seed)
+    names = pg.exec_(b"select name from pg_timezone_names where name like '%/%' and name !~ '^(posix|right)/' order by name")
+    zones = [names.get_value(i, 0).decode() for i in range(names.ntuples)]
+    # Fixed witnesses cover non-hour offsets and the southern half-hour fold.
+    selected = ["Asia/Kathmandu", "Australia/Lord_Howe", "Pacific/Chatham",
+                "America/St_Johns", "America/New_York", "Etc/GMT+5"]
+    selected.extend(rng.sample(zones, 64))
+    for zone in selected:
+        try:
+            assert compare(pg, db, f"set time zone '{zone}'") is None
+            assert compare(pg, db, "show timezone") is None
+            times = [datetime(2020, 1, 1) + timedelta(seconds=rng.randrange(366*86400))]
+            for start, width in transitions(pg):
+                times.extend([start - timedelta(seconds=1),
+                              start + timedelta(seconds=rng.randrange(width)),
+                              start + timedelta(seconds=width)])
+            for t in times:
+                stamp = t.replace(microsecond=rng.randrange(1000000)).isoformat(" ")
+                sql = (f"SELECT timestamp '{stamp}'::timestamptz, "
+                       f"timestamptz '{stamp}Z'::timestamp, "
+                       f"timestamptz '{stamp} {zone}'::text, "
+                       f"timestamptz '{stamp}Z'")
+                check([pg, db], sql, seed)
+                assert compare(pg, db, sql, binary=True) is None
+        except AssertionError as exc:
+            raise AssertionError(f"seed={seed} zone={zone}: {exc}") from exc
+    assert compare(pg, db, "set time zone 'Asia/Kathmandu'") is None
+    assert compare(pg, db, "select timestamptz '1900-01-01 00:00Z', timestamptz '1900-01-01 00:00Z'::text::timestamptz") is None
+    assert compare(pg, db, "set time zone 'UTC'") is None
+    assert compare(pg, db, "select timestamptz '2020-06-02 12:00 Australia/Eucla'") is None
+
+
 def run(pg, data):
     with vedb(data) as db:
+        zone_properties(pg, db, int(os.environ.get("VEDB_ZONE_SEED", "108")))
         for query in ["set time zone 'Europe/Berlin'", "show timezone",
                       "begin", "set local timezone to 'UTC'", "show timezone",
                       "commit", "show timezone", "begin", "reset timezone",
