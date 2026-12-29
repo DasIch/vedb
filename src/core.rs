@@ -100,6 +100,7 @@ pub(crate) struct Core {
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
+    pub(crate) schema_active: bool,
     pub(crate) sequence_active: bool,
     pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
@@ -211,6 +212,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let schema = command.schema();
         let sequence = command.sequence();
         let numeric = command.numeric();
         let updated = matches!(command, Command::Update(..));
@@ -229,6 +231,7 @@ impl Core {
         }
         self.namespace_active |= namespace;
         self.catalog_active |= catalog;
+        self.schema_active |= schema;
         self.sequence_active |= sequence;
         self.numeric_active |= numeric;
         self.update_active |= updated;
@@ -385,6 +388,8 @@ impl Heap {
                     last_commit: None,
                     state: State::Idle,
                     lease: current.lease.clone(),
+                    search_path: current.search_path.clone(),
+                    pending_path: current.pending_path.clone(),
 
                     values: current.values.clone(),
                     ..*current
@@ -422,6 +427,8 @@ impl Heap {
                         state,
                         term: 0,
                         lease: current.lease.clone(),
+                        search_path: current.search_path.clone(),
+                        pending_path: current.pending_path.clone(),
                         values: current.values.clone(),
                         ..*current
                     },

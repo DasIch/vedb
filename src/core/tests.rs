@@ -2453,3 +2453,45 @@ fn grouping_diagnostics_point_to_offending_token() {
         assert_eq!((diagnostic.code, diagnostic.position), (code, position));
     }
 }
+
+#[test]
+fn schema_visibility_and_path_follow_transaction_outcomes_across_restore() {
+    let mut core = Core::default();
+    let mut owner = Session::default();
+    let mut other = Session::default();
+    for sql in [
+        "create table t(v integer)",
+        "insert into t values(1)",
+        "set search_path = east,public",
+    ] {
+        step(&mut core, &mut other, sql).unwrap();
+    }
+    for outcome in ["rollback", "commit"] {
+        for sql in [
+            "begin",
+            "create schema east",
+            "set search_path = east,public",
+            "create table t(v integer)",
+            "insert into t values(2)",
+        ] {
+            step(&mut core, &mut owner, sql).unwrap();
+        }
+        assert_eq!(rows(&core, &owner), [2]);
+        assert_eq!(rows(&core, &other), [1]);
+        step(&mut core, &mut owner, outcome).unwrap();
+        let checkpoint = core.checkpoint(u64::MAX).unwrap();
+        core = Core::restore(core.applied, &checkpoint).unwrap();
+        assert!(core.schema_active);
+        for session in [&owner, &other] {
+            assert_eq!(
+                rows(&core, session),
+                [if outcome == "rollback" { 1 } else { 2 }]
+            );
+        }
+    }
+    step(&mut core, &mut owner, "begin").unwrap();
+    step(&mut core, &mut owner, "set search_path = public").unwrap();
+    assert_eq!(rows(&core, &owner), [1]);
+    step(&mut core, &mut owner, "rollback").unwrap();
+    assert_eq!(rows(&core, &owner), [2]);
+}

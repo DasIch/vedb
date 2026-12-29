@@ -26,11 +26,34 @@ def run(target):
             assert observe(conn, "select v from east.t") == ((23,), [(b"0",)])
             assert observe(conn, "select abs(-1::integer), abs(-1::numeric)") == (
                 (23, 1700), [(b"1", b"1")])
+            assert observe(conn, "select abs(cast(-7 as smallint)), abs(-9::bigint)") == (
+                (21, 20), [(b"7", b"9")])
             assert observe(conn, "select round(null, null)") == ((1700,), [(None,)])
             assert observe(conn, "select generate_series(null, null)") == (b"42725", b"8")
+
+
+def transactional(target):
+    with session(target) as writer, session(target) as reader:
+        for conn in (writer, reader):
+            assert observe(conn, "set search_path = fresh, west") == ((), [])
+        for outcome in ("rollback", "commit"):
+            for sql in ("begin", "create schema fresh", "create table t(v int)",
+                        "insert into t values(42)"):
+                assert observe(writer, sql) == ((), []), sql
+            assert observe(writer, "select v from t") == ((23,), [(b"42",)])
+            assert observe(reader, "select v from t") == ((23,), [(b"1",)])
+            assert observe(writer, outcome) == ((), [])
+            expected = b"42" if outcome == "commit" else b"1"
+            assert observe(reader, "select v from t") == ((23,), [(expected,)])
+        for sql in ("begin", "set search_path to east"):
+            assert observe(reader, sql) == ((), [])
+        assert observe(reader, "select v from t") == ((23,), [(b"0",)])
+        assert observe(reader, "rollback") == ((), [])
+        assert observe(reader, "select v from t") == ((23,), [(b"42",)])
 
 
 if __name__ == "__main__":
     with servers() as targets:
         for target in targets:
             run(target)
+            transactional(target)

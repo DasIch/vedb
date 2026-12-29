@@ -172,6 +172,7 @@ impl<W: Wal> Replica<W> {
             let had_numeric = self.node.core.numeric_active;
             let had_namespace = self.node.core.namespace_active;
 
+            let had_schema = self.node.core.schema_active;
             let had_sequence = self.node.core.sequence_active;
             let had_update = self.node.core.update_active;
             let had_temporal = self.node.core.temporal_active;
@@ -219,6 +220,7 @@ impl<W: Wal> Replica<W> {
                 || !had_catalog && self.node.core.catalog_active
                 || !had_numeric && self.node.core.numeric_active
                 || !had_namespace && self.node.core.namespace_active
+                || !had_schema && self.node.core.schema_active
                 || !had_sequence && self.node.core.sequence_active
                 || !had_update && self.node.core.update_active
                 || !had_temporal && self.node.core.temporal_active
@@ -772,6 +774,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
             | b"VED9"
             | b"VEDC"
             | b"VEDD"
+            | b"VEDF"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

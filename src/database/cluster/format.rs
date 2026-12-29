@@ -9,6 +9,7 @@ const CATALOG: u32 = 1001;
 const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
+const SCHEMA: u32 = 1011;
 const SEQUENCE: u32 = 1008;
 const UPDATE: u32 = 1006;
 const TEMPORAL: u32 = 1007;
@@ -27,6 +28,7 @@ pub(super) struct Rollout {
     numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
+    schema_readers: [Option<(u64, u64)>; 3],
     sequence_readers: [Option<(u64, u64)>; 3],
     update_readers: [Option<(u64, u64)>; 3],
     temporal_readers: [Option<(u64, u64)>; 3],
@@ -84,7 +86,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
+    if catalog_support(msg, SCHEMA) == Some(PROTECTED) {
+        b"VEDF"
+    } else if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
         b"VEDD"
     } else if catalog_support(msg, TEMPORAL) == Some(PROTECTED) {
         b"VEDC"
@@ -138,6 +142,13 @@ impl<W: Wal> Replica<W> {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
         }
+        if cmd.schema()
+            && !core.schema_active
+            && !self.readers_ready(term, &self.rollout.schema_readers)
+        {
+            return false;
+        }
+
         if cmd.sequence()
             && !core.sequence_active
             && !self.readers_ready(term, &self.rollout.sequence_readers)
@@ -212,6 +223,15 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
 
+        let schema = self.node.core.schema_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| crate::core::redo::decode(&e.data).is_ok_and(|cmd| cmd.schema()));
+        msg.mut_unknown_fields().remove(SCHEMA);
+        msg.mut_unknown_fields()
+            .add_varint(SCHEMA, if schema { PROTECTED } else { READER });
+
         let sequence = self.node.core.sequence_active
             || msg
                 .entries
@@ -279,6 +299,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                SCHEMA,
+                self.node.core.schema_active,
+                &mut self.rollout.schema_readers,
             ),
             (
                 SEQUENCE,

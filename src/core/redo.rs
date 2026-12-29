@@ -36,6 +36,9 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn schema(&self) -> bool {
+        matches!(self, Self::Catalog(c,_) if c.qualified())
+    }
     pub(crate) fn sequence(&self) -> bool {
         matches!(self, Self::Reserve(..))
             || matches!(self,Self::Catalog(c,_) if c.descriptor.starts_with("!@"))

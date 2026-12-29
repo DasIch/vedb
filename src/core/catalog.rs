@@ -23,6 +23,9 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    pub(super) fn qualified(&self) -> bool {
+        self.before.contains('.') || self.after.contains('.')
+    }
     pub(crate) fn has_access(&self) -> bool {
         self.edit.is_some()
     }
@@ -74,7 +77,13 @@ impl Change {
         tuple::fields(&row.descriptor)?;
         if [&row.before, &row.after]
             .iter()
-            .any(|name| !name.is_empty() && !sql::typed::identifier(name))
+            .any(|name| !name.is_empty() && !valid_key(name))
+        {
+            return Err(invalid);
+        }
+        if row.before.starts_with('.')
+            || (row.after.starts_with('.')
+                && (!row.before.is_empty() || row.descriptor != "schema"))
         {
             return Err(invalid);
         }
@@ -231,6 +240,12 @@ impl Heap {
         {
             return Err("invalid catalog writer");
         }
+        if let Some((schema, _)) = change.after.split_once('.')
+            && !schema.is_empty()
+            && self.lookup(db, &format!(".{schema}"), writer).is_none()
+        {
+            return Err("unknown schema");
+        }
         if !change.before.is_empty()
             && self.lookup(db, &change.before, writer).is_none_or(|b| {
                 b.relation != relation
@@ -330,4 +345,75 @@ pub(super) fn empty_page(lsn: u64, table: &str, descriptor: &str) -> Page {
         page[offset + 1..offset + 1 + s.len()].copy_from_slice(s.as_bytes());
     }
     page
+}
+
+// Legacy/public keys are bare. A leading dot names a schema root, which
+// inherits the same outcome, checkpoint and replay rules as a table root.
+fn valid_key(key: &str) -> bool {
+    use sql::typed::identifier;
+    match key.split_once('.') {
+        None => identifier(key),
+        Some((schema, name)) => identifier(name) && (schema.is_empty() || identifier(schema)),
+    }
+}
+
+fn relation_key(schema: &str, table: &str) -> String {
+    if schema == "public" {
+        table.into()
+    } else {
+        format!("{schema}.{table}")
+    }
+}
+
+impl Heap {
+    pub(super) fn resolve_relation(
+        &self,
+        session: &Session,
+        name: &str,
+    ) -> Option<(String, &Binding)> {
+        let name = name.to_ascii_lowercase();
+        let find = |key: String| {
+            self.lookup(session.database, &key, session.state.writer())
+                .map(|b| (key, b))
+        };
+        if let Some((schema, table)) = name.split_once('.') {
+            find(relation_key(schema.trim(), table.trim()))
+        } else {
+            session.path().find_map(|s| find(relation_key(s, &name)))
+        }
+    }
+
+    pub(super) fn creation_key(&self, session: &Session, name: &str) -> Result<String, Diagnostic> {
+        let name = name.to_ascii_lowercase();
+        let schema =
+            |s: &str| self.lookup(session.database, &format!(".{s}"), session.state.writer());
+        let (s, table) = if let Some((s, t)) = name.split_once('.') {
+            (s.trim(), t.trim())
+        } else {
+            (
+                session
+                    .path()
+                    .find(|&s| s == "public" || schema(s).is_some())
+                    .ok_or_else(|| schema_error("3F000", "no schema selected"))?,
+                name.as_str(),
+            )
+        };
+        if s != "public" {
+            schema(s)
+                .ok_or_else(|| schema_error("3F000", "unknown schema"))?
+                .check_owner(session)?;
+        }
+        let key = relation_key(s, table);
+        if key.len() > 63 || !valid_key(&key) {
+            return Err(schema_error("54000", "invalid or oversized relation key"));
+        }
+        Ok(key)
+    }
+}
+fn schema_error(code: &'static str, message: &'static str) -> Diagnostic {
+    Diagnostic {
+        code,
+        message,
+        position: 0,
+    }
 }

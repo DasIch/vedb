@@ -2,6 +2,7 @@ use super::*;
 pub(super) enum Bound {
     Reserve(Relation, i64, i64),
     Lock,
+    SearchPath(String),
     Timeout(u32, bool),
     Zone(Option<chrono_tz::Tz>, bool),
     ResetTimeout,
@@ -45,7 +46,8 @@ impl Heap {
         let owner = session.state.writer();
         let mut resolve = |table: sql::Span, usage: Usage| {
             let binding = self
-                .lookup(database, &query[table.clone()].to_ascii_lowercase(), owner)
+                .resolve_relation(session, &query[table.clone()])
+                .map(|(_, b)| b)
                 .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
                 .clone();
             if binding.descriptor.starts_with("!@0/") {
@@ -69,7 +71,9 @@ impl Heap {
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
-            Statement::Database(..)
+            Statement::SearchPath(path) => Bound::SearchPath(path),
+            Statement::Schema(_)
+            | Statement::Database(..)
             | Statement::Access(..)
             | Statement::Drop(..)
             | Statement::Rename(..)
@@ -167,7 +171,7 @@ impl Heap {
             }
             Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
             Statement::Scan(Some(t), select) => {
-                let name = &query[t.clone()];
+                let name = query[t.clone()].rsplit('.').next().unwrap().trim();
                 let (_, pages, last, binding) = resolve(t, Usage::Read)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.
@@ -215,8 +219,29 @@ impl Heap {
                 query[t].to_ascii_lowercase(),
                 create,
             )?),
+            Statement::Schema(t) => {
+                let schema = query[t].to_ascii_lowercase();
+                let after = format!(".{schema}");
+                if schema == "public" || self.lookup(database, &after, owner).is_some() {
+                    return Err(error("42P06", "schema already exists"));
+                }
+                if schema.starts_with("pg_") {
+                    return Err(error("42939", "reserved schema name"));
+                }
+                if after.len() > 63 {
+                    return Err(error("54000", "schema key too long"));
+                }
+                Bound::Catalog(Change {
+                    relation: Relation(database, self.pages.len()),
+                    edit: session.role.map(Edit::Owner),
+                    expected_version: 0,
+                    before: String::new(),
+                    after,
+                    descriptor: "schema".into(),
+                })
+            }
             Statement::Create(t, c, seq) => {
-                let after = query[t.clone()].to_ascii_lowercase();
+                let after = self.creation_key(session, &query[t.clone()])?;
                 if self.lookup(database, &after, owner).is_some() {
                     return Err(sql::diagnostic(query, &t, "42P07", "table already exists"));
                 }
@@ -230,10 +255,11 @@ impl Heap {
                 })
             }
             Statement::Access(access) => {
-                let table = query[access.table.clone()].to_ascii_lowercase();
-                let binding = self.lookup(database, &table, owner).ok_or_else(|| {
-                    sql::diagnostic(query, &access.table, "42P01", "unknown table")
-                })?;
+                let (table, binding) = self
+                    .resolve_relation(session, &query[access.table.clone()])
+                    .ok_or_else(|| {
+                        sql::diagnostic(query, &access.table, "42P01", "unknown table")
+                    })?;
                 if binding.descriptor.starts_with("!@0/") {
                     return Err(error("42809", "not a table"));
                 }
@@ -247,9 +273,8 @@ impl Heap {
                 })
             }
             Statement::Rename(ref t, _) | Statement::Drop(ref t) => {
-                let before = query[t.clone()].to_ascii_lowercase();
-                let binding = self
-                    .lookup(database, &before, owner)
+                let (before, binding) = self
+                    .resolve_relation(session, &query[t.clone()])
                     .ok_or_else(|| sql::diagnostic(query, t, "42P01", "unknown table"))?;
                 if binding.descriptor.starts_with("!@0/") {
                     return Err(error("42809", "not a table"));
@@ -258,6 +283,12 @@ impl Heap {
                 let mut after = String::new();
                 if let Statement::Rename(_, new) = syntax.statement {
                     after = query[new.clone()].to_ascii_lowercase();
+                    if let Some((schema, _)) = before.split_once('.') {
+                        after = format!("{schema}.{after}");
+                        if after.len() > 63 {
+                            return Err(error("54000", "relation key too long"));
+                        }
+                    }
                     if self.lookup(database, &after, owner).is_some() {
                         return Err(sql::diagnostic(
                             query,

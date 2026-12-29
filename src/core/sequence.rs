@@ -201,7 +201,10 @@ impl Values {
 
 impl Heap {
     pub(super) fn sequence(&self, session: &Session, name: &str) -> Result<Relation, Diagnostic> {
-        let lookup = |key: &str| self.lookup(session.database, key, session.state.writer());
+        let lookup = |key: &str| {
+            self.resolve_relation(session, key)
+                .map(|(_, binding)| binding)
+        };
         if let Some(binding) = lookup(name) {
             if self
                 .sequences

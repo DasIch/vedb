@@ -57,10 +57,21 @@ impl Query {
     /// through the ordinary statement gate after any wait.
     pub fn lock_action(&self, explicit_transaction: bool) -> Option<Action> {
         use Statement::*;
+        // Until lock admission resolves catalog identities, use the same
+        // conservative key for all spellings of a relation.
+        let key = |span: super::Span| {
+            self.sql[span]
+                .rsplit('.')
+                .next()
+                .unwrap()
+                .trim()
+                .to_ascii_lowercase()
+        };
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
-            Create(t, ..) => return Some(Action::Reserve(None, self.sql[t].to_ascii_lowercase())),
+            Schema(s) => return Some(Action::Reserve(None, format!(".{}", key(s)))),
+            Create(t, ..) => return Some(Action::Reserve(None, key(t))),
             Access(a) => (
                 a.table,
                 if matches!(a.operation, super::Operation::Owner) {
@@ -75,19 +86,17 @@ impl Query {
             Drop(t) => (t, Mode::AccessExclusive, false),
             Rename(t, new) => {
                 return Some(Action::Reserve(
-                    Some(self.sql[t].to_ascii_lowercase()),
+                    Some(key(t)),
                     self.sql[new].to_ascii_lowercase(),
                 ));
             }
             Join(join) => {
-                return Some(Action::Join(
-                    join.tables.map(|span| self.sql[span].to_ascii_lowercase()),
-                ));
+                return Some(Action::Join(join.tables.map(key)));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),
             Update(t, ..) => {
                 return Some(Action::Update(
-                    self.sql[t].to_ascii_lowercase(),
+                    key(t),
                     Self {
                         probe: true,
                         ..self.clone()
@@ -99,11 +108,7 @@ impl Query {
             Blockers(pid) => return Some(Action::Blockers(pid)),
             _ => return None,
         };
-        Some(Action::Acquire(
-            self.sql[table].to_ascii_lowercase(),
-            mode,
-            nowait,
-        ))
+        Some(Action::Acquire(key(table), mode, nowait))
     }
 
     pub fn with_lock_grant(mut self) -> Self {
