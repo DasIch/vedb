@@ -2818,3 +2818,35 @@ fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
         );
     }
 }
+
+#[test]
+fn expired_snapshot_discards_uncommitted_search_path() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for q in [
+        "create schema east",
+        "set search_path = east",
+        "create table t(v int)",
+        "insert into t values(7)",
+        "begin isolation level repeatable read",
+        "select v from t",
+        "set search_path = public",
+    ] {
+        step(&mut core, &mut s, q).unwrap();
+    }
+    let bytes = core.checkpoint(core.checkpoint_size()).unwrap();
+    let mut restarted = Core::restore(core.applied, &bytes).unwrap();
+    assert_eq!(
+        step(&mut restarted, &mut s, "select v from t")
+            .err()
+            .unwrap()
+            .code,
+        "08003"
+    );
+    assert_eq!(
+        step(&mut restarted, &mut s, "select v from t")
+            .unwrap()
+            .collect_rows(),
+        [7]
+    );
+}

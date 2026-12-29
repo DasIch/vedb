@@ -398,7 +398,7 @@ impl Heap {
                     state: State::Idle,
                     lease: current.lease.clone(),
                     search_path: current.search_path.clone(),
-                    pending_path: current.pending_path.clone(),
+                    pending_path: None,
 
                     values: current.values.clone(),
                     ..*current
