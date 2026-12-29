@@ -101,6 +101,48 @@ including duplicates, until a read rules them out. PostgreSQL supplies
 expected errors and protocol behavior. Transactions can overlap, but
 calls run one at a time. These checks cover primary Read Committed reads.
 
+### Three-voter COMMIT schedules
+
+Run the fixed interruptions and oracle controls, generate histories, then
+replay one action list without Hegel. Use a fresh JSONL path.
+
+```sh
+cargo test --locked --lib schedules::commit -- --skip generated_commits
+VEDB_BUILD=$(git rev-parse HEAD) VEDB_SIM_HISTORY=target/voters.jsonl \
+  HEGEL_SEED=146 HEGEL_TEST_CASES=2000 cargo test --locked --lib schedules::commit -- --test-threads=1
+python3 tests/history.py target/voters.jsonl
+VEDB_RAFT_ACTIONS='[256,260,257,256,266,258]' cargo test --locked --lib generated_commits -- --nocapture
+```
+
+Hegel shrinks the list on failure. Copy the reported `HEGEL_SEED` and
+`VEDB_RAFT_ACTIONS` into the replay command. The failure includes the
+observed SQL events and remaining row multisets. Replay uses virtual ticks,
+fixed election deadlines and intact simulated disks. Each generated run
+starts just after the leader persists COMMIT for rows 1 and 2, before a
+peer receives it. Row 42 was already acknowledged.
+
+| Actions | Effect |
+| --- | --- |
+| 0–23 | Tick voter slot `action % 3` from one to eight times |
+| 24–26, 27 | Isolate one slot, heal |
+| 28–30, 31–33 | Crash or restart slot `action % 3` |
+| 34–255 | Deliver queue offset `(action - 34) % length` when available |
+| 256, 257 | Disconnect the COMMIT caller, drain queued traffic |
+| 258, 259, 260 | Recover and do a fresh primary read, take one writer step, or advance through COMMIT proposal |
+| 261–263 | Toggle deferred follower application by slot |
+| 264 | Receive the next message and leave persistence for a later drive |
+| 265, 266 | Run 30 rounds, optionally crashing the leader first with 266 |
+| 267 | Deliver a held reply |
+
+Recovery heals links, restarts stopped voters and resumes application.
+It allows 80 rounds to settle an outstanding request and find a single
+leader. Each run ends with a fresh read, a successful transaction and
+another fresh read. Repeated pairs test duplicate counts. The client
+oracle only sees SQL and replies. Separate assertions check the request
+entry and the stronger interruption points in the
+[fixed witness comparison](../specs/commit/README.md#witnesses-and-deterministic-test-mapping).
+The Rust tests run independently of TLC.
+
 ## Cluster tests
 
 - `cargo build --locked && python3 tests/election.py` exercises replica lag,

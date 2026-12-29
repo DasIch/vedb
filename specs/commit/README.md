@@ -86,7 +86,20 @@ both reads, separated by `CrashB` and `RestartB`.
 `NoReplacement` reaches a live A with the old request pending after applying
 a different entry at its target. `NoIsolatedProposal` reaches an isolated A
 with only its own durable copy. All seven searches found witnesses.
-The deterministic Rust cases in #146 are still pending comparison.
+The [Rust failovers test](../../src/database/cluster/tests/schedules/commit.rs)
+checks the same five pairs of primary reads after A catches up and after
+B restarts and wins again. The two uncertain cases branch at disconnect
+before B flushes. Only the surviving case delivers the append to B before
+A crashes. The client oracle permits either complete outcome until a
+read resolves it. The fixed assertions additionally enforce the row bags
+in the table. The Rust admission barrier adds a log position before COMMIT,
+so tests identify the proposal by its actual term and index.
+
+`displaced_request` covers the local-only proposal in `NoIsolatedProposal`
+and the overwritten target in `NoReplacement`. It holds an old barrier
+response across B's election and delays A's request check until A applies
+the replacement. The request must be fenced. See the
+[run and replay commands](../../docs/testing.md#three-voter-commit-schedules).
 
 ## Negative controls
 
