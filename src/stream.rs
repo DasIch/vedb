@@ -12,9 +12,9 @@ pub(super) async fn query(
     let result = locks
         .execute(conn, &db, state, sql.into(), cancel.clone(), false)
         .await;
-    let mut _sort = None;
+    let mut _workspace = None;
     let result = result.and_then(|set| {
-        _sort = extended::sort_credit(pool, &set).inspect_err(|_| state.fail())?;
+        _workspace = extended::workspace_credit(pool, &set).inspect_err(|_| state.fail())?;
         Ok(set)
     });
     if state.status() == b'I' && !result.as_ref().is_ok_and(|set| set.is_scan()) {

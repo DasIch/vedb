@@ -795,6 +795,16 @@ impl Plan {
         Ok(())
     }
 
+    pub(crate) fn group_bytes(&self) -> u32 {
+        // Two 128-entry directories with 32 KiB of key data each,
+        // 80 KiB of merge heads, record scratch and run bookkeeping.
+        if self.groups.is_some() && self.limit != 0 {
+            320 * 1024
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn flush_groups(&mut self) -> Result<(), Diagnostic> {
         if let Some(groups) = &mut self.groups {
             groups.flush()?;
