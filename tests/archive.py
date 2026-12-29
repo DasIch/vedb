@@ -478,6 +478,33 @@ def disaster_recovery():
         listing = ET.fromstring(s3("GET", "?prefix=17/14/"))
         return {key.text: s3("GET", "/" + key.text) for key in listing.iterfind(".//{*}Key")}
 
+    # Both tombstones follow the base. The first is rolled back, and the
+    # second deletes a relocated row on the same home page.
+    env.update(VEDB_ARCHIVE_HISTORY="21")
+    Path("deletes").mkdir()
+    indexed = "SELECT answer FROM numbers WHERE answer>=1 ORDER BY answer"
+    heap = "SELECT answer FROM numbers WHERE answer+0>=1 ORDER BY answer"
+    with quorum("deletes", "17", "21", True) as client:
+        base = cut("CREATE TABLE numbers (answer integer)",
+                   "INSERT INTO numbers VALUES (1)", "INSERT INTO numbers VALUES (2)")
+        inspect("archive-backup", base, "8388608")
+        assert sql("BEGIN", "DELETE FROM numbers WHERE answer=1", indexed, "ROLLBACK") == "2\n"
+        before = cut("UPDATE numbers SET answer=3 WHERE answer=2")
+        assert sql(indexed) == sql(heap) == "1\n3\n"
+        after = cut("BEGIN", "DELETE FROM numbers WHERE answer=3", "COMMIT")
+        leader = servers[client[-1]]
+        leader.terminate()
+        leader.wait()
+        client = primary()
+        assert sql(indexed) == sql(heap) == "1\n"
+    for target, expected in [(before, "1\n3\n"), (after, "1\n")]:
+        root = "delete-" + target
+        result = inspect("archive-restore", base, target, root, peers)
+        ids = dict(field.split("=") for field in result.split())
+        assert ids["position"] == target and ids["open"] == "0"
+        with quorum(root, ids["cluster"], ids["history"]) as client:
+            assert sql(indexed) == sql(heap) == expected
+
     clock = Path("clock").resolve()
     t = 1700000000000000
     env.update(VEDB_ARCHIVE_HISTORY="15", VEDB_TEST_CLOCK=str(clock))
