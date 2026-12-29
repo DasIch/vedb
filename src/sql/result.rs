@@ -36,8 +36,22 @@ impl ResultSet {
         self.relation == current.relation
     }
 
+    /// Capture the listener-local view after ordinary admission and binding.
+    pub fn observe(
+        &mut self,
+        snapshot: impl FnOnce(super::View) -> Result<Vec<Row>, Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        if let crate::core::Rows::View(view, _, rows) = &mut self.rows {
+            *rows = snapshot(*view)?.into_iter();
+        }
+        Ok(())
+    }
+
     pub fn is_scan(&self) -> bool {
-        matches!(self.rows, crate::core::Rows::Scan(_))
+        matches!(
+            self.rows,
+            crate::core::Rows::Scan(_) | crate::core::Rows::View(..)
+        )
     }
 
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
@@ -92,6 +106,27 @@ impl ResultSet {
                 } else {
                     0
                 }
+            }
+            Rows::View(_, plan, rows) => {
+                let mut n = 0;
+                for input in rows.by_ref().take(128) {
+                    if let Some(row) = plan.project(&input)? {
+                        buffer[n] = row;
+                        n += 1;
+                        if n == buffer.len() {
+                            break;
+                        }
+                    }
+                }
+                if n == 0 {
+                    if rows.len() != 0 {
+                        return Ok(None);
+                    }
+                    self.tag = format!("SELECT {}", self.returned);
+                    self.rows = Rows::Empty;
+                }
+                self.returned += n;
+                n
             }
             Rows::Single(value) => {
                 buffer[0] = std::mem::take(value);

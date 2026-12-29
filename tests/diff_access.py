@@ -38,6 +38,55 @@ def compare(pg, clients, sql, *, prepared=False):
     return expected[2]
 
 
+
+def diagnose(endpoint, holder, waiter, observer, restricted):
+    from diff_locks import finish, send, run
+
+    def rows(conn, query):
+        result = conn.exec_params(query.encode(), [])
+        assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+        return [tuple(result.get_value(i, j) for j in range(result.nfields))
+                for i in range(result.ntuples)]
+
+    def locks(conn, pid):
+        return rows(conn, f"SELECT mode, granted FROM pg_catalog.pg_locks "
+                          f"WHERE locktype='relation' AND pid={pid}")
+
+    def activity(conn, pid):
+        row, = rows(conn, f"SELECT usename, state, wait_event_type, wait_event, query "
+                          f"FROM pg_stat_activity WHERE pid={pid}")
+        return row
+
+    a, b = holder.backend_pid, waiter.backend_pid
+    assert run(holder, "BEGIN") == b"BEGIN"
+    assert run(holder, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE") == b"LOCK TABLE"
+    send(waiter, "SELECT * FROM t", True)
+    try:
+        wait(lambda: locks(observer, b) == [(b"AccessShareLock", b"f")])
+        assert locks(observer, a) == [(b"AccessExclusiveLock", b"t")]
+        assert activity(observer, b)[1:4] == (b"active", b"Lock", b"relation")
+        # A stock psql client must be able to identify the waiter without a join.
+        result = subprocess.check_output(
+            ["psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+             "-d", endpoint + " user=postgres dbname=postgres",
+             "-c", f"SELECT pid FROM pg_locks WHERE NOT granted AND pid={b}",
+             "-c", f"SELECT wait_event FROM pg_stat_activity WHERE pid={b}"],
+            timeout=10)
+        assert result.splitlines() == [str(b).encode(), b"relation"], result
+        data = [(activity(conn, a), activity(conn, b), locks(conn, a), locks(conn, b))
+                for conn in [observer, restricted]]
+    finally:
+        cancel = waiter.cancel_conn()
+        cancel.blocking()
+        cancel.finish()
+    assert finish(waiter) == b"57014"
+    assert not locks(observer, b)
+    assert locks(observer, a) == [(b"AccessExclusiveLock", b"t")]
+    assert run(holder, "COMMIT") == b"COMMIT"
+    assert not locks(observer, a)
+    return data
+
+
 def exercise(root, postgres, connections):
     def connect(target, user, database="postgres"):
         conn = pq.PGconn.connect(f"{target} user={user} dbname={database} connect_timeout=3".encode())
@@ -116,6 +165,9 @@ def exercise(root, postgres, connections):
         assert compare(pg_owner, [owner], b"REVOKE ALL ON t FROM reader") is None
     assert compare(pg_owner, [owner], b"GRANT SELECT ON TABLE t TO reader") is None
     catch_up()
+    expected = diagnose(postgres, pg_owner, pg_reader, pg, connect(postgres, "app"))
+    actual = diagnose(target(leader), owner, readers[0], admin, connect(target(leader), "app"))
+    assert actual == expected, (actual, expected)
     for conn in [pg_reader, *readers]:
         assert conn.prepare(b"scan", scan).status == pq.ExecStatus.COMMAND_OK
     assert compare(pg_reader, readers, scan, prepared=True) is None

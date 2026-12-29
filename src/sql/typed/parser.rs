@@ -224,7 +224,31 @@ impl Parser<'_> {
             };
             Ok(Some((expr, alias)))
         })?;
+        let mut view = None;
         let table = if self.take("from") {
+            // Keep same-named user tables reachable via public.<name>.
+            let schema = if self.words.get(self.at + 1) == Some(&".")
+                && matches!(self.peek(), "pg_catalog" | "public")
+            {
+                self.at += 2;
+                Some(self.words[self.at - 2])
+            } else {
+                None
+            };
+            view = match self.peek() {
+                _ if schema == Some("public") => None,
+                "pg_stat_activity" => Some(View::Activity),
+                "pg_locks" => Some(View::Locks),
+                _ if schema.is_some() => {
+                    return Err(diagnostic(
+                        self.sql,
+                        &self.span(),
+                        "42P01",
+                        "unknown system view",
+                    ));
+                }
+                _ => None,
+            };
             Some(self.ident()?)
         } else {
             None
@@ -234,7 +258,11 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Statement::Scan(table, Select { projection, filter }))
+        let select = Select { projection, filter };
+        Ok(match view {
+            Some(view) => Statement::View(view, select),
+            None => Statement::Scan(table, select),
+        })
     }
 }
 

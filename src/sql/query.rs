@@ -63,6 +63,7 @@ impl Query {
             Statement::Lock(..) => (Kind::Lock, None),
             Statement::ResetTimeout | Statement::Timeout(..) => (Kind::Setting, None),
             Statement::ShowTimeout
+            | Statement::View(..)
             | Statement::Blockers(_)
             | Statement::Scan(..)
             | Statement::HeapStats
@@ -107,6 +108,13 @@ impl Query {
         ))
     }
 
+    pub fn text(&self) -> &str {
+        &self.sql
+    }
+
+    pub fn observes_listener(&self) -> bool {
+        parse(&self.sql).is_ok_and(|s| matches!(s.statement, Statement::View(..)))
+    }
     pub fn references_relation(&self) -> bool {
         parse(&self.sql).is_ok_and(|s| {
             matches!(

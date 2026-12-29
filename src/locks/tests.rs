@@ -31,7 +31,21 @@ fn wait_chain(tc: TestCase) {
         Deadlock
     );
     assert!(graph.release(Owner(victim)));
+    let snapshot = |graph: &Graph| {
+        graph
+            .snapshot(vedb::sql::View::Locks, &Session::default(), scope)
+            .unwrap()
+    };
+    let rows = snapshot(&graph);
+    assert_eq!(rows.len(), 2 * (n - 1) as usize);
     for j in 1..n {
+        use vedb::sql::Scalar::*;
+        let pid = (victim + j) % n;
+        for (relation, granted) in [(pid, true), ((pid + 1) % n, false)] {
+            assert!(rows.iter().any(|r| r[1] == Text(key(relation).1)
+                && r[2] == Integer(pid.into())
+                && r[4] == Bool(granted)));
+        }
         let i = (victim + n - j) % n;
         assert_eq!(
             graph.acquire(Owner(i), &key((i + 1) % n), AccessShare),
@@ -39,6 +53,7 @@ fn wait_chain(tc: TestCase) {
         );
         assert!(graph.release(Owner(i)));
     }
+    assert!(snapshot(&graph).is_empty());
 }
 
 #[test]
@@ -184,6 +199,11 @@ async fn schedule(extended: bool) {
     let mut a = Client::connect(addr, extended).await;
     let mut b = Client::connect(addr, extended).await;
     let mut observer = Client::connect(addr, extended).await;
+    assert_eq!(
+        a.query("CREATE TABLE pg_locks(v int)").await,
+        "CREATE TABLE"
+    );
+    assert_eq!(a.query("SELECT v FROM public.pg_locks").await, "SELECT 0");
     assert_eq!(a.query("BEGIN").await, "BEGIN");
     assert_eq!(a.query("CREATE TABLE c(v int)").await, "CREATE TABLE");
     assert_eq!(b.query("SELECT * FROM c").await, "42P01");
@@ -192,6 +212,37 @@ async fn schedule(extended: bool) {
     assert_eq!(a.query("ALTER TABLE c RENAME TO d").await, "ALTER TABLE");
     b.start("SELECT * FROM c").await;
     observer.wait_for(b.pid, &a.pid.to_string()).await;
+    let check = |column: &str, view: &str, pid: u32| {
+        format!("SELECT {column} FROM pg_catalog.{view} WHERE pid={pid}")
+    };
+    for (column, pid, expected) in [
+        ("state", a.pid, "idle in transaction"),
+        ("wait_event", b.pid, "relation"),
+        ("query", b.pid, "SELECT * FROM c"),
+        ("usename", a.pid, "postgres"),
+    ] {
+        assert_eq!(
+            observer
+                .query(&check(column, "pg_stat_activity", pid))
+                .await,
+            expected
+        );
+    }
+    for (column, pid, expected) in [
+        ("mode", a.pid, "AccessExclusiveLock"),
+        ("granted", b.pid, "f"),
+        ("granted", a.pid, "t"),
+        ("vedb_relation", a.pid, "c"),
+    ] {
+        assert_eq!(
+            observer.query(&check(column, "pg_locks", pid)).await,
+            expected
+        );
+    }
+    assert_eq!(
+        observer.query("SELECT * FROM pg_catalog.unknown").await,
+        "42P01"
+    );
     assert_eq!(a.query("COMMIT").await, "COMMIT");
     assert_eq!(b.finish().await, "42P01");
     assert_eq!(b.query("DROP TABLE d").await, "DROP TABLE");
@@ -209,6 +260,12 @@ async fn schedule(extended: bool) {
     assert_eq!(b.query("reset lock_timeout").await, "RESET");
     b.start("update u set v=3 where v=1").await;
     observer.wait_for(b.pid, &a.pid.to_string()).await;
+    assert_eq!(
+        observer
+            .query("SELECT pid FROM pg_locks WHERE NOT granted")
+            .await,
+        "SELECT 0"
+    );
     assert_eq!(a.query("commit").await, "COMMIT");
     assert_eq!(b.finish().await, "UPDATE 0");
     assert_eq!(b.query("update u set v=1 where v=5").await, "UPDATE 1");
@@ -243,6 +300,14 @@ async fn schedule(extended: bool) {
     let pid = b.pid;
     drop(b);
     observer.wait_for(pid, "").await;
+    assert_eq!(
+        observer.query(&check("pid", "pg_stat_activity", pid)).await,
+        "SELECT 0"
+    );
+    assert_eq!(
+        observer.query(&check("pid", "pg_locks", pid)).await,
+        "SELECT 0"
+    );
     assert_eq!(a.query("COMMIT").await, "COMMIT");
     task.abort();
 }
@@ -379,4 +444,61 @@ async fn unauthorized_locks_do_not_enter_the_queue() {
             other.release();
         }
     }
+}
+
+#[test]
+fn observation_masks_before_projection_and_excludes_other_epochs() {
+    use vedb::{
+        RoleId,
+        sql::{Scalar::*, View},
+    };
+    let mut graph = Graph::default();
+    let scope = Scope(DatabaseId::default(), None);
+    let stale = Scope(scope.0, Some((4, 1)));
+    let user = Session::default().authenticated(RoleId::new(1).unwrap());
+    let other = Session::default().authenticated(RoleId::new(2).unwrap());
+    let admin = Session::default().administrator(RoleId::new(3).unwrap());
+    graph.register(Owner(1), &user, "one".into());
+    graph.register(Owner(2), &other, "two".into());
+    let query = format!("{}ö", "a".repeat(255));
+    graph.active(Owner(1), scope, &query);
+    graph.active(Owner(2), stale, "stale");
+    let inspect = |who: &Session| graph.snapshot(View::Activity, who, scope).unwrap();
+    let mine = inspect(&user);
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0][5], Text("a".repeat(255)));
+    assert_eq!(inspect(&admin), mine);
+    assert_eq!(
+        inspect(&other)[0],
+        vec![
+            Integer(1),
+            Text("one".into()),
+            Null,
+            Null,
+            Null,
+            Text("<insufficient privilege>".into())
+        ]
+    );
+    graph.acquire(Owner(2), &Key(stale, "a".into()), Mode::Share);
+    graph.acquire(Owner(1), &Key::reservation(scope, "new"), Mode::Share);
+    assert!(
+        graph
+            .snapshot(View::Locks, &other, scope)
+            .unwrap()
+            .is_empty()
+    );
+    for id in 3..6 {
+        for n in 0..128 {
+            graph.acquire(Owner(id), &Key(scope, n.to_string()), Mode::AccessShare);
+        }
+    }
+    assert_eq!(
+        graph.snapshot(View::Locks, &admin, scope).unwrap_err().code,
+        "54000"
+    );
+    graph.disconnect(Owner(5));
+    assert_eq!(
+        graph.snapshot(View::Locks, &admin, scope).unwrap().len(),
+        256
+    );
 }

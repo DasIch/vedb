@@ -1,7 +1,10 @@
 //! One deterministic wait-for graph per listener. A backend can have only
 //! one active transaction and one outstanding request at any instant.
 use std::collections::{BTreeMap, BTreeSet};
-use vedb::{DatabaseId, sql::Mode};
+use vedb::{
+    DatabaseId, RoleId, Session,
+    sql::{Diagnostic, Mode, Row, Scalar, View},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Scope(pub DatabaseId, pub Option<(u64, u64)>);
@@ -10,6 +13,11 @@ pub struct Scope(pub DatabaseId, pub Option<(u64, u64)>);
 pub struct Key(pub Scope, pub String);
 
 impl Key {
+    fn is_relation(&self) -> bool {
+        // Exclude the private name reservations and UPDATE row keys.
+        !self.1.starts_with(['#', '@'])
+    }
+
     // '#' cannot start a supported SQL identifier.
     pub fn reservation(scope: Scope, name: &str) -> Self {
         Self(scope, format!("#{name}"))
@@ -21,6 +29,7 @@ pub struct Owner(pub u32);
 
 #[derive(Default)]
 pub struct Graph {
+    sessions: BTreeMap<Owner, Activity>,
     held: BTreeMap<Owner, BTreeMap<Key, Vec<Mode>>>,
     queue: Vec<(Owner, Key, Mode)>,
 }
@@ -126,5 +135,138 @@ impl Graph {
         let before = self.queue.len();
         self.queue.retain(|(id, ..)| *id != owner);
         self.held.remove(&owner).is_some() || self.queue.len() != before
+    }
+}
+
+struct Activity {
+    scope: Scope,
+    role: Option<RoleId>,
+    user: String,
+    state: &'static str,
+    query: String,
+}
+
+impl Graph {
+    pub fn register(&mut self, owner: Owner, state: &Session, user: String) {
+        let (database, epoch) = state.lock_scope();
+        self.sessions.insert(
+            owner,
+            Activity {
+                scope: Scope(database, epoch),
+                role: state.role(),
+                user,
+                state: "idle",
+                query: String::new(),
+            },
+        );
+    }
+
+    pub fn active(&mut self, owner: Owner, scope: Scope, sql: &str) {
+        if let Some(session) = self.sessions.get_mut(&owner) {
+            session.scope = scope;
+            session.state = "active";
+            session.query.clear();
+            session.query.push_str(&sql[..sql.floor_char_boundary(256)]);
+        }
+    }
+
+    pub fn idle(&mut self, owner: Owner, state: &Session) {
+        if let Some(session) = self.sessions.get_mut(&owner) {
+            session.state = match state.status() {
+                b'T' => "idle in transaction",
+                b'E' => "idle in transaction (aborted)",
+                _ => "idle",
+            };
+        }
+    }
+
+    pub fn disconnect(&mut self, owner: Owner) -> bool {
+        self.sessions.remove(&owner);
+        self.release(owner)
+    }
+
+    // Freeze a single graph observation. Mask before evaluating any user
+    // expression, including predicates on columns omitted from the output.
+    pub fn snapshot(
+        &self,
+        view: View,
+        observer: &Session,
+        scope: Scope,
+    ) -> Result<Vec<Row>, Diagnostic> {
+        use Scalar::*;
+        let pid = |id: Owner| Integer(id.0.into());
+        let mut rows = Vec::new();
+        match view {
+            View::Activity => {
+                for (&owner, session) in &self.sessions {
+                    if session.scope != scope {
+                        continue;
+                    }
+                    let visible = observer.can_inspect(session.role);
+                    let (kind, event) = if !visible {
+                        (Null, Null)
+                    } else if self
+                        .queue
+                        .iter()
+                        .any(|(id, key, _)| *id == owner && key.0 == scope && key.is_relation())
+                    {
+                        (Text("Lock".into()), Text("relation".into()))
+                    } else if session.state != "active" {
+                        (Text("Client".into()), Text("ClientRead".into()))
+                    } else {
+                        (Null, Null)
+                    };
+                    rows.push(vec![
+                        pid(owner),
+                        Text(session.user.clone()),
+                        if visible {
+                            Text(session.state.into())
+                        } else {
+                            Null
+                        },
+                        kind,
+                        event,
+                        Text(if visible {
+                            session.query.clone()
+                        } else {
+                            "<insufficient privilege>".into()
+                        }),
+                    ]);
+                }
+            }
+            View::Locks => {
+                let mut record = |owner: Owner, key: &Key, mode: Mode, granted: bool| {
+                    if key.0 != scope || !key.is_relation() {
+                        return Ok(());
+                    }
+                    if rows.len() == 256 {
+                        return Err(Diagnostic {
+                            code: "54000",
+                            message: "lock snapshot exceeds 256 rows",
+                            position: 0,
+                        });
+                    }
+                    rows.push(vec![
+                        Text("relation".into()),
+                        Text(key.1.clone()),
+                        pid(owner),
+                        Text(format!("{mode:?}Lock")),
+                        Bool(granted),
+                    ]);
+                    Ok(())
+                };
+                for (&owner, tables) in &self.held {
+                    for (key, modes) in tables {
+                        for &mode in modes {
+                            record(owner, key, mode, true)?;
+                        }
+                    }
+                }
+                for (owner, key, mode) in &self.queue {
+                    record(*owner, key, *mode, false)?;
+                }
+            }
+        }
+        Ok(rows)
     }
 }

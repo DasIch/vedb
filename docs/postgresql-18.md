@@ -221,6 +221,40 @@ the listener and primary admission epoch. Replica sessions can explicitly
 request only ACCESS SHARE or ROW SHARE. After failover, reconnect and restart
 the transaction.
 
+### Inspect a blocked table lock
+
+Open psql on the same SQL listener and database as the blocked client. Match
+the backend PID in the two results. A false `granted` marks a waiter. Check
+`vedb_blocking_pids` for the actual blockers, including earlier waiters.
+
+```sql
+SELECT pid, vedb_relation, mode, granted FROM pg_locks;
+SELECT pid, usename, state, wait_event_type, wait_event, query
+FROM pg_stat_activity WHERE wait_event_type = 'Lock';
+```
+
+These views cover the current database incarnation and admission epoch.
+Each statement takes a separate snapshot, at Bind for an extended query.
+A suspended portal keeps its original rows. Requery to see cancellation,
+commit or disconnect. Use `pg_catalog.` to qualify either view and `public.`
+to read a user table with the same name.
+
+* `pg_locks` lists granted and waiting table locks with `locktype='relation'`.
+  The VEDB extension `vedb_relation` gives the lock key as a table name.
+  Relation OIDs, row waits and private name reservations are outside this
+  subset. More than 256 table locks before filtering returns `54000`.
+* `pg_stat_activity` reports up to 128 client sessions. PIDs are int4,
+  `granted` is boolean and other fields including `usename` use text.
+  `query` shows up to 256 UTF-8 bytes of the current or last dispatched
+  statement. Sessions awaiting a new query report a client read wait.
+  Table waiters show `Lock` and `relation`.
+* All observers see table locks, PIDs and login names. Administrators and
+  sessions of the same role see full activity. Other roles see NULL state
+  and wait fields and `<insufficient privilege>` for query text. On a
+  listener without authentication all clients share access to activity,
+  including SQL literals. Backend identities and query text stay local
+  to SQL and never become telemetry dimensions.
+
 ## Prepared statements
 
 Parse one statement at a time. Bind one `int4` as decimal text,

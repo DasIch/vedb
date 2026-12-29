@@ -29,7 +29,7 @@ impl Heap {
         let mut result = ResultSet::empty();
         let mut column = None;
         match &statement {
-            Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
+            Bound::Scan(_, _, _, _, plan) | Bound::View(_, plan) | Bound::Single(plan) => {
                 result.fields = plan.output.clone();
                 if let Bound::Scan(table, ..) = &statement {
                     result.relation = Some(*table);
@@ -154,6 +154,11 @@ impl Heap {
                     sql::Value::Text(text) => result.text = Some(text),
                 }
                 result.tag = "SELECT 1".into();
+                return success(session, result, None);
+            }
+            Bound::View(view, plan) => {
+                result.tag = "SELECT".into();
+                result.rows = Rows::View(view, Box::new(plan), Vec::new().into_iter());
                 return success(session, result, None);
             }
             Bound::Single(plan) => {
