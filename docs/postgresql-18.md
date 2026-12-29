@@ -376,7 +376,8 @@ its own rename while peers see the committed name. Extended queries retain
 the rows visible at Bind. Catalog snapshots have a 96 KiB result budget
 and return `54000` on overflow.
 
-The views cover supported user tables in `public`, with sequence rows in
+The views cover supported tables in `public` and user schemas. Unqualified
+type lookups follow the session search path. Sequence rows appear in
 `pg_class`. Administrators, owners and roles with SELECT or INSERT can
 discover those tables. This also applies to `information_schema.tables`.
 System objects and general PostgreSQL catalog joins remain outside this
@@ -507,3 +508,27 @@ The planner compares both loop orders, charging 100 units per page and one
 per scanned row. Ties use FROM order. The executor retains one outer row
 and restarts the inner scan at its original snapshot, so work can grow with
 the product of the input sizes. No output order is guaranteed.
+
+## SQL schemas and search paths
+
+After the [schema upgrade](upgrades.md#sql-schemas), use unquoted names.
+
+```sql
+CREATE SCHEMA east;
+CREATE TABLE east.t (v integer);
+SET search_path = east, public;
+SELECT abs(v) FROM t;
+RESET search_path;
+```
+
+The default path is `public`. Lookup skips missing schemas. Unqualified
+creation uses the first existing schema. Only the schema owner or an
+administrator can create tables in a user schema. Table privileges apply
+to reads. Both schema creation and path changes roll back with the transaction.
+Schema names can use 62 bytes. A qualified catalog key including the dot
+can use 63 bytes. Same-named tables in different schemas share a conservative
+table lock key. System views retain precedence for unqualified names.
+
+The [PG18 comparison](../tests/diff_search_path.py) covers integer and
+numeric `abs`, two-argument `round` and ambiguous `generate_series` calls.
+Executing set-returning functions remains unsupported.

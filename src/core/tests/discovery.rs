@@ -125,7 +125,14 @@ fn driver_lookup_freezes_the_composite_name_at_bind() {
     assert_eq!(old[1..3], new[1..3]);
     assert_ne!(old[1], old[2]);
     assert_eq!(new[4], ",");
-    for name in [None, Some("discovery"), Some("elsewhere.renamed")] {
+    for name in [
+        None,
+        Some("discovery"),
+        Some("elsewhere.renamed"),
+        Some("public."),
+        Some(".renamed"),
+        Some("public.renamed.extra"),
+    ] {
         assert_eq!(
             fetch(&core, &user, name).pull_rows(&mut [vec![]]).unwrap(),
             Some(0)
@@ -296,4 +303,21 @@ fn discovery_order_prefers_output_alias_unless_qualified() {
     }
     let q = "select relname as oid,oid from pg_class order by oid";
     assert_eq!(step(&mut core, &mut user, q).err().unwrap().code, "42702");
+}
+
+#[test]
+fn discovery_joins_each_table_to_its_own_namespace() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |q: &str| step(&mut core, &mut user, q).unwrap();
+    run("create schema east");
+    run("create table east.t(v int)");
+    run("create table public.t(v int)");
+    let namespace = one(run("select oid from pg_namespace where nspname='east'"));
+    let table = one(run(
+        "select c.relname,c.relnamespace from pg_class c join pg_namespace n on c.relnamespace=n.oid where n.nspname='east'",
+    ));
+    assert_eq!(table[0], "t");
+    assert_eq!(table[1], namespace[0]);
+    assert_ne!(table[1], "2200");
 }

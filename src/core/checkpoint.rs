@@ -223,6 +223,7 @@ impl Core {
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
+        let mut schema_active = false;
         let mut namespace_active = false;
         let mut access_active = false;
         let mut last_root = None;
@@ -245,6 +246,7 @@ impl Core {
                 continue;
             }
             let row = Change::decode(body).map_err(io::Error::other)?;
+            schema_active |= row.qualified();
             access_active |= row.has_access();
             if row.before.is_empty() {
                 if last_root.is_some_and(|id| id >= row.relation.1) {
@@ -304,6 +306,7 @@ impl Core {
             namespace_active,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
+            schema_active,
             sequence_active: !heap.sequences.is_empty(),
             numeric_active,
             update_active,

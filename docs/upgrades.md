@@ -238,3 +238,14 @@ reuse values already issued to clients. Fence the original cluster and
 reconcile external identifiers before using a restored history.
 
 See [ADR 024](adr/024-format-upgrades.md#sequence-reservations) for formats.
+
+## SQL schemas
+
+Upgrade the recovery reader, standalone servers and every voter before using
+`CREATE SCHEMA`. The primary requires schema support from both peers in the
+current term. A rolling upgrade can return `0A000` until both acknowledge.
+
+The first schema proposal can leave catalog keys unreadable by older
+binaries even after rollback. Stop before that proposal to retain downgrade
+support. After activation use a forward fix or restore a verified earlier
+backup and reconcile subsequent writes.

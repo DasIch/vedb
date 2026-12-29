@@ -2342,6 +2342,32 @@ fn grouped(mut set: ResultSet) -> Result<Vec<sql::Row>, Diagnostic> {
     Ok(rows)
 }
 
+#[test]
+fn nullable_group_batches_flush_partial_buffers_without_early_yields() {
+    use sql::Scalar::Integer;
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create table t(k int,v int)");
+    for pair in ["1,null", "2,3", "1,4", "2,null", "1,5"] {
+        run(&format!("insert into t values({pair})"));
+    }
+    let query = "select k,count(*) from t where v is not null group by k";
+    let expected = vec![vec![Integer(1), Integer(2)], vec![Integer(2), Integer(1)]];
+    // Two full buffers and one remaining row all fit in one page step.
+    let mut result = run(query);
+    let mut buffer = [vec![], vec![]];
+    assert_eq!(result.pull_rows(&mut buffer).unwrap(), Some(2));
+    buffer.sort();
+    assert_eq!(buffer.as_slice(), expected);
+    assert_eq!(result.pull_rows(&mut buffer).unwrap(), Some(0));
+    assert_eq!(grouped(run(query)).unwrap(), expected);
+    assert_eq!(
+        grouped(run("select k,count(*) from t where v>0 group by k")).unwrap(),
+        expected
+    );
+}
+
 #[hegel::test]
 fn grouped_counts_match_filtered_multisets(tc: TestCase) {
     use sql::Scalar::{Integer, Null};
@@ -2535,6 +2561,87 @@ fn grouping_diagnostics_point_to_offending_token() {
 }
 
 #[test]
+fn schema_visibility_and_path_follow_transaction_outcomes_across_restore() {
+    let mut core = Core::default();
+    let mut owner = Session::default();
+    let mut other = Session::default();
+    for sql in [
+        "create table t(v integer)",
+        "insert into t values(1)",
+        "set search_path = east,public",
+    ] {
+        step(&mut core, &mut other, sql).unwrap();
+    }
+    for outcome in ["rollback", "commit"] {
+        for sql in [
+            "begin",
+            "create schema east",
+            "set search_path = east,public",
+            "create table t(v integer)",
+            "insert into t values(2)",
+        ] {
+            step(&mut core, &mut owner, sql).unwrap();
+        }
+        assert_eq!(rows(&core, &owner), [2]);
+        assert_eq!(rows(&core, &other), [1]);
+        step(&mut core, &mut owner, outcome).unwrap();
+        let checkpoint = core.checkpoint(u64::MAX).unwrap();
+        core = Core::restore(core.applied, &checkpoint).unwrap();
+        assert!(core.schema_active);
+        for session in [&owner, &other] {
+            assert_eq!(
+                rows(&core, session),
+                [if outcome == "rollback" { 1 } else { 2 }]
+            );
+        }
+    }
+    step(&mut core, &mut owner, "begin").unwrap();
+    step(&mut core, &mut owner, "set search_path = public").unwrap();
+    assert_eq!(rows(&core, &owner), [1]);
+    step(&mut core, &mut owner, "rollback").unwrap();
+    assert_eq!(rows(&core, &owner), [2]);
+}
+
+#[test]
+fn schema_path_orders_identity_and_standalone_sequences_together() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for sql in [
+        "create schema east",
+        "create sequence public.t_v_seq start 81",
+        "create table east /* . */ . /* . */ t(v int generated always as identity (start 41))",
+        "set search_path = east,public",
+    ] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+    let next = "select nextval('t_v_seq')";
+    for (path, value) in [
+        ("east,public", 41),
+        ("public,east", 81),
+        ("east,public", 42),
+    ] {
+        step(&mut core, &mut s, &format!("set search_path = {path}")).unwrap();
+        let first = step(&mut core, &mut s, next).unwrap();
+        let result = if first.tag.is_empty() {
+            step(&mut core, &mut s, next).unwrap()
+        } else {
+            first
+        };
+        assert_eq!(result.collect_rows(), [value]);
+    }
+    let query = "select t.v from east /* . */ . /* . */ t";
+    assert!(
+        matches!(sql::Query::from(query).lock_action(false),Some(sql::Action::Acquire(name,_,_)) if name=="t")
+    );
+    assert!(
+        step(&mut core, &mut s, query)
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+}
+
+#[test]
 fn repeatable_read_retains_old_versions_and_own_commands() {
     let mut core = Core::default();
     let mut r = Session::default();
@@ -2602,4 +2709,171 @@ fn repeatable_snapshot_budget_returns_on_disconnect() {
     )
     .unwrap();
     step(&mut core, &mut next, "select 1").unwrap();
+}
+
+#[test]
+fn schema_ddl_errors_and_qualified_rename() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    assert!(
+        matches!(sql::Query::from("create schema east").lock_action(false),Some(sql::Action::Reserve(None, name)) if name==".east")
+    );
+    for sql in [
+        "create schema east",
+        "set search_path = east",
+        "create table t(v int)",
+        "insert into t values(3)",
+    ] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+    let long = "a".repeat(63);
+    for (query, code) in [
+        ("create schema east", "42P06"),
+        ("create schema pg_reserved", "42939"),
+        (&format!("create schema {long}"), "54000"),
+        (&format!("create table {long}(v int)"), "54000"),
+        (&format!("alter table t rename to {long}"), "54000"),
+        ("create table absent.t(v int)", "3F000"),
+        ("grant select on absent to public", "42P01"),
+        ("set search_path = east,", "42601"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut s, query).err().unwrap().code,
+            code,
+            "{query}"
+        );
+    }
+    step(&mut core, &mut s, "alter table t rename to renamed").unwrap();
+    step(&mut core, &mut s, "set search_path = missing").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "create table t(v int)")
+            .err()
+            .unwrap()
+            .code,
+        "3F000"
+    );
+    assert_eq!(
+        step(&mut core, &mut s, "set search_path = default")
+            .unwrap()
+            .tag,
+        "SET"
+    );
+    step(&mut core, &mut s, "create table renamed(v int)").unwrap();
+    step(&mut core, &mut s, "insert into renamed values(7)").unwrap();
+    step(&mut core, &mut s, "set search_path = east").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "/* reset */ RESET search_path")
+            .unwrap()
+            .tag,
+        "RESET"
+    );
+    assert_eq!(
+        step(&mut core, &mut s, "select * from renamed")
+            .unwrap()
+            .collect_rows(),
+        [7]
+    );
+    assert_eq!(
+        step(&mut core, &mut s, "select * from east.renamed")
+            .unwrap()
+            .collect_rows(),
+        [3]
+    );
+    step(&mut core, &mut s, "drop table east.renamed").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "select * from east.renamed")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+}
+
+#[test]
+fn schema_redo_rejects_bad_names_and_missing_parents() {
+    let mut core = Core::default();
+    let mut change = Change {
+        edit: None,
+        relation: Relation(DatabaseId::default(), 0),
+        expected_version: 0,
+        before: String::new(),
+        after: "east..t".into(),
+        descriptor: "v".into(),
+    };
+    let mut bytes = Vec::new();
+    change.encode(&mut bytes);
+    assert!(Change::decode(&bytes).is_err());
+    change.after = "east.t".into();
+    let redo = Command::Catalog(change, None).encode();
+    assert_eq!(core.apply_committed(1, &redo), Err("unknown schema"));
+    assert_eq!(core.applied, 0);
+}
+
+#[test]
+fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut result = step(
+        &mut core,
+        &mut session,
+        "select abs(-7::integer), abs(-3.25::numeric)::text, abs(null::bigint)",
+    )
+    .unwrap();
+    assert_eq!(result.fields[0].name, "abs");
+    let mut buf = [vec![]];
+    assert_eq!(result.pull_rows(&mut buf).unwrap(), Some(1));
+    assert_eq!(
+        buf[0],
+        [
+            sql::Scalar::Integer(7),
+            sql::Scalar::Text("3.25".into()),
+            sql::Scalar::Null
+        ]
+    );
+    for (query, code) in [
+        ("select abs(true)", "42883"),
+        ("select abs(1,2)", "42883"),
+        ("select abs(null)", "0A000"),
+        ("select generate_series(null,null)", "42725"),
+        ("select generate_series(1,2)", "0A000"),
+        ("select abs('-9223372036854775808'::bigint)", "22003"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, query).err().unwrap().code,
+            code,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn expired_snapshot_discards_uncommitted_search_path() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for q in [
+        "create schema east",
+        "set search_path = east",
+        "create table t(v int)",
+        "insert into t values(7)",
+        "begin isolation level repeatable read",
+        "select v from t",
+        "set search_path = public",
+    ] {
+        step(&mut core, &mut s, q).unwrap();
+    }
+    let bytes = core.checkpoint(core.checkpoint_size()).unwrap();
+    let mut restarted = Core::restore(core.applied, &bytes).unwrap();
+    assert_eq!(
+        step(&mut restarted, &mut s, "select v from t")
+            .err()
+            .unwrap()
+            .code,
+        "08003"
+    );
+    assert_eq!(
+        step(&mut restarted, &mut s, "select v from t")
+            .unwrap()
+            .collect_rows(),
+        [7]
+    );
 }

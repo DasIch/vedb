@@ -151,18 +151,11 @@ impl Metadata {
             .any(|f| matches!(f, Filter::TypeParameter))
     }
 
-    pub fn matches(&self, row: &Row, parameter: Option<&str>) -> bool {
+    pub fn matches(&self, row: &Row) -> bool {
         self.filters.iter().all(|f| match f {
             Filter::Values(slot, values) => values.contains(&row[*slot]),
-            Filter::TypeParameter => parameter.is_some_and(|s| {
-                let name = match s.split_once('.') {
-                    Some((schema, name)) if schema.trim().eq_ignore_ascii_case("public") => name,
-                    Some(_) => return false,
-                    None => s,
-                }
-                .trim();
-                row[1].text().eq_ignore_ascii_case(name)
-            }),
+            // The binder resolves to_regtype through the session search path.
+            Filter::TypeParameter => true,
         })
     }
 

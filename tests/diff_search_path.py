@@ -1,0 +1,77 @@
+"""Small PG18 oracle for relation shadowing, casts and overload ambiguity."""
+from diff_locks import session
+from psycopg import pq
+from visibility import servers
+
+
+def observe(conn, sql):
+    result = conn.exec_(sql.encode())
+    code = result.error_field(pq.DiagnosticField.SQLSTATE)
+    if code:
+        return code, result.error_field(pq.DiagnosticField.STATEMENT_POSITION)
+    return (tuple(result.ftype(i) for i in range(result.nfields)),
+            [tuple(result.get_value(r, i) for i in range(result.nfields))
+             for r in range(result.ntuples)])
+
+
+def run(target):
+    with session(target) as conn:
+        for i, schema in enumerate(("east", "west")):
+            for stmt in (f"create schema {schema}", f"create table {schema}.t(v integer)",
+                         f"insert into {schema}.t values ({i})"):
+                assert observe(conn, stmt) == ((), []), (target, stmt)
+        for i, path in enumerate(("east, west", "missing, west, east")):
+            assert observe(conn, f"set search_path = {path}") == ((), [])
+            assert observe(conn, "select v from t") == ((23,), [(str(i).encode(),)])
+            assert observe(conn, "select v from east.t") == ((23,), [(b"0",)])
+            assert observe(conn, "select abs(-1::integer), abs(-1::numeric)") == (
+                (23, 1700), [(b"1", b"1")])
+            assert observe(conn, "select abs(cast(-7 as smallint)), abs(-9::bigint)") == (
+                (21, 20), [(b"7", b"9")])
+            assert observe(conn, "select round(null, null)") == ((1700,), [(None,)])
+            assert observe(conn, "select generate_series(null, null)") == (b"42725", b"8")
+
+
+def transactional(target):
+    with session(target) as writer, session(target) as reader:
+        for conn in (writer, reader):
+            assert observe(conn, "set search_path = fresh, west") == ((), [])
+        for outcome in ("rollback", "commit"):
+            for sql in ("begin", "create schema fresh", "create table t(v int)",
+                        "insert into t values(42)"):
+                assert observe(writer, sql) == ((), []), sql
+            assert observe(writer, "select v from t") == ((23,), [(b"42",)])
+            assert observe(reader, "select v from t") == ((23,), [(b"1",)])
+            assert observe(writer, outcome) == ((), [])
+            expected = b"42" if outcome == "commit" else b"1"
+            assert observe(reader, "select v from t") == ((23,), [(expected,)])
+        for sql in ("begin", "set search_path to east"):
+            assert observe(reader, sql) == ((), [])
+        assert observe(reader, "select v from t") == ((23,), [(b"0",)])
+        assert observe(reader, "rollback") == ((), [])
+        assert observe(reader, "select v from t") == ((23,), [(b"42",)])
+
+
+def discovery(target):
+    from discovery import DRIVER
+    with session(target) as conn:
+        identities = {}
+        for schema in ("east", "west", "east"):
+            assert observe(conn, f"set search_path = {schema}") == ((), [])
+            result = conn.exec_params(DRIVER.encode(), [b"t"])
+            assert result.ntuples == 1, result.error_message
+            oid = result.get_value(0, 1)
+            assert oid and identities.setdefault(schema, oid) == oid
+            assert result.get_value(0, 0) == b"t"
+        assert identities["east"] != identities["west"]
+        query = ("select table_schema,table_name from information_schema.tables "
+                 "where table_name='t' order by table_schema")
+        assert observe(conn, query)[1] == [(s, b"t") for s in (b"east", b"fresh", b"west")]
+
+
+if __name__ == "__main__":
+    with servers() as targets:
+        for target in targets:
+            run(target)
+            transactional(target)
+            discovery(target)

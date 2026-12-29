@@ -23,6 +23,9 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    pub(super) fn qualified(&self) -> bool {
+        self.before.contains('.') || self.after.contains('.')
+    }
     pub(crate) fn has_access(&self) -> bool {
         self.edit.is_some()
     }
@@ -74,7 +77,13 @@ impl Change {
         tuple::fields(&row.descriptor)?;
         if [&row.before, &row.after]
             .iter()
-            .any(|name| !name.is_empty() && !sql::typed::identifier(name))
+            .any(|name| !name.is_empty() && !valid_key(name))
+        {
+            return Err(invalid);
+        }
+        if row.before.starts_with('.')
+            || (row.after.starts_with('.')
+                && (!row.before.is_empty() || row.descriptor != "schema"))
         {
             return Err(invalid);
         }
@@ -231,6 +240,12 @@ impl Heap {
         {
             return Err("invalid catalog writer");
         }
+        if let Some((schema, _)) = change.after.split_once('.')
+            && !schema.is_empty()
+            && self.lookup(db, &format!(".{schema}"), writer).is_none()
+        {
+            return Err("unknown schema");
+        }
         if !change.before.is_empty()
             && self.lookup(db, &change.before, writer).is_none_or(|b| {
                 b.relation != relation
@@ -332,6 +347,86 @@ pub(super) fn empty_page(lsn: u64, table: &str, descriptor: &str) -> Page {
     page
 }
 
+// Legacy/public keys are bare. A leading dot names a schema root, which
+// inherits the same outcome, checkpoint and replay rules as a table root.
+fn valid_key(key: &str) -> bool {
+    use sql::typed::identifier;
+    match key.split_once('.') {
+        None => identifier(key),
+        Some((schema, name)) => identifier(name) && (schema.is_empty() || identifier(schema)),
+    }
+}
+
+pub(super) fn relation_key(schema: &str, table: &str) -> String {
+    if schema == "public" {
+        table.into()
+    } else {
+        format!("{schema}.{table}")
+    }
+}
+
+impl Heap {
+    pub(super) fn resolve_relation(
+        &self,
+        session: &Session,
+        name: &str,
+    ) -> Option<(String, &Binding)> {
+        let name = name.to_ascii_lowercase();
+        let (schema, table) = sql::relation_parts(&name);
+        self.resolve_parts(session, schema, table)
+    }
+
+    fn resolve_parts(
+        &self,
+        session: &Session,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Option<(String, &Binding)> {
+        let find = |key: String| {
+            self.lookup(session.database, &key, session.state.writer())
+                .map(|b| (key, b))
+        };
+        if let Some(schema) = schema {
+            find(relation_key(schema, table))
+        } else {
+            session.path().find_map(|s| find(relation_key(s, table)))
+        }
+    }
+
+    pub(super) fn creation_key(&self, session: &Session, name: &str) -> Result<String, Diagnostic> {
+        let name = name.to_ascii_lowercase();
+        let schema =
+            |s: &str| self.lookup(session.database, &format!(".{s}"), session.state.writer());
+        let (s, table) = if let (Some(s), t) = sql::relation_parts(&name) {
+            (s, t)
+        } else {
+            (
+                session
+                    .path()
+                    .find(|&s| s == "public" || schema(s).is_some())
+                    .ok_or_else(|| schema_error("3F000", "no schema selected"))?,
+                name.as_str(),
+            )
+        };
+        if s != "public" {
+            schema(s)
+                .ok_or_else(|| schema_error("3F000", "unknown schema"))?
+                .check_owner(session)?;
+        }
+        let key = relation_key(s, table);
+        if key.len() > 63 || !valid_key(&key) {
+            return Err(schema_error("54000", "invalid or oversized relation key"));
+        }
+        Ok(key)
+    }
+}
+fn schema_error(code: &'static str, message: &'static str) -> Diagnostic {
+    Diagnostic {
+        code,
+        message,
+        position: 0,
+    }
+}
 impl Heap {
     /// Resolve under the same heap guard and writer as ordinary table binding.
     /// The relation root survives every rename and is never allocated twice.
@@ -358,11 +453,31 @@ impl Heap {
         }
         let mut rows = vec![];
         let mut budget = 96 * 1024usize;
-        let mut emit = |mut row: sql::Row| -> Result<(), Diagnostic> {
-            if plan.joined {
-                row.extend([Integer(2200), Text("public".into())]);
+        // Driver parameters are text, not prevalidated SQL token spans.
+        let selected = request.text_value.as_deref().and_then(|value| {
+            let name = value.trim().to_ascii_lowercase();
+            let (schema, table) = match name.split_once('.') {
+                Some((schema, table)) => (Some(schema.trim()), table.trim()),
+                None => (None, name.as_str()),
+            };
+            if schema.is_some_and(|s| !sql::typed::identifier(s)) || !sql::typed::identifier(table)
+            {
+                return None;
             }
-            if !plan.matches(&row, request.text_value.as_deref()) {
+            self.resolve_parts(session, schema, table)
+                .map(|(_, b)| b.relation)
+        });
+        let oid_for = |root: usize| {
+            if root > (u32::MAX as usize - 16386) / 3 {
+                return Err(fail("54000", "catalog OID range exhausted"));
+            }
+            Ok(16384 + 3 * root as i64)
+        };
+        let mut emit = |schema: &str, mut row: sql::Row| -> Result<(), Diagnostic> {
+            if plan.joined {
+                row.extend([row[2].clone(), Text(schema.into())]);
+            }
+            if !plan.matches(&row) {
                 return Ok(());
             }
             let projected = plan.project(&row);
@@ -385,65 +500,92 @@ impl Heap {
             Ok(())
         };
         if plan.source == Source::Namespace {
-            emit(vec![Integer(2200), Text("public".into())])?;
-        } else {
-            for ((db, name), versions) in &self.catalog.names {
-                if *db != session.database {
-                    continue;
+            emit("public", vec![Integer(2200), Text("public".into())])?;
+        }
+        for ((db, name), versions) in &self.catalog.names {
+            if *db != session.database {
+                continue;
+            }
+            let Some(binding) = versions
+                .iter()
+                .rev()
+                .find(|v| self.visible_version(v.writer, session.state.writer()))
+                .and_then(|v| v.row.as_ref())
+            else {
+                continue;
+            };
+            if !session.can_inspect(binding.owner)
+                && !self.permits(session, binding, Usage::Read)
+                && !self.permits(session, binding, Usage::Insert)
+            {
+                continue;
+            }
+            let oid = oid_for(binding.relation.1)?;
+            if let Some(schema) = name.strip_prefix('.') {
+                if plan.source == Source::Namespace {
+                    emit(schema, vec![Integer(oid), Text(schema.into())])?;
                 }
-                let Some(binding) = versions
-                    .iter()
-                    .rev()
-                    .find(|v| self.visible_version(v.writer, session.state.writer()))
-                    .and_then(|v| v.row.as_ref())
+                continue;
+            }
+            if plan.source == Source::Namespace
+                || (plan.text_parameter() && selected != Some(binding.relation))
+            {
+                continue;
+            }
+            let sequence = binding.descriptor.starts_with("!@0/");
+            if sequence && plan.source != Source::Class {
+                continue;
+            }
+            let (schema, table_name) = name.split_once('.').unwrap_or(("public", name.as_str()));
+            let namespace = if schema == "public" {
+                2200
+            } else {
+                let Some(ns) = self.lookup(*db, &format!(".{schema}"), session.state.writer())
                 else {
                     continue;
                 };
-                if !session.can_inspect(binding.owner)
-                    && !self.permits(session, binding, Usage::Read)
-                    && !self.permits(session, binding, Usage::Insert)
-                {
-                    continue;
-                }
-                let sequence = binding.descriptor.starts_with("!@0/");
-                if sequence && plan.source != Source::Class {
-                    continue;
-                }
-                // Stable, disjoint IDs for the relation, array and composite type.
-                let root = binding.relation.1;
-                if root > (u32::MAX as usize - 16386) / 3 {
-                    return Err(fail("54000", "catalog OID range exhausted"));
-                }
-                let oid = 16384 + 3 * root as i64;
-                let public = || Text("public".into());
-                let table = || Text(name.clone());
-                match plan.source {
-                    Source::Class => emit(vec![
+                oid_for(ns.relation.1)?
+            };
+            let namespace_name = || Text(schema.into());
+            let table = || Text(table_name.into());
+            match plan.source {
+                Source::Class => emit(
+                    schema,
+                    vec![
                         Integer(oid),
                         table(),
-                        Integer(2200),
+                        Integer(namespace),
                         Text(if sequence { "S" } else { "r" }.into()),
                         Integer(if sequence { 0 } else { oid + 2 }),
-                    ])?,
-                    Source::Types => emit(vec![
+                    ],
+                )?,
+                Source::Types => emit(
+                    schema,
+                    vec![
                         Integer(oid + 2),
                         table(),
                         Integer(oid + 1),
                         Text(",".into()),
                         Integer(oid),
-                        Integer(2200),
-                    ])?,
-                    Source::Tables => emit(vec![public(), table(), Text("BASE TABLE".into())])?,
-                    Source::Columns | Source::Attribute => {
-                        for (i, f) in tuple::fields(&binding.descriptor)
-                            .map_err(storage_error)?
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let ordinal = Integer(i as i64 + 1);
-                            if plan.source == Source::Columns {
-                                emit(vec![
-                                    public(),
+                        Integer(namespace),
+                    ],
+                )?,
+                Source::Tables => emit(
+                    schema,
+                    vec![namespace_name(), table(), Text("BASE TABLE".into())],
+                )?,
+                Source::Columns | Source::Attribute => {
+                    for (i, f) in tuple::fields(&binding.descriptor)
+                        .map_err(storage_error)?
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let ordinal = Integer(i as i64 + 1);
+                        if plan.source == Source::Columns {
+                            emit(
+                                schema,
+                                vec![
+                                    namespace_name(),
                                     table(),
                                     Text(f.name),
                                     ordinal,
@@ -459,19 +601,17 @@ impl Heap {
                                         }
                                         .into(),
                                     ),
-                                ])?;
-                            } else {
-                                emit(vec![
-                                    Integer(oid),
-                                    Text(f.name),
-                                    Integer(f.ty as i64),
-                                    ordinal,
-                                ])?;
-                            }
+                                ],
+                            )?;
+                        } else {
+                            emit(
+                                schema,
+                                vec![Integer(oid), Text(f.name), Integer(f.ty as i64), ordinal],
+                            )?;
                         }
                     }
-                    Source::Namespace => unreachable!(),
                 }
+                Source::Namespace => unreachable!(),
             }
         }
         if plan.order.is_some() {

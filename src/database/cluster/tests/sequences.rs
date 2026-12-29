@@ -103,6 +103,15 @@ fn disconnected_primary_cannot_serve_a_cached_value() {
 
 #[test]
 fn sequence_capability_checks_first_append_and_rejects_legacy_readers() {
+    capability("create sequence s", b"VEDD");
+}
+
+#[test]
+fn schema_capability_checks_first_append_and_rejects_legacy_readers() {
+    capability("create schema east", b"VEDF");
+}
+
+fn capability(create: &str, magic: &[u8; 4]) {
     let mut sim = Sim::new();
     let leader = sim.elect();
     let mut a = Session::default();
@@ -120,7 +129,6 @@ fn sequence_capability_checks_first_append_and_rejects_legacy_readers() {
     }
     sim.cut = Some(2);
     assert!(sim.members[leader].compatible(&old));
-    let create = "create sequence s";
     assert_eq!(
         sim.try_sql(leader, &mut a, create).unwrap_err().code,
         "0A000"
@@ -129,18 +137,19 @@ fn sequence_capability_checks_first_append_and_rejects_legacy_readers() {
     sim.sql(leader, &mut a, "select 1");
     sim.tick();
     sim.begin_query(leader, &mut a, create);
-    while !sim.messages.iter().any(|m| format::magic(m) == b"VEDD") {
+    while !sim.messages.iter().any(|m| format::magic(m) == magic) {
         sim.deliver();
     }
     let first = sim
         .messages
         .iter()
-        .find(|m| format::magic(m) == b"VEDD")
+        .find(|m| format::magic(m) == magic)
         .unwrap();
     let mut bytes = vec![];
     write_frame(&mut bytes, first, 19).unwrap();
     assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
     assert!(!sim.members[leader].node.core.sequence_active);
+    assert!(!sim.members[leader].node.core.schema_active);
     sim.tick().unwrap().unwrap().reply.unwrap();
     assert!(!sim.members[leader].compatible(&old));
 }

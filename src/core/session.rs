@@ -1,6 +1,8 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(super) search_path: Option<Arc<str>>,
+    pub(super) pending_path: Option<Arc<str>>,
     pub(super) values: sequence::Values,
     pub(super) zone: chrono_tz::Tz,
     pub(super) pending_zone: Option<chrono_tz::Tz>,
@@ -30,6 +32,13 @@ pub(super) enum State {
 }
 
 impl Session {
+    pub(super) fn path(&self) -> impl Iterator<Item = &str> {
+        self.pending_path
+            .as_deref()
+            .or(self.search_path.as_deref())
+            .unwrap_or("public")
+            .split(',')
+    }
     pub fn lock_timeout(&self) -> u32 {
         self.local_timeout
             .or(self.pending_timeout)
