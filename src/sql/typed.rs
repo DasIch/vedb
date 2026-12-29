@@ -157,54 +157,73 @@ fn slot(
 }
 
 pub(crate) struct Join {
-    pub tables: [Span; 2],
-    aliases: [String; 2],
-    keys: [Expr; 2],
+    pub tables: Vec<Span>,
+    aliases: Vec<String>,
+    keys: Vec<[Expr; 2]>,
     select: Select,
     pub analyze: bool,
 }
 
+pub(crate) struct Edge {
+    pub parent: usize,
+    pub left: usize,
+    pub right: usize,
+}
+
 impl Join {
-    // Normalize the equality to logical FROM order before considering
-    // either physical order. Only base column pairs can be join keys.
     pub(crate) fn bind(
         self,
         request: &Query,
-        inputs: [&[Field]; 2],
-    ) -> Result<([usize; 2], Plan), Diagnostic> {
-        if self.aliases[0] == self.aliases[1] {
-            return Err(error("42712", "duplicate table name"));
-        }
-        let split = inputs[0].len();
+        inputs: &[&[Field]],
+    ) -> Result<(Vec<Edge>, Plan), Diagnostic> {
         let mut fields = Vec::new();
-        for (alias, source) in self.aliases.iter().zip(inputs) {
+        let mut offsets = Vec::new();
+        let mut edges = Vec::new();
+        let mut keys = self.keys.into_iter();
+        for (i, (alias, source)) in self.aliases.iter().zip(inputs).enumerate() {
+            if self.aliases[..i].contains(alias) {
+                return Err(error("42712", "duplicate table name"));
+            }
+            let split = fields.len();
+            offsets.push(split);
             fields.extend(source.iter().map(|f| Field {
                 name: format!("{alias}.{}", f.name),
                 ty: f.ty,
             }));
+            if i == 0 {
+                continue;
+            }
+            // Bind each ON clause before making later aliases visible.
+            let key = |expr: Expr| match expr {
+                Expr::Column(q, s) => slot(&request.sql, &fields, q, s),
+                _ => Err(error("0A000", "expected join column")),
+            };
+            let [a, b] = keys.next().unwrap();
+            let mut pair = [key(a)?, key(b)?];
+            pair.sort_unstable();
+            let [left, right] = pair;
+            if left >= split || right < split {
+                return Err(error("0A000", "join must compare both inputs"));
+            }
+            let (x, y) = (fields[left].ty, fields[right].ty);
+            if x != y
+                && !(x.numeric() && y.numeric())
+                && !matches!(
+                    (x, y),
+                    (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)
+                )
+            {
+                return Err(error("42883", "operator does not exist"));
+            }
+
+            let parent = offsets.partition_point(|&offset| offset <= left) - 1;
+            edges.push(Edge {
+                parent,
+                left: left - offsets[parent],
+                right: right - split,
+            });
         }
-        let key = |expr: Expr| match expr {
-            Expr::Column(q, s) => slot(&request.sql, &fields, q, s),
-            _ => Err(error("0A000", "expected join column")),
-        };
-        let [a, b] = self.keys;
-        let mut keys = [key(a)?, key(b)?];
-        keys.sort_unstable();
-        let [left, right] = keys;
-        if left >= split || right < split {
-            return Err(error("0A000", "join must compare both inputs"));
-        }
-        let (x, y) = (fields[left].ty, fields[right].ty);
-        if x != y
-            && !(x.numeric() && y.numeric())
-            && !matches!(
-                (x, y),
-                (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)
-            )
-        {
-            return Err(error("42883", "operator does not exist"));
-        }
-        Ok(([left, right - split], self.select.bind(request, &fields)?))
+        Ok((edges, self.select.bind(request, &fields)?))
     }
 }
 

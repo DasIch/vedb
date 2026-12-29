@@ -1,4 +1,4 @@
-"""Compare two-table inner joins with PostgreSQL 18, including suspended portals."""
+"""Compare inner equijoins with PostgreSQL 18, including suspended portals."""
 import ast
 from collections import Counter
 from pathlib import Path
@@ -97,6 +97,21 @@ def run(target, pg):
                 for i, key in enumerate(keys):
                     val = [4, "NULL", 7, 9][i] if case == 4 and name == "b" else i
                     command(f"insert into {name} values({key if key else 'NULL'},{val})")
+            if case == 4:
+                for size in (3, 5, 8):
+                    # The repeated b inputs join through their predecessor.
+                    # Only one of the duplicate keys survives the late filter.
+                    chain = "a join b on b.k=a.k" + "".join(
+                        f" join b t{i} on t{i}.k={'b' if i == 2 else 't'+str(i-1)}.k"
+                        for i in range(2, size))
+                    query = f"select t{size-1}.v,a.v,b.k from {chain} where b.v=4".encode()
+                    result = conn.exec_(query)
+                    assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                    *meta, rows = observe(result)
+                    bag = Counter(map(tuple, rows))
+                    assert sum(bag.values()) == 2 ** (size - 1)
+                    assert Counter(portal(conn, query, f"chain{size}".encode())) == bag
+                    yield size, meta, bag
             if case == 0:
                 for sql in malformed():
                     result = conn.exec_(sql.encode())

@@ -609,28 +609,42 @@ impl Parser<'_> {
                     .1
                     .to_ascii_lowercase()
             });
-            self.take("inner");
-            if !self.take("join") {
-                return Err(diagnostic(
-                    self.sql,
-                    &self.span(),
-                    "0A000",
-                    "unsupported SQL clause",
-                ));
+            let mut tables = vec![left.clone()];
+            let mut aliases = vec![a];
+            let mut keys = Vec::new();
+            loop {
+                self.take("inner");
+                if !self.take("join") {
+                    return Err(diagnostic(
+                        self.sql,
+                        &self.span(),
+                        "0A000",
+                        "unsupported SQL clause",
+                    ));
+                }
+                let (right_view, right) = self.source()?;
+                if view.is_some() || right_view.is_some() {
+                    return Err(error("0A000", "system views require separate queries"));
+                }
+                let b = self.alias()?.unwrap_or_else(|| {
+                    crate::sql::relation_parts(&self.sql[right.clone()])
+                        .1
+                        .to_ascii_lowercase()
+                });
+                self.require("on")?;
+                let Expr::Binary(Op::Eq, x, y) = self.expr(0, 0)? else {
+                    return Err(error("0A000", "expected inner equijoin"));
+                };
+                tables.push(right);
+                aliases.push(b);
+                keys.push([*x, *y]);
+                if tables.len() > 8 {
+                    return Err(error("54000", "too many join inputs"));
+                }
+                if !matches!(self.peek(), "inner" | "join") {
+                    break;
+                }
             }
-            let (right_view, right) = self.source()?;
-            if view.is_some() || right_view.is_some() {
-                return Err(error("0A000", "system views require separate queries"));
-            }
-            let b = self.alias()?.unwrap_or_else(|| {
-                crate::sql::relation_parts(&self.sql[right.clone()])
-                    .1
-                    .to_ascii_lowercase()
-            });
-            self.require("on")?;
-            let Expr::Binary(Op::Eq, x, y) = self.expr(0, 0)? else {
-                return Err(error("0A000", "expected inner equijoin"));
-            };
             let filter = if self.take("where") {
                 Some(self.expr(0, 0)?)
             } else {
@@ -645,9 +659,9 @@ impl Parser<'_> {
             }
             let (order, limit) = self.order_limit()?;
             return Ok(Statement::Join(Box::new(Join {
-                tables: [left.clone(), right],
-                aliases: [a, b],
-                keys: [*x, *y],
+                tables,
+                aliases,
+                keys,
                 select: Select {
                     order,
                     limit,

@@ -1,5 +1,5 @@
-//! Two-input inner equijoin. Binding fixes FROM order and validates equality.
-//! Search only chooses which input to restart, never the projection layout.
+//! Connected inner equijoins. Binding fixes FROM order and validates equality.
+//! Physical scan order is independent of projection layout.
 use super::*;
 mod search;
 
@@ -32,51 +32,59 @@ impl Source {
 
 struct Physical {
     expansions: usize,
-    outer: usize,
-    // Total tuples across rescans, indexed by logical input, then join.
-    estimates: [u64; 3],
+    order: Vec<usize>,
+    estimates: Vec<u64>,
 }
 
-fn estimate(inputs: &[Stats; 2], outer: usize) -> Physical {
-    let mut estimates = [inputs[0].rows, inputs[1].rows, 0];
-    estimates[1 - outer] = inputs[0].rows.saturating_mul(inputs[1].rows);
-    // One percent equality selectivity in the absence of distinct counts.
-    estimates[2] = estimates[1 - outer].div_ceil(100);
-    Physical {
-        outer,
-        estimates,
-        expansions: 0,
+fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
+    let n = inputs.len();
+    let mut adjacent = vec![0; n];
+    for (i, key) in keys.iter().enumerate() {
+        adjacent[key.parent] |= 1 << (i + 1);
+        adjacent[i + 1] |= 1 << key.parent;
     }
-}
-
-fn search(inputs: &[Stats; 2]) -> Physical {
-    // One page costs 100 tuple visits. The inner scan is restarted once
-    // per outer tuple. Neither input currently promises useful ordering.
+    // Estimate each subset in logical order, applying one percent
+    // selectivity for every equality internal to the subset.
+    let mut rows = vec![1u64; 1 << n];
+    for mask in 1usize..rows.len() {
+        let i = mask.ilog2() as usize;
+        let rest = mask ^ (1 << i);
+        let product = rows[rest].saturating_mul(inputs[i].rows);
+        rows[mask] = if adjacent[i] & rest as u64 != 0 {
+            product.div_ceil(100)
+        } else {
+            product
+        };
+    }
     let graph = search::Graph {
-        adjacent: vec![2, 1],
+        adjacent,
+        rows,
         scan_cost: inputs
             .iter()
             .map(|s| s.pages.saturating_mul(100).saturating_add(s.rows))
             .collect(),
-        rows: vec![
-            1,
-            inputs[0].rows,
-            inputs[1].rows,
-            estimate(inputs, 0).estimates[2],
-        ],
         ordered: None,
         sort_cost: 0,
     };
-    // Two roots and two attempts per root, including self edges.
-    let (plan, expansions) = graph.search(None, 6);
-    let mut physical = estimate(inputs, plan.expect("connected two-input join").order[0]);
-    physical.expansions = expansions;
-    physical
+    let (plan, expansions) = graph.plan(512);
+    let order = plan.expect("connected join of at most eight inputs").order;
+    let mut estimates = vec![0; n + 1];
+    let mut mask = 0;
+    for &i in &order {
+        estimates[i] = graph.rows[mask].saturating_mul(inputs[i].rows);
+        mask |= 1 << i;
+    }
+    estimates[n] = graph.rows[mask];
+    Physical {
+        order,
+        expansions,
+        estimates,
+    }
 }
 
 pub(super) struct Logical {
-    pub sources: [Source; 2],
-    pub keys: [usize; 2],
+    pub sources: Vec<Source>,
+    pub keys: Vec<sql::typed::Edge>,
     pub plan: sql::typed::Plan,
     pub analyze: bool,
 }
@@ -88,30 +96,39 @@ impl Logical {
         writer: Option<u64>,
         snapshot: Option<Arc<Snapshot>>,
     ) -> Join {
-        let physical = search(&self.sources.each_ref().map(Source::stats));
-        let names = self.sources.each_ref().map(|s| s.name.clone());
-        let scans = self.sources.map(|source| Scan {
-            heap: core.heap.clone(),
-            table: source.relation,
-            fields: source.fields,
-            pages: source.pages,
-            last_count: source.last_count,
-            plan: None,
-            snapshot: snapshot.clone(),
-            frontier: core.applied,
-            writer,
-            page: 0,
-            slot: 0,
-            candidates: None,
-        });
+        let n = self.sources.len();
+        let physical = search(
+            &self.sources.iter().map(Source::stats).collect::<Vec<_>>(),
+            &self.keys,
+        );
+        let names = self.sources.iter().map(|s| s.name.clone()).collect();
+        let scans = self
+            .sources
+            .into_iter()
+            .map(|source| Scan {
+                heap: core.heap.clone(),
+                table: source.relation,
+                fields: source.fields,
+                pages: source.pages,
+                last_count: source.last_count,
+                plan: None,
+                snapshot: snapshot.clone(),
+                frontier: core.applied,
+                writer,
+                page: 0,
+                slot: 0,
+                candidates: None,
+            })
+            .collect();
         Join {
             physical,
             names,
             scans,
             keys: self.keys,
             plan: self.plan,
-            outer: None,
-            actual: [0; 3],
+            held: vec![None; n],
+            depth: 0,
+            actual: vec![0; n + 1],
             analyze: self.analyze,
             report: None,
         }
@@ -120,12 +137,13 @@ impl Logical {
 
 pub(crate) struct Join {
     physical: Physical,
-    names: [String; 2],
-    scans: [Scan; 2],
-    keys: [usize; 2],
+    names: Vec<String>,
+    scans: Vec<Scan>,
+    keys: Vec<sql::typed::Edge>,
     pub(crate) plan: sql::typed::Plan,
-    outer: Option<sql::Row>,
-    actual: [u64; 3],
+    held: Vec<Option<sql::Row>>,
+    depth: usize,
+    actual: Vec<u64>,
     analyze: bool,
     report: Option<usize>,
 }
@@ -134,13 +152,13 @@ impl Join {
     // At most one scan pull per step. Yield at loop boundaries and never
     // fetch a candidate beyond the portal limit. No pin survives a pull.
     pub(crate) fn pull(&mut self, buffer: &mut [sql::Row]) -> Result<Option<usize>, Diagnostic> {
-        let outer = self.physical.outer;
-        let inner = 1 - outer;
+        let order = &self.physical.order;
+        let size = order.len();
         if let Some(line) = self.report {
-            if line == 3 {
+            if line > size {
                 return Ok(Some(0));
             }
-            let i = [2, outer, inner][line];
+            let i = if line == 0 { size } else { order[line - 1] };
             let label = match line {
                 0 => format!("Nested Loop expansions={}", self.physical.expansions),
                 1 => format!("Outer Scan on {}", self.names[i]),
@@ -153,15 +171,16 @@ impl Join {
             self.report = Some(line + 1);
             return Ok(Some(1));
         }
-        let next = if self.outer.is_none() { outer } else { inner };
+        let next = order[self.depth];
         let Some(n) = self.scans[next].pull_page(&mut buffer[..1])? else {
             return Ok(None);
         };
         if n == 0 {
-            if next == inner {
-                self.outer = None;
-                self.scans[inner].page = 0;
-                self.scans[inner].slot = 0;
+            if self.depth > 0 {
+                self.depth -= 1;
+                self.held[order[self.depth]] = None;
+                self.scans[next].page = 0;
+                self.scans[next].slot = 0;
                 return Ok(None);
             }
             if self.analyze {
@@ -171,27 +190,41 @@ impl Join {
             return self.plan.drain_groups(buffer).map(Some);
         }
         self.actual[next] = self.actual[next].saturating_add(1);
-        let mut row = std::mem::take(&mut buffer[0]);
-        let key = &row[self.keys[next]];
-        if *key == sql::Scalar::Null {
+        let candidate = std::mem::take(&mut buffer[0]);
+        for (i, edge) in self.keys.iter().enumerate() {
+            let (key, other, slot) = if next == edge.parent {
+                (&candidate[edge.left], i + 1, edge.right)
+            } else if next == i + 1 {
+                (&candidate[edge.right], edge.parent, edge.left)
+            } else {
+                continue;
+            };
+            if *key == sql::Scalar::Null {
+                return Ok(None);
+            }
+            if let Some(held) = &self.held[other]
+                && !self.plan.matches_key(key, &held[slot])?
+            {
+                return Ok(None);
+            }
+        }
+        if self.depth + 1 < size {
+            self.held[next] = Some(candidate);
+            self.depth += 1;
             return Ok(None);
         }
-        let Some(held) = self.outer.as_ref() else {
-            self.outer = Some(row);
-            return Ok(None);
-        };
-        if !self.plan.matches_key(key, &held[self.keys[outer]])? {
-            return Ok(None);
-        }
-        if outer == 0 {
-            row.splice(..0, held.iter().cloned());
-        } else {
-            row.extend_from_slice(held);
+        let mut row = Vec::new();
+        for (i, held) in self.held.iter().enumerate() {
+            if i == next {
+                row.extend_from_slice(&candidate);
+            } else {
+                row.extend_from_slice(held.as_ref().unwrap());
+            }
         }
         let Some(output) = self.plan.consume(row)? else {
             return Ok(None);
         };
-        self.actual[2] = self.actual[2].saturating_add(1);
+        self.actual[size] = self.actual[size].saturating_add(1);
         if self.analyze {
             return Ok(None);
         }

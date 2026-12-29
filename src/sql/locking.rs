@@ -45,7 +45,7 @@ impl Mode {
 }
 
 pub enum Action {
-    Join([String; 2]),
+    Join(Vec<String>),
     Update(String, Query),
     Acquire(String, Mode, bool),
     Reserve(Option<String>, String),
@@ -88,7 +88,7 @@ impl Query {
                 ));
             }
             Join(join) => {
-                return Some(Action::Join(join.tables.map(key)));
+                return Some(Action::Join(join.tables.into_iter().map(key).collect()));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),
             Update(t, ..) => {
