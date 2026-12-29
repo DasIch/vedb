@@ -2663,6 +2663,73 @@ fn schema_path_orders_identity_and_standalone_sequences_together() {
     );
 }
 
+// Keep the heap live across commands. Each reader remembers only the rows
+// committed at its first query and its own subsequent inserts.
+#[hegel::test]
+fn live_snapshot_histories(tc: TestCase) {
+    let actions = tc.draw(
+        gs::vecs(gs::integers::<u8>().max_value(7))
+            .min_size(2)
+            .max_size(32),
+    );
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    step(&mut core, &mut writer, "create table t(v int)").unwrap();
+    let mut committed = vec![];
+    let mut readers = [(Session::default(), vec![]), (Session::default(), vec![])];
+    let begin = "begin isolation level repeatable read";
+    for (reader, _) in &mut readers {
+        step(&mut core, reader, begin).unwrap();
+    }
+    // Stagger the first queries, even though both transactions began together.
+    step(&mut core, &mut readers[0].0, "select * from t").unwrap();
+    for (i, action) in actions.into_iter().enumerate() {
+        let v = i as i32;
+        let insert = format!("insert into t values({v})");
+        match action {
+            0 | 1 => {
+                step(&mut core, &mut writer, &insert).unwrap();
+                committed.push(v);
+            }
+            2 | 3 => {
+                step(&mut core, &mut writer, "begin").unwrap();
+                step(&mut core, &mut writer, &insert).unwrap();
+                let end = if action == 2 {
+                    committed.push(v);
+                    "commit"
+                } else {
+                    "rollback"
+                };
+                step(&mut core, &mut writer, end).unwrap();
+            }
+            4 => {
+                step(&mut core, &mut writer, "delete from t").unwrap();
+                committed.clear();
+            }
+            5 => {
+                step(&mut core, &mut writer, &format!("update t set v={v}")).unwrap();
+                committed.fill(v);
+            }
+            _ => {
+                let (reader, expected) = &mut readers[usize::from(action - 6)];
+                step(&mut core, reader, &insert).unwrap();
+                expected.push(v);
+            }
+        }
+        assert_eq!(rows(&core, &writer), committed);
+        for (id, (reader, expected)) in readers.iter_mut().enumerate() {
+            if i == 0 && id == 1 {
+                expected.extend_from_slice(&committed);
+            }
+            let mut actual = step(&mut core, reader, "select * from t")
+                .unwrap()
+                .collect_rows();
+            actual.sort_unstable();
+            assert_eq!(&actual, expected, "reader {id} after action {i}");
+        }
+    }
+}
+
 #[test]
 fn repeatable_read_retains_old_versions_and_own_commands() {
     let mut core = Core::default();
