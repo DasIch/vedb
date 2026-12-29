@@ -971,6 +971,8 @@ mod schedules {
         }
     }
 
+    mod failed_flush;
+
     #[test]
     fn stale_reply_after_election() {
         Schedule::run(false, &[])
