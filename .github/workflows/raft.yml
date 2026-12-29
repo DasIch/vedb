@@ -31,14 +31,34 @@ jobs:
           HEGEL_TEST_CASES: "2000"
           VEDB_BUILD: ${{ github.sha }}
           VEDB_SIM_HISTORY: target/sim.jsonl
-      - run: |
-          cargo test --locked --lib schedules::registers -- --test-threads=1
-          python3 tests/history.py target/registers.jsonl
+      - name: Generate fresh register histories
+        shell: bash
+        run: |
+          mkdir -p target
+          printf 'build=%s\nseed=%s\n' "$VEDB_BUILD" "$HEGEL_SEED" > target/registers.meta
+          rm -f "$VEDB_REGISTER_HISTORY"
+          cargo test --locked --lib schedules::registers -- --test-threads=1 2>&1 | tee target/registers.log
         env:
           HEGEL_SEED: ${{ github.run_id }}
           HEGEL_TEST_CASES: "500"
           VEDB_BUILD: ${{ github.sha }}
           VEDB_REGISTER_HISTORY: target/registers.jsonl
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: DeLaGuardo/setup-clojure@904f30e4c15ed93873427f018aac3de830a2f04a # 13.8.0
+        with:
+          cli: "1.12.0.1530"
+      - name: Install a virtual display for Elle's AWT dependencies
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth
+      - name: Check register histories
+        shell: bash
+        run: |
+          status=0
+          python3 tests/history.py target/registers.jsonl 2>&1 | tee target/registers-python.log || status=1
+          (cd tests/elle && xvfb-run -a clojure -M check.clj ../../target/registers.jsonl) 2>&1 | tee target/registers-elle.log || status=1
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -46,3 +66,5 @@ jobs:
           path: |
             target/sim.jsonl
             target/registers.jsonl
+            target/registers.meta
+            target/registers*.log

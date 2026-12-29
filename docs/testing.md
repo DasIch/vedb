@@ -161,11 +161,14 @@ The Rust tests run independently of TLC.
 ### Overlapping transactions and Elle
 
 Run the three-voter register workload with a fresh output file. The
-nightly Raft workflow runs the Rust and Python checks and saves the file.
+nightly and manual Raft runs generate 500 Hegel cases plus a fixed
+regression and run both Python and Elle on the same JSONL. The generator
+appends, so remove any previous output before replaying.
 
 ```sh
+rm -f target/registers.jsonl
 VEDB_BUILD=$(git rev-parse HEAD) VEDB_REGISTER_HISTORY=target/registers.jsonl \
-  HEGEL_SEED=146 HEGEL_TEST_CASES=100 cargo test --locked --lib schedules::registers -- --test-threads=1
+  HEGEL_SEED=146 HEGEL_TEST_CASES=500 cargo test --locked --lib schedules::registers -- --test-threads=1
 python3 tests/history.py target/registers.jsonl
 ```
 
@@ -198,7 +201,9 @@ each range modulo queue length. Action 160 separates rounds. Within
 each round, 161 swaps the order of the two writers and 162 makes the
 second writer commit first. Each trace runs under both isolation levels.
 
-For a separate dependency analysis, install a JDK and the Clojure CLI.
+For local dependency analysis, install JDK 21 and Clojure CLI 1.12.0.1530.
+On headless Linux install `xvfb` and `xauth` and prefix each `clojure`
+command below with `xvfb-run -a` for the AWT dependencies.
 The first run downloads the dependencies in `tests/elle/deps.edn`.
 After that, the checker can run offline against saved register histories.
 
@@ -212,6 +217,29 @@ It checks Read Committed and snapshot isolation respectively, allowing
 write skew. An anomaly or inconclusive result fails the command. Keep
 the Python check for exact values, including reads of a transaction's
 own writes at Read Committed, and for acknowledged writes after recovery.
+
+Elle prints the count for each isolation level and requires both in each
+file. To reproduce a failure, extract the `scheduled-histories` artifact
+into `target/` and rerun both commands against `registers.jsonl`. Check
+`registers.meta` for the build SHA and Hegel seed and `registers*.log` for
+the checker output. Use the reported one-based line number to find the
+history and its `faults` array.
+
+As a negative control, use the overlapping read fixture from
+`tests/test_history.py` with pytest installed. The reader sees zero and
+then one within one transaction. Elle must accept the Read Committed
+case and reject line 2 with an internal snapshot anomaly.
+
+```sh
+PYTHONPATH=tests python3 - <<'CONTROL' > target/invalid.jsonl
+import json
+from test_history import registers
+
+for level in ("READ COMMITTED", "REPEATABLE READ"):
+    print(json.dumps(dict(registers(level, 1, [1, 2]), seed=0)))
+CONTROL
+(cd tests/elle && clojure -M check.clj ../../target/invalid.jsonl)
+```
 
 ## Cluster tests
 
