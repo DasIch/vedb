@@ -9,7 +9,7 @@ pub(super) enum Bound {
     HeapStats,
     AppliedIndex,
     LastCommit,
-    Begin,
+    Begin(bool),
     Commit,
     Rollback,
     Database(namespace::Change),
@@ -108,7 +108,7 @@ impl Heap {
             Statement::ResetTimeout => Bound::ResetTimeout,
             Statement::Timeout(ms, local) => Bound::Timeout(ms, local),
             Statement::ShowTimeout => Bound::ShowTimeout,
-            Statement::Begin => Bound::Begin,
+            Statement::Begin(rr) => Bound::Begin(rr),
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
             Statement::LastCommit => Bound::LastCommit,
@@ -194,7 +194,7 @@ impl Heap {
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
-                    Bound::Update(self.update(binding.relation, owner, request, plan)?)
+                    Bound::Update(self.update(binding.relation, session, request, plan)?)
                 }
             }
             Statement::Insert(t, cols, values) => {

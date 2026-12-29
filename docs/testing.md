@@ -100,7 +100,10 @@ with logical start and end times, session, SQL, rows, SQLSTATE and uncertain
 commit outcomes. The checker tracks all possible sets of committed rows,
 including duplicates, until a read rules them out. PostgreSQL supplies
 expected errors and protocol behavior. Transactions can overlap, but
-calls run one at a time. These checks cover primary Read Committed reads.
+calls run one at a time. The Repeatable Read schedules use definite outcomes and track each
+inserted row separately to check stable predicates, reverse commit order,
+disjoint updates and serialization failures. The routing test checks a
+replica snapshot across replay and verifies the latest rows after restart.
 
 ### Three-voter COMMIT schedules
 

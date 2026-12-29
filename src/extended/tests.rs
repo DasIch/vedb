@@ -486,3 +486,33 @@ async fn suspended_sort_reserves_memory_until_close() {
     task.await.unwrap().unwrap();
     assert_eq!(pool.available_permits(), budget);
 }
+
+#[test]
+fn discovery_text_parameter_validates_frame_and_encoding() {
+    for format in [0, 1] {
+        let bytes = [0, 1, 0, format, 0, 1, 0, 0, 0, 3, b'a', b'b', b'c'];
+        for end in 0..bytes.len() {
+            assert!(Frame(&bytes[..end]).text_parameter().is_err());
+        }
+        assert_eq!(Frame(&bytes).text_parameter().unwrap(), Some("abc"));
+    }
+    assert_eq!(
+        Frame(&[0, 0, 0, 1, 255, 255, 255, 255])
+            .text_parameter()
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        Frame(&[0, 0, 0, 0]).text_parameter().unwrap_err().code,
+        "08P01"
+    );
+    for byte in [0, 255] {
+        assert_eq!(
+            Frame(&[0, 0, 0, 1, 0, 0, 0, 1, byte])
+                .text_parameter()
+                .unwrap_err()
+                .code,
+            "22021"
+        );
+    }
+}

@@ -3,6 +3,7 @@ use super::{Diagnostic, Field, Row, Scalar};
 use crate::core::Rows;
 
 pub struct ResultSet {
+    pub(crate) update_count: usize,
     pub(crate) candidates: Vec<(usize, usize)>,
     pub fields: Vec<Field>,
     /// Empty for unordered output. Keys refer to zero-based output slots.
@@ -19,6 +20,7 @@ impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
             candidates: vec![],
+            update_count: 0,
             fields: vec![],
             ordering: vec![],
             ordered: None,
@@ -29,6 +31,10 @@ impl ResultSet {
             tag: String::new(),
         }
     }
+    pub fn has_update_candidates(&self) -> bool {
+        !self.candidates.is_empty()
+    }
+
     pub fn row_locks(&self) -> impl Iterator<Item = String> + '_ {
         self.candidates
             .iter()

@@ -135,10 +135,15 @@ impl Encoded {
         Ok(Self { bytes, typed: true })
     }
 
+    pub(super) fn fits(&self, page: &Page) -> bool {
+        let n = count(page);
+        self.typed == typed(page) && slot(n + 1) + self.bytes.len() <= offset(page, n)
+    }
+
     pub(super) fn append(self, page: &mut Page) -> bool {
         let mut n = count(page);
         let mut end = offset(page, n);
-        let new = self.typed != typed(page) || slot(n + 1) + self.bytes.len() > end;
+        let new = !self.fits(page);
         if new {
             page[HEADER..].fill(0);
             n = 0;
