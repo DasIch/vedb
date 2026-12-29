@@ -3047,6 +3047,7 @@ fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
     )
     .unwrap();
     assert_eq!(result.fields[0].name, "abs");
+    assert_eq!(result.fields[1].name, "abs");
     let mut buf = [vec![]];
     assert_eq!(result.pull_rows(&mut buf).unwrap(), Some(1));
     assert_eq!(
@@ -3058,6 +3059,7 @@ fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
         ]
     );
     for (query, code) in [
+        ("select pg_catalog.round()", "42883"),
         ("select abs(true)", "42883"),
         ("select abs(1,2)", "42883"),
         ("select abs(null)", "0A000"),
