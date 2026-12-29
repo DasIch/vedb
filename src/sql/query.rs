@@ -69,6 +69,7 @@ impl Query {
             Statement::ShowZone
             | Statement::ShowTimeout
             | Statement::Blockers(_)
+            | Statement::Sequence(..)
             | Statement::Scan(..)
             | Statement::HeapStats
             | Statement::LastCommit

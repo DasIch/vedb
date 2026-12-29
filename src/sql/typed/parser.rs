@@ -42,6 +42,57 @@ impl Parser<'_> {
         self.at += 1;
         Ok(span)
     }
+    fn number(&mut self) -> Result<i64, Diagnostic> {
+        let negative = self.take("-");
+        if !negative {
+            self.take("+");
+        }
+        let n = self.peek().parse::<u64>().map_err(|_| self.syntax())?;
+        self.at += 1;
+        i64::try_from(if negative {
+            -i128::from(n)
+        } else {
+            i128::from(n)
+        })
+        .map_err(|_| error("22003", "sequence value out of range"))
+    }
+    fn sequence(
+        &mut self,
+        ty: Type,
+        identity: Option<(usize, bool)>,
+    ) -> Result<Sequence, Diagnostic> {
+        let (mut step, mut start, mut cache) = (None, None, None);
+        let options = identity.is_none() || self.take("(");
+        if options {
+            while !matches!(self.peek(), "" | ")") {
+                if step.is_none() && self.take("increment") {
+                    self.take("by");
+                    step = Some(self.number()?);
+                } else if start.is_none() && self.take("start") {
+                    self.take("with");
+                    start = Some(self.number()?);
+                } else if cache.is_none() && self.take("cache") {
+                    cache = Some(self.number()?);
+                } else if self.take("no") {
+                    self.require("cycle")?;
+                } else {
+                    return Err(error("0A000", "unsupported sequence option"));
+                }
+            }
+            if identity.is_some() {
+                self.require(")")?;
+            }
+        }
+        let step = step.unwrap_or(1);
+        let seq = Sequence {
+            start: start.unwrap_or(step.signum()),
+            step,
+            cache: cache.unwrap_or(1),
+            identity,
+        };
+        seq.limit(ty)?;
+        Ok(seq)
+    }
     fn ty(&mut self) -> Result<Type, Diagnostic> {
         let ty = Type::parse(self.peek())
             .ok_or_else(|| diagnostic(self.sql, &self.span(), "42704", "unknown type"))?;
@@ -298,21 +349,48 @@ pub(crate) fn parse(
         end,
     };
     let stmt = match words[0] {
+        "create" if p.take("sequence") => {
+            let t = p.ident()?;
+            let ty = if p.take("as") { p.ty()? } else { Type::Int8 };
+            Statement::Create(
+                t,
+                vec![Field {
+                    name: "v".into(),
+                    ty,
+                }],
+                Some(p.sequence(ty, None)?),
+            )
+        }
         "create" => {
             p.require("table")?;
             let t = p.ident()?;
             p.require("(")?;
+            let mut seq = None;
+            let mut col = 0;
             let fields = p.list(|p| {
                 if matches!(p.peek(), "true" | "false" | "null") {
                     return Err(p.syntax());
                 }
-                Ok(Field {
-                    name: sql[p.ident()?].to_ascii_lowercase(),
-                    ty: p.ty()?,
-                })
+                let name = sql[p.ident()?].to_ascii_lowercase();
+                let ty = p.ty()?;
+                if p.take("generated") {
+                    if seq.is_some() {
+                        return Err(error("0A000", "only one identity column supported"));
+                    }
+                    let always = p.take("always");
+                    if !always {
+                        p.require("by")?;
+                        p.require("default")?;
+                    }
+                    p.require("as")?;
+                    p.require("identity")?;
+                    seq = Some(p.sequence(ty, Some((col, always)))?);
+                }
+                col += 1;
+                Ok(Field { name, ty })
             })?;
             p.require(")")?;
-            Statement::Create(t, fields)
+            Statement::Create(t, fields, seq)
         }
         "update" => {
             let t = p.ident()?;
@@ -345,10 +423,22 @@ pub(crate) fn parse(
             } else {
                 vec![]
             };
-            p.require("values")?;
-            p.require("(")?;
-            let values = p.list(|p| p.expr(0, 0))?;
-            p.require(")")?;
+            let values = if p.take("default") {
+                p.require("values")?;
+                vec![]
+            } else {
+                p.require("values")?;
+                p.require("(")?;
+                let values = p.list(|p| {
+                    if p.take("default") {
+                        Ok(Expr::Default)
+                    } else {
+                        p.expr(0, 0)
+                    }
+                })?;
+                p.require(")")?;
+                values
+            };
             Statement::Insert(t, cols, values)
         }
         _ => p.select()?,

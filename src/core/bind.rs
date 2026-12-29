@@ -1,5 +1,6 @@
 use super::*;
 pub(super) enum Bound {
+    Reserve(Relation, i64, i64),
     Lock,
     Timeout(u32, bool),
     Zone(Option<chrono_tz::Tz>, bool),
@@ -34,6 +35,7 @@ impl Heap {
         session: &Session,
         request: &sql::Query,
         syntax: sql::Syntax,
+        values_state: &mut sequence::Values,
     ) -> Result<Bound, Diagnostic> {
         let query = &request.sql;
         let database = session.database;
@@ -44,6 +46,9 @@ impl Heap {
                 .lookup(database, &query[table.clone()].to_ascii_lowercase(), owner)
                 .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
                 .clone();
+            if binding.descriptor.starts_with("!@0/") {
+                return Err(error("42809", "not a table"));
+            }
             if !self.permits(session, &binding, usage) {
                 return Err(access::denied("permission denied for table"));
             }
@@ -67,6 +72,7 @@ impl Heap {
             | Statement::Drop(..)
             | Statement::Rename(..)
             | Statement::Create(..)
+            | Statement::Sequence(_, true)
             | Statement::Update(..)
             | Statement::Insert(..)
                 if session.replica =>
@@ -106,6 +112,25 @@ impl Heap {
             Statement::Parameter(span, cast) => {
                 Bound::Single(sql::typed::Plan::parameter(request.parameter(span)?, cast))
             }
+            Statement::Sequence(name, next) => {
+                let id = self.sequence(session, &name)?;
+                let seq = &self.sequences[&id];
+                let value = if matches!(request.phase, sql::Phase::Describe) {
+                    0
+                } else if next {
+                    let Some(value) = values_state.next(id, seq)? else {
+                        let (first, last) = seq.reservation().unwrap();
+                        return Ok(Bound::Reserve(id, first, last));
+                    };
+                    value
+                } else {
+                    values_state.current(id)?
+                };
+                Bound::Scalar(
+                    sql::Value::Bigint(value),
+                    if next { "nextval" } else { "currval" }.into(),
+                )
+            }
             Statement::Scalar(expression) => {
                 let (value, alias) =
                     expression.evaluate(query, matches!(request.phase, sql::Phase::Describe))?;
@@ -123,7 +148,11 @@ impl Heap {
                 let (_, _, last, binding) = resolve(t, Usage::Update)?;
                 drop(last);
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
-                let plan = update.bind(request, &fields)?;
+                let identity = self
+                    .sequences
+                    .get(&binding.relation)
+                    .and_then(|s| s.definition.identity);
+                let plan = update.bind(request, &fields, identity)?;
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
@@ -133,7 +162,18 @@ impl Heap {
             Statement::Insert(t, cols, values) => {
                 let (id, _, last, binding) = resolve(t, Usage::Insert)?;
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
-                let row = sql::typed::insert(request, &fields, cols, values)?;
+                let seq = self.sequences.get(&binding.relation);
+                let identity = seq.and_then(|s| s.definition.identity);
+                let (mut row, generate) =
+                    sql::typed::insert(request, &fields, cols, values, identity)?;
+                if generate && !matches!(request.phase, sql::Phase::Describe) {
+                    let seq = seq.unwrap();
+                    let Some(value) = values_state.next(binding.relation, seq)? else {
+                        let (first, last) = seq.reservation().unwrap();
+                        return Ok(Bound::Reserve(binding.relation, first, last));
+                    };
+                    row[identity.unwrap().0] = sql::Scalar::Integer(value);
+                }
                 let bytes = tuple::Encoded::new(&last, &fields, row)?;
                 Bound::Insert(id, last, bytes)
             }
@@ -142,7 +182,7 @@ impl Heap {
                 query[t].to_ascii_lowercase(),
                 create,
             )?),
-            Statement::Create(t, c) => {
+            Statement::Create(t, c, seq) => {
                 let after = query[t.clone()].to_ascii_lowercase();
                 if self.lookup(database, &after, owner).is_some() {
                     return Err(sql::diagnostic(query, &t, "42P07", "table already exists"));
@@ -153,7 +193,7 @@ impl Heap {
                     expected_version: 0,
                     before: String::new(),
                     after,
-                    descriptor: tuple::descriptor(&c)?,
+                    descriptor: sequence::descriptor(&c, seq)?,
                 })
             }
             Statement::Access(access) => {
@@ -161,6 +201,9 @@ impl Heap {
                 let binding = self.lookup(database, &table, owner).ok_or_else(|| {
                     sql::diagnostic(query, &access.table, "42P01", "unknown table")
                 })?;
+                if binding.descriptor.starts_with("!@0/") {
+                    return Err(error("42809", "not a table"));
+                }
                 Bound::Catalog(Change {
                     relation: binding.relation,
                     expected_version: binding.version,
@@ -175,6 +218,9 @@ impl Heap {
                 let binding = self
                     .lookup(database, &before, owner)
                     .ok_or_else(|| sql::diagnostic(query, t, "42P01", "unknown table"))?;
+                if binding.descriptor.starts_with("!@0/") {
+                    return Err(error("42809", "not a table"));
+                }
                 binding.check_owner(session)?;
                 let mut after = String::new();
                 if let Statement::Rename(_, new) = syntax.statement {
