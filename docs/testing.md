@@ -158,6 +158,61 @@ entry and the stronger interruption points in the
 [fixed witness comparison](../specs/commit/README.md#witnesses-and-deterministic-test-mapping).
 The Rust tests run independently of TLC.
 
+### Overlapping transactions and Elle
+
+Run the three-voter register workload with a fresh output file. The
+nightly Raft workflow runs the Rust and Python checks and saves the file.
+
+```sh
+VEDB_BUILD=$(git rev-parse HEAD) VEDB_REGISTER_HISTORY=target/registers.jsonl \
+  HEGEL_SEED=146 HEGEL_TEST_CASES=100 cargo test --locked --lib schedules::registers -- --test-threads=1
+python3 tests/history.py target/registers.jsonl
+```
+
+Each history starts with four integer keys set to zero. Two sessions
+read one another's keys, update disjoint pairs with unique values and
+read their own writes. The primary executes one statement at a time.
+The simulator holds the first COMMIT reply across a peer read. The peer
+reads again after delivery. Read Committed sees the new version by then,
+while Repeatable Read retains its original snapshot. Both writers can
+commit under either isolation level.
+
+The second COMMIT encounters faults after local persistence. If the
+schedule ends before a reply, the simulator restarts that voter. Two
+fresh transactions read all four keys after recovery. They must agree
+on one atomic outcome for a lost reply. The Python checker considers
+both orders of the overlapping calls and uses only client observations.
+It handles this bounded workload with disjoint writers and one nested
+read per delayed COMMIT.
+
+Replay the JSON `faults` array or the action list printed by Hegel.
+
+```sh
+VEDB_REGISTER_ACTIONS='[24,128,96,30,160,161,162,34,30]' \
+  cargo test --locked --lib generated_registers -- --nocapture
+```
+
+Actions 0–95 follow the COMMIT table above. Actions 96–127 drop a queued
+message and 128–159 duplicate one, using the offset from the start of
+each range modulo queue length. Action 160 separates rounds. Within
+each round, 161 swaps the order of the two writers and 162 makes the
+second writer commit first. Each trace runs under both isolation levels.
+
+For a separate dependency analysis, install a JDK and the Clojure CLI.
+The first run downloads the dependencies in `tests/elle/deps.edn`.
+After that, the checker can run offline against saved register histories.
+
+```sh
+(cd tests/elle && clojure -M check.clj ../../target/registers.jsonl)
+```
+
+The [Elle](https://github.com/jepsen-io/elle) wrapper maps one session to
+one transaction, initial values to `nil` and lost replies to `:info`.
+It checks Read Committed and snapshot isolation respectively, allowing
+write skew. An anomaly or inconclusive result fails the command. Keep
+the Python check for exact values, including reads of a transaction's
+own writes at Read Committed, and for acknowledged writes after recovery.
+
 ## Cluster tests
 
 - `cargo build --locked && python3 tests/election.py` exercises replica lag,

@@ -31,8 +31,18 @@ jobs:
           HEGEL_TEST_CASES: "2000"
           VEDB_BUILD: ${{ github.sha }}
           VEDB_SIM_HISTORY: target/sim.jsonl
+      - run: |
+          cargo test --locked --lib schedules::registers -- --test-threads=1
+          python3 tests/history.py target/registers.jsonl
+        env:
+          HEGEL_SEED: ${{ github.run_id }}
+          HEGEL_TEST_CASES: "500"
+          VEDB_BUILD: ${{ github.sha }}
+          VEDB_REGISTER_HISTORY: target/registers.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: scheduled-histories
-          path: target/sim.jsonl
+          path: |
+            target/sim.jsonl
+            target/registers.jsonl

@@ -1,4 +1,4 @@
-"""Client oracle for serial statement schedules over one initially empty int4 table."""
+"""Client oracles for the single-column and three-voter register workloads."""
 import json
 import re
 import sys
@@ -72,7 +72,78 @@ def check_repeatable(history):
             writes.update(changes)
 
 
+def check_registers(history):
+    """Enumerate statement orders and outcomes for disjoint register writers."""
+    isolation = history["isolation"]
+    if isolation not in ("READ COMMITTED", "REPEATABLE READ"):
+        raise ValueError(isolation)
+    events = history["events"]
+    if not events:
+        raise ValueError("empty register history")
+
+    def apply(state, event):
+        committed, sessions = state
+        who, sql = event["session"], event["sql"]
+        if event["sqlstate"] or (event["ambiguous"] and sql != "COMMIT"):
+            raise ValueError(event)
+        if sql == f"BEGIN ISOLATION LEVEL {isolation}" and who not in sessions:
+            yield committed, sessions | {who: (None, {})}
+            return
+        snapshot, writes = sessions[who]
+        if sql == "COMMIT":
+            rest = {k: v for k, v in sessions.items() if k != who}
+            yield committed | writes, rest
+            if event["ambiguous"]:
+                yield committed, rest
+            return
+        if snapshot is None or isolation == "READ COMMITTED":
+            snapshot = committed
+        if read := re.fullmatch(r"SELECT v FROM registers WHERE k=(\d+)", sql):
+            key = int(read[1])
+            if event["rows"] != [(snapshot | writes)[key]]:
+                return
+        elif update := re.fullmatch(r"UPDATE registers SET v=(\d+) WHERE k=(\d+)", sql):
+            writes = writes | {int(update[2]): int(update[1])}
+        else:
+            raise ValueError(sql)
+        yield committed, sessions | {who: (snapshot, writes)}
+
+    # A held COMMIT overlaps at most one read. Keep either ordering if
+    # consistent with observations, without consulting the Raft trace.
+    worlds = [(dict.fromkeys(range(4), 0), {})]
+    i = 0
+    end = -1
+    while i < len(events):
+        a = events[i]
+        if not end < a["invoke"] < a["complete"]:
+            raise ValueError("unsupported overlap")
+        end = a["complete"]
+        orders = [(a,)]
+        if i + 1 < len(events) and events[i+1]["invoke"] < end:
+            b = events[i+1]
+            if not (a["session"] != b["session"] and
+                    a["invoke"] < b["invoke"] < b["complete"] < end):
+                raise ValueError("unsupported overlap")
+            orders = [(a, b), (b, a)]
+        possible = []
+        for order in orders:
+            outcomes = worlds
+            for event in order:
+                outcomes = [new for state in outcomes for new in apply(state, event)]
+            for state in outcomes:
+                if state not in possible:
+                    possible.append(state)
+        if not possible:
+            raise Violation(i, "impossible register observation")
+        worlds = possible
+        i += len(orders[0])
+    if any(sessions for _, sessions in worlds):
+        raise ValueError("unfinished register transaction")
+
+
 def check(history):
+    if history.get("target") == "three-voter-registers":
+        return check_registers(history)
     if history["isolation"] == "REPEATABLE READ":
         return check_repeatable(history)
     if history["isolation"] != "READ COMMITTED":
