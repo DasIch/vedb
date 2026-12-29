@@ -63,6 +63,11 @@ def discovery(target):
             oid = result.get_value(0, 1)
             assert oid and identities.setdefault(schema, oid) == oid
             assert result.get_value(0, 0) == b"t"
+            assert result.get_value(0, 3) == b"t"
+        shadowed = conn.exec_params(DRIVER.encode(), [b"west.t"])
+        assert shadowed.ntuples == 1, shadowed.error_message
+        assert shadowed.get_value(0, 1) == identities["west"]
+        assert shadowed.get_value(0, 3) == b"west.t"
         assert identities["east"] != identities["west"]
         query = ("select table_schema,table_name from information_schema.tables "
                  "where table_name='t' order by table_schema")

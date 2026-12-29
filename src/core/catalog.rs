@@ -568,6 +568,14 @@ impl Heap {
                         Text(",".into()),
                         Integer(oid),
                         Integer(namespace),
+                        if self
+                            .resolve_parts(session, None, table_name)
+                            .is_some_and(|(_, visible)| visible.relation == binding.relation)
+                        {
+                            table()
+                        } else {
+                            Text(format!("{schema}.{table_name}"))
+                        },
                     ],
                 )?,
                 Source::Tables => emit(

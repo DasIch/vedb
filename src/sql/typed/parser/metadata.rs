@@ -295,7 +295,9 @@ impl Parser<'_> {
             if regtype && (source != Source::Types || name != "oid") {
                 return Err(error("0A000", "expected a type OID"));
             }
-            plan.projection.push(if regtype { 1 } else { i });
+            // The rendered type name follows the physical pg_type fields.
+            plan.projection
+                .push(if regtype { columns.len() } else { i });
             plan.fields.push(Field {
                 name: alias.unwrap_or_else(|| if regtype { "oid".into() } else { name.into() }),
                 ty: if regtype { Type::Text } else { ty },
