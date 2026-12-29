@@ -1,5 +1,7 @@
 """Compare two-table inner joins with PostgreSQL 18, including suspended portals."""
+import ast
 from collections import Counter
+from pathlib import Path
 import socket
 import struct
 
@@ -44,6 +46,21 @@ def portal(conn, query, name=b"scan"):
     return rows
 
 
+def check_col_id_keywords(conn):
+    result = conn.exec_(
+        b"select word from pg_get_keywords() where catcode in ('R', 'T') order by word collate \"C\""
+    )
+    assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+    expected = [result.get_value(i, 0).decode() for i in range(result.ntuples)]
+    parser = Path(__file__).resolve().parents[1] / "src/sql/typed/parser.rs"
+    source = parser.read_text().split("fn col_id(", 1)[1]
+    literal = source.split("const RESERVED: &[&str] = &", 1)[1].split(";", 1)[0]
+    actual = ast.literal_eval(literal)
+    assert actual == sorted(set(actual)), "ColId binary search requires sorted, unique keywords"
+    assert actual == expected, {"missing": set(expected) - set(actual),
+                                "extra": set(actual) - set(expected)}
+
+
 def malformed():
     for order in ["a join b", "b inner join a"]:
         for projection, key in [("k", "a.k"), ("z.k", "a.k"),
@@ -61,6 +78,8 @@ def run(target, pg):
     conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
     try:
         assert conn.server_version // 10000 == 18
+        if pg:
+            check_col_id_keywords(conn)
 
         def command(sql):
             result = conn.exec_(sql.encode())

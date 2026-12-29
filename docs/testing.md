@@ -6,7 +6,7 @@ Install rustfmt, Clippy, Python 3, OpenSSL and `psql` in addition to the
 
 | Command | What it runs |
 | --- | --- |
-| `./scripts/check quality` | Formatting and Clippy |
+| `./scripts/check quality` | Offline backlog tests, formatting and Clippy |
 | `./scripts/check test` | Build and psql smoke test, then Rust and election tests in parallel |
 | `./scripts/check visibility` | Client cancellation, transaction histories and PostgreSQL comparisons |
 | `./scripts/check differential` | Only the independent Python comparisons, after `cargo build --locked` |
@@ -39,7 +39,7 @@ after building, run one of these commands.
 | `python tests/visibility.py 7` | Two-session visibility for seed 7. Omit the seed for the full suite. |
 | `python tests/diff_expressions.py` | Arithmetic, text, syntax errors, settings and extension rejection. Append a seed to replay it. |
 | `python tests/diff_typed.py 68` | Nullable projections, integer limits, casts, binary and text results and prepared descriptors |
-| `python tests/diff_joins.py` | Inner join multisets, both loop orders, cardinality reports, NULL keys, skew and one-row portal fetches |
+| `python tests/diff_joins.py` | PostgreSQL 18 alias keyword parity, inner join multisets, both loop orders, cardinality reports, NULL keys, skew and one-row portal fetches |
 | `python tests/diff_extended.py` | Bindings, portal fetches and pipeline recovery |
 | `python tests/diff_access.py` | Authenticated privilege changes on both listeners, prepared revocation, recreation and leadership transfer |
 | `python tests/diff_catalog.py` | Transactional DDL, stale prepared statements and rename waits |
