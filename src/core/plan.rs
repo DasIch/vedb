@@ -21,6 +21,8 @@ impl Heap {
                 state,
                 term: 0,
                 lease: current.lease.clone(),
+
+                values: current.values.clone(),
                 ..*current
             },
             reply: Ok(result),
@@ -29,11 +31,25 @@ impl Heap {
         let mut result = ResultSet::empty();
         let mut column = None;
         match &statement {
+            Bound::Join(join) => {
+                result
+                    .relations
+                    .extend(join.sources.iter().map(|s| s.relation));
+                result.set_order(&join.plan);
+                result.fields = if join.analyze {
+                    vec![sql::Field {
+                        name: "QUERY PLAN".into(),
+                        ty: sql::Type::Text,
+                    }]
+                } else {
+                    join.plan.output.clone()
+                };
+            }
             Bound::Scan(_, _, _, _, plan) | Bound::Single(plan) => {
+                result.set_order(plan);
                 result.fields = plan.output.clone();
-                result.ordering = plan.ordering();
                 if let Bound::Scan(table, ..) = &statement {
-                    result.relation = Some(*table);
+                    result.relations.push(*table);
                 }
             }
             Bound::Scalar(sql::Value::Bigint(_), alias) => {
@@ -107,6 +123,13 @@ impl Heap {
                 end.session.local_timeout = None;
                 end.session.pending_timeout = None;
                 return end;
+            }
+            Bound::Reserve(id, first, last) => {
+                return success(
+                    session,
+                    result,
+                    Some(Command::Reserve(id, first, last).encode()),
+                );
             }
             Bound::Empty => return success(session, result, None),
             Bound::Lock => {
@@ -183,23 +206,25 @@ impl Heap {
                 result.rows = Rows::Constant(Box::new(plan));
                 return success(session, result, None);
             }
+            Bound::Join(join) => {
+                result.tag = if join.analyze { "EXPLAIN" } else { "SELECT" }.into();
+                result.rows = Rows::Join(Box::new(join.open(core, session.writer())));
+                return success(session, result, None);
+            }
             Bound::Scan(table, pages, last, fields, plan) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
                 result.rows = Rows::Scan(Box::new(Scan {
-                    ordered: sql::typed::Ordered::new(&plan.order, &[], plan.limit),
-                    plan,
-                    source: scan::HeapInput {
-                        heap: core.heap.clone(),
-                        table,
-                        fields,
-                        pages,
-                        last_count: count(&last),
-                        frontier: core.applied,
-                        writer: session.writer(),
-                        page: 0,
-                        slot: 0,
-                    },
+                    heap: core.heap.clone(),
+                    table,
+                    fields,
+                    plan: Some(plan),
+                    pages,
+                    last_count: count(&last),
+                    frontier: core.applied,
+                    writer: session.writer(),
+                    page: 0,
+                    slot: 0,
                 }));
                 result.tag = "SELECT".into();
                 return success(session, result, None);
@@ -214,7 +239,9 @@ impl Heap {
                 return success(session, result, Some(Command::Database(change).encode()));
             }
             Bound::Catalog(change) => {
-                result.tag = if change.before.is_empty() {
+                result.tag = if change.descriptor.starts_with("!@0/") {
+                    "CREATE SEQUENCE"
+                } else if change.before.is_empty() {
                     "CREATE TABLE"
                 } else if matches!(change.edit, Some(Edit::Grant(..))) {
                     "GRANT"

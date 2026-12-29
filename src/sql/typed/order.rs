@@ -11,6 +11,7 @@ pub struct SortKey {
 
 pub(super) struct OrderBy {
     pub name: Span,
+    pub qualifier: Option<Span>,
     pub descending: bool,
     pub nulls_first: bool,
 }
@@ -22,12 +23,13 @@ impl OrderBy {
         fields: &[Field],
         output: &[Field],
         projection: &[Bound],
+        groups: Option<&group::Groups>,
     ) -> Result<SortKey, Diagnostic> {
         let name = sql[self.name.clone()].to_ascii_lowercase();
         let mut matches = output
             .iter()
             .enumerate()
-            .filter(|(_, field)| field.name == name);
+            .filter(|(_, field)| self.qualifier.is_none() && field.name == name);
         let slot = if let Some((i, _)) = matches.next() {
             if matches.next().is_some() {
                 return Err(diagnostic(
@@ -37,17 +39,26 @@ impl OrderBy {
                     "ambiguous ORDER BY column",
                 ));
             }
-            let Bound::Slot(index) = projection[i] else {
-                return Err(diagnostic(
-                    sql,
-                    &self.name,
-                    "0A000",
-                    "only column sort keys supported",
-                ));
-            };
-            index
+            if groups.is_some() {
+                i
+            } else {
+                let Bound::Slot(index) = projection[i] else {
+                    return Err(diagnostic(
+                        sql,
+                        &self.name,
+                        "0A000",
+                        "only column sort keys supported",
+                    ));
+                };
+                index
+            }
         } else {
-            slot(sql, fields, self.name)?
+            let i = slot(sql, fields, self.qualifier, self.name)?;
+            if let Some(groups) = groups {
+                groups.key_output(i)?
+            } else {
+                i
+            }
         };
         Ok(SortKey {
             slot,

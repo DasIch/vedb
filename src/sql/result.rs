@@ -1,13 +1,16 @@
+use super::typed::{Ordered, Plan, SortKey};
 use super::{Diagnostic, Field, Row, Scalar};
+use crate::core::Rows;
 
 pub struct ResultSet {
     pub(crate) candidates: Vec<(usize, usize)>,
     pub fields: Vec<Field>,
     /// Empty for unordered output. Keys refer to zero-based output slots.
-    pub ordering: Vec<super::SortKey>,
-    pub(crate) relation: Option<crate::core::Relation>,
+    pub ordering: Vec<SortKey>,
+    ordered: Option<Box<(Ordered, Vec<SortKey>)>>,
+    pub(crate) relations: Vec<crate::core::Relation>,
     pub text: Option<String>,
-    pub(crate) rows: crate::core::Rows,
+    pub(crate) rows: Rows,
     pub tag: String,
     pub(crate) returned: usize,
 }
@@ -18,9 +21,10 @@ impl ResultSet {
             candidates: vec![],
             fields: vec![],
             ordering: vec![],
-            relation: None,
+            ordered: None,
+            relations: vec![],
             text: None,
-            rows: crate::core::Rows::Empty,
+            rows: Rows::Empty,
             returned: 0,
             tag: String::new(),
         }
@@ -33,19 +37,25 @@ impl ResultSet {
 
     /// A bound portal retains rows from a specific database and root.
     pub fn same_relation(&self, current: &Self) -> bool {
-        self.relation == current.relation
+        self.relations == current.relations
     }
 
-    /// Reserve through the last pull, including suspended portal lifetime.
-    pub fn sort_bytes(&self) -> u32 {
-        match &self.rows {
-            crate::core::Rows::Scan(scan) => scan.ordered.sort_bytes(),
-            _ => 0,
+    pub(crate) fn set_order(&mut self, plan: &Plan) {
+        self.ordering = plan.ordering();
+        if !plan.order.is_empty() || plan.limit != usize::MAX {
+            self.ordered = Some(Box::new((
+                Ordered::new(&plan.order, &[], plan.limit),
+                plan.order.clone(),
+            )));
         }
     }
 
+    pub fn sort_bytes(&self) -> u32 {
+        self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
+    }
+
     pub fn is_scan(&self) -> bool {
-        matches!(self.rows, crate::core::Rows::Scan(_))
+        matches!(self.rows, Rows::Scan(_) | Rows::Join(_))
     }
 
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
@@ -73,7 +83,7 @@ impl ResultSet {
         Ok(n)
     }
 
-    /// Inspect at most one page. None means the operator has no output yet
+    /// Inspect at most one page. None means the operator made progress without output
     /// and the caller should yield before trying again. Some(n) reports
     /// the initialized prefix of the nonempty buffer. Some(0) is permanent EOF.
     ///
@@ -82,7 +92,6 @@ impl ResultSet {
     /// returning. Check cancellation between steps and drop the result on
     /// cancellation or I/O error. An error never signals successful EOF.
     pub fn pull_rows(&mut self, buffer: &mut [Row]) -> Result<Option<usize>, Diagnostic> {
-        use crate::core::Rows;
         assert!(!buffer.is_empty());
         if let Some(text) = self.text.take() {
             buffer[0] = vec![Scalar::Text(text)];
@@ -106,18 +115,42 @@ impl ResultSet {
                 self.rows = Rows::Empty;
                 1
             }
-            Rows::Scan(scan) => {
-                let Some(n) = scan.pull_page(buffer)? else {
-                    return Ok(None);
+            Rows::Scan(_) | Rows::Join(_) => {
+                let mut pull = |dest: &mut [Row]| match &mut self.rows {
+                    Rows::Scan(scan) => scan.pull_page(dest),
+                    Rows::Join(join) => join.pull(dest),
+                    _ => unreachable!(),
                 };
-                self.returned += n;
-                if n == 0 {
-                    self.tag = format!("SELECT {}", self.returned);
-                    self.rows = Rows::Empty;
-                }
-                n
+                let step = if let Some((ordered, keys)) = self.ordered.as_deref_mut() {
+                    let step = ordered.pull(keys, buffer, pull)?;
+                    if let Some(n) = step {
+                        let plan = match &self.rows {
+                            Rows::Scan(scan) => scan.plan.as_ref().unwrap(),
+                            Rows::Join(join) => &join.plan,
+                            _ => unreachable!(),
+                        };
+                        plan.finish_sort(&mut buffer[..n])?;
+                    }
+                    step
+                } else {
+                    pull(buffer)?
+                };
+                return Ok(self.progress(step));
             }
         }))
+    }
+
+    fn progress(&mut self, step: Option<usize>) -> Option<usize> {
+        let n = step?;
+        self.returned += n;
+        if n == 0 {
+            if self.tag == "SELECT" {
+                self.tag = format!("SELECT {}", self.returned);
+            }
+            self.rows = Rows::Empty;
+            self.ordered = None;
+        }
+        Some(n)
     }
 
     #[cfg(test)]

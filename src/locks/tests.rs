@@ -222,6 +222,11 @@ async fn schedule(extended: bool) {
     assert_eq!(b.query("LOCK TABLE b").await, "LOCK TABLE");
     assert_eq!(a.query("SELECT * FROM b").await, "55P03");
     assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
+    // A join waits for the second relation. Failure releases the first lock.
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("SET LOCAL lock_timeout TO '2ms'").await, "SET");
+    assert_eq!(a.query("SELECT * FROM a JOIN b ON a.v=b.v").await, "55P03");
+    assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
     assert_eq!(a.query("SHOW lock_timeout").await, "1s");
     assert_eq!(a.query("RESET lock_timeout").await, "RESET");
     assert_eq!(a.query("BEGIN").await, "BEGIN");

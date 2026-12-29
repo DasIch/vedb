@@ -1,4 +1,4 @@
-//! Name and type resolution for a single source. The projection preserves
+//! Name and type resolution for typed sources. The projection preserves
 //! field order. An empty ordering key means no guaranteed output ordering.
 use super::{types::error, *};
 
@@ -6,6 +6,7 @@ mod order;
 use order::OrderBy;
 pub(crate) use order::Ordered;
 pub use order::SortKey;
+mod group;
 mod parser;
 pub(crate) use parser::parse;
 
@@ -30,7 +31,8 @@ pub(crate) enum Op {
     Gt,
 }
 pub(crate) enum Expr {
-    Column(Span),
+    Default,
+    Column(Option<Span>, Span),
     String(Span),
     Parameter(Span),
     Boolean(Box<Self>),
@@ -48,11 +50,19 @@ pub(crate) struct Update {
 }
 
 impl Update {
-    pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
+    pub(crate) fn bind(
+        self,
+        request: &Query,
+        fields: &[Field],
+        identity: Option<(usize, bool)>,
+    ) -> Result<Plan, Diagnostic> {
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
         let mut seen = vec![false; fields.len()];
         for (span, expr) in self.assignments {
-            let i = slot(&request.sql, fields, span)?;
+            let i = slot(&request.sql, fields, None, span)?;
+            if identity == Some((i, true)) {
+                return Err(error("428C9", "cannot update an ALWAYS identity column"));
+            }
             if seen[i] {
                 return Err(error("42601", "multiple assignments to same column"));
             }
@@ -70,6 +80,7 @@ impl Update {
             })
             .transpose()?;
         Ok(Plan {
+            groups: None,
             zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output: fields.to_vec(),
@@ -81,8 +92,16 @@ impl Update {
     }
 }
 
+type Column = (Option<Span>, Span);
+
+enum Target {
+    Value(Expr),
+    Count(Option<Column>),
+}
+
 pub(crate) struct Select {
-    projection: Vec<Option<(Expr, Option<String>)>>,
+    group: Option<Column>,
+    projection: Vec<Option<(Target, Option<String>)>>,
     filter: Option<Expr>,
     order: Vec<OrderBy>,
     limit: usize,
@@ -98,11 +117,91 @@ enum Bound {
     Binary(Op, Box<Self>, Box<Self>),
 }
 
-fn slot(sql: &str, fields: &[Field], span: Span) -> Result<usize, Diagnostic> {
-    fields
-        .iter()
-        .position(|f| f.name.eq_ignore_ascii_case(&sql[span.clone()]))
-        .ok_or_else(|| diagnostic(sql, &span, "42703", "unknown column"))
+fn slot(
+    sql: &str,
+    fields: &[Field],
+    qualifier: Option<Span>,
+    span: Span,
+) -> Result<usize, Diagnostic> {
+    let mut found = None;
+    let mut known = qualifier.is_none();
+    for (i, f) in fields.iter().enumerate() {
+        let (source, name) = f.name.split_once('.').unwrap_or(("", &f.name));
+        if let Some(q) = &qualifier
+            && !source.eq_ignore_ascii_case(&sql[q.clone()])
+        {
+            continue;
+        }
+        known = true;
+        if name.eq_ignore_ascii_case(&sql[span.clone()]) && found.replace(i).is_some() {
+            return Err(diagnostic(sql, &span, "42702", "ambiguous column"));
+        }
+    }
+    if let Some(q) = &qualifier
+        && !known
+    {
+        return Err(diagnostic(sql, q, "42P01", "unknown table"));
+    }
+    found.ok_or_else(|| {
+        diagnostic(
+            sql,
+            qualifier.as_ref().unwrap_or(&span),
+            "42703",
+            "unknown column",
+        )
+    })
+}
+
+pub(crate) struct Join {
+    pub tables: [Span; 2],
+    aliases: [String; 2],
+    keys: [Expr; 2],
+    select: Select,
+    pub analyze: bool,
+}
+
+impl Join {
+    // Normalize the equality to logical FROM order before considering
+    // either physical order. Only base column pairs can be join keys.
+    pub(crate) fn bind(
+        self,
+        request: &Query,
+        inputs: [&[Field]; 2],
+    ) -> Result<([usize; 2], Plan), Diagnostic> {
+        if self.aliases[0] == self.aliases[1] {
+            return Err(error("42712", "duplicate table name"));
+        }
+        let split = inputs[0].len();
+        let mut fields = Vec::new();
+        for (alias, source) in self.aliases.iter().zip(inputs) {
+            fields.extend(source.iter().map(|f| Field {
+                name: format!("{alias}.{}", f.name),
+                ty: f.ty,
+            }));
+        }
+        let key = |expr: Expr| match expr {
+            Expr::Column(q, s) => slot(&request.sql, &fields, q, s),
+            _ => Err(error("0A000", "expected join column")),
+        };
+        let [a, b] = self.keys;
+        let mut keys = [key(a)?, key(b)?];
+        keys.sort_unstable();
+        let [left, right] = keys;
+        if left >= split || right < split {
+            return Err(error("0A000", "join must compare both inputs"));
+        }
+        let (x, y) = (fields[left].ty, fields[right].ty);
+        if x != y
+            && !(x.numeric() && y.numeric())
+            && !matches!(
+                (x, y),
+                (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)
+            )
+        {
+            return Err(error("42883", "operator does not exist"));
+        }
+        Ok(([left, right - split], self.select.bind(request, &fields)?))
+    }
 }
 
 struct Term(Bound, Option<Type>);
@@ -144,14 +243,14 @@ impl Term {
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
+            Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Binary(Op::Round, ..) => "round".into(),
-            Self::Column(s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Cast(child, ty) => {
                 let mut expr = child.as_ref();
                 while let Self::Cast(inner, _) = expr {
                     expr = inner;
                 }
-                if let Self::Column(s) = expr {
+                if let Self::Column(_, s) = expr {
                     sql[s.clone()].to_ascii_lowercase()
                 } else {
                     ty.name().into()
@@ -181,8 +280,9 @@ impl Expr {
                     .coerce(Type::Bool, false, request.zone)?,
                 boolean,
             ),
-            Self::Column(span) => {
-                let i = slot(&request.sql, fields, span)?;
+            Self::Default => return Err(error("42601", "unexpected DEFAULT")),
+            Self::Column(qualifier, span) => {
+                let i = slot(&request.sql, fields, qualifier, span)?;
                 Term(Bound::Slot(i), Some(fields[i].ty))
             }
             Self::Parameter(s) if request.infer_insert => {
@@ -393,7 +493,33 @@ impl Bound {
     }
 }
 
+const MAX_OUTPUT: usize = 32;
+
+fn bytes(key: &Scalar) -> usize {
+    match key {
+        Scalar::Numeric(n) => n.text().len(),
+        Scalar::Text(s) => s.len(),
+        Scalar::Bytea(b) => b.len(),
+        _ => 0,
+    }
+}
+
+fn in_zone(value: Scalar, zone: chrono_tz::Tz) -> Scalar {
+    match value {
+        Scalar::Timestamptz(t) => Scalar::Timestamptz(t.with_timezone(&zone)),
+        v => v,
+    }
+}
+
+fn charge_projection(remaining: &mut usize, value: &Scalar) -> Result<(), Diagnostic> {
+    *remaining = remaining
+        .checked_sub(bytes(value))
+        .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
+    Ok(())
+}
+
 pub(crate) struct Plan {
+    groups: Option<Box<group::Groups>>,
     zone: chrono_tz::Tz,
     projection_budget: usize,
     pub output: Vec<Field>,
@@ -407,8 +533,17 @@ impl Select {
     pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
         let mut projection = vec![];
         let mut output = vec![];
+        let mut groups = self
+            .group
+            .map(|(q, s)| slot(&request.sql, fields, q, s).map(group::Groups::new))
+            .transpose()?;
         for item in self.projection {
-            if let Some((expr, alias)) = item {
+            if let Some(groups) = &mut groups {
+                output.push(groups.bind(item, &request.sql, fields)?);
+            } else if let Some((target, alias)) = item {
+                let Target::Value(expr) = target else {
+                    return Err(error("0A000", "count requires GROUP BY"));
+                };
                 // Before typed literals, a lone TRUE, FALSE or NULL in a
                 // legacy single-column projection named the stored field.
                 if let [field] = fields
@@ -436,10 +571,13 @@ impl Select {
                 if fields.is_empty() {
                     return Err(error("42601", "no relation for wildcard"));
                 }
-                output.extend_from_slice(fields);
+                output.extend(fields.iter().map(|f| Field {
+                    name: f.name.rsplit('.').next().unwrap().into(),
+                    ty: f.ty,
+                }));
                 projection.extend((0..fields.len()).map(Bound::Slot));
             }
-            if output.len() > 32 {
+            if output.len() > MAX_OUTPUT {
                 return Err(error("54000", "too many projected fields"));
             }
         }
@@ -458,11 +596,20 @@ impl Select {
         let order = self
             .order
             .into_iter()
-            .map(|key| key.bind(&request.sql, fields, &output, &projection))
+            .map(|key| {
+                key.bind(
+                    &request.sql,
+                    fields,
+                    &output,
+                    &projection,
+                    groups.as_deref(),
+                )
+            })
             .collect::<Result<_, _>>()?;
         Ok(Plan {
             order,
             limit: self.limit,
+            groups,
             zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output,
@@ -473,8 +620,27 @@ impl Select {
 }
 
 impl Plan {
+    // Coerce only the comparison operands. Mixed temporal keys use the
+    // session zone frozen at Bind, including on each restart of the inner.
+    pub(crate) fn matches_key(&self, left: &Scalar, right: &Scalar) -> Result<bool, Diagnostic> {
+        use Scalar::*;
+        Ok(match (left, right) {
+            (Integer(_), Numeric(_)) => left.clone().cast(Type::Numeric, self.zone)? == *right,
+            (Numeric(_), Integer(_)) => *left == right.clone().cast(Type::Numeric, self.zone)?,
+            (Timestamp(_), Timestamptz(_)) => {
+                left.clone().cast(Type::Timestamptz, self.zone)? == *right
+            }
+            (Timestamptz(_), Timestamp(_)) => {
+                *left == right.clone().cast(Type::Timestamptz, self.zone)?
+            }
+            (Null, _) | (_, Null) => false,
+            _ => left == right,
+        })
+    }
+
     pub(crate) fn parameter(value: Scalar, cast: bool) -> Self {
         Self {
+            groups: None,
             zone: Default::default(),
             projection_budget: 0,
             output: vec![Field {
@@ -496,6 +662,9 @@ impl Plan {
     }
 
     pub(crate) fn ordering(&self) -> Vec<SortKey> {
+        if self.groups.is_some() {
+            return self.order.clone();
+        }
         self.order
             .iter()
             .map_while(|key| {
@@ -508,33 +677,49 @@ impl Plan {
             .collect()
     }
 
-    pub(crate) fn project(&self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
+    pub(crate) fn consume(&mut self, row: Row) -> Result<Option<Row>, Diagnostic> {
+        if self.groups.is_none() && !self.order.is_empty() {
+            return Ok(self.matches(&row)?.then_some(row));
+        }
+        self.project(&row)
+    }
+
+    pub(crate) fn finish_sort(&self, buffer: &mut [Row]) -> Result<(), Diagnostic> {
+        if self.groups.is_none() && !self.order.is_empty() {
+            for row in buffer {
+                *row = self.project_matching(row)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_groups(&mut self, buffer: &mut [Row]) -> Result<usize, Diagnostic> {
+        match &mut self.groups {
+            Some(groups) => groups.drain(buffer, self.projection_budget, self.zone),
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) fn project(&mut self, row: &[Scalar]) -> Result<Option<Row>, Diagnostic> {
         if self.limit == 0 || !self.matches(row)? {
+            return Ok(None);
+        }
+        if let Some(groups) = &mut self.groups {
+            groups.add(row)?;
             return Ok(None);
         }
         self.project_matching(row).map(Some)
     }
 
-    pub(crate) fn project_matching(&self, row: &[Scalar]) -> Result<Row, Diagnostic> {
+    fn project_matching(&self, row: &[Scalar]) -> Result<Row, Diagnostic> {
         // A projection may repeat one wide value many times. Stop before
         // retaining an unbounded multiple of the page or SQL text.
         let mut remaining = self.projection_budget;
         let mut out = Row::with_capacity(self.projection.len());
         for term in &self.projection {
             let value = term.eval(row)?;
-            let bytes = match &value {
-                Scalar::Numeric(n) => n.text().len(),
-                Scalar::Text(s) => s.len(),
-                Scalar::Bytea(b) => b.len(),
-                _ => 0,
-            };
-            remaining = remaining
-                .checked_sub(bytes)
-                .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
-            out.push(match value {
-                Scalar::Timestamptz(t) => Scalar::Timestamptz(t.with_timezone(&self.zone)),
-                v => v,
-            });
+            charge_projection(&mut remaining, &value)?;
+            out.push(in_zone(value, self.zone));
         }
         Ok(out)
     }
@@ -545,22 +730,38 @@ pub(crate) fn insert(
     fields: &[Field],
     cols: Vec<Span>,
     exprs: Vec<Expr>,
-) -> Result<Row, Diagnostic> {
+    identity: Option<(usize, bool)>,
+) -> Result<(Row, bool), Diagnostic> {
     if exprs.len() > fields.len() || !cols.is_empty() && cols.len() != exprs.len() {
         return Err(error("42601", "INSERT column count mismatch"));
     }
+    let mut generate = identity.is_some();
     let mut row = vec![Scalar::Null; fields.len()];
     let mut seen = vec![false; fields.len()];
     for (pos, expr) in exprs.into_iter().enumerate() {
         let i = if cols.is_empty() {
             pos
         } else {
-            slot(&request.sql, fields, cols[pos].clone())?
+            slot(&request.sql, fields, None, cols[pos].clone())?
         };
         if seen[i] {
             return Err(error("42701", "duplicate column"));
         }
         seen[i] = true;
+        if matches!(expr, Expr::Default) {
+            continue;
+        }
+        if let Some((col, always)) = identity
+            && col == i
+        {
+            if always {
+                return Err(error(
+                    "428C9",
+                    "cannot insert into an ALWAYS identity column",
+                ));
+            }
+            generate = false;
+        }
         let ty = fields[i].ty;
         if ty == Type::Int4
             && let Expr::Parameter(s) = expr
@@ -571,5 +772,12 @@ pub(crate) fn insert(
         let term = expr.bind(request, &[])?;
         row[i] = term.coerce(ty, ty == Type::Text, request.zone)?.eval(&[])?;
     }
-    Ok(row)
+    if let Some((col, _)) = identity
+        && !generate
+        && row[col] == Scalar::Null
+        && !matches!(request.phase, Phase::Describe)
+    {
+        return Err(error("23502", "null value in identity column"));
+    }
+    Ok((row, generate))
 }

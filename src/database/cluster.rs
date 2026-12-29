@@ -48,6 +48,7 @@ struct Pending {
 
 enum Stage {
     Barrier(Session, Query),
+    Reservation(Session, Query),
     Apply(Decision),
 }
 
@@ -136,6 +137,7 @@ impl<W: Wal> Replica<W> {
         {
             return Ok(Some(Err(fenced())));
         }
+        session.fence_sequences((term, self.generation));
         // A fresh committed no-op provides a quorum read barrier and also
         // covers the new leader's entire inherited prefix on its first query.
         let target = self.node.voter.next_index();
@@ -170,6 +172,7 @@ impl<W: Wal> Replica<W> {
             let had_numeric = self.node.core.numeric_active;
             let had_namespace = self.node.core.namespace_active;
 
+            let had_sequence = self.node.core.sequence_active;
             let had_update = self.node.core.update_active;
             let had_temporal = self.node.core.temporal_active;
             let had_typed = self.node.core.typed_active;
@@ -216,6 +219,7 @@ impl<W: Wal> Replica<W> {
                 || !had_catalog && self.node.core.catalog_active
                 || !had_numeric && self.node.core.numeric_active
                 || !had_namespace && self.node.core.namespace_active
+                || !had_sequence && self.node.core.sequence_active
                 || !had_update && self.node.core.update_active
                 || !had_temporal && self.node.core.temporal_active
                 || !had_typed && self.node.core.typed_active
@@ -258,7 +262,7 @@ impl<W: Wal> Replica<W> {
             }
             match request.stage {
                 Stage::Apply(decision) => return Ok(Some(Ok(decision))),
-                Stage::Barrier(session, sql) => {
+                Stage::Barrier(session, sql) | Stage::Reservation(session, sql) => {
                     if self.ready_term != Some(request.term) {
                         if let Some(writer) = self.node.core.first_open() {
                             self.node.voter.propose(outcome(writer, false))?;
@@ -270,7 +274,7 @@ impl<W: Wal> Replica<W> {
                     } else {
                         // The barrier has applied the authoritative prefix. The
                         // request gate stays held through apply of this proposal.
-                        let mut decision = self.node.decide(&session, sql);
+                        let mut decision = self.node.decide(&session, sql.clone());
                         decision.session.term = request.term;
                         let Some(redo) = decision.proposal.take() else {
                             return Ok(Some(Ok(decision)));
@@ -292,8 +296,15 @@ impl<W: Wal> Replica<W> {
                             decision.session.fail();
                             return Ok(Some(Ok(decision)));
                         }
+                        // Retain the same gate and term. Only rebind the original SQL
+                        // after the independent range has reached committed apply.
+                        let reserved = crate::core::redo::reserved(&redo);
                         self.node.voter.propose(redo)?;
-                        request.stage = Stage::Apply(decision);
+                        request.stage = if reserved {
+                            Stage::Reservation(decision.session, sql)
+                        } else {
+                            Stage::Apply(decision)
+                        };
                     }
                 }
             }
@@ -751,7 +762,16 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let magic = length;
     if !matches!(
         &magic,
-        b"VED4" | b"VED5" | b"VED6" | b"VED7" | b"VED8" | b"VEDA" | b"VEDB" | b"VED9" | b"VEDC"
+        b"VED4"
+            | b"VED5"
+            | b"VED6"
+            | b"VED7"
+            | b"VED8"
+            | b"VEDA"
+            | b"VEDB"
+            | b"VED9"
+            | b"VEDC"
+            | b"VEDD"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

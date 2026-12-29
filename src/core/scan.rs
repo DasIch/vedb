@@ -4,36 +4,14 @@ pub(crate) enum Rows {
     Single(sql::Row),
     Constant(Box<sql::typed::Plan>),
     Scan(Box<Scan>),
+    Join(Box<join::Join>),
 }
 
 pub(crate) struct Scan {
-    pub(super) source: HeapInput,
-    pub(super) plan: sql::typed::Plan,
-    pub(crate) ordered: sql::typed::Ordered,
-}
-
-impl Scan {
-    pub(crate) fn pull_page(
-        &mut self,
-        buffer: &mut [sql::Row],
-    ) -> Result<Option<usize>, Diagnostic> {
-        let Some(n) = self.ordered.pull(&self.plan.order, buffer, |dest| {
-            self.source.pull_filtered(&self.plan, dest)
-        })?
-        else {
-            return Ok(None);
-        };
-        for row in &mut buffer[..n] {
-            *row = self.plan.project_matching(row)?;
-        }
-        Ok(Some(n))
-    }
-}
-
-pub(super) struct HeapInput {
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) table: Relation,
     pub(super) fields: Vec<sql::Field>,
+    pub(crate) plan: Option<sql::typed::Plan>,
     pub(super) pages: usize,
     pub(super) last_count: usize,
     pub(super) frontier: u64,
@@ -42,10 +20,9 @@ pub(super) struct HeapInput {
     pub(super) slot: usize,
 }
 
-impl HeapInput {
-    fn pull_filtered(
+impl Scan {
+    pub(crate) fn pull_page(
         &mut self,
-        plan: &sql::typed::Plan,
         buffer: &mut [sql::Row],
     ) -> Result<Option<usize>, Diagnostic> {
         let database = self.table.0;
@@ -89,9 +66,14 @@ impl HeapInput {
                 }
                 let (_, p) = pinned.as_ref().unwrap();
                 let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
-                if !plan.matches(&row)? {
-                    continue;
-                }
+                let row = if let Some(plan) = &mut self.plan {
+                    let Some(projected) = plan.consume(row)? else {
+                        continue;
+                    };
+                    projected
+                } else {
+                    row
+                };
                 buffer[written] = row;
                 written += 1;
                 if written == buffer.len() {
@@ -102,6 +84,12 @@ impl HeapInput {
                 self.page += 1;
                 self.slot = 0;
             }
+        }
+        if written == 0
+            && self.page == self.pages
+            && let Some(plan) = &mut self.plan
+        {
+            return plan.drain_groups(buffer).map(Some);
         }
         Ok((written != 0 || self.page == self.pages).then_some(written))
     }
