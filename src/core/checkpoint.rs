@@ -21,6 +21,9 @@ fn encoded_size(heap: &Heap) -> usize {
         + catalog.len()
         + 36
         + heap.pages.len() * (19 + SIZE)
+        + usize::from(!heap.updates.batches.is_empty()) * 4
+        + heap.updates.batches.len() * 8
+        + heap.updates.slots * 10
         + heap.writers.len() * 24
         + heap.outcomes.len() * 16
 }
@@ -28,7 +31,7 @@ fn encoded_size(heap: &Heap) -> usize {
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        19 + SIZE as u64 + 24 + 16 + 12 + 17 + 27 + 3 * 63 + 11 + 12 + 25;
+        4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
 
     pub(crate) fn checkpoint_size(&self) -> u64 {
         encoded_size(&self.heap.lock().unwrap()) as u64 + u64::from(self.activated) * 4
@@ -41,6 +44,9 @@ impl Core {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
+        if !heap.updates.batches.is_empty() {
+            bytes.extend(b"VECU");
+        }
         let catalog = &heap.catalog.records;
         if !heap.sequences.is_empty() {
             bytes.extend(b"VES1");
@@ -68,7 +74,13 @@ impl Core {
         for id in 0..heap.pages.len() {
             let db = heap.pages.database(id);
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
-            bytes.extend(Command::Image(db, id as u64, &*page, None).encode());
+            if let Some(batch) = heap.updates.batches.get(&id) {
+                bytes.extend(
+                    Command::Update(db, id, &page, batch.writer, batch.homes.clone()).encode(),
+                );
+            } else {
+                bytes.extend(Command::Image(db, id as u64, &*page, None).encode());
+            }
         }
         for (&writer, status) in &heap.outcomes {
             bytes.extend(writer.to_le_bytes());
@@ -100,6 +112,8 @@ impl Core {
         frames: buffer::Pages,
     ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
+        let update_active = bytes.starts_with(b"VECU");
+        let bytes = bytes.strip_prefix(b"VECU").unwrap_or(bytes);
         let (mut sequences, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VES1") {
             let n = usize::try_from(word(&mut input)?).map_err(|_| invalid())?;
             if n == 0 {
@@ -144,10 +158,29 @@ impl Core {
         let mut typed_active = false;
         let mut databases = Vec::new();
         for expected in 0..pages {
-            let (image, rest) = input.split_at_checked(19 + SIZE).ok_or_else(invalid)?;
+            let (image, rest) = input
+                .split_at_checked(redo::checkpoint_record_size(input))
+                .ok_or_else(invalid)?;
             input = rest;
             let command = redo::decode(image).map_err(io::Error::other)?;
             typed_active |= command.typed();
+            if let Command::Update(db, id, page, writer, homes) = command {
+                let lsn = redo::word(page);
+                if !update_active || !(1..=position).contains(&lsn) {
+                    return Err(invalid());
+                }
+                heap.apply_update(
+                    lsn,
+                    db,
+                    id,
+                    page,
+                    update::Batch { writer, homes },
+                    catalog::Apply::Restore,
+                )
+                .map_err(io::Error::other)?;
+                databases.push(db);
+                continue;
+            }
             let Command::Image(db, id, mut page, None) = command else {
                 return Err(invalid());
             };
@@ -172,6 +205,16 @@ impl Core {
             if !(1..=position).contains(&writer) || heap.outcomes.insert(writer, status).is_some() {
                 return Err(invalid());
             }
+        }
+        if update_active == heap.updates.batches.is_empty()
+            || heap
+                .updates
+                .batches
+                .values()
+                .filter_map(|b| b.writer)
+                .any(|w| !heap.outcomes.contains_key(&w))
+        {
+            return Err(invalid());
         }
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
@@ -240,7 +283,8 @@ impl Core {
             let writer = word(&mut input)?;
             let db = *databases.get(id).ok_or_else(invalid)?;
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
-            if slot >= count(&page)
+            if heap.updates.batches.contains_key(&id)
+                || slot >= count(&page)
                 || !heap.outcomes.contains_key(&writer)
                 || heap.writers.insert((db, id, slot), writer).is_some()
             {
@@ -257,6 +301,7 @@ impl Core {
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
             sequence_active: !heap.sequences.is_empty(),
+            update_active,
             typed_active,
             last_time,
             fenced,

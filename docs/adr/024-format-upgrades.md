@@ -211,6 +211,32 @@ revocations. Authenticated CREATE includes an owner. Later access changes
 use identical old and new names, scoped by database, root and version.
 The previous encodings remain valid for unowned CREATE, rename and drop.
 
+## Row updates
+
+Field 1006 advertises reader (1) or protected (3) support. VEDB framing
+protects the first update append and subsequent traffic. The first applied
+update activates both this format and typed pages. The [upgrade boundary](../upgrades.md#row-updates)
+includes provisional writes.
+
+Version 1 opcodes 40 (autocommit) and 41 (provisional) encode a one-byte
+count from 1 through 64, then database, newly allocated target page and
+writer (zero for autocommit) as little-endian u64 values. The typed page
+image precedes the sorted home list. Each target slot maps by ordinal to
+a little-endian u64 home page and u16 slot. Allocation never reuses a
+page or slot, so a page fixes the database and relation incarnation and
+the allocation generation is always zero. The home directory stores
+direct targets in redo order. Each older target and the original tuple
+remain immutable undo images. Aborting changes only writer visibility.
+
+VECU wraps the existing checkpoint. It stores each immutable target as
+its update record in physical allocation order among ordinary page images.
+Recovery rebuilds the home directory and uses the existing outcome map
+for all versions. Target pages never enter the table scan list.
+
+Run `python3 tests/upgrade.py --update PREVIOUS CURRENT` with executable
+paths for a2a388e and the new build to exercise mixed-reader gating,
+transfer, downgrade refusal and restart.
+
 ## Sequence reservations
 
 The [sequence rollout](../upgrades.md#sequences) uses field 1008 with
@@ -230,6 +256,7 @@ prefix stores the u64 number of allocators followed in database and root
 order by those two u64 IDs, a one-byte endpoint presence flag, and the
 last reserved i64 or zero when absent. Restoring requires a matching
 entry for every sequence root, including aborted and dropped roots.
+When both formats are active, VECU wraps VES1. VEDD carries both capabilities.
 Session ranges and currval are volatile.
 
 Run `python3 tests/upgrade.py --sequence PREVIOUS CURRENT` with executable

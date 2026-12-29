@@ -9,7 +9,6 @@ import tempfile
 import time
 
 ved1, previous, current = sys.argv[1:]
-sequence = ved1 == "--sequence"
 host = "127.0.0.1"
 members = range(3)
 with tempfile.TemporaryDirectory() as root:
@@ -42,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current and ved1 != "--typed" and not sequence:
+            if binary == current and ved1 not in ("--typed", "--update", "--sequence"):
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -66,7 +65,9 @@ with tempfile.TemporaryDirectory() as root:
             proc.wait()
 
     try:
-        if ved1 == "--typed" or sequence:
+        if ved1 in ("--typed", "--update", "--sequence"):
+            sequence = ved1 == "--sequence"
+            update = ved1 == "--update"
             for i in members:
                 start(i, current if i else previous, bootstrap=True)
             primary = leader()
@@ -75,8 +76,10 @@ with tempfile.TemporaryDirectory() as root:
             sql(0, "create table t(v int)").check_returncode()
             sql(0, "insert into t values(1)").check_returncode()
             transfer(0, 1)
-            create = "create sequence s cache 4" if sequence else "create table typed(a int, b text)"
-            denied = sql(1, create)
+            change = "update t set v=3 where v=1" if update else "create table typed(a int, b text)"
+            if sequence:
+                change = "create sequence s cache 4"
+            denied = sql(1, change)
             assert denied.returncode and "all voters must support" in denied.stderr, denied
             sql(1, "insert into t values(2)").check_returncode()
             transfer(1, 0)
@@ -85,36 +88,35 @@ with tempfile.TemporaryDirectory() as root:
             stop(0)
             start(0, current)
             for _ in range(100):
-                result = sql(1, create)
+                result = sql(1, change)
                 if result.returncode == 0:
                     break
                 assert "all voters must support" in result.stderr, result
                 time.sleep(.05)
             else:
-                raise AssertionError("catalog change not enabled after upgrade")
+                raise AssertionError("new format not enabled after upgrade")
             if sequence:
                 assert sql(1, "select nextval('s')").stdout == "1\n"
-            else:
+            elif not update:
                 sql(1, "insert into typed values(NULL,'new')").check_returncode()
-            transfer(1, 0)
+            probe = "select v from t where v=3" if update else "select * from typed"
+            expected = "3\n" if update else "|new\n"
             if sequence:
-                assert sql(0, "select nextval('s')").stdout == "5\n"
-            else:
-                assert sql(0, "select * from typed").stdout == "|new\n"
+                probe, expected = "select nextval('s')", "5\n"
+            transfer(1, 0)
+            assert sql(0, probe).stdout == expected
             stop(0)
             start(0, previous)
             refused()
             log = (root / "0.log").read_text()
-            assert ("invalid table descriptor" if sequence else "invalid catalog change") in log, log
+            error = "invalid timed commit" if update else "invalid catalog change"
+            assert ("invalid table descriptor" if sequence else error) in log, log
             start(0, current)
             primary = leader()
             if primary != 0:
                 transfer(primary, 0)
-            assert sql(0, "select * from t").stdout == "1\n2\n"
-            if sequence:
-                assert sql(0, "select nextval('s')").stdout == "9\n"
-            else:
-                assert sql(0, "select * from typed").stdout == "|new\n"
+            assert sql(0, "select * from t").stdout == ("3\n2\n" if update else "1\n2\n")
+            assert sql(0, probe).stdout == ("9\n" if sequence else expected)
             sys.exit(0)
 
         # Interrupt after a complete source frame. Verify both histories

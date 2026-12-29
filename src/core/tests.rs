@@ -1307,6 +1307,141 @@ fn database_ddl_requires_idle_administrator_on_primary() {
 }
 
 #[hegel::test]
+fn update_history_matches_private_and_committed_values(tc: TestCase) {
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    let reader = Session::default();
+    step(&mut core, &mut writer, "create table t(v int)").unwrap();
+    step(&mut core, &mut writer, "insert into t values(0)").unwrap();
+    let mut committed = 0;
+    for value in tc.draw(gs::vecs(gs::integers::<i16>()).min_size(1).max_size(8)) {
+        step(&mut core, &mut writer, "begin").unwrap();
+        let old = step(&mut core, &mut writer, "select * from t").unwrap();
+        let value = i32::from(value);
+        let sql = format!("update t set v={value} where v={committed}");
+        assert_eq!(step(&mut core, &mut writer, &sql).unwrap().tag, "UPDATE 1");
+        assert_eq!(rows(&core, &writer), [value]);
+        let own = step(&mut core, &mut writer, "select * from t").unwrap();
+        step(&mut core, &mut writer, "update t set v=-v::int").unwrap();
+        assert_eq!(old.collect_rows(), [committed]);
+        assert_eq!(own.collect_rows(), [value]);
+        assert_eq!(rows(&core, &reader), [committed]);
+        let image = core.checkpoint(core.checkpoint_size()).unwrap();
+        core = Core::restore(core.applied, &image).unwrap();
+        assert_eq!(rows(&core, &writer), [-value]);
+        let outcome = if tc.draw(gs::booleans()) {
+            committed = -value;
+            "commit"
+        } else {
+            "rollback"
+        };
+        step(&mut core, &mut writer, outcome).unwrap();
+        assert_eq!(rows(&core, &reader), [committed]);
+    }
+}
+
+#[test]
+fn update_errors_and_corrupt_relocation_leave_the_home_unchanged() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table t(v int)",
+        "insert into t values(1)",
+        "insert into t values(2)",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    for (sql, code) in [
+        ("update t set v=1,v=2", "42601"),
+        ("update t set missing=1", "42703"),
+        ("update t set v=1 where v", "42804"),
+        ("update t set v=1 returning v", "0A000"),
+    ] {
+        assert_eq!(step(&mut core, &mut session, sql).err().unwrap().code, code);
+    }
+    let sql = "update t set v=null";
+    assert_eq!(
+        step(&mut core, &mut Session::replica(), sql)
+            .err()
+            .unwrap()
+            .code,
+        "25006"
+    );
+    let index = core.applied + 1;
+    let data = core.decide(&session, sql, index).proposal.unwrap();
+    for i in [1, 2, 19, 27, data.len() - 1] {
+        let mut bad = data.clone();
+        bad[i] = 255;
+        assert!(core.apply_committed(index, &bad).is_err());
+    }
+    assert_eq!(rows(&core, &session), [1, 2]);
+    core.apply_committed(index, &data).unwrap();
+    assert_eq!(
+        step(&mut core, &mut session, "select 1 from t where v is null")
+            .unwrap()
+            .collect_rows(),
+        [1, 1]
+    );
+}
+
+#[test]
+fn update_batch_limits_and_embedded_conflicts_are_atomic() {
+    let mut core = Core::default();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    step(&mut core, &mut a, "create table t(v int)").unwrap();
+    for i in 0..65 {
+        step(&mut core, &mut a, &format!("insert into t values({i})")).unwrap();
+    }
+    assert_eq!(
+        step(&mut core, &mut a, "update t set v=0")
+            .err()
+            .unwrap()
+            .code,
+        "54000"
+    );
+    step(&mut core, &mut a, "begin").unwrap();
+    let sql = "update t set v=9 where v<64";
+    assert_eq!(step(&mut core, &mut a, sql).unwrap().tag, "UPDATE 64");
+    assert_eq!(step(&mut core, &mut b, sql).err().unwrap().code, "55P03");
+    step(&mut core, &mut a, "rollback").unwrap();
+    assert_eq!(rows(&core, &b), (0..65).collect::<Vec<_>>());
+    assert_eq!(step(&mut core, &mut b, sql).unwrap().tag, "UPDATE 64");
+}
+
+#[test]
+fn update_rechecks_grants_and_restores_database_scoped_targets() {
+    let mut core = Core::default();
+    let mut admin = Session::default();
+    step(&mut core, &mut admin, "create database app").unwrap();
+    let (db, _lease) = core.connect("app").unwrap();
+    let mut owner = Session::new(db).authenticated(RoleId::new(1).unwrap());
+    let mut user = Session::new(db).authenticated(RoleId::new(2).unwrap());
+    for sql in [
+        "create table t(v int)",
+        "insert into t values(1)",
+        "grant select,insert on t to public",
+    ] {
+        step(&mut core, &mut owner, sql).unwrap();
+    }
+    let sql = "update t set v=2 where v=1";
+    assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, "42501");
+    step(&mut core, &mut owner, "grant all on t to public").unwrap();
+    let query = sql::Query::from(sql);
+    let Some(sql::Action::Update(_, probe)) = query.lock_action(false) else {
+        panic!()
+    };
+    let homes = core.decide(&user, probe, core.applied + 1).reply.unwrap();
+    step(&mut core, &mut owner, "revoke all on t from public").unwrap();
+    let denied = core.decide(&user, query.recheck(homes), core.applied + 1);
+    assert_eq!(denied.reply.err().unwrap().code, "42501");
+    step(&mut core, &mut owner, sql).unwrap();
+    let restored = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert_eq!(rows(&restored, &owner), [2]);
+    assert!(restored.namespace_active && restored.update_active);
+}
+
+#[hegel::test]
 fn sequence_ranges_are_disjoint_and_end_at_cache_or_type_boundary(tc: TestCase) {
     let step = i64::from(tc.draw(gs::integers::<i16>())).clamp(-1000, 1000);
     let step = if step == 0 { 1 } else { step };
@@ -1381,4 +1516,57 @@ fn sequence_replay_validates_ranges_and_checkpoint() {
         assert!(Core::restore(3, &damaged).is_err());
     }
     assert!(Core::restore(3, &checkpoint[62..]).is_err());
+}
+
+#[test]
+fn sequence_and_update_checkpoints_restore_together() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    step(
+        &mut core,
+        &mut s,
+        "create table t(id int generated by default as identity (cache 3),v int)",
+    )
+    .unwrap();
+    // Two decisions, the independent reservation followed by the row.
+    for _ in 0..2 {
+        step(&mut core, &mut s, "insert into t(v) values(5)").unwrap();
+    }
+    step(&mut core, &mut s, "update t set v=6").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "update t set id=null")
+            .err()
+            .unwrap()
+            .code,
+        "23502"
+    );
+    step(
+        &mut core,
+        &mut s,
+        "create table u(id int generated always as identity)",
+    )
+    .unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "update u set id=2")
+            .err()
+            .unwrap()
+            .code,
+        "428C9"
+    );
+    let bytes = core.checkpoint(core.checkpoint_size()).unwrap();
+    assert_eq!(&bytes[..8], b"VECUVES1");
+    let mut restored = Core::restore(core.applied, &bytes).unwrap();
+    assert!(restored.update_active && restored.sequence_active);
+    assert_eq!(
+        step(&mut restored, &mut s, "select v from t where id=1")
+            .unwrap()
+            .collect_rows(),
+        [6]
+    );
+    let next = "select nextval('t_id_seq')";
+    step(&mut restored, &mut s, next).unwrap();
+    assert_eq!(
+        step(&mut restored, &mut s, next).unwrap().collect_rows(),
+        [4]
+    );
 }

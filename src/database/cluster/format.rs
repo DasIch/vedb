@@ -9,6 +9,7 @@ const CATALOG: u32 = 1001;
 const NAMESPACE: u32 = 1005;
 
 const SEQUENCE: u32 = 1008;
+const UPDATE: u32 = 1006;
 const TYPED: u32 = 1003;
 const ACCESS: u32 = 1002;
 const READER: u64 = 1;
@@ -24,6 +25,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     sequence_readers: [Option<(u64, u64)>; 3],
+    update_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
     catalog_readers: [Option<(u64, u64)>; 3],
     acknowledgments: [Option<(u64, u64, u64)>; 3],
@@ -80,6 +82,8 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
     if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
         b"VEDD"
+    } else if catalog_support(msg, UPDATE) == Some(PROTECTED) {
+        b"VEDB"
     } else if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
         b"VEDA"
     } else if catalog_support(msg, TYPED) == Some(PROTECTED) {
@@ -123,6 +127,12 @@ impl<W: Wal> Replica<W> {
         if cmd.sequence()
             && !core.sequence_active
             && !self.readers_ready(term, &self.rollout.sequence_readers)
+        {
+            return false;
+        }
+        if matches!(cmd, Command::Update(..))
+            && !core.update_active
+            && !self.readers_ready(term, &self.rollout.update_readers)
         {
             return false;
         }
@@ -182,6 +192,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(SEQUENCE);
         msg.mut_unknown_fields()
             .add_varint(SEQUENCE, if sequence { PROTECTED } else { READER });
+        let update = self.node.core.update_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| matches!(decode(&e.data), Ok(Command::Update(..))));
+        msg.mut_unknown_fields().remove(UPDATE);
+        msg.mut_unknown_fields()
+            .add_varint(UPDATE, if update { PROTECTED } else { READER });
         let typed =
             self.node.core.typed_active || msg.entries.iter().any(|e| typed_change(&e.data));
         msg.mut_unknown_fields().remove(TYPED);
@@ -225,6 +243,11 @@ impl<W: Wal> Replica<W> {
                 SEQUENCE,
                 self.node.core.sequence_active,
                 &mut self.rollout.sequence_readers,
+            ),
+            (
+                UPDATE,
+                self.node.core.update_active,
+                &mut self.rollout.update_readers,
             ),
             (
                 TYPED,

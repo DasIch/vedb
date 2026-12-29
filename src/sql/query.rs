@@ -4,6 +4,8 @@ use std::sync::Arc;
 /// Parameters travel as typed values, never as interpolated SQL.
 #[derive(Clone)]
 pub struct Query {
+    pub(crate) probe: bool,
+    pub(crate) candidates: Option<Vec<(usize, usize)>>,
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
     pub(crate) granted: bool,
@@ -23,6 +25,8 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
         Self {
             sql: sql.as_ref().into(),
             granted: false,
+            probe: false,
+            candidates: None,
             grantee: None,
             infer_insert: false,
             phase: Phase::Simple,
@@ -35,6 +39,7 @@ pub enum Kind {
     Lock,
     Setting,
     Read,
+    Update,
     Insert,
     Ddl,
     Database,
@@ -67,6 +72,7 @@ impl Query {
             Statement::Parameter(v, _) => (Kind::Read, Some(v)),
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
+            Statement::Update(..) => (Kind::Update, None),
             Statement::Insert(..) => (Kind::Insert, None),
             Statement::Database(..) => (Kind::Database, None),
             Statement::Access(..)
@@ -76,8 +82,8 @@ impl Query {
         };
         let parameter =
             slot.is_some() || scan::tokens(sql)?.iter().any(|s| &sql[s.clone()] == "$1");
-        if parameter && kind == Kind::Read && oid != Some(23) && !cast {
-            return Err(error("specify int4 for SELECT parameters"));
+        if parameter && matches!(kind, Kind::Read | Kind::Update) && oid != Some(23) && !cast {
+            return Err(error("specify int4 for query parameters"));
         }
         if !parameter && oid == Some(0) {
             return Err(diagnostic(
@@ -91,6 +97,8 @@ impl Query {
             Self {
                 sql: sql.into(),
                 granted: false,
+                probe: false,
+                candidates: None,
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
                 phase: Phase::Describe,
@@ -105,6 +113,7 @@ impl Query {
             matches!(
                 s.statement,
                 Statement::Insert(..)
+                    | Statement::Update(..)
                     | Statement::Scan(Some(_), _)
                     | Statement::Access(..)
                     | Statement::Lock(..)
@@ -112,6 +121,11 @@ impl Query {
                     | Statement::Rename(..)
             )
         })
+    }
+
+    pub fn recheck(mut self, probe: ResultSet) -> Self {
+        self.candidates = Some(probe.candidates);
+        self
     }
 
     /// Check explicit locks and table administration before queueing.
@@ -148,6 +162,8 @@ impl Query {
         Self {
             sql: self.sql.clone(),
             granted: false,
+            probe: false,
+            candidates: None,
             grantee: None,
             infer_insert: self.infer_insert,
             phase: Phase::Execute(value),

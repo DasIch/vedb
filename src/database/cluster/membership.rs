@@ -147,7 +147,11 @@ impl<W: Wal> Replica<W> {
                     || crate::core::redo::is_fence(&entry.data);
                 match decode(&entry.data) {
                     Ok(Command::Database(_)) => growth = true,
-                    Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) => {
+                    Ok(
+                        Command::Image(_, _, _, writer)
+                        | Command::Catalog(_, writer)
+                        | Command::Update(_, _, _, writer, _),
+                    ) => {
                         growth = true;
                         writers += u64::from(writer == Some(entry.index));
                     }

@@ -59,7 +59,7 @@ def relay(index, proxy, target, isolated):
                 data = conn.makefile("rb").read()
             except ConnectionResetError:
                 continue
-            if data[:4] not in (b"VED4", b"VED5", b"VED6", b"VED7", b"VED8", b"VEDA", b"VEDD") or len(data) - 16 < int.from_bytes(data[4:8], "big"):
+            if data[:4] not in (b"VED4", b"VED5", b"VED6", b"VED7", b"VED8", b"VEDA", b"VEDB", b"VEDD") or len(data) - 16 < int.from_bytes(data[4:8], "big"):
                 continue  # voter killed mid-frame
             message = fields(data[8:-8])
             kind, destination, origin = (next(message)[1] for _ in range(3))

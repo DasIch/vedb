@@ -45,6 +45,7 @@ impl Mode {
 }
 
 pub enum Action {
+    Update(String, Query),
     Acquire(String, Mode, bool),
     Reserve(Option<String>, String),
     Blockers(u32),
@@ -78,6 +79,15 @@ impl Query {
                 ));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),
+            Update(t, ..) => {
+                return Some(Action::Update(
+                    self.sql[t].to_ascii_lowercase(),
+                    Self {
+                        probe: true,
+                        ..self.clone()
+                    },
+                ));
+            }
             Insert(t, ..) => (t, Mode::RowExclusive, false),
             Lock(t, m, n) if explicit_transaction => (t, m, n),
             Blockers(pid) => return Some(Action::Blockers(pid)),

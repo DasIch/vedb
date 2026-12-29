@@ -81,6 +81,7 @@ pub(crate) enum Statement {
     Sequence(String, bool),
     Rename(Span, Span),
     Drop(Span),
+    Update(Span, typed::Update),
     Insert(Span, Vec<Span>, Vec<typed::Expr>),
     Scan(Option<Span>, typed::Select),
     Empty,
@@ -157,7 +158,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
         | ["begin", modes @ ..] => match modes {
-            [] | ["isolation", "level", "read", "committed"] => Statement::Begin,
+            [] | ["isolation", "level", "read", "committed" | "uncommitted"] => Statement::Begin,
             _ => return Err(unsupported(&span)),
         },
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
@@ -171,7 +172,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             }
             Statement::Sequence(name, *function == "nextval")
         }
-        ["create", "table" | "sequence", ..] | ["insert", "into", ..] => {
+        ["update", ..] | ["create", "table" | "sequence", ..] | ["insert", "into", ..] => {
             typed::parse(sql, &tokens, &spans, boundary)?
         }
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {

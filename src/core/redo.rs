@@ -9,6 +9,8 @@ const ABORT: u8 = 4;
 const DATABASE: u8 = 34;
 
 const RESERVE: u8 = 48;
+const UPDATE: u8 = 40;
+const PENDING_UPDATE: u8 = 41;
 const CATALOG: u8 = 32;
 const PENDING_CATALOG: u8 = 33;
 
@@ -19,6 +21,13 @@ pub(crate) enum Command<'a> {
     Reserve(super::Relation, i64, i64),
     Catalog(Change, Option<u64>),
     Outcome(u64, bool),
+    Update(
+        DatabaseId,
+        usize,
+        &'a super::Page,
+        Option<u64>,
+        Vec<super::update::Home>,
+    ),
     Image(DatabaseId, u64, &'a [u8], Option<u64>),
 }
 
@@ -33,6 +42,7 @@ impl Command<'_> {
     }
     pub(crate) fn typed(&self) -> bool {
         match self {
+            Self::Update(..) => true,
             Self::Image(_, _, page, _) => super::tuple::typed(page),
             Self::Catalog(change, _) => change.descriptor.starts_with('!'),
             _ => false,
@@ -44,6 +54,7 @@ impl Command<'_> {
             self,
             Self::Database(_)
                 | Self::Reserve(..)
+                | Self::Update(_, _, _, None, _)
                 | Self::Catalog(_, None)
                 | Self::Outcome(_, true)
                 | Self::Image(_, _, _, None)
@@ -84,6 +95,26 @@ impl Command<'_> {
             Self::Outcome(writer, commit) => {
                 let mut data = vec![VERSION, if commit { COMMIT } else { ABORT }];
                 data.extend(writer.to_le_bytes());
+                data
+            }
+            Self::Update(db, id, page, writer, homes) => {
+                let mut data = vec![
+                    VERSION,
+                    if writer.is_some() {
+                        PENDING_UPDATE
+                    } else {
+                        UPDATE
+                    },
+                    homes.len() as u8,
+                ];
+                data.extend(db.0.to_le_bytes());
+                data.extend((id as u64).to_le_bytes());
+                data.extend(writer.unwrap_or_default().to_le_bytes());
+                data.extend(page);
+                for (id, slot) in homes {
+                    data.extend((id as u64).to_le_bytes());
+                    data.extend((slot as u16).to_le_bytes());
+                }
                 data
             }
             Self::Image(db, id, page, writer) => {
@@ -154,7 +185,11 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         if word(time) == 0
             || !matches!(
                 inner,
-                [VERSION, AUTO | COMMIT | CATALOG | DATABASE | RESERVE, ..]
+                [
+                    VERSION,
+                    AUTO | COMMIT | CATALOG | DATABASE | UPDATE | RESERVE,
+                    ..
+                ]
             )
         {
             return Err("invalid timed commit");
@@ -162,6 +197,13 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         return Ok((Some(word(time)), inner));
     }
     Ok((None, data))
+}
+
+pub(super) fn checkpoint_record_size(data: &[u8]) -> usize {
+    match data {
+        [VERSION, UPDATE | PENDING_UPDATE, n, ..] => 27 + SIZE + 10 * usize::from(*n),
+        _ => 19 + SIZE,
+    }
 }
 
 pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
@@ -185,6 +227,35 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
             word(&body[16..]) as i64,
             word(&body[24..]) as i64,
         )),
+        [VERSION, op @ (UPDATE | PENDING_UPDATE), n, body @ ..]
+            if body.len() == 24 + SIZE + 10 * usize::from(*n) =>
+        {
+            let writer = word(&body[16..]);
+            if (writer != 0) != (*op == PENDING_UPDATE)
+                || *n == 0
+                || usize::from(*n) > super::update::MAX_ROWS
+            {
+                return Err("invalid update header");
+            }
+            let homes = body[24 + SIZE..]
+                .as_chunks::<10>()
+                .0
+                .iter()
+                .map(|item| {
+                    (
+                        word(item) as usize,
+                        u16::from_le_bytes(item[8..].try_into().unwrap()) as usize,
+                    )
+                })
+                .collect();
+            Ok(Command::Update(
+                DatabaseId(word(body)),
+                word(&body[8..]) as usize,
+                body[24..24 + SIZE].try_into().unwrap(),
+                (writer != 0).then_some(writer),
+                homes,
+            ))
+        }
         [VERSION, CATALOG, body @ ..] => Ok(Command::Catalog(Change::decode(body)?, None)),
         [VERSION, PENDING_CATALOG, body @ ..] if body.len() >= 8 => Ok(Command::Catalog(
             Change::decode(&body[8..])?,
