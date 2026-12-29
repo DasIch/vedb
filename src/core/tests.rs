@@ -1989,7 +1989,7 @@ fn join_restarts_only_the_inner_cursor_and_preserves_bind_bounds() {
     assert_eq!(
         rows,
         [
-            "Nested Loop estimated rows=1 actual rows=9",
+            "Nested Loop expansions=6 estimated rows=1 actual rows=9",
             "Outer Scan on b estimated rows=4 actual rows=4",
             "Inner Scan on a estimated rows=20 actual rows=15",
         ]
