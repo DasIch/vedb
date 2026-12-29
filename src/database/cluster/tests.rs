@@ -1885,6 +1885,7 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
     );
 }
 
+mod replacement;
 mod sequences;
 #[test]
 fn update_rollout_and_relocation_across_promotion() {
