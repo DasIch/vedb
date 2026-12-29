@@ -2,11 +2,10 @@
 import random
 import socket
 import struct
-import sys
+import pytest
 
 from psycopg import pq
-from diff_typed import observe
-from visibility import servers
+from comparison import observe
 from wire import packet
 
 
@@ -101,9 +100,8 @@ def run(target, seed):
         conn.finish()
 
 
-if __name__ == "__main__":
-    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 102
-    with servers() as targets:
-        streams = [run(t, seed) for t in targets]
-        for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
-            assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"
+@pytest.mark.seeds(102)
+def test_order(targets, seed):
+    streams = [run(t, seed) for t in targets]
+    for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
+        assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"

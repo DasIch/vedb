@@ -22,7 +22,9 @@ jobs:
       - run: |
           cargo test --locked --lib simulation::commit -- --test-threads=1
           cargo test --locked --lib schedules::commit -- --test-threads=1
-          python3 tests/test_history.py
+          python3 -m venv .venv
+          .venv/bin/pip install -r tests/requirements.txt
+          .venv/bin/python -m pytest tests/test_history.py
           python3 tests/history.py target/sim.jsonl
         env:
           HEGEL_SEED: ${{ github.run_id }}

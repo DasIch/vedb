@@ -7,9 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from psycopg import pq
-from diff_typed import observe
-from diff_expressions import check
-from visibility import servers
+from comparison import check, observe
 
 
 @contextmanager
@@ -156,6 +154,7 @@ def verify(pg, db):
         assert compare(pg, db, sql) == code
 
 
-if __name__ == "__main__":
-    with servers() as (target, _), connection(target) as pg, tempfile.TemporaryDirectory() as data:
+def test_temporal(targets):
+    target, _ = targets
+    with connection(target) as pg, tempfile.TemporaryDirectory() as data:
         run(pg, data)

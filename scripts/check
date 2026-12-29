@@ -6,7 +6,7 @@ export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-1000}
 export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-12345}}
 
 quality() {
-    python3 tests/test_backlog.py
+    python3 -m pytest tests/test_backlog.py
     cargo fmt --all -- --check
     cargo clippy --locked --all-targets --all-features -- -D warnings
 }
@@ -30,16 +30,7 @@ tests() (
 
 differential() {
     local python=${VEDB_CANCEL_PYTHON:-python3}
-    local suite
-    local suites=(tests/diff_*.py)
-    if [[ ! -f ${suites[0]} ]]; then
-        echo "No differential suites found in tests/diff_*.py" >&2
-        return 1
-    fi
-    for suite in "${suites[@]}"; do
-        echo "Running $suite"
-        "$python" "$suite"
-    done
+    "$python" -m pytest tests/diff_*.py
 }
 
 visibility() {
@@ -49,8 +40,7 @@ visibility() {
     history=$(mktemp -d target/histories.XXXXXX)
     echo "Client and simulation histories in $history"
     VEDB_CANCEL_PYTHON="$python" cargo test --locked --bin vedb cancel_with_libpq
-    VEDB_CLIENT_HISTORY="$history/client.jsonl" "$python" tests/visibility.py
-    "$python" tests/test_history.py
+    VEDB_CLIENT_HISTORY="$history/client.jsonl" "$python" -m pytest tests/visibility.py tests/test_history.py
     VEDB_BUILD=$(git rev-parse HEAD) VEDB_SIM_HISTORY="$history/sim.jsonl" \
         cargo test --locked --lib simulation::commit -- --test-threads=1
     "$python" tests/history.py "$history/client.jsonl" "$history/sim.jsonl"

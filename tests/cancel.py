@@ -5,7 +5,8 @@ import socket
 import sys
 
 from psycopg.conninfo import make_conninfo
-from visibility import pq, servers
+from psycopg import pq
+from servers import servers
 
 
 def run(target, reference):

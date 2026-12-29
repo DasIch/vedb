@@ -103,7 +103,7 @@ def verify(clients, acknowledged):
     return stats
 
 
-if __name__ == "__main__":
+def test_heap_recovery():
     with tempfile.TemporaryDirectory() as data:
         acknowledged = []
         with server(data) as clients:

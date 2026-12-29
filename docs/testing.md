@@ -1,8 +1,15 @@
 # Test VEDB
 
-From the repository root, run `./scripts/check` for the default checks.
 Install rustfmt, Clippy, Python 3, OpenSSL and `psql` in addition to the
-[build prerequisites](../README.md#quick-start).
+[build prerequisites](../README.md#quick-start). From the repository root,
+set up the Python test environment and run the default checks.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r tests/requirements.txt
+./scripts/check
+```
 
 | Command | What it runs |
 | --- | --- |
@@ -21,14 +28,8 @@ to check error recovery and persistence.
 ## Compare with PostgreSQL 18
 
 Run as a non-root user with PostgreSQL 18's `initdb`, `pg_ctl` and `psql`
-on your PATH. Use a Python environment with psycopg installed.
-
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install 'psycopg[binary]'
-./scripts/check visibility
-```
+on your PATH. With the virtual environment active, run
+`./scripts/check visibility` for the complete comparison and history checks.
 
 The script saves histories in a new `target/histories.*` directory. Set
 `VEDB_CANCEL_PYTHON` to select another Python interpreter. To narrow a failure
@@ -36,19 +37,29 @@ after building, run one of these commands.
 
 | Command | Checks |
 | --- | --- |
-| `python tests/visibility.py 7` | Two-session visibility for seed 7. Omit the seed for the full suite. |
-| `python tests/diff_expressions.py` | Arithmetic, text, syntax errors, settings and extension rejection. Append a seed to replay it. |
-| `python tests/diff_typed.py 68` | Nullable projections, integer limits, casts, binary and text results and prepared descriptors |
-| `python tests/diff_joins.py` | PostgreSQL 18 alias keyword parity, inner join multisets, both loop orders, cardinality reports, NULL keys, skew and one-row portal fetches |
-| `python tests/diff_extended.py` | Bindings, portal fetches and pipeline recovery |
-| `python tests/diff_access.py` | Authenticated privilege changes on both listeners, prepared revocation, recreation and leadership transfer |
-| `python tests/diff_catalog.py` | Transactional DDL, stale prepared statements and rename waits |
-| `python tests/diff_locks.py` | Table locks, waits and deadlocks |
-| `python tests/diff_heap.py` | Rows after a crash with a two-page cache, dirty pages and read latency during scans |
+| `python -m pytest tests/visibility.py::test_generated_visibility --seed 7` | Two-session visibility for seed 7. Omit the option for all 32 seeds. |
+| `python -m pytest tests/diff_expressions.py` | Arithmetic, text, syntax errors, settings and extension rejection. Use `--seed 7` to replay a generated workload. |
+| `python -m pytest tests/diff_typed.py --seed 68` | Nullable projections, integer limits, casts, binary and text results and prepared descriptors |
+| `python -m pytest tests/diff_joins.py` | PostgreSQL 18 alias keyword parity, inner join multisets, both loop orders, cardinality reports, NULL keys, skew and one-row portal fetches |
+| `python -m pytest tests/diff_extended.py` | Bindings, portal fetches and pipeline recovery |
+| `python -m pytest tests/diff_access.py` | Authenticated privilege changes on both listeners, prepared revocation, recreation and leadership transfer |
+| `python -m pytest tests/diff_catalog.py` | Transactional DDL, stale prepared statements and rename waits |
+| `python -m pytest tests/diff_locks.py` | Table locks, waits and deadlocks |
+| `python -m pytest tests/diff_heap.py` | Rows after a crash with a two-page cache, dirty pages and read latency during scans |
 | `VEDB_CANCEL_PYTHON=$(command -v python) cargo test --locked --bin vedb cancel` | Cancellation, rollback and session reuse with a slow client |
 
-Name new standalone suites `tests/diff_<name>.py`. The runner starts each
-in a separate Python process. Keep helper files outside that pattern.
+After `cargo build --locked`, run `python -m pytest` for all pytest cases.
+Use `python -m pytest --collect-only -q` to list case IDs or
+`python -m pytest tests/diff_update.py -k ROLLBACK` to select cases.
+
+Name new differential suites `tests/diff_<name>.py`. The `targets` fixture
+starts a fresh PostgreSQL and VEDB pair per case. Use `shared_targets` only
+when cases can safely share a module's servers. Keep dependent steps in one
+test and parametrize independent scenarios. The `extended` fixture runs both
+simple and extended protocols. Use `@pytest.mark.seeds(1, 2)` for deterministic
+workloads that support `--seed`. Hypothesis generates and shrinks integer
+arithmetic examples separately. Rerun a failure using the values it prints
+with `@example` or the local Hypothesis example database.
 
 ## Reproduce a failure
 
@@ -83,10 +94,10 @@ Run from a clean checkout after building. Use fresh paths because each
 writer appends one JSON object per schedule.
 
 ```sh
-VEDB_CLIENT_HISTORY=target/client.jsonl python tests/visibility.py
+VEDB_CLIENT_HISTORY=target/client.jsonl python -m pytest tests/visibility.py
 VEDB_BUILD=$(git rev-parse HEAD) VEDB_SIM_HISTORY=target/sim.jsonl \
   HEGEL_SEED=42 HEGEL_TEST_CASES=1000 cargo test --locked --lib simulation::commit -- --test-threads=1
-python tests/test_history.py
+python -m pytest tests/test_history.py
 python tests/history.py target/client.jsonl target/sim.jsonl
 ```
 

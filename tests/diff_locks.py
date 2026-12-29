@@ -1,57 +1,13 @@
 """Compare table lock conflicts and synchronized wait schedules via libpq."""
 import itertools
-import select
 import time
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack
 
-from psycopg import pq
-from visibility import servers
+from sessions import finish, run, send, session, wait_for
 
 
 MODES = ("ACCESS SHARE", "ROW SHARE", "ROW EXCLUSIVE", "SHARE UPDATE EXCLUSIVE",
          "SHARE", "SHARE ROW EXCLUSIVE", "EXCLUSIVE", "ACCESS EXCLUSIVE")
-
-
-@contextmanager
-def session(target):
-    conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
-    assert conn.status == pq.ConnStatus.OK, conn.error_message
-    try:
-        yield conn
-    finally:
-        conn.finish()
-
-
-def run(conn, sql, extended=False):
-    result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
-    return outcome(result)
-
-
-def outcome(result):
-    code = result.error_field(pq.DiagnosticField.SQLSTATE)
-    if code:
-        return code
-    if result.ntuples:
-        return result.get_value(0, 0)
-    return result.command_status
-
-
-def send(conn, sql, extended):
-    if extended:
-        conn.send_query_params(sql.encode(), [])
-    else:
-        conn.send_query(sql.encode())
-
-
-def finish(conn):
-    deadline = time.monotonic() + 5
-    while conn.is_busy():
-        remaining = max(0, deadline - time.monotonic())
-        assert select.select([conn.socket], [], [], remaining)[0], "query timeout"
-        conn.consume_input()
-    result = conn.get_result()
-    assert conn.get_result() is None
-    return outcome(result)
 
 
 def matrix(target, extended):
@@ -80,17 +36,6 @@ def matrix(target, extended):
         assert time.monotonic() - start >= 0.015
         yield code
         yield execute(holder, "COMMIT")
-
-
-def wait_for(observer, waiter, blocker, pg):
-    name = "pg_blocking_pids" if pg else "vedb_blocking_pids"
-    deadline = time.monotonic() + 5
-    while True:
-        actual = run(observer, f"SELECT {name}({waiter.backend_pid})").strip(b"{}")
-        if str(blocker.backend_pid).encode() in actual.split(b","):
-            return
-        assert time.monotonic() < deadline, (actual, waiter.backend_pid, blocker.backend_pid)
-        time.sleep(0.005)
 
 
 def deadlock(target, extended, pg):
@@ -152,15 +97,13 @@ def progress(target, extended):
         assert run(holder, "ROLLBACK", extended) == b"ROLLBACK"
 
 
-if __name__ == "__main__":
-    for extended in (False, True):
-        with servers() as targets:
-            for target in targets:
-                with session(target) as c:
-                    for table in ("a", "b"):
-                        assert run(c, f"CREATE TABLE {table} (v int)") == b"CREATE TABLE"
-            for left, right in zip(*(matrix(t, extended) for t in targets), strict=True):
-                assert left == right, (left, right)
-            for i, target in enumerate(targets):
-                deadlock(target, extended, i == 0)
-            progress(targets[1], extended)
+def test_locks(targets, extended):
+    for target in targets:
+        with session(target) as c:
+            for table in ("a", "b"):
+                assert run(c, f"CREATE TABLE {table} (v int)") == b"CREATE TABLE"
+    for left, right in zip(*(matrix(t, extended) for t in targets), strict=True):
+        assert left == right, (left, right)
+    for i, target in enumerate(targets):
+        deadlock(target, extended, i == 0)
+    progress(targets[1], extended)

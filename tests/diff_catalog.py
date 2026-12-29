@@ -1,7 +1,6 @@
 """Compare transactional catalog visibility, stale bindings and DDL waits."""
-from diff_extended import observe
-from diff_locks import finish, run, send, session, wait_for
-from visibility import servers
+from comparison import extended_result as observe
+from sessions import finish, run, send, session, wait_for
 
 
 def schedule(target, extended, pg):
@@ -77,9 +76,7 @@ def schedule(target, extended, pg):
         yield "execute", observe(peer, peer.exec_prepared(b"scan", []))
 
 
-if __name__ == "__main__":
-    for extended in (False, True):
-        with servers() as targets:
-            pg, vedb = (schedule(t, extended, i == 0) for i, t in enumerate(targets))
-            for expected, actual in zip(pg, vedb, strict=True):
-                assert actual == expected, (extended, expected, actual)
+def test_catalog(targets, extended):
+    pg, vedb = (schedule(t, extended, i == 0) for i, t in enumerate(targets))
+    for expected, actual in zip(pg, vedb, strict=True):
+        assert actual == expected, (extended, expected, actual)

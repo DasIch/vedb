@@ -2,36 +2,14 @@
 
 import itertools
 import json
-import random
-import history
-import subprocess
-import sys
-import tempfile
 import os
-from contextlib import contextmanager
-from pathlib import Path
+import random
+import subprocess
 
+import pytest
 from psycopg import pq
 
-
-@contextmanager
-def servers():
-    with tempfile.TemporaryDirectory() as tmp:
-        data = Path(tmp) / "pg"
-        subprocess.run(["initdb", "-D", data, "-A", "trust", "-U", "postgres",
-                        "--no-locale", "-E", "UTF8"], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["pg_ctl", "-D", data, "-l", Path(tmp) / "log",
-                        "-o", f"-k {tmp} -h '' -p 5432", "-w", "start"], check=True)
-        try:
-            with subprocess.Popen(["target/debug/vedb"], stdout=subprocess.PIPE, text=True,
-                                  env=dict(os.environ, VEDB_PORT="0", VEDB_DATA_DIR=tmp+"/vedb")) as db:
-                try:
-                    port = int(db.stdout.readline().split(":")[-1])
-                    yield f"host={tmp} port=5432", f"host=127.0.0.1 port={port}"
-                finally:
-                    db.terminate()
-        finally:
-            subprocess.run(["pg_ctl", "-D", data, "-m", "immediate", "stop"], check=True)
+import history
 
 
 BEGIN = "BEGIN ISOLATION LEVEL READ COMMITTED"
@@ -208,19 +186,28 @@ def reverse_commit():
             (1, "COMMIT"), (1, READ), (0, READ), (0, "COMMIT"), (1, READ)]
 
 
-if __name__ == "__main__":
-    BUILD = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    with servers() as targets:
-        check_relation_errors(targets)
-        check(targets, "repeatable", list(repeatable()))
-        check(targets, "lateconflict", list(late_conflict()))
-        check(targets, "rrreverse", [(who, RR if query == BEGIN else query)
-                                     for who, query in reverse_commit()])
-        check(targets, "reverse", reverse_commit())
-        for index, trace in enumerate(small_schedules()):
-            check(targets, f"small{index}", trace)
-            check(targets, f"pinned{index}", [(who, RR if query == BEGIN else query)
-                                               for who, query in trace])
-        for seed in map(int, sys.argv[1:]) if sys.argv[1:] else range(32):
-            print(f"seed={seed}", flush=True)
-            check(targets, seed)
+BUILD = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+
+def test_relation_errors(shared_targets):
+    check_relation_errors(shared_targets)
+
+
+def schedules():
+    yield "repeatable", list(repeatable())
+    yield "lateconflict", list(late_conflict())
+    yield "rrreverse", [(who, RR if query == BEGIN else query) for who, query in reverse_commit()]
+    yield "reverse", reverse_commit()
+    for index, trace in enumerate(small_schedules()):
+        yield f"small{index}", trace
+        yield f"pinned{index}", [(who, RR if query == BEGIN else query) for who, query in trace]
+
+
+@pytest.mark.parametrize("name,trace", [pytest.param(name, trace, id=name) for name, trace in schedules()])
+def test_schedule(shared_targets, name, trace):
+    check(shared_targets, name, trace)
+
+
+@pytest.mark.seeds(*range(32))
+def test_generated_visibility(shared_targets, seed):
+    check(shared_targets, seed)

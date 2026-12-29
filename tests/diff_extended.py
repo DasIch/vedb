@@ -2,19 +2,11 @@
 import random
 import socket
 import struct
-import sys
+import pytest
 
 from psycopg import pq
-from visibility import servers
+from comparison import extended_result as observe
 from wire import packet
-
-
-def observe(conn, result):
-    fields = [(result.fname(i), result.ftype(i), result.fsize(i), result.fmod(i),
-               result.fformat(i)) for i in range(result.nfields)]
-    return (result.status, result.command_status, result.error_field(pq.DiagnosticField.SQLSTATE),
-            [result.param_type(i) for i in range(result.nparams)], fields,
-            [result.get_value(i, 0) for i in range(result.ntuples)], conn.transaction_status)
 
 
 def libpq(conn, seed):
@@ -107,9 +99,8 @@ def run(target, seed):
         conn.finish()
 
 
-if __name__ == "__main__":
-    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 62
-    with servers() as targets:
-        streams = [run(t, seed) for t in targets]
-        for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
-            assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"
+@pytest.mark.seeds(62)
+def test_extended(targets, seed):
+    streams = [run(t, seed) for t in targets]
+    for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
+        assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"

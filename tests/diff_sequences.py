@@ -2,8 +2,7 @@
 from time import perf_counter
 
 from psycopg import pq
-from diff_typed import observe
-from visibility import servers
+from comparison import observe
 
 
 def run(target):
@@ -55,8 +54,7 @@ def benchmark(target, count):
         conn.finish()
 
 
-if __name__ == "__main__":
-    with servers() as targets:
-        for i, (pg, vedb) in enumerate(zip(*(run(t) for t in targets), strict=True)):
-            assert pg == vedb, f"step={i} PostgreSQL={pg} VEDB={vedb}"
-        benchmark(targets[1], 500)
+def test_sequences(targets):
+    for i, (pg, vedb) in enumerate(zip(*(run(t) for t in targets), strict=True)):
+        assert pg == vedb, f"step={i} PostgreSQL={pg} VEDB={vedb}"
+    benchmark(targets[1], 500)

@@ -1,18 +1,10 @@
 """Generated simple-query expressions checked against PostgreSQL 18 via libpq."""
 import random
-import sys
 
+import pytest
+from hypothesis import example, given, strategies as st
 from psycopg import pq
-from visibility import servers
-
-
-def observe(conn, sql):
-    result = conn.exec_(sql.encode())
-    fields = [(result.fname(i), result.ftype(i), result.fsize(i), result.fmod(i),
-               result.fformat(i)) for i in range(result.nfields)]
-    return (result.status, result.command_status, result.error_field(pq.DiagnosticField.SQLSTATE),
-            result.error_field(pq.DiagnosticField.STATEMENT_POSITION), fields,
-            [[result.get_value(i, j) for j in range(result.nfields)] for i in range(result.ntuples)])
+from comparison import check, query_result as observe
 
 
 def expressions(seed):
@@ -48,24 +40,6 @@ def expressions(seed):
         ])
 
 
-def check(conns, sql, seed):
-    def compare(candidate):
-        return [observe(c, candidate) for c in conns]
-
-    pg, vedb = compare(sql)
-    if pg == vedb:
-        return
-    original = sql
-    # Delete one code point at a time, retaining the SELECT prefix and the
-    # mismatch class (including SQLSTATEs for position-only mismatches).
-    for i in reversed(range(len("SELECT "), len(sql))):
-        candidate = sql[:i] + sql[i+1:]
-        p, v = compare(candidate)
-        if p != v and (p[2], v[2]) == (pg[2], vedb[2]):
-            sql, pg, vedb = candidate, p, v
-    raise AssertionError(f"seed={seed} original={original!r} shrunk={sql!r} PG={pg} VEDB={vedb}")
-
-
 def extensions(conn):
     # No extension catalog exists yet. Check the user relation namespace,
     # transaction state, and rollback of an independent write.
@@ -80,25 +54,50 @@ def extensions(conn):
         assert observe(conn, "SELECT * FROM sentinel")[5] == []
 
 
-if __name__ == "__main__":
-    with servers() as targets:
-        connections = [pq.PGconn.connect(f"{t} user=postgres dbname=postgres sslmode=disable".encode())
-                       for t in targets]
-        try:
-            assert connections[0].server_version // 10000 == 18
-            for key, value in [(b"standard_conforming_strings", b"on"),
-                               (b"client_encoding", b"UTF8"), (b"server_encoding", b"UTF8")]:
-                assert all(c.parameter_status(key) == value for c in connections)
-                check(connections, "SHOW " + key.decode(), "settings")
-            for sql in ['SELECT 2+3*4 AS "MixedCase"', "SELECT $$a;b$$",
-                        r"SELECT 'a\b''c;d'", "SELECT 1 / 0", "SELECT 2147483647 + 1",
-                        "SELECT -2147483648", "SELECT -2147483648 % -1", "SELECT 3 +",
-                        "SELECT 1 /* nested /* ; */ comment */ + 2 -- ;", "SELECT 1 + 2 AS Answer"]:
-                check(connections, sql, "fixed")
-            for seed in map(int, sys.argv[1:]) if len(sys.argv) > 1 else range(8):
-                for query in expressions(seed):
-                    check(connections, query, seed)
-            extensions(connections[1])
-        finally:
-            for connection in connections:
-                connection.finish()
+@pytest.fixture(scope="module")
+def connections(shared_targets):
+    clients = []
+    try:
+        for target in shared_targets:
+            clients.append(pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode()))
+        yield clients
+    finally:
+        for client in clients:
+            client.finish()
+
+
+def test_settings(connections):
+    assert connections[0].server_version // 10000 == 18
+    for key, value in [(b"standard_conforming_strings", b"on"),
+                       (b"client_encoding", b"UTF8"), (b"server_encoding", b"UTF8")]:
+        assert all(c.parameter_status(key) == value for c in connections)
+        check(connections, "SHOW " + key.decode(), "settings")
+
+
+@pytest.mark.parametrize("sql", ['SELECT 2+3*4 AS "MixedCase"', "SELECT $$a;b$$",
+            r"SELECT 'a\b''c;d'", "SELECT 1 / 0", "SELECT 2147483647 + 1",
+            "SELECT -2147483648", "SELECT -2147483648 % -1", "SELECT 3 +",
+            "SELECT 1 /* nested /* ; */ comment */ + 2 -- ;", "SELECT 1 + 2 AS Answer"])
+def test_fixed_expression(connections, sql):
+    check(connections, sql, "fixed")
+
+
+@pytest.mark.seeds(*range(8))
+def test_generated_expressions(connections, seed):
+    for query in expressions(seed):
+        check(connections, query, seed)
+
+
+@example(a=-(2**31), op="/", b=-1)
+@example(a=2**31 - 1, op="+", b=1)
+@example(a=1, op="%", b=0)
+@given(a=st.integers(-(2**31), 2**31 - 1), op=st.sampled_from("+-*/%"),
+       b=st.integers(-(2**31), 2**31 - 1))
+def test_integer_arithmetic(connections, a, op, b):
+    sql = f"SELECT ({a})::int4 {op} ({b})::int4"
+    pg, vedb = connections
+    assert observe(vedb, sql) == observe(pg, sql)
+
+
+def test_extension_rollback(connections):
+    extensions(connections[1])

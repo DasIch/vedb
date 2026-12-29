@@ -403,7 +403,7 @@ discover those tables. This also applies to `information_schema.tables`.
 System objects and general PostgreSQL catalog joins remain outside this
 subset.
 
-`tests/discovery.py` compares the psycopg `TypeInfo.fetch` composite
+`tests/diff_discovery.py` compares the psycopg `TypeInfo.fetch` composite
 type lookup and the table-selection query captured from
 `pg_dump -t public.discovery` against PostgreSQL 18. The lookup accepts
 one text parameter to `to_regtype($1)`. The dump query supports literal

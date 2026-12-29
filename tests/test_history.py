@@ -1,4 +1,4 @@
-import unittest
+import pytest
 
 from history import check
 
@@ -21,34 +21,38 @@ def transaction(*reads, ambiguous=True):
     return dict(isolation="READ COMMITTED", events=events)
 
 
-class HistoryTest(unittest.TestCase):
-    def test_changing_snapshot(self):
-        record = transaction([], ambiguous=False)
-        record["isolation"] = "REPEATABLE READ"
-        events = record["events"]
-        events.insert(1, dict(events[0], session=1))
-        for i, event in enumerate(events):
-            event.update(invoke=2*i, complete=2*i+1)
+def test_changing_snapshot():
+    record = transaction([], ambiguous=False)
+    record["isolation"] = "REPEATABLE READ"
+    events = record["events"]
+    events.insert(1, dict(events[0], session=1))
+    for i, event in enumerate(events):
+        event.update(invoke=2*i, complete=2*i+1)
+    check(record)
+    events[-1]["rows"] = [1, 2]
+    with pytest.raises(AssertionError, match="impossible read"):
         check(record)
-        events[-1]["rows"] = [1, 2]
-        with self.assertRaisesRegex(AssertionError, "impossible read"):
-            check(record)
-
-    def test_dirty_read(self):
-        record = transaction()
-        record["events"][2]["rows"] = [1]
-        with self.assertRaisesRegex(AssertionError, "impossible read"):
-            check(record)
-
-    def test_atomic_and_stable(self):
-        for rows in ([], [2, 1]):
-            check(transaction(rows, rows))
-        for reads in (([1],), ([], [1, 2]), ([1, 2], []), ([1, 1, 2],)):
-            with self.assertRaisesRegex(AssertionError, "impossible read"):
-                check(transaction(*reads))
-        with self.assertRaisesRegex(AssertionError, "impossible read"):
-            check(transaction([], ambiguous=False))
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_dirty_read():
+    record = transaction()
+    record["events"][2]["rows"] = [1]
+    with pytest.raises(AssertionError, match="impossible read"):
+        check(record)
+
+
+@pytest.mark.parametrize("rows", [[], [2, 1]], ids=["aborted", "committed"])
+def test_ambiguous_commit_is_atomic(rows):
+    check(transaction(rows, rows))
+
+
+@pytest.mark.parametrize("reads", [([1],), ([], [1, 2]), ([1, 2], []), ([1, 1, 2],)],
+                         ids=["partial", "appears", "disappears", "duplicate"])
+def test_impossible_commit_observations(reads):
+    with pytest.raises(AssertionError, match="impossible read"):
+        check(transaction(*reads))
+
+
+def test_acknowledged_commit_is_visible():
+    with pytest.raises(AssertionError, match="impossible read"):
+        check(transaction([], ambiguous=False))

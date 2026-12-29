@@ -9,8 +9,7 @@ import tempfile
 import time
 
 from psycopg import pq
-from diff_extended import observe
-from visibility import servers
+from comparison import extended_result as observe
 
 
 BINARY = Path("target/debug/vedb").resolve()
@@ -40,7 +39,7 @@ def compare(pg, clients, sql, *, prepared=False):
 
 
 def diagnose(endpoint, holder, waiter, observer, restricted):
-    from diff_locks import finish, send, run
+    from sessions import finish, send, run
 
     def rows(conn, query):
         result = conn.exec_params(query.encode(), [])
@@ -271,6 +270,7 @@ def exercise(root, postgres, connections):
     namespace_round(target(follower))
 
 
-if __name__ == "__main__":
-    with servers() as (postgres, _), tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+def test_access(targets):
+    postgres, _ = targets
+    with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
         exercise(Path(work), postgres, stack)

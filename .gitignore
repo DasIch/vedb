@@ -1,2 +1,5 @@
 /target
 /vedb-data
+/.venv/
+/.hypothesis/
+__pycache__/

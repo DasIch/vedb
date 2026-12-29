@@ -1,16 +1,8 @@
 """Compare complete text and binary rows, error and cache behavior via libpq."""
 import random
-import sys
+import pytest
 from psycopg import pq
-from visibility import servers
-
-
-def observe(result):
-    fields = [(result.fname(i), result.ftype(i), result.fsize(i), result.fmod(i),
-               result.fformat(i)) for i in range(result.nfields)]
-    return (result.status, result.command_status, result.error_field(pq.DiagnosticField.SQLSTATE),
-            fields, [[result.get_value(i, j) for j in range(result.nfields)]
-                     for i in range(result.ntuples)])
+from comparison import observe
 
 
 def run(target, seed, postgres):
@@ -96,9 +88,8 @@ def run(target, seed, postgres):
         conn.finish()
 
 
-if __name__ == "__main__":
-    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 68
-    with servers() as targets:
-        streams = [run(t, seed, i == 0) for i, t in enumerate(targets)]
-        for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
-            assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"
+@pytest.mark.seeds(68)
+def test_typed(targets, seed):
+    streams = [run(t, seed, i == 0) for i, t in enumerate(targets)]
+    for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
+        assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"
