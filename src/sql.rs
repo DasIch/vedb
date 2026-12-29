@@ -279,6 +279,11 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
             Statement::Rename(at(2), at(5))
         }
+        ["alter", "table", schema, ".", t, "rename", "to", new]
+            if name(schema) && name(t) && name(new) =>
+        {
+            Statement::Rename(at(2).start..at(4).end, at(7))
+        }
         ["grant" | "revoke" | "alter", ..] => {
             access::parse(sql, &tokens, &spans).ok_or_else(|| unsupported(&span))?
         }
