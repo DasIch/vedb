@@ -150,10 +150,21 @@ def exercise(root, postgres, connections):
         barrier = position(owner)
         wait(lambda: position(readers[1]) >= barrier)
 
+    def discovery():
+        catch_up()
+        for query in (
+            b"SELECT table_name, table_type FROM information_schema.tables "
+            b"WHERE table_schema='public' ORDER BY table_name",
+            b"SELECT table_name, column_name, data_type, ordinal_position "
+            b"FROM information_schema.columns WHERE table_schema='public' ORDER BY ordinal_position",
+        ):
+            assert compare(pg_reader, readers, query) is None
+
     scan = b"SELECT * FROM t"
     for sql in [b"CREATE TABLE t(v int, data text, flag bool)", b"INSERT INTO t VALUES (1, 'hello', NULL)"]:
         assert compare(pg_owner, [owner], sql) is None
     catch_up()
+    discovery()
     assert compare(pg_reader, readers, scan) == b"42501"
     assert compare(pg_reader, [readers[0]], b"DROP TABLE t") == b"42501"
     assert compare(pg_owner, [owner], b"ALTER TABLE t OWNER TO reader") == b"42501"
@@ -168,6 +179,10 @@ def exercise(root, postgres, connections):
         assert compare(pg_owner, [owner], b"REVOKE ALL ON t FROM reader") is None
     assert compare(pg_owner, [owner], b"GRANT SELECT ON TABLE t TO reader") is None
     catch_up()
+    discovery()
+    for sql in (b"ALTER TABLE t RENAME TO renamed", b"ALTER TABLE renamed RENAME TO t"):
+        assert compare(pg_owner, [owner], sql) is None
+        discovery()
     expected = diagnose(postgres, pg_owner, pg_reader, pg, connect(postgres, "app"))
     actual = diagnose(target(leader), owner, readers[0], admin, connect(target(leader), "app"))
     assert actual == expected, (actual, expected)
@@ -176,6 +191,7 @@ def exercise(root, postgres, connections):
     assert compare(pg_reader, readers, scan, prepared=True) is None
     assert compare(pg_owner, [owner], b"REVOKE SELECT ON t FROM reader") is None
     catch_up()
+    discovery()
     assert compare(pg_reader, readers, scan, prepared=True) == b"42501"
 
     rng = random.Random(71)

@@ -52,8 +52,31 @@ def transactional(target):
         assert observe(reader, "select v from t") == ((23,), [(b"42",)])
 
 
+def discovery(target):
+    from discovery import DRIVER
+    with session(target) as conn:
+        identities = {}
+        for schema in ("east", "west", "east"):
+            assert observe(conn, f"set search_path = {schema}") == ((), [])
+            result = conn.exec_params(DRIVER.encode(), [b"t"])
+            assert result.ntuples == 1, result.error_message
+            oid = result.get_value(0, 1)
+            assert oid and identities.setdefault(schema, oid) == oid
+            assert result.get_value(0, 0) == b"t"
+            assert result.get_value(0, 3) == b"t"
+        shadowed = conn.exec_params(DRIVER.encode(), [b"west.t"])
+        assert shadowed.ntuples == 1, shadowed.error_message
+        assert shadowed.get_value(0, 1) == identities["west"]
+        assert shadowed.get_value(0, 3) == b"west.t"
+        assert identities["east"] != identities["west"]
+        query = ("select table_schema,table_name from information_schema.tables "
+                 "where table_name='t' order by table_schema")
+        assert observe(conn, query)[1] == [(s, b"t") for s in (b"east", b"fresh", b"west")]
+
+
 if __name__ == "__main__":
     with servers() as targets:
         for target in targets:
             run(target)
             transactional(target)
+            discovery(target)

@@ -372,14 +372,24 @@ impl Heap {
         name: &str,
     ) -> Option<(String, &Binding)> {
         let name = name.to_ascii_lowercase();
+        let (schema, table) = sql::relation_parts(&name);
+        self.resolve_parts(session, schema, table)
+    }
+
+    fn resolve_parts(
+        &self,
+        session: &Session,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Option<(String, &Binding)> {
         let find = |key: String| {
             self.lookup(session.database, &key, session.state.writer())
                 .map(|b| (key, b))
         };
-        if let (Some(schema), table) = sql::relation_parts(&name) {
+        if let Some(schema) = schema {
             find(relation_key(schema, table))
         } else {
-            session.path().find_map(|s| find(relation_key(s, &name)))
+            session.path().find_map(|s| find(relation_key(s, table)))
         }
     }
 
@@ -415,5 +425,206 @@ fn schema_error(code: &'static str, message: &'static str) -> Diagnostic {
         code,
         message,
         position: 0,
+    }
+}
+impl Heap {
+    /// Resolve under the same heap guard and writer as ordinary table binding.
+    /// The relation root survives every rename and is never allocated twice.
+    pub(super) fn metadata(
+        &self,
+        session: &Session,
+        request: &sql::Query,
+        plan: &sql::typed::Metadata,
+    ) -> Result<Vec<sql::Row>, Diagnostic> {
+        use sql::{
+            Scalar::{Integer, Text},
+            typed::Source,
+        };
+        let fail = |code, message| Diagnostic {
+            code,
+            message,
+            position: 0,
+        };
+        if plan.text_parameter() && matches!(request.phase, sql::Phase::Simple) {
+            return Err(fail("42P02", "missing parameter"));
+        }
+        if matches!(request.phase, sql::Phase::Describe) {
+            return Ok(vec![]);
+        }
+        let mut rows = vec![];
+        let mut budget = 96 * 1024usize;
+        // Driver parameters are text, not prevalidated SQL token spans.
+        let selected = request.text_value.as_deref().and_then(|value| {
+            let name = value.trim().to_ascii_lowercase();
+            let (schema, table) = match name.split_once('.') {
+                Some((schema, table)) => (Some(schema.trim()), table.trim()),
+                None => (None, name.as_str()),
+            };
+            if schema.is_some_and(|s| !sql::typed::identifier(s)) || !sql::typed::identifier(table)
+            {
+                return None;
+            }
+            self.resolve_parts(session, schema, table)
+                .map(|(_, b)| b.relation)
+        });
+        let oid_for = |root: usize| {
+            if root > (u32::MAX as usize - 16386) / 3 {
+                return Err(fail("54000", "catalog OID range exhausted"));
+            }
+            Ok(16384 + 3 * root as i64)
+        };
+        let mut emit = |schema: &str, mut row: sql::Row| -> Result<(), Diagnostic> {
+            if plan.joined {
+                row.extend([row[2].clone(), Text(schema.into())]);
+            }
+            if !plan.matches(&row) {
+                return Ok(());
+            }
+            let projected = plan.project(&row);
+            let key = plan.order.map(|i| row[i].clone());
+            let bytes = projected
+                .iter()
+                .chain(key.iter())
+                .map(|v| {
+                    std::mem::size_of::<sql::Scalar>()
+                        + match v {
+                            Text(s) => s.len(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>();
+            budget = budget
+                .checked_sub(bytes + 128)
+                .ok_or_else(|| fail("54000", "catalog result exceeds snapshot budget"))?;
+            rows.push((key, projected));
+            Ok(())
+        };
+        if plan.source == Source::Namespace {
+            emit("public", vec![Integer(2200), Text("public".into())])?;
+        }
+        for ((db, name), versions) in &self.catalog.names {
+            if *db != session.database {
+                continue;
+            }
+            let Some(binding) = versions
+                .iter()
+                .rev()
+                .find(|v| self.visible_version(v.writer, session.state.writer()))
+                .and_then(|v| v.row.as_ref())
+            else {
+                continue;
+            };
+            if !session.can_inspect(binding.owner)
+                && !self.permits(session, binding, Usage::Read)
+                && !self.permits(session, binding, Usage::Insert)
+            {
+                continue;
+            }
+            let oid = oid_for(binding.relation.1)?;
+            if let Some(schema) = name.strip_prefix('.') {
+                if plan.source == Source::Namespace {
+                    emit(schema, vec![Integer(oid), Text(schema.into())])?;
+                }
+                continue;
+            }
+            if plan.source == Source::Namespace
+                || (plan.text_parameter() && selected != Some(binding.relation))
+            {
+                continue;
+            }
+            let sequence = binding.descriptor.starts_with("!@0/");
+            if sequence && plan.source != Source::Class {
+                continue;
+            }
+            let (schema, table_name) = name.split_once('.').unwrap_or(("public", name.as_str()));
+            let namespace = if schema == "public" {
+                2200
+            } else {
+                let Some(ns) = self.lookup(*db, &format!(".{schema}"), session.state.writer())
+                else {
+                    continue;
+                };
+                oid_for(ns.relation.1)?
+            };
+            let namespace_name = || Text(schema.into());
+            let table = || Text(table_name.into());
+            match plan.source {
+                Source::Class => emit(
+                    schema,
+                    vec![
+                        Integer(oid),
+                        table(),
+                        Integer(namespace),
+                        Text(if sequence { "S" } else { "r" }.into()),
+                        Integer(if sequence { 0 } else { oid + 2 }),
+                    ],
+                )?,
+                Source::Types => emit(
+                    schema,
+                    vec![
+                        Integer(oid + 2),
+                        table(),
+                        Integer(oid + 1),
+                        Text(",".into()),
+                        Integer(oid),
+                        Integer(namespace),
+                        if self
+                            .resolve_parts(session, None, table_name)
+                            .is_some_and(|(_, visible)| visible.relation == binding.relation)
+                        {
+                            table()
+                        } else {
+                            Text(format!("{schema}.{table_name}"))
+                        },
+                    ],
+                )?,
+                Source::Tables => emit(
+                    schema,
+                    vec![namespace_name(), table(), Text("BASE TABLE".into())],
+                )?,
+                Source::Columns | Source::Attribute => {
+                    for (i, f) in tuple::fields(&binding.descriptor)
+                        .map_err(storage_error)?
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let ordinal = Integer(i as i64 + 1);
+                        if plan.source == Source::Columns {
+                            emit(
+                                schema,
+                                vec![
+                                    namespace_name(),
+                                    table(),
+                                    Text(f.name),
+                                    ordinal,
+                                    Text(
+                                        match f.ty {
+                                            sql::Type::Int2 => "smallint",
+                                            sql::Type::Int4 => "integer",
+                                            sql::Type::Int8 => "bigint",
+                                            sql::Type::Bool => "boolean",
+                                            sql::Type::Timestamp => "timestamp without time zone",
+                                            sql::Type::Timestamptz => "timestamp with time zone",
+                                            ty => ty.name(),
+                                        }
+                                        .into(),
+                                    ),
+                                ],
+                            )?;
+                        } else {
+                            emit(
+                                schema,
+                                vec![Integer(oid), Text(f.name), Integer(f.ty as i64), ordinal],
+                            )?;
+                        }
+                    }
+                }
+                Source::Namespace => unreachable!(),
+            }
+        }
+        if plan.order.is_some() {
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 }

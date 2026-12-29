@@ -8,7 +8,7 @@ pub(crate) use order::Ordered;
 pub use order::SortKey;
 mod group;
 mod parser;
-pub(crate) use parser::parse;
+pub(crate) use parser::{Metadata, Source, parse};
 
 pub(crate) fn identifier(name: &str) -> bool {
     name.len() <= 63

@@ -4,6 +4,7 @@ use std::sync::Arc;
 /// Parameters travel as typed values, never as interpolated SQL.
 #[derive(Clone)]
 pub struct Query {
+    pub(crate) text_value: Option<Arc<str>>,
     pub(crate) probe: bool,
     pub(crate) update_count: Option<usize>,
     pub(crate) candidates: Option<Vec<(usize, usize)>>,
@@ -28,6 +29,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             sql: sql.as_ref().into(),
             zone: Default::default(),
             granted: false,
+            text_value: None,
             probe: false,
             update_count: None,
             candidates: None,
@@ -57,7 +59,11 @@ impl Query {
     pub fn prepare(sql: &str, oid: Option<u32>) -> Result<(Self, Kind, bool), Diagnostic> {
         let syntax = parse(sql)?;
         let error = |message| diagnostic(sql, &syntax.span, "0A000", message);
-        if !matches!(oid, None | Some(0 | 23)) {
+        let text = matches!(&syntax.statement,Statement::Metadata(plan) if plan.text_parameter());
+        if text && !matches!(oid, None | Some(0 | 25)) {
+            return Err(error("expected a text parameter"));
+        }
+        if !text && !matches!(oid, None | Some(0 | 23)) {
             return Err(error("only int4 parameters are supported"));
         }
         let cast = matches!(syntax.statement, Statement::Parameter(_, true));
@@ -71,6 +77,7 @@ impl Query {
             | Statement::Timeout(..) => (Kind::Setting, None),
             Statement::ShowZone
             | Statement::ShowTimeout
+            | Statement::Metadata(..)
             | Statement::View(..)
             | Statement::Blockers(_)
             | Statement::Join(_)
@@ -93,7 +100,12 @@ impl Query {
         };
         let parameter =
             slot.is_some() || scan::tokens(sql)?.iter().any(|s| &sql[s.clone()] == "$1");
-        if parameter && matches!(kind, Kind::Read | Kind::Update) && oid != Some(23) && !cast {
+        if parameter
+            && !text
+            && matches!(kind, Kind::Read | Kind::Update)
+            && oid != Some(23)
+            && !cast
+        {
             return Err(error("specify int4 for query parameters"));
         }
         if !parameter && oid == Some(0) {
@@ -109,6 +121,7 @@ impl Query {
                 sql: sql.into(),
                 zone: Default::default(),
                 granted: false,
+                text_value: None,
                 probe: false,
                 update_count: None,
                 candidates: None,
@@ -125,8 +138,19 @@ impl Query {
         &self.sql
     }
 
-    pub fn observes_listener(&self) -> bool {
-        parse(&self.sql).is_ok_and(|s| matches!(s.statement, Statement::View(..)))
+    pub fn expects_text(&self) -> bool {
+        parse(&self.sql)
+            .is_ok_and(|s| matches!(s.statement,Statement::Metadata(plan) if plan.text_parameter()))
+    }
+    pub fn bind_text(&self, value: Option<&str>) -> Self {
+        Self {
+            text_value: value.map(Arc::from),
+            ..self.bind(None)
+        }
+    }
+    pub fn retains_snapshot(&self) -> bool {
+        parse(&self.sql)
+            .is_ok_and(|s| matches!(s.statement, Statement::Metadata(..) | Statement::View(..)))
     }
     pub fn references_relation(&self) -> bool {
         parse(&self.sql).is_ok_and(|s| {
@@ -191,6 +215,7 @@ impl Query {
             sql: self.sql.clone(),
             zone: Default::default(),
             granted: false,
+            text_value: None,
             probe: false,
             update_count: None,
             candidates: None,

@@ -1,3 +1,4 @@
+mod discovery;
 use super::*;
 use hegel::{TestCase, generators as gs};
 

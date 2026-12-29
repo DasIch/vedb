@@ -1,0 +1,323 @@
+use super::*;
+
+#[test]
+fn discovery_uses_database_scoped_identity_and_transactional_acl() {
+    fn query(core: &mut Core, who: &mut Session, sql: &str) -> Vec<sql::Row> {
+        let mut set = step(core, who, sql).unwrap();
+        let mut out = vec![];
+        let mut chunk = [vec![]];
+        while set.pull_rows(&mut chunk).unwrap() != Some(0) {
+            out.push(std::mem::take(&mut chunk[0]));
+        }
+        out
+    }
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(&mut core, &mut owner, "create table t(v int, note text)").unwrap();
+    let classes = "select relname, oid, reltype from pg_catalog.pg_class";
+    let types = "select typname, oid, typrelid from pg_type";
+    let columns =
+        "select column_name, data_type from information_schema.columns order by ordinal_position";
+    let attrs = "select attname,attrelid,atttypid from pg_attribute order by attnum";
+    for sql in [classes, types, columns, attrs] {
+        assert!(query(&mut core, &mut reader, sql).is_empty());
+    }
+    step(&mut core, &mut owner, "begin").unwrap();
+    access_step(&mut core, &mut owner, "grant select on t to reader", 2);
+    assert!(query(&mut core, &mut reader, classes).is_empty());
+    step(&mut core, &mut owner, "commit").unwrap();
+    let before = query(&mut core, &mut reader, classes).remove(0);
+    let ty = query(&mut core, &mut reader, types).remove(0);
+    assert_eq!(before[1], ty[2]);
+    assert_eq!(before[2], ty[1]);
+    let attr = query(&mut core, &mut reader, attrs);
+    assert_eq!(attr[0][1], before[1]);
+    assert_eq!(attr[0][2], sql::Scalar::Integer(23));
+    assert_eq!(attr[1][2], sql::Scalar::Integer(25));
+    assert_eq!(
+        query(&mut core, &mut reader, columns)[0][1].text(),
+        "integer"
+    );
+    step(&mut core, &mut owner, "alter table t rename to u").unwrap();
+    let base = core.checkpoint(u64::MAX).unwrap();
+    core = Core::restore(core.applied, &base).unwrap();
+    let after = query(&mut core, &mut reader, classes).remove(0);
+    assert_eq!(after[0].text(), "u");
+    assert_eq!(before[1..], after[1..]);
+    let mut different = Session::new(DatabaseId(15)).authenticated(RoleId::new(1).unwrap());
+    assert!(query(&mut core, &mut different, classes).is_empty());
+    access_step(&mut core, &mut owner, "revoke select on u from reader", 2);
+    for sql in [classes, types, columns, attrs] {
+        assert!(query(&mut core, &mut reader, sql).is_empty());
+    }
+    step(&mut core, &mut owner, "drop table u").unwrap();
+    step(&mut core, &mut owner, "create table t(v int)").unwrap();
+    assert_ne!(before[1], query(&mut core, &mut owner, classes)[0][1]);
+}
+
+fn one(mut set: ResultSet) -> Vec<String> {
+    let mut batch = [vec![]];
+    assert_eq!(set.pull_rows(&mut batch).unwrap(), Some(1));
+    let values = batch[0].iter().map(sql::Scalar::text).collect();
+    assert_eq!(set.pull_rows(&mut batch).unwrap(), Some(0));
+    values
+}
+
+#[test]
+fn driver_lookup_freezes_the_composite_name_at_bind() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create table discovery(v int)").unwrap();
+    let driver = "SELECT typname AS name, oid, typarray AS array_oid,
+        oid::regtype::text AS regtype, typdelim AS delimiter
+        FROM pg_type t WHERE t.oid = to_regtype($1) ORDER BY t.oid";
+    assert_eq!(
+        step(&mut core, &mut user, driver).err().unwrap().code,
+        "42P02"
+    );
+    assert_eq!(
+        sql::Query::prepare(driver, Some(23)).err().unwrap().code,
+        "0A000"
+    );
+    let (prepared, _, parameter) = sql::Query::prepare(driver, None).unwrap();
+    assert!(parameter && prepared.expects_text() && prepared.retains_snapshot());
+    let description = core
+        .decide(&user, prepared.clone(), core.applied + 1)
+        .reply
+        .unwrap();
+    let fields = description
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.name(), f.ty.size()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        [
+            ("name", "name", 64),
+            ("oid", "oid", 4),
+            ("array_oid", "oid", 4),
+            ("regtype", "text", -1),
+            ("delimiter", "char", 1)
+        ]
+    );
+    let fetch = |core: &Core, user: &Session, name: Option<&str>| {
+        core.decide(user, prepared.bind_text(name), core.applied + 1)
+            .reply
+            .unwrap()
+    };
+    let bound = fetch(&core, &user, Some("public.discovery"));
+    assert_eq!(
+        one(fetch(&core, &user, Some("PUBLIC.Discovery")))[0],
+        "discovery"
+    );
+    step(
+        &mut core,
+        &mut user,
+        "alter table discovery rename to renamed",
+    )
+    .unwrap();
+    let old = one(bound);
+    let new = one(fetch(&core, &user, Some("renamed")));
+    assert_eq!(old[0], "discovery");
+    assert_eq!(old[3], old[0]);
+    assert_eq!(new[0], "renamed");
+    assert_eq!(old[1..3], new[1..3]);
+    assert_ne!(old[1], old[2]);
+    assert_eq!(new[4], ",");
+    for name in [
+        None,
+        Some("discovery"),
+        Some("elsewhere.renamed"),
+        Some("public."),
+        Some(".renamed"),
+        Some("public.renamed.extra"),
+    ] {
+        assert_eq!(
+            fetch(&core, &user, name).pull_rows(&mut [vec![]]).unwrap(),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn dump_selection_and_typed_predicates() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |q: &str| step(&mut core, &mut user, q).unwrap();
+    run("create table discovery(v int)");
+    run("create sequence other");
+    let oid = one(run(
+        "SELECT c.oid FROM pg_catalog.pg_class c
+        LEFT JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+        WHERE c.relkind OPERATOR(pg_catalog.=) ANY (array['r','S','v','m','f','p'])
+        AND c.relname OPERATOR(pg_catalog.~) '^(discovery)$' COLLATE pg_catalog.default
+        AND n.nspname OPERATOR(pg_catalog.~) '^(public)$' COLLATE pg_catalog.default",
+    ));
+    assert_eq!(oid, ["16384"]);
+    for value in ["16384", "'16384'", "'040000'", "'0x4000'"] {
+        assert_eq!(
+            one(run(&format!(
+                "select relname from pg_class where oid={value}"
+            ))),
+            ["discovery"]
+        );
+    }
+    assert_eq!(
+        one(run("select nspname from pg_namespace where oid=2200")),
+        ["public"]
+    );
+    assert_eq!(
+        one(run("select relname from pg_class where relkind='S'")),
+        ["other"]
+    );
+    assert_eq!(
+        one(run(
+            "select table_name from information_schema.tables where table_schema='public' and table_type='BASE TABLE'"
+        )),
+        ["discovery"]
+    );
+    assert_eq!(
+        one(run(
+            "select column_name from information_schema.columns where ordinal_position='01'"
+        )),
+        ["v"]
+    );
+    assert_eq!(
+        one(run("select attname from pg_attribute where attnum='1'")),
+        ["v"]
+    );
+    assert_eq!(
+        run("select oid from pg_class where oid='-1'")
+            .pull_rows(&mut [vec![]])
+            .unwrap(),
+        Some(0)
+    );
+}
+
+#[test]
+fn invalid_discovery_filters_fail_even_with_no_rows() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (q, code) in [
+        ("select oid from pg_class where oid='bogus'", "22P02"),
+        ("select oid from pg_class where oid='016384'", "22P02"),
+        ("select oid from pg_class where oid='4294967296'", "22003"),
+        ("select oid from pg_class where oid='-2147483649'", "22003"),
+        ("select oid from pg_class where oid ~ '^(bad)$'", "42883"),
+        (
+            "select oid from pg_class where oid=any(array['3'])",
+            "42883",
+        ),
+        ("select oid from pg_class where relname ~ '.*'", "0A000"),
+        ("select oid from pg_class where relname=bad", "42601"),
+        ("select missing from pg_class", "42703"),
+        (
+            "select oid from pg_class c join pg_namespace n on c.relnamespace=n.oid",
+            "42702",
+        ),
+        (
+            "select c.oid from pg_class c join pg_namespace c on c.relnamespace=c.oid",
+            "42712",
+        ),
+        (
+            "select c.oid from pg_class c inner join pg_namespace n on c.oid=n.oid",
+            "0A000",
+        ),
+        (
+            "select c.oid from pg_class c join pg_type t on c.oid=t.typrelid",
+            "0A000",
+        ),
+        ("select oid::regtype::text from pg_class", "0A000"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut user, q).err().unwrap().code,
+            code,
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn column_type_names_and_snapshot_budget() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(
+        &mut core,
+        &mut user,
+        "create table t(a smallint,b bigint,c bool,d timestamp,e timestamptz)",
+    )
+    .unwrap();
+    let mut set = step(
+        &mut core,
+        &mut user,
+        "select data_type from information_schema.columns order by ordinal_position",
+    )
+    .unwrap();
+    assert_eq!(set.fields[0].ty.name(), "character varying");
+    let mut rows = vec![vec![]; 5];
+    assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(5));
+    assert_eq!(
+        rows.iter().map(|r| r[0].text()).collect::<Vec<_>>(),
+        [
+            "smallint",
+            "bigint",
+            "boolean",
+            "timestamp without time zone",
+            "timestamp with time zone"
+        ]
+    );
+    for i in 0..100 {
+        step(&mut core, &mut user, &format!("create table t{i}(v int)")).unwrap();
+    }
+    let columns = ["table_name"; 32].join(",");
+    let query = format!("select {columns} from information_schema.tables");
+    assert_eq!(
+        step(&mut core, &mut user, &query).err().unwrap().code,
+        "54000"
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select table_name from information_schema.tables where table_name='t'"
+        )
+        .unwrap()),
+        ["t"]
+    );
+}
+
+#[test]
+fn discovery_order_prefers_output_alias_unless_qualified() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for q in ["create table z(v int)", "create table a(v int)"] {
+        step(&mut core, &mut user, q).unwrap();
+    }
+    for (key, expected) in [("oid", ["a", "z"]), ("c.oid", ["z", "a"])] {
+        let q = format!("select relname as oid from pg_class c order by {key}");
+        let mut set = step(&mut core, &mut user, &q).unwrap();
+        let mut rows = [vec![], vec![]];
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(2));
+        assert_eq!(rows.map(|row| row[0].text()), expected);
+    }
+    let q = "select relname as oid,oid from pg_class order by oid";
+    assert_eq!(step(&mut core, &mut user, q).err().unwrap().code, "42702");
+}
+
+#[test]
+fn discovery_joins_each_table_to_its_own_namespace() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |q: &str| step(&mut core, &mut user, q).unwrap();
+    run("create schema east");
+    run("create table east.t(v int)");
+    run("create table public.t(v int)");
+    let namespace = one(run("select oid from pg_namespace where nspname='east'"));
+    let table = one(run(
+        "select c.relname,c.relnamespace from pg_class c join pg_namespace n on c.relnamespace=n.oid where n.nspname='east'",
+    ));
+    assert_eq!(table[0], "t");
+    assert_eq!(table[1], namespace[0]);
+    assert_ne!(table[1], "2200");
+}

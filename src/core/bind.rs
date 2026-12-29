@@ -28,6 +28,7 @@ pub(super) enum Bound {
         Vec<sql::Field>,
         sql::typed::Plan,
     ),
+    Metadata(Vec<sql::Field>, Vec<sql::Row>),
     View(sql::View, sql::typed::Plan),
     Single(sql::typed::Plan),
 }
@@ -143,6 +144,10 @@ impl Heap {
                 Bound::Scalar(value, alias)
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
+            Statement::Metadata(plan) => {
+                let rows = self.metadata(session, request, &plan)?;
+                Bound::Metadata(plan.fields, rows)
+            }
             Statement::View(view, select) => {
                 Bound::View(view, select.bind(request, &view.fields())?)
             }

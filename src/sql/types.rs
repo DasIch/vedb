@@ -4,6 +4,10 @@ use super::{Diagnostic, numeric::Numeric};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Type {
+    Char = 18,
+    Name = 19,
+    Oid = 26,
+    Varchar = 1043,
     Bool = 16,
     Bytea = 17,
     Int8 = 20,
@@ -18,9 +22,10 @@ pub enum Type {
 impl Type {
     pub fn size(self) -> i16 {
         match self {
-            Self::Bool => 1,
+            Self::Bool | Self::Char => 1,
+            Self::Name => 64,
             Self::Int2 => 2,
-            Self::Int4 => 4,
+            Self::Int4 | Self::Oid => 4,
             Self::Int8 | Self::Timestamp | Self::Timestamptz => 8,
             _ => -1,
         }
@@ -48,8 +53,12 @@ impl Type {
         matches!(self, Self::Int2 | Self::Int4 | Self::Int8)
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Char => "char",
+            Self::Name => "name",
+            Self::Oid => "oid",
+            Self::Varchar => "character varying",
             Self::Bool => "bool",
             Self::Bytea => "bytea",
             Self::Int2 => "int2",

@@ -1,4 +1,6 @@
 use super::*;
+mod metadata;
+pub(crate) use metadata::{Metadata, Source};
 
 struct Parser<'a> {
     sql: &'a str,
@@ -786,6 +788,7 @@ pub(crate) fn parse(
             };
             Statement::Insert(t, cols, values)
         }
+        "select" if let Some(stmt) = p.metadata()? => stmt,
         _ => p.select()?,
     };
     if !p.peek().is_empty() {

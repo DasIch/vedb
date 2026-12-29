@@ -1,6 +1,7 @@
 use super::*;
 pub(crate) enum Rows {
     Empty,
+    Metadata(std::vec::IntoIter<sql::Row>),
     View(
         sql::View,
         Box<sql::typed::Plan>,
