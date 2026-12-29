@@ -123,6 +123,14 @@ impl Parser<'_> {
             return Err(error("54001", "expression nested too deeply"));
         }
         let span = self.span();
+        // Preserve the qualifier for error positions, but use the function
+        // token alone for overload lookup and the default column label.
+        if matches!(
+            self.words.get(self.at..self.at + 4),
+            Some(["pg_catalog", ".", "abs" | "round" | "generate_series", "("])
+        ) {
+            self.at += 2;
+        }
         let mut lhs = if self.take("(") {
             let inner = self.expr(0, depth + 1)?;
             self.require(")")?;
@@ -134,23 +142,14 @@ impl Parser<'_> {
             let ty = self.ty()?;
             self.require(")")?;
             Expr::Cast(Box::new(inner), ty)
-        } else if matches!(self.peek(), "abs" | "generate_series")
+        } else if matches!(self.peek(), "abs" | "round" | "generate_series")
             && self.words.get(self.at + 1) == Some(&"(")
         {
+            let name = self.span();
             self.at += 2;
             let args = self.list(|p| p.expr(0, depth + 1))?;
             self.require(")")?;
-            Expr::Call(span, args)
-        } else if self.peek() == "round" && self.words.get(self.at + 1) == Some(&"(") {
-            self.at += 2;
-            let n = self.expr(0, depth + 1)?;
-            let scale = if self.take(",") {
-                self.expr(0, depth + 1)?
-            } else {
-                Expr::Literal(Scalar::Integer(0), Some(Type::Int4))
-            };
-            self.require(")")?;
-            Expr::Binary(Op::Round, Box::new(n), Box::new(scale))
+            Expr::Call(name, span.start, args)
         } else if matches!(self.peek(), "timestamp" | "timestamptz")
             && self
                 .words

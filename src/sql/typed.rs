@@ -38,7 +38,7 @@ pub(crate) enum Expr {
     Parameter(Span),
     Boolean(Box<Self>),
     Sign(Box<Self>, bool),
-    Call(Span, Vec<Self>),
+    Call(Span, usize, Vec<Self>),
     Literal(Scalar, Option<Type>),
     Cast(Box<Self>, Type),
     Is(Box<Self>, Scalar, bool),
@@ -267,9 +267,8 @@ impl Term {
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
-            Self::Call(s, _) => sql[s.clone()].to_ascii_lowercase(),
+            Self::Call(s, _, _) => sql[s.clone()].to_ascii_lowercase(),
             Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
-            Self::Binary(Op::Round, ..) => "round".into(),
             Self::Cast(child, ty) => {
                 let mut expr = child.as_ref();
                 while let Self::Cast(inner, _) = expr {
@@ -288,13 +287,42 @@ impl Expr {
     fn bind(self, request: &Query, fields: &[Field]) -> Result<Term, Diagnostic> {
         let boolean = Some(Type::Bool);
         Ok(match self {
-            Self::Call(name, args) => {
+            Self::Call(name, start, args) => {
                 let function = request.sql[name.clone()].to_ascii_lowercase();
                 let mut args = args
                     .into_iter()
                     .map(|arg| arg.bind(request, fields))
                     .collect::<Result<Vec<_>, _>>()?;
-                let failure = |code, msg| diagnostic(&request.sql, &name, code, msg);
+                let failure = |code, msg| diagnostic(&request.sql, &(start..name.end), code, msg);
+                if function == "round" {
+                    // The two-argument overload accepts only an implicit
+                    // conversion to int4 for its scale. A numeric or bigint
+                    // scale would require an explicit narrowing cast.
+                    if !matches!(args.len(), 1 | 2)
+                        || args[0].1.is_some_and(|ty| !ty.numeric())
+                        || args.get(1).is_some_and(|arg| {
+                            !matches!(arg.1, None | Some(Type::Int2 | Type::Int4))
+                        })
+                    {
+                        return Err(failure("42883", "function does not exist"));
+                    }
+                    if args.len() == 1 && args[0].1 != Some(Type::Numeric) {
+                        return Err(failure("0A000", "floating point overload unsupported"));
+                    }
+                    let mut args = args.into_iter();
+                    let value = args
+                        .next()
+                        .unwrap()
+                        .coerce(Type::Numeric, false, request.zone)?;
+                    let scale = match args.next() {
+                        Some(term) => term.coerce(Type::Int4, false, request.zone)?,
+                        None => Bound::Literal(Scalar::Integer(0)),
+                    };
+                    return Ok(Term(
+                        Bound::Binary(Op::Round, Box::new(value), Box::new(scale)),
+                        Some(Type::Numeric),
+                    ));
+                }
                 // Each supported signature takes a single common argument type.
                 // Discard narrowing conversions, then prefer exact matches.
                 let signatures: &[Type] = match (function.as_str(), args.len()) {
@@ -416,16 +444,6 @@ impl Expr {
             Self::Binary(op, l, r) => {
                 let a = l.bind(request, fields)?;
                 let b = r.bind(request, fields)?;
-                if matches!(op, Op::Round) {
-                    return Ok(Term(
-                        Bound::Binary(
-                            op,
-                            Box::new(a.coerce(Type::Numeric, false, request.zone)?),
-                            Box::new(b.coerce(Type::Int4, false, request.zone)?),
-                        ),
-                        Some(Type::Numeric),
-                    ));
-                }
                 let ty = if matches!(op, Op::And | Op::Or) {
                     Type::Bool
                 } else if let (Some(x), Some(y)) = (a.1, b.1)
