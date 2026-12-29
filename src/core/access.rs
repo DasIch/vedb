@@ -120,6 +120,7 @@ impl Heap {
             .union(self.rights(binding.relation, None, writer));
         match usage {
             Usage::Read => rights.includes(Rights::SELECT),
+            Usage::Update => rights.includes(Rights::LOCK.union(Rights::SELECT)),
             Usage::Insert => rights.includes(Rights::INSERT),
             Usage::Lock(mode) => match mode {
                 sql::Mode::AccessShare => rights != Rights::NONE,
@@ -135,6 +136,7 @@ impl Heap {
 #[derive(Clone, Copy)]
 pub(super) enum Usage {
     Read,
+    Update,
     Insert,
     Lock(sql::Mode),
 }

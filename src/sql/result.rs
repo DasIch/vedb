@@ -1,6 +1,7 @@
 use super::{Diagnostic, Field, Row, Scalar};
 
 pub struct ResultSet {
+    pub(crate) candidates: Vec<(usize, usize)>,
     pub fields: Vec<Field>,
     /// Empty for unordered output. Future ordered plans specify output ordinals.
     pub ordering: Vec<usize>,
@@ -14,6 +15,7 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
+            candidates: vec![],
             fields: vec![],
             ordering: vec![],
             relation: None,
@@ -23,6 +25,12 @@ impl ResultSet {
             tag: String::new(),
         }
     }
+    pub fn row_locks(&self) -> impl Iterator<Item = String> + '_ {
+        self.candidates
+            .iter()
+            .map(|(page, slot)| format!("@{page}/{slot}"))
+    }
+
     /// A bound portal retains rows from a specific database and root.
     pub fn same_relation(&self, current: &Self) -> bool {
         self.relation == current.relation

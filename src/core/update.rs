@@ -1,0 +1,197 @@
+//! A home is a slot on an append-only insert page. Physical page numbers
+//! include the relation incarnation and never recycle (generation zero).
+//! Keep the direct target and its undo history together, newest last.
+//! One immutable page plus its home list is one atomic Raft record.
+use super::*;
+
+pub(super) type Home = (usize, usize);
+pub(super) const MAX_ROWS: usize = 64;
+pub(super) struct Batch {
+    pub writer: Option<u64>,
+    pub homes: Vec<Home>,
+}
+#[derive(Default)]
+pub(super) struct Versions {
+    pub batches: BTreeMap<usize, Batch>,
+    targets: BTreeMap<Home, Vec<(usize, usize)>>,
+    pub slots: usize,
+}
+
+pub(super) struct Write {
+    pub homes: Vec<Home>,
+    pub page: Box<Page>,
+}
+
+impl Heap {
+    // Resolve at the statement frontier, including for own writes made
+    // after a suspended portal began. A rollback hides the whole batch.
+    pub(super) fn version(&self, home: Home, owner: Option<u64>, frontier: u64) -> Home {
+        if let Some(chain) = self.updates.targets.get(&home) {
+            for &(id, slot) in chain.iter().rev() {
+                let batch = &self.updates.batches[&id];
+                let lsn = self.pages.lsn(id);
+                if lsn <= frontier && batch.writer.is_none_or(|writer| {
+                    owner == Some(writer) || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
+                }) {
+                    return (id, slot);
+                }
+            }
+        }
+        home
+    }
+
+    pub(super) fn update(
+        &mut self,
+        table: Relation,
+        owner: Option<u64>,
+        request: &sql::Query,
+        plan: sql::typed::Plan,
+    ) -> Result<Write, Diagnostic> {
+        let limit = || Diagnostic {
+            code: "54000",
+            message: "UPDATE exceeds single batch limit",
+            position: 0,
+        };
+        let db = table.0;
+        let mut page = Box::new([0; SIZE]);
+        page[10..HEADER].copy_from_slice(
+            &self.pages.pin(db, table.1, true).map_err(storage_error)?[10..HEADER],
+        );
+        page[9] = 0x80;
+        let mut homes = Vec::new();
+        let mut visit = |heap: &mut Self, home: Home| -> Result<(), Diagnostic> {
+            let (id, slot) = home;
+            if !heap.visible_version(heap.writers.get(&(db, id, slot)).copied(), owner) {
+                return Ok(());
+            }
+            let (target, i) = heap.version(home, owner, u64::MAX);
+            let pin = heap.pages.pin(db, target, true).map_err(storage_error)?;
+            let row = tuple::read(&pin, i, &plan.output).map_err(storage_error)?;
+            if request.probe {
+                if !plan.matches(&row)? {
+                    return Ok(());
+                }
+            } else {
+                let Some(row) = plan.project(&row)? else {
+                    return Ok(());
+                };
+                // Synchronous embedded calls have no asynchronous lock
+                // manager. Fail closed if a different writer owns this row.
+                if request.candidates.is_none()
+                    && heap.updates.targets.get(&home).is_some_and(|chain| {
+                        chain.iter().any(|(id, _)| {
+                            heap.updates.batches[id]
+                                .writer
+                                .is_some_and(|id| Some(id) != owner && heap.open.contains(&id))
+                        })
+                    })
+                {
+                    return Err(Diagnostic {
+                        code: "55P03",
+                        message: "row locked by another transaction",
+                        position: 0,
+                    });
+                }
+                if tuple::Encoded::new(&page, &plan.output, row)?.append(&mut page) {
+                    return Err(limit());
+                }
+            }
+            if homes.len() == MAX_ROWS {
+                return Err(limit());
+            }
+            homes.push(home);
+            Ok(())
+        };
+        if let Some(keys) = &request.candidates {
+            // Validate membership before dereferencing a returned handle.
+            // Appends during a wait cannot change this statement's budget.
+            for &(id, slot) in keys {
+                if self.tables[&table].binary_search(&id).is_err()
+                    || slot >= count(&*self.pages.pin(db, id, true).map_err(storage_error)?)
+                {
+                    return Err(storage_error("stale update handle"));
+                }
+                visit(self, (id, slot))?;
+            }
+        } else {
+            // Bound synchronous work inside the proposal gate. Large writers
+            // need a resumable execution path and multiple redo batches.
+            let pages = self.tables[&table].len();
+            if pages > 64 {
+                return Err(limit());
+            }
+            let mut visited = 0;
+            for index in 0..pages {
+                let id = self.tables[&table][index];
+                let n = count(&*self.pages.pin(db, id, true).map_err(storage_error)?);
+                visited += n;
+                if visited > 4096 {
+                    return Err(limit());
+                }
+                for slot in 0..n {
+                    visit(self, (id, slot))?;
+                }
+            }
+        }
+        Ok(Write { homes, page })
+    }
+
+    pub(super) fn apply_update(
+        &mut self,
+        lsn: u64,
+        db: DatabaseId,
+        id: usize,
+        page: &Page,
+        batch: Batch,
+        mode: catalog::Apply,
+    ) -> Result<(), InvalidRedo> {
+        let invalid = "invalid update image";
+        if id != self.pages.len()
+            || page[..8] != lsn.to_le_bytes()
+            || !tuple::typed(page)
+            || batch.homes.is_empty()
+            || batch.homes.len() > MAX_ROWS
+            || batch.homes.len() != count(page)
+            || !batch.homes.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid);
+        }
+        tuple::validate(page)?;
+        for &(home, slot) in &batch.homes {
+            let anchor = self.pages.pin(db, home, true)?;
+            if self.updates.batches.contains_key(&home)
+                || slot >= count(&anchor)
+                || anchor[10..HEADER] != page[10..HEADER]
+            {
+                return Err(invalid);
+            }
+        }
+        if matches!(mode, catalog::Apply::Validate) {
+            return Ok(());
+        }
+        if let Some(writer) = batch.writer
+            && (writer == 0
+                || writer > lsn
+                || matches!(mode, catalog::Apply::Redo)
+                    && writer != lsn
+                    && !self.open.contains(&writer))
+        {
+            return Err("unknown update writer");
+        }
+        self.pages.install(db, id, *page)?;
+        if batch.writer == Some(lsn) && matches!(mode, catalog::Apply::Redo) {
+            self.open.insert(lsn);
+            self.outcomes.insert(lsn, Outcome::Open);
+        }
+        for (slot, &home) in batch.homes.iter().enumerate() {
+            self.updates
+                .targets
+                .entry(home)
+                .or_default()
+                .push((id, slot));
+        }
+        self.updates.slots += batch.homes.len();
+        self.updates.batches.insert(id, batch);
+        Ok(())
+    }
+}
