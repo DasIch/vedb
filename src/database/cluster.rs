@@ -189,7 +189,12 @@ impl<W: Wal> Replica<W> {
                         // Only a successful append can advance matched.
                         self.node.voter.probe_after_snapshot(msg.to);
                     } else {
-                        send(self.advertise(msg));
+                        let mut msg = self.advertise(msg);
+                        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat {
+                            msg.mut_unknown_fields()
+                                .add_varint(1004, self.node.voter.replicated());
+                        }
+                        send(msg);
                     }
                 }
                 if paused {
@@ -197,6 +202,11 @@ impl<W: Wal> Replica<W> {
                 } else {
                     self.node.apply(output)?;
                 }
+            }
+            if !paused {
+                self.node
+                    .journal
+                    .checkpoint(&self.node.core, &self.node.voter)?;
             }
             if !was_active && self.node.core.activated
                 || !had_catalog && self.node.core.catalog_active
@@ -455,9 +465,12 @@ impl Cluster {
             index,
             installed,
         } = snapshot::Volume::open(path, &identity, cluster)?;
+        let (image, installed) = journal.archive_seed(image, installed)?;
+        let index = journal.recycle.index.max(index);
         let pages = heap_file::open(journal.path())?;
         let core = journal.restore(pages, image.as_deref().map(|bytes| (index, bytes)))?;
         let archive = crate::archive::start(&store, Some(cluster), image, installed)?;
+        journal.recycle.attach(archive.as_ref());
         let mut replica = Replica::recover(id, store, journal)?;
         if let Some(uploader) = &archive {
             replica.node.archive_source = Some(uploader.source);

@@ -553,6 +553,79 @@ def disaster_recovery():
         assert int(ids["position"]) == last + 2
     env.pop("VEDB_ARCHIVE_FRESHNESS_MS")
     env.pop("VEDB_TEST_CLOCK")
+    # Bootstrap a disconnected voter across a locally retired prefix.
+    env.update(VEDB_ARCHIVE_HISTORY="54")
+    root = Path("recycle")
+    root.mkdir()
+    with quorum(root, "17", "54", True) as client:
+        base = cut("CREATE TABLE numbers (answer integer)")
+        inspect("archive-backup", base, "8388608")
+        wait_for(int(base) + 1)
+    env.update(VEDB_CHECKPOINT_ENTRIES="1", VEDB_RECYCLE_BYTES="12KiB", VEDB_ARCHIVE_BASE=base)
+    Path("stall").write_text(str(int(base) + 2))
+    peers_up = (1, 2)
+    with quorum(root, "17", "54", members=peers_up) as client:
+        commit = identified(sql("BEGIN", "INSERT INTO numbers VALUES (54)", "COMMIT", show), "17", "54")
+        assert int(inspect("archive-position").split()[2].split("=")[1]) == int(base) + 1
+        for i in peers_up:
+            assert (root / str(i) / "0000000000000000.wal").exists()
+            assert (root / str(i) / "checkpoint.v1").read_bytes()[:4] == b"VLC1"
+    env.update(VEDB_RECYCLE_BYTES="1")
+    with quorum(root, "17", "54", members=peers_up) as client:
+        assert sql("SELECT answer FROM numbers") == "54\n"
+        Path("stall").unlink()
+        archived(commit)
+        for value in (55, 56, 57):
+            old = [set((root / str(i)).glob("*.wal")) for i in peers_up]
+            cut(f"INSERT INTO numbers VALUES ({value})")
+            for _ in range(150):
+                if not any(p.exists() for files in old for p in files):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("verified prefix remained resident")
+        leader = ports.index(client[-1]) - 2
+        inspect("snapshot-handoff", f"{root}/{leader}", "recycle-handoff")
+        inspect("install-snapshot", base, "recycle-handoff", VEDB_CLUSTER_ID="17",
+                VEDB_NODE_ID="3", VEDB_PEERS=peers, VEDB_DATA_DIR=f"{root}/3")
+        inspect("archive-restore", base, str(commit), "recycle-copy", peers)
+        assert inspect("archive-replay", base, str(commit), "SELECT answer FROM numbers").endswith("open=0\n54\n")
+    with quorum(root, "17", "54", members=(1, 3)) as client:
+        assert sql("SELECT answer FROM numbers") == "54\n55\n56\n57\n"
+    for name in ("VEDB_CHECKPOINT_ENTRIES", "VEDB_RECYCLE_BYTES", "VEDB_ARCHIVE_BASE"):
+        del env[name]
+    # Without an archive, the third voter's match pins the prefix.
+    archive_bucket = env.pop("VEDB_ARCHIVE_BUCKET")
+    env["VEDB_RECYCLE_BYTES"] = "1"
+    root = Path("local")
+    root.mkdir()
+
+    def wait_for_rotation(indices, before):
+        for _ in range(100):
+            if all(not p.exists() for p in before) and all(
+                    (root / str(i) / "checkpoint.v1").exists() for i in indices):
+                return
+            time.sleep(0.1)
+        raise AssertionError("all-voter match did not release the retained WAL")
+
+    with quorum(root, "17", "54", True) as client:
+        sql("CREATE TABLE numbers (answer integer)")
+        wait_for_rotation((1, 2, 3), [root / str(i) / "0000000000000000.wal" for i in (1, 2, 3)])
+    with quorum(root, "17", "54", members=peers_up) as client:
+        sql("INSERT INTO numbers VALUES (1)")
+        pinned = [p for i in peers_up for p in (root / str(i)).glob("*.wal")]
+        sql("INSERT INTO numbers VALUES (2)")
+        assert pinned and all(p.exists() for p in pinned)
+    with quorum(root, "17", "54") as client:
+        wait_for_rotation(peers_up, pinned)
+        for value in (3, 4, 5):
+            old = list(root.glob("*/*.wal"))
+            sql(f"INSERT INTO numbers VALUES ({value})")
+            wait_for_rotation((1, 2, 3), old)
+    with quorum(root, "17", "54", members=(1, 3)) as client:
+        assert sql("SELECT answer FROM numbers") == "1\n2\n3\n4\n5\n"
+    del env["VEDB_RECYCLE_BYTES"]
+    env["VEDB_ARCHIVE_BUCKET"] = archive_bucket
     proxy.shutdown()
     proxy.server_close()
     for name in settings:

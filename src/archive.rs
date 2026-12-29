@@ -152,3 +152,4 @@ fn committed(store: &MemStorage, index: u64) -> io::Result<Option<Entry>> {
         .map_err(io::Error::other)?
         .pop())
 }
+pub(crate) use coverage::configured_base;

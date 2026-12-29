@@ -97,7 +97,11 @@ impl<W: Wal> Replica<W> {
                 && v.membership().voters.iter().all(|&id| id != msg.from)
             {
                 // Empty learners cannot reconstruct the compacted prefix from WAL.
-                if msg.index < self.origin {
+                if msg.index
+                    < self
+                        .origin
+                        .max(raft::Storage::first_index(v.storage()).map_err(io::Error::other)? - 1)
+                {
                     eprintln!(
                         "Missing prefix, install an archive snapshot for learner {}",
                         msg.from
