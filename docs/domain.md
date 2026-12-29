@@ -11,6 +11,8 @@ classDiagram
     Session --> "0..1" Transaction : has open
     Session --> Portal : binds
     Portal --> PreparedStatement : executes
+    Portal --> ForegroundMemoryPool : reserves workspace from
+    NodeMemoryBudget --> ForegroundMemoryPool : caps
     Transaction --> Snapshot : reads through
     Transaction --> "0..1" Writer : writes as
     Database --> Catalog : scopes
@@ -45,6 +47,8 @@ classDiagram
 | --- | --- |
 | Session | SQL state for one connection, including the selected database, role, settings and transaction state. |
 | Database | Named SQL namespace selected at connection time. Several databases can share one replicated log. |
+| Foreground memory pool | Shared byte credits for SQL requests and workspaces on both listeners of a server process. A suspended portal retains its workspace credits. |
+| Node memory budget | Optional limit used at startup to cap the foreground memory pool after reserving capacity for the engine, checkpoint staging, recovery and headroom. |
 | Prepared statement | SQL saved for reuse within a connection. |
 | Portal | A prepared statement bound to parameter values and result formats. Execution can pause and resume here. |
 | Transaction | Unit of SQL work that commits or rolls back together. An explicit transaction can remain open in a failed state. |

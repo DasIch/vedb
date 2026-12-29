@@ -13,7 +13,8 @@ pub(super) async fn query(
         .execute(conn, &db, state, sql.into(), cancel.clone(), false)
         .await;
     let mut _workspace = None;
-    let result = result.and_then(|set| {
+    let result = result.and_then(|mut set| {
+        set.set_spill_cancel(&cancel);
         _workspace = extended::workspace_credit(pool, &set).inspect_err(|_| state.fail())?;
         Ok(set)
     });

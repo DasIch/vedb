@@ -60,7 +60,7 @@ impl Extended {
                 self.implicit = true;
             }
             // PostgreSQL permits LOCK TABLE inside a simple-query batch.
-            let set = self
+            let mut set = self
                 .locks
                 .execute(conn, db, state, command.text.into(), cancel.clone(), false)
                 .await
@@ -70,6 +70,7 @@ impl Extended {
                 self.implicit = false;
             }
             let _workspace = workspace_credit(pool, &set)?;
+            set.set_spill_cancel(cancel);
             let scan = set.is_scan();
             let signal = (!set.fields.is_empty()).then_some(cancel);
             let steps = Pending {

@@ -19,6 +19,7 @@ struct Run {
 }
 
 pub(in super::super) struct Runs {
+    pub(in super::super) cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pool: Arc<Semaphore>,
     runs: Vec<Run>,
     head_bytes: usize,
@@ -32,6 +33,7 @@ fn io_error(_: std::io::Error) -> Diagnostic {
 impl Default for Runs {
     fn default() -> Self {
         Self {
+            cancel: None,
             pool: DISK.clone(),
             runs: vec![],
             head_bytes: 0,
@@ -41,6 +43,13 @@ impl Default for Runs {
 }
 
 impl Runs {
+    fn check_cancel(&self) -> Result<(), Diagnostic> {
+        if self.cancel.as_ref().is_some_and(|signal| *signal.borrow()) {
+            return Err(error("57014", "canceling statement due to user request"));
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }
@@ -60,6 +69,7 @@ impl Runs {
         &mut self,
         rows: impl ExactSizeIterator<Item = Row>,
     ) -> Result<(), Diagnostic> {
+        self.check_cancel()?;
         if self.runs.len() == MAX_RUNS {
             return Err(error("54000", "spill exceeds merge capacity"));
         }
@@ -72,12 +82,13 @@ impl Runs {
         let mut remaining = MAX_BYTES;
         self.scratch.clear();
         self.scratch.reserve_exact(MAX_RECORD);
-        let record = &mut self.scratch;
         let count = rows.len();
         // Keep one head per run. Reserve for the widest row of each
         // run, even when it is not the first one.
         let mut widest = 0;
         for row in rows {
+            self.check_cancel()?;
+            let record = &mut self.scratch;
             widest = widest.max(row_bytes(&row));
             if self.head_bytes + widest > PAYLOAD {
                 return Err(error("54000", "spill exceeds merge capacity"));
@@ -105,6 +116,7 @@ impl Runs {
         output: &mut [Row],
     ) -> Result<usize, Diagnostic> {
         for (i, dest) in output.iter_mut().enumerate() {
+            self.check_cancel()?;
             for run in &mut self.runs {
                 if run.head.is_none() && run.remaining > 0 {
                     run.head = Some(read(&mut run.file, &mut self.scratch)?);
@@ -257,4 +269,31 @@ fn round_trip_and_detect_damaged_record() {
     file.rewind().unwrap();
     assert_eq!(read(&mut file, &mut buf).unwrap(), row);
     assert_eq!(read(&mut file, &mut buf).unwrap_err().code, "58030");
+}
+
+#[test]
+fn cancel_after_first_record_discards_only_unfinished_run() {
+    let (sender, signal) = tokio::sync::watch::channel(false);
+    let pool = Arc::new(Semaphore::new(2 * MAX_BYTES));
+    let mut runs = Runs {
+        pool: pool.clone(),
+        cancel: Some(signal),
+        ..Runs::default()
+    };
+    runs.write_sorted([vec![Scalar::Integer(1)]].into_iter())
+        .unwrap();
+    let rows = (0..3).map(|i| {
+        assert_eq!(pool.available_permits(), 0);
+        if i == 1 {
+            sender.send_replace(true);
+        }
+        assert!(i < 2, "read past the cancellation boundary");
+        vec![Scalar::Integer(i.into())]
+    });
+    assert_eq!(runs.write_sorted(rows).unwrap_err().code, "57014");
+    assert_eq!(runs.runs.len(), 1);
+    assert_eq!(pool.available_permits(), MAX_BYTES);
+    assert_eq!(runs.merge(&[], &mut [vec![]]).unwrap_err().code, "57014");
+    drop(runs);
+    assert_eq!(pool.available_permits(), 2 * MAX_BYTES);
 }

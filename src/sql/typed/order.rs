@@ -140,6 +140,12 @@ pub(crate) struct Ordered {
 }
 
 impl Ordered {
+    pub(crate) fn set_spill_cancel(&mut self, signal: &tokio::sync::watch::Receiver<bool>) {
+        if let Sort::Reading { runs, .. } | Sort::Merge(runs) = &mut self.sort {
+            runs.cancel = Some(signal.clone());
+        }
+    }
+
     pub(crate) fn sort_bytes(&self) -> u32 {
         if self.remaining == 0 || matches!(self.sort, Sort::Streaming) {
             0

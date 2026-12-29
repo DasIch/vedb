@@ -114,7 +114,7 @@ impl Checkpoints {
                 .and_then(|v| v.parse().ok())
                 .ok_or_else(|| io::Error::other("invalid VEDB_CHECKPOINT_ENTRIES"))?,
         };
-        let budget = byte_setting("VEDB_CHECKPOINT_BYTES", 64 << 20)?;
+        let budget = byte_setting("VEDB_CHECKPOINT_BYTES", crate::config::DEFAULT_CHECKPOINT)?;
         let mut hash = Sha256::new();
         let identity = identity.unwrap_or_default();
         hash.update((identity.len() as u64).to_le_bytes());

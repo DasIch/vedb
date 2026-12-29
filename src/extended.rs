@@ -471,7 +471,8 @@ impl Extended {
                         .recheck(db, state, &self.locks, portal.result.as_ref(), cancel)
                         .await?;
                 }
-                let set = portal.result.take().unwrap();
+                let mut set = portal.result.take().unwrap();
+                set.set_spill_cancel(cancel);
                 let scan = set.is_scan();
                 let steps = protocol::PortalSteps::new(set, portal.binary.clone(), limit);
                 let signal = (kind == Kind::Read).then_some(cancel);

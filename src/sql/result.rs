@@ -60,6 +60,24 @@ impl ResultSet {
         }
     }
 
+    /// Execute owns the cancellation signal. Refresh it on portal resume
+    /// so a previous Execute cannot cancel a later spill or merge.
+    pub fn set_spill_cancel(&mut self, signal: &tokio::sync::watch::Receiver<bool>) {
+        if let Some(ordered) = &mut self.ordered {
+            ordered.0.set_spill_cancel(signal);
+        }
+        match &mut self.rows {
+            Rows::Scan(scan) => {
+                if let Some(plan) = &mut scan.plan {
+                    plan.set_spill_cancel(signal);
+                }
+            }
+            Rows::View(_, plan, _) => plan.set_spill_cancel(signal),
+            Rows::Join(join) => join.plan.set_spill_cancel(signal),
+            _ => {}
+        }
+    }
+
     pub fn workspace_bytes(&self) -> u32 {
         let groups = match &self.rows {
             Rows::Scan(scan) => scan.plan.as_ref().map_or(0, Plan::group_bytes),
@@ -233,5 +251,34 @@ impl ResultSet {
             }
             rows.extend_from_slice(&batch[..n]);
         }
+    }
+}
+
+#[test]
+fn resumed_spills_watch_the_current_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = crate::Database::open(dir.path()).unwrap();
+    db.execute("create table t(v text)").unwrap();
+    db.execute("begin").unwrap();
+    for i in 0..48 {
+        db.execute(&format!("insert into t values('{i}{}')", "a".repeat(2000)))
+            .unwrap();
+    }
+    db.execute("commit").unwrap();
+    for query in [
+        "select v from t order by v",
+        "select v,count(*) from t group by v",
+    ] {
+        let mut result = db.execute(query).unwrap();
+        let (old, first) = tokio::sync::watch::channel(false);
+        result.set_spill_cancel(&first);
+        let mut row = [vec![]];
+        while result.pull_rows(&mut row).unwrap().is_none() {}
+        old.send_replace(true);
+        let (active, next) = tokio::sync::watch::channel(false);
+        result.set_spill_cancel(&next);
+        assert_eq!(result.pull_rows(&mut row).unwrap(), Some(1));
+        active.send_replace(true);
+        assert_eq!(result.pull_rows(&mut row).unwrap_err().code, "57014");
     }
 }
