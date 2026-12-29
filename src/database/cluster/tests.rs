@@ -4,8 +4,9 @@ use super::*;
 use crate::{database::simulation::Disk, journal::replay_segment};
 use std::collections::VecDeque;
 
-struct Sim {
-    members: [Replica<Disk>; 3],
+struct Sim<W = Disk> {
+    members: [Replica<W>; 3],
+    offline: Option<usize>,
     messages: VecDeque<Message>,
     cut: Option<usize>,
 }
@@ -15,10 +16,19 @@ impl Sim {
         Self {
             members: std::array::from_fn(|i| reopen(VOTERS[i], Disk::default())),
             messages: VecDeque::new(),
+            offline: None,
             cut: None,
         }
     }
 
+    fn crash(&mut self, i: usize) {
+        self.cut = Some(i);
+        let disk = std::mem::take(&mut self.members[i].node.journal);
+        self.members[i] = reopen(self.members[i].node.voter.id(), disk);
+    }
+}
+
+impl<W: Wal> Sim<W> {
     fn drive(&mut self, i: usize) -> Option<Reply> {
         self.members[i]
             .drive(|msg| self.messages.push_back(msg))
@@ -38,6 +48,9 @@ impl Sim {
     fn tick(&mut self) -> Option<Reply> {
         let mut reply = None;
         for i in 0..3 {
+            if self.offline == Some(i) {
+                continue;
+            }
             let voter = &mut self.members[i].node.voter;
             voter.set_timeout(20 + 3 * i);
             self.members[i].tick(|m| self.messages.push_back(m));
@@ -59,12 +72,6 @@ impl Sim {
             }
         }
         panic!("no leader");
-    }
-
-    fn crash(&mut self, i: usize) {
-        self.cut = Some(i);
-        let disk = std::mem::take(&mut self.members[i].node.journal);
-        self.members[i] = reopen(self.members[i].node.voter.id(), disk);
     }
 
     fn begin_query(&mut self, i: usize, session: &mut Session, sql: &str) {
@@ -1826,6 +1833,7 @@ fn catalog_requires_capable_members_and_fences_old_peers() {
     assert!(!sim.members[leader].compatible(&old));
 }
 
+mod durable_quorum;
 mod snapshot_install;
 
 #[test]
