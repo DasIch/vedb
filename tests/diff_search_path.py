@@ -29,6 +29,11 @@ def run(target):
             assert observe(conn, "select abs(cast(-7 as smallint)), abs(-9::bigint)") == (
                 (21, 20), [(b"7", b"9")])
             assert observe(conn, "select round(null, null)") == ((1700,), [(None,)])
+            assert observe(conn, "select pg_catalog.abs(-2::smallint), "
+                           "PG_CATALOG . ABS(-3::bigint), pg_catalog.round(1.25::numeric, 1)") == (
+                (21, 20, 1700), [(b"2", b"3", b"1.3")])
+            assert observe(conn, "select pg_catalog.generate_series(null, null)") == (b"42725", b"8")
+            assert observe(conn, "select pg_catalog.abs(true)") == (b"42883", b"8")
             assert observe(conn, "select generate_series(null, null)") == (b"42725", b"8")
 
 

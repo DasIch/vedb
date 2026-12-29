@@ -123,6 +123,14 @@ impl Parser<'_> {
             return Err(error("54001", "expression nested too deeply"));
         }
         let span = self.span();
+        // Preserve the qualifier for error positions, but use the function
+        // token alone for overload lookup and the default column label.
+        if matches!(
+            self.words.get(self.at..self.at + 4),
+            Some(["pg_catalog", ".", "abs" | "round" | "generate_series", "("])
+        ) {
+            self.at += 2;
+        }
         let mut lhs = if self.take("(") {
             let inner = self.expr(0, depth + 1)?;
             self.require(")")?;
@@ -137,10 +145,11 @@ impl Parser<'_> {
         } else if matches!(self.peek(), "abs" | "generate_series")
             && self.words.get(self.at + 1) == Some(&"(")
         {
+            let name = self.span();
             self.at += 2;
             let args = self.list(|p| p.expr(0, depth + 1))?;
             self.require(")")?;
-            Expr::Call(span, args)
+            Expr::Call(name, span.start, args)
         } else if self.peek() == "round" && self.words.get(self.at + 1) == Some(&"(") {
             self.at += 2;
             let n = self.expr(0, depth + 1)?;

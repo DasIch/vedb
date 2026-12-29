@@ -38,7 +38,7 @@ pub(crate) enum Expr {
     Parameter(Span),
     Boolean(Box<Self>),
     Sign(Box<Self>, bool),
-    Call(Span, Vec<Self>),
+    Call(Span, usize, Vec<Self>),
     Literal(Scalar, Option<Type>),
     Cast(Box<Self>, Type),
     Is(Box<Self>, Scalar, bool),
@@ -247,7 +247,7 @@ impl Term {
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
-            Self::Call(s, _) => sql[s.clone()].to_ascii_lowercase(),
+            Self::Call(s, _, _) => sql[s.clone()].to_ascii_lowercase(),
             Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Binary(Op::Round, ..) => "round".into(),
             Self::Cast(child, ty) => {
@@ -268,13 +268,13 @@ impl Expr {
     fn bind(self, request: &Query, fields: &[Field]) -> Result<Term, Diagnostic> {
         let boolean = Some(Type::Bool);
         Ok(match self {
-            Self::Call(name, args) => {
+            Self::Call(name, start, args) => {
                 let function = request.sql[name.clone()].to_ascii_lowercase();
                 let mut args = args
                     .into_iter()
                     .map(|arg| arg.bind(request, fields))
                     .collect::<Result<Vec<_>, _>>()?;
-                let failure = |code, msg| diagnostic(&request.sql, &name, code, msg);
+                let failure = |code, msg| diagnostic(&request.sql, &(start..name.end), code, msg);
                 // Each supported signature takes a single common argument type.
                 // Discard narrowing conversions, then prefer exact matches.
                 let signatures: &[Type] = match (function.as_str(), args.len()) {
