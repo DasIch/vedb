@@ -59,6 +59,7 @@ See the [design decisions](docs/adr/README.md) for architectural context.
 Run `./scripts/check` before submitting changes. It needs rustfmt, Clippy,
 OpenSSL, Python 3 and `psql`. See the [testing guide](docs/testing.md) for
 individual checks and comparisons with PostgreSQL 18.
+For parallel local builds, see [reuse Rust dependencies across worktrees](docs/worktree-cache.md).
 
 Run `./scripts/backlog` with an authenticated GitHub CLI to list open blockers,
 relationship warnings and suggested parallel batches. Use `--json` for automation.

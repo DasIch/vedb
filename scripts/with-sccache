@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Run one command (or a whole agent shell) with the local VEDB cache.
+set -eu
+
+if (( $# == 0 )); then
+    echo "Usage: $0 command [args...]" >&2
+    exit 2
+fi
+
+# An empty Cargo wrapper explicitly disables a configured wrapper.
+if [[ ${CI+x} || ${RUSTC_WRAPPER+x} || ${CARGO_BUILD_RUSTC_WRAPPER+x} ||
+      ${RUSTC_WORKSPACE_WRAPPER+x} || ${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x} ]] ||
+    ! command -v sccache >/dev/null; then
+    exec "$@"
+fi
+
+# A separate socket keeps an existing daemon's storage settings out of play.
+root="${HOME:?}/.cache/vedb"
+mkdir -p -m 700 "$root"
+export SCCACHE_SERVER_UDS="$root/sccache.sock"
+export SCCACHE_DIR="$root/sccache"
+export SCCACHE_CACHE_SIZE=10G
+export RUSTC_WRAPPER=sccache
+exec "$@"
