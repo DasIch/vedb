@@ -724,6 +724,7 @@ fn paused_apply_reaches_a_bound_and_catches_up() {
 
 mod schedules {
     mod commit;
+    mod registers;
     use super::*;
     use hegel::{Hegel, Settings, TestCase, generators as gs};
     use raft::eraftpb::{Entry, MessageType};
@@ -810,14 +811,20 @@ mod schedules {
         }
 
         fn query(&mut self, i: usize, sql: &str) -> Vec<i32> {
-            self.sim.begin_query(i, &mut Session::default(), sql);
+            self.statement(i, &mut Session::default(), sql)
+        }
+
+        fn statement(&mut self, i: usize, session: &mut Session, sql: &str) -> Vec<i32> {
+            self.sim.begin_query(i, session, sql);
             self.check();
             for _ in 0..200 {
                 if self.sim.messages.is_empty() {
                     break;
                 }
                 if let Some(reply) = self.deliver(0) {
-                    return reply.unwrap().reply.unwrap().collect_rows();
+                    let decision = reply.unwrap();
+                    *session = decision.session;
+                    return decision.reply.unwrap().collect_rows();
                 }
             }
             panic!("stalled: {sql}");

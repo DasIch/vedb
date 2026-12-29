@@ -211,3 +211,49 @@ def test_schedule(shared_targets, name, trace):
 @pytest.mark.seeds(*range(32))
 def test_generated_visibility(shared_targets, seed):
     check(shared_targets, seed)
+
+
+@pytest.mark.parametrize("isolation", ["READ COMMITTED", "REPEATABLE READ"])
+def test_register_oracle(targets, isolation):
+    """Calibrate the simulator's client oracle against PostgreSQL 18."""
+    events = []
+    clients = []
+
+    def step(who, sql):
+        _, code, _, rows, _ = execute(clients[who], sql)
+        assert not code, (sql, code)
+        tick = 3 * len(events)
+        events.append(dict(session=who, sql=sql, rows=[int(row) for row in rows],
+                           invoke=tick, complete=tick+1, sqlstate=None, ambiguous=False))
+        return events[-1]
+
+    try:
+        for _ in range(2):
+            conn = pq.PGconn.connect(f"{targets[0]} user=postgres dbname=postgres".encode())
+            clients.append(conn)
+            assert conn.status == pq.ConnStatus.OK, conn.error_message
+            assert conn.server_version // 10000 == 18
+        assert execute(conn, "CREATE TABLE registers(k int,v int)")[0] == b"CREATE TABLE"
+        assert execute(conn, "INSERT INTO registers VALUES (0,0),(1,0),(2,0),(3,0)")[1] is None
+        for who in (0, 1):
+            step(who, f"BEGIN ISOLATION LEVEL {isolation}")
+            step(who, f"SELECT v FROM registers WHERE k={2*(1-who)}")
+            for key in (2*who, 2*who+1):
+                step(who, f"UPDATE registers SET v={key+1} WHERE k={key}")
+            step(who, f"SELECT v FROM registers WHERE k={2*who}")
+        held = step(0, "COMMIT")
+        read = "SELECT v FROM registers WHERE k=0"
+        # Model delayed client delivery after PostgreSQL finishes COMMIT.
+        held["complete"] = step(1, read)["complete"] + 1
+        peer = step(1, read)
+        step(1, "COMMIT")
+    finally:
+        for conn in clients:
+            conn.finish()
+
+    record = dict(target="three-voter-registers", isolation=isolation, events=events)
+    history.check(record)
+    assert peer["rows"] == ([1] if isolation == "READ COMMITTED" else [0])
+    peer["rows"] = [1 - peer["rows"][0]]
+    with pytest.raises(history.Violation):
+        history.check(record)
