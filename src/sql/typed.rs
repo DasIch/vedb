@@ -822,16 +822,19 @@ impl Plan {
             .collect()
     }
 
-    // Only batch filters that cannot fail or observe evaluation order.
-    // Other expressions retain the interleaved filter/aggregate scalar path.
-    pub(crate) fn batch_groups(&self) -> bool {
-        self.groups.is_some()
-            && self.limit != 0
+    // Keep ordered projection after the sort. Expressions that can fail or
+    // observe evaluation order stay on the interleaved scalar path.
+    pub(crate) fn can_batch(&self) -> bool {
+        self.limit != 0
             && self.filter.as_ref().is_none_or(Bound::batch_safe)
+            && (self.groups.is_some()
+                || (self.order.is_empty()
+                    && self.filter.is_some()
+                    && self.projection.iter().all(Bound::batch_safe)))
     }
 
-    pub(crate) fn consume_groups(&mut self, rows: &mut [Row]) -> Result<(), Diagnostic> {
-        debug_assert!(self.batch_groups());
+    pub(crate) fn consume_batch(&mut self, rows: &mut [Row]) -> Result<usize, Diagnostic> {
+        debug_assert!(self.can_batch());
         let mut selected = [0u8; 128];
         let mut count = 0;
         for (i, row) in rows.iter().enumerate() {
@@ -840,14 +843,21 @@ impl Plan {
                 count += 1;
             }
         }
-        let groups = self.groups.as_mut().unwrap();
+        let mut written = 0;
         for &i in &selected[..count] {
-            groups.add(&rows[usize::from(i)])?;
+            let input = &rows[usize::from(i)];
+            if let Some(groups) = &mut self.groups {
+                groups.add(input)?;
+            } else {
+                // Selection is increasing, so output cannot overwrite unread input.
+                rows[written] = self.project_matching(input)?;
+                written += 1;
+            }
         }
-        for row in rows {
+        for row in &mut rows[written..] {
             *row = Row::new();
         }
-        Ok(())
+        Ok(written)
     }
 
     pub(crate) fn consume(&mut self, row: Row) -> Result<Option<Row>, Diagnostic> {

@@ -2483,6 +2483,58 @@ fn dense_page_scans_bound_evaluations_across_filters_and_group_buffers() {
 }
 
 #[test]
+fn filtered_projection_compacts_in_order_across_buffer_refills() {
+    use sql::Scalar::{Bool, Integer};
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create table t(k int,v int)");
+    for pair in ["1,null", "2,1", "3,2", "4,null", "5,2", "6,1", "7,2"] {
+        run(&format!("insert into t values({pair})"));
+    }
+    let mut pull = |sql, width, batch| {
+        let mut result = run(sql);
+        let Rows::Scan(scan) = &result.rows else {
+            panic!("expected scan");
+        };
+        assert_eq!(scan.plan.as_ref().unwrap().can_batch(), batch, "{sql}");
+        let mut buffer = vec![vec![]; width];
+        let mut rows = vec![];
+        loop {
+            match result.pull_rows(&mut buffer).unwrap() {
+                Some(0) => break,
+                Some(n) => rows.extend_from_slice(&buffer[..n]),
+                None => continue,
+            }
+        }
+        rows
+    };
+    let expected = vec![
+        vec![Bool(false), Integer(3)],
+        vec![Bool(true), Integer(5)],
+        vec![Bool(true), Integer(7)],
+    ];
+    for width in [1, 2, 3, 4, 5, 128] {
+        assert_eq!(pull("select k>3,k from t where v>1", width, true), expected);
+        assert_eq!(
+            pull("select k>3,k from t where v+0>1", width, false),
+            expected
+        );
+    }
+    for sql in [
+        "select k>3,k+0 from t where v>1",
+        "select k>3,k from t where v>1 order by k",
+    ] {
+        assert_eq!(pull(sql, 2, false), expected);
+    }
+    assert_eq!(
+        pull("select k>3,k from t where v>1 limit 2", 5, true),
+        expected[..2]
+    );
+    assert_eq!(pull("select k from t", 5, false).len(), 7);
+}
+
+#[test]
 fn nullable_group_batches_flush_partial_buffers_without_early_yields() {
     use sql::Scalar::Integer;
     let mut core = Core::default();
