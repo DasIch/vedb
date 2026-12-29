@@ -242,3 +242,30 @@ fn crash_at_each_recycle_publication_step() {
         );
     }
 }
+
+#[test]
+fn damaged_recycle_generation_preserves_old_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = Database::open(path).unwrap();
+    db.node.lock().unwrap().journal.recycle.test_limits(1, None);
+    db.execute("create table t(v int)").unwrap();
+    drop(db);
+    let old = path.join("0000000000000000.wal");
+    fs::write(&old, b"obsolete").unwrap();
+    let anchor = fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|s| s == "anchor"))
+        .unwrap();
+    let original = fs::read(&anchor).unwrap();
+    for damage in [vec![0; 32], vec![0; 31]] {
+        fs::write(&anchor, damage).unwrap();
+        assert!(Database::open(path).is_err());
+        assert!(old.exists());
+    }
+    fs::write(&anchor, original).unwrap();
+    fs::remove_file(anchor.with_extension("wal")).unwrap();
+    assert!(Database::open(path).is_err());
+    assert!(old.exists());
+}

@@ -74,7 +74,8 @@ fn remove_obsolete(p: &Path) -> io::Result<()> {
     fs::remove_file(p)
 }
 
-fn segments(path: &Path, first: u64) -> io::Result<Vec<PathBuf>> {
+fn segments(path: &Path, first: u64) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut obsolete = Vec::new();
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
         let p = entry?.path();
@@ -85,7 +86,7 @@ fn segments(path: &Path, first: u64) -> io::Result<Vec<PathBuf>> {
                     .and_then(|s| s.to_str())
                     .and_then(|s| u64::from_str_radix(s, 16).ok());
                 if n.is_some_and(|n| n < first && p == segment(path, n)) {
-                    remove_obsolete(&p)?;
+                    obsolete.push(p);
                     continue;
                 }
             }
@@ -105,7 +106,7 @@ fn segments(path: &Path, first: u64) -> io::Result<Vec<PathBuf>> {
             return Err(io::Error::other("missing WAL segment"));
         }
     }
-    Ok(names)
+    Ok((names, obsolete))
 }
 
 impl Journal {
@@ -142,7 +143,7 @@ impl Journal {
         let dir = DirectoryLock::acquire(path)?;
         let mut checkpoints = checkpoint::Checkpoints::open(path, identity)?;
         let recycle = checkpoints.bootstrap(path, store)?;
-        let names = segments(path, recycle.first)?;
+        let (names, obsolete) = segments(path, recycle.first)?;
         if recycle.first != 0 && names.is_empty() {
             return Err(io::Error::other("missing active WAL"));
         }
@@ -178,6 +179,14 @@ impl Journal {
             .create(true)
             .open(segment(path, number))?;
         dir.sync_all()?;
+        // A process can die between the checkpoint rename and directory
+        // sync. Stabilize the validated generation before resuming deletion.
+        if !obsolete.is_empty() {
+            for p in obsolete {
+                remove_obsolete(&p)?;
+            }
+            dir.sync_all()?;
+        }
         let heap = crate::config::HeapBudget::configured()?;
         Ok(Self {
             root: None,
@@ -332,7 +341,7 @@ fn recover(
 /// Convert a stopped VED1 volume into a new directory. Never modify the source.
 pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
     let _source_lock = DirectoryLock::acquire(source)?;
-    let names = segments(source, 0)?;
+    let (names, _) = segments(source, 0)?;
     if names.is_empty() {
         return Err(io::Error::other("no source journal"));
     }

@@ -171,7 +171,15 @@ impl Checkpoints {
                 return Err(invalid());
             }
             let mut anchor = [0; 32];
-            File::open(segment(path, first).with_extension("anchor"))?.read_exact(&mut anchor)?;
+            let mut file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(segment(path, first).with_extension("anchor"))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() != 32 {
+                return Err(invalid());
+            }
+            file.read_exact(&mut anchor)?;
             if Sha256::digest(&pending.bytes).as_slice() != anchor {
                 return Err(invalid());
             }
