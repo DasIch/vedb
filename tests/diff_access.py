@@ -153,7 +153,7 @@ def exercise(root, postgres, connections):
         untouched = connect(endpoint, "reader")
         warm(untouched, b"9")
         command(control, b"CREATE DATABASE sandbox")
-        other = connect(endpoint, "app", "sandbox")
+        other = connect(endpoint, "postgres", "sandbox")
         peer = connect(endpoint, "reader", "sandbox")
         command(other, b"CREATE TABLE t(v int)")
         command(other, b"INSERT INTO t VALUES (7)")
@@ -179,7 +179,7 @@ def exercise(root, postgres, connections):
 
         wait(disconnected)
         command(control, b"CREATE DATABASE sandbox")
-        fresh = connect(endpoint, "app", "sandbox")
+        fresh = connect(endpoint, "postgres", "sandbox")
         denied = connect(endpoint, "reader", "sandbox")
         command(fresh, b"CREATE TABLE t(v int)")
         assert denied.exec_(scan).error_field(pq.DiagnosticField.SQLSTATE) == b"42501"
@@ -188,6 +188,7 @@ def exercise(root, postgres, connections):
         denied.finish()
         wait(disconnected)
 
+    namespace_round(postgres)
     namespace_round(target(leader))
     subprocess.run([BINARY, "transfer-leadership", str(leader), str(follower+1)],
                    cwd=root, timeout=10, check=True)
