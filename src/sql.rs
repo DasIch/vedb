@@ -109,7 +109,7 @@ pub(crate) enum Statement {
     View(View, typed::Select),
     Database(Span, bool),
     Schema(Span),
-    SearchPath(String),
+    SearchPath(Option<String>),
     Access(Access),
     Lock(Span, Mode, bool),
     Blockers(u32),
@@ -196,13 +196,13 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             {
                 return Err(diagnostic(sql, &span, "42601", "invalid search path"));
             }
-            Statement::SearchPath(if path == ["default"] {
+            Statement::SearchPath(Some(if path == ["default"] {
                 "public".into()
             } else {
                 path.concat()
-            })
+            }))
         }
-        ["reset", "search_path"] => Statement::SearchPath("public".into()),
+        ["reset", "search_path"] => Statement::SearchPath(None),
         ["show", "timezone"] | ["show", "time", "zone"] => Statement::ShowZone,
         ["reset", "timezone"] => Statement::Zone(None, false),
         ["set", "time", "zone", value]

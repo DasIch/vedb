@@ -2,7 +2,7 @@ use super::*;
 pub(super) enum Bound {
     Reserve(Relation, i64, i64),
     Lock,
-    SearchPath(String),
+    SearchPath(Option<String>),
     Timeout(u32, bool),
     Zone(Option<chrono_tz::Tz>, bool),
     ResetTimeout,

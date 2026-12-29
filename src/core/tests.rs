@@ -2725,10 +2725,26 @@ fn schema_ddl_errors_and_qualified_rename() {
             .code,
         "3F000"
     );
-    step(&mut core, &mut s, "set search_path = default").unwrap();
     assert_eq!(
-        step(&mut core, &mut s, "reset search_path").unwrap().tag,
+        step(&mut core, &mut s, "set search_path = default")
+            .unwrap()
+            .tag,
+        "SET"
+    );
+    step(&mut core, &mut s, "create table renamed(v int)").unwrap();
+    step(&mut core, &mut s, "insert into renamed values(7)").unwrap();
+    step(&mut core, &mut s, "set search_path = east").unwrap();
+    assert_eq!(
+        step(&mut core, &mut s, "/* reset */ RESET search_path")
+            .unwrap()
+            .tag,
         "RESET"
+    );
+    assert_eq!(
+        step(&mut core, &mut s, "select * from renamed")
+            .unwrap()
+            .collect_rows(),
+        [7]
     );
     assert_eq!(
         step(&mut core, &mut s, "select * from east.renamed")

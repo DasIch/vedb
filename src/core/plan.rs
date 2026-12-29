@@ -185,17 +185,8 @@ impl Heap {
                 return success(session, result, None);
             }
             Bound::SearchPath(path) => {
-                result.tag = if request
-                    .sql
-                    .trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("reset")
-                {
-                    "RESET"
-                } else {
-                    "SET"
-                }
-                .into();
+                result.tag = if path.is_some() { "SET" } else { "RESET" }.into();
+                let path = path.unwrap_or_else(|| "public".into());
                 let mut change = success(session, result, None);
                 if matches!(session, State::Idle) {
                     change.session.search_path = Some(path.into());
