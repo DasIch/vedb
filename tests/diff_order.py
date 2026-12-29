@@ -65,6 +65,20 @@ def run(target, seed, postgres):
             q = f"select amount,id from prices order by amount {order}, id limit 6"
             yield sql(q)
             yield q, observe(conn.exec_params(q.encode(), [], result_format=1))
+        # During the New York fold 01:45 EDT precedes 01:15 EST.
+        yield sql("create table events(wall timestamp, instant timestamptz, id int)")
+        for i, (wall, offset) in enumerate([("01:15", "-05"), ("01:45", "-04"), ("01:15", "-04")]):
+            stamp = f"2024-11-03 {wall}"
+            yield sql(f"insert into events values('{stamp}', '{stamp}{offset}', {i})")
+        yield sql("insert into events values(null,null,3)")
+        for zone in ["America/New_York", "Asia/Kathmandu", "UTC"]:
+            yield sql(f"set time zone '{zone}'")
+            for key, ids in [("instant", [2, 1, 0]), ("wall", [0, 2, 1])]:
+                q = f"select id,wall,instant from events order by {key},id limit 3"
+                result = sql(q)
+                assert [row[0] for row in result[1][-1]] == [str(i).encode() for i in ids], result
+                yield result
+                yield q, observe(conn.exec_params(q.encode(), [], result_format=1))
         if not postgres:
             assert sql("create table wide(v text)")[1][1] == b"CREATE TABLE"
             for _ in range(35):

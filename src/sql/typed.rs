@@ -58,13 +58,19 @@ impl Update {
             }
             seen[i] = true;
             let ty = fields[i].ty;
-            projection[i] = expr.bind(request, fields)?.coerce(ty, ty == Type::Text)?;
+            projection[i] =
+                expr.bind(request, fields)?
+                    .coerce(ty, ty == Type::Text, request.zone)?;
         }
         let filter = self
             .filter
-            .map(|e| e.bind(request, fields)?.coerce(Type::Bool, false))
+            .map(|e| {
+                e.bind(request, fields)?
+                    .coerce(Type::Bool, false, request.zone)
+            })
             .transpose()?;
         Ok(Plan {
+            zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output: fields.to_vec(),
             order: vec![],
@@ -86,7 +92,7 @@ enum Bound {
     Literal(Scalar),
     Slot(usize),
     Negate(Box<Self>, Type),
-    Cast(Box<Self>, Type),
+    Cast(Box<Self>, Type, chrono_tz::Tz),
     Is(Box<Self>, Scalar, bool),
     Not(Box<Self>),
     Binary(Op, Box<Self>, Box<Self>),
@@ -101,13 +107,17 @@ fn slot(sql: &str, fields: &[Field], span: Span) -> Result<usize, Diagnostic> {
 
 struct Term(Bound, Option<Type>);
 impl Term {
-    fn coerce(self, ty: Type, explicit: bool) -> Result<Bound, Diagnostic> {
+    fn coerce(self, ty: Type, explicit: bool, zone: chrono_tz::Tz) -> Result<Bound, Diagnostic> {
         let Self(expr, from) = self;
         if from == Some(ty) {
             return Ok(expr);
         }
         if let Some(from) = from
             && !(from.numeric() && ty.numeric())
+            && !matches!(
+                (from, ty),
+                (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)
+            )
         {
             if !explicit {
                 return Err(error("42804", "type mismatch"));
@@ -125,8 +135,8 @@ impl Term {
         Ok(match expr {
             // Resolve unknown literals now. A cast of a typed value is an
             // operation and may never execute under AND or OR.
-            Bound::Literal(v) if from.is_none() => Bound::Literal(v.cast(ty)?),
-            v => Bound::Cast(Box::new(v), ty),
+            Bound::Literal(v) if from.is_none() => Bound::Literal(v.cast(ty, zone)?),
+            v => Bound::Cast(Box::new(v), ty, zone),
         })
     }
 }
@@ -166,7 +176,9 @@ impl Expr {
                 }
             }
             Self::Boolean(child) => Term(
-                child.bind(request, fields)?.coerce(Type::Bool, false)?,
+                child
+                    .bind(request, fields)?
+                    .coerce(Type::Bool, false, request.zone)?,
                 boolean,
             ),
             Self::Column(span) => {
@@ -201,11 +213,16 @@ impl Expr {
                 Term(Bound::Literal(Scalar::Numeric(n)), Some(Type::Numeric))
             }
             Self::Literal(v, ty) => Term(Bound::Literal(v), ty),
-            Self::Cast(expr, ty) => Term(expr.bind(request, fields)?.coerce(ty, true)?, Some(ty)),
+            Self::Cast(expr, ty) => Term(
+                expr.bind(request, fields)?.coerce(ty, true, request.zone)?,
+                Some(ty),
+            ),
             Self::Not(expr) => Term(
-                Bound::Not(Box::new(
-                    expr.bind(request, fields)?.coerce(Type::Bool, false)?,
-                )),
+                Bound::Not(Box::new(expr.bind(request, fields)?.coerce(
+                    Type::Bool,
+                    false,
+                    request.zone,
+                )?)),
                 boolean,
             ),
             Self::Is(expr, v, not) => {
@@ -213,7 +230,7 @@ impl Expr {
                 let inner = if v == Scalar::Null {
                     child.0
                 } else {
-                    child.coerce(Type::Bool, false)?
+                    child.coerce(Type::Bool, false, request.zone)?
                 };
                 Term(Bound::Is(Box::new(inner), v, not), boolean)
             }
@@ -224,8 +241,8 @@ impl Expr {
                     return Ok(Term(
                         Bound::Binary(
                             op,
-                            Box::new(a.coerce(Type::Numeric, false)?),
-                            Box::new(b.coerce(Type::Int4, false)?),
+                            Box::new(a.coerce(Type::Numeric, false, request.zone)?),
+                            Box::new(b.coerce(Type::Int4, false, request.zone)?),
                         ),
                         Some(Type::Numeric),
                     ));
@@ -255,12 +272,12 @@ impl Expr {
                 let result = if arithmetic { Some(ty) } else { boolean };
                 let expr = Bound::Binary(
                     op,
-                    Box::new(a.coerce(ty, false)?),
-                    Box::new(b.coerce(ty, false)?),
+                    Box::new(a.coerce(ty, false, request.zone)?),
+                    Box::new(b.coerce(ty, false, request.zone)?),
                 );
                 Term(
                     if arithmetic && ty.integer() {
-                        Bound::Cast(Box::new(expr), ty)
+                        Bound::Cast(Box::new(expr), ty, request.zone)
                     } else {
                         expr
                     },
@@ -279,7 +296,7 @@ impl Bound {
             Self::Literal(_) => return Ok(true),
             Self::Slot(_) => return Ok(false),
             Self::Negate(child, _)
-            | Self::Cast(child, _)
+            | Self::Cast(child, ..)
             | Self::Is(child, ..)
             | Self::Not(child) => child.fold()?,
             Self::Binary(op, left, right) => {
@@ -317,11 +334,11 @@ impl Bound {
                     n.checked_neg()
                         .ok_or_else(|| error("22003", "integer out of range"))?,
                 )
-                .cast(*ty)?,
+                .cast(*ty, chrono_tz::Tz::UTC)?,
                 _ => Null,
             },
             Self::Literal(v) => v.clone(),
-            Self::Cast(child, ty) => child.eval(row)?.cast(*ty)?,
+            Self::Cast(child, ty, zone) => child.eval(row)?.cast(*ty, *zone)?,
             Self::Is(child, target, not) => Bool((child.eval(row)? == *target) != *not),
             Self::Not(child) => match child.eval(row)? {
                 Bool(v) => Bool(!v),
@@ -377,6 +394,7 @@ impl Bound {
 }
 
 pub(crate) struct Plan {
+    zone: chrono_tz::Tz,
     projection_budget: usize,
     pub output: Vec<Field>,
     projection: Vec<Bound>,
@@ -412,7 +430,7 @@ impl Select {
                     let term = expr.bind(request, fields)?;
                     let ty = term.1.unwrap_or(Type::Text);
                     output.push(Field { name, ty });
-                    projection.push(term.coerce(ty, false)?);
+                    projection.push(term.coerce(ty, false, request.zone)?);
                 }
             } else {
                 if fields.is_empty() {
@@ -427,7 +445,10 @@ impl Select {
         }
         let mut filter = self
             .filter
-            .map(|e| e.bind(request, fields)?.coerce(Type::Bool, false))
+            .map(|e| {
+                e.bind(request, fields)?
+                    .coerce(Type::Bool, false, request.zone)
+            })
             .transpose()?;
         if !matches!(request.phase, Phase::Describe) {
             for expr in projection.iter_mut().chain(&mut filter) {
@@ -442,6 +463,7 @@ impl Select {
         Ok(Plan {
             order,
             limit: self.limit,
+            zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
             output,
             projection,
@@ -453,6 +475,7 @@ impl Select {
 impl Plan {
     pub(crate) fn parameter(value: Scalar, cast: bool) -> Self {
         Self {
+            zone: Default::default(),
             projection_budget: 0,
             output: vec![Field {
                 name: if cast { "int4" } else { "?column?" }.into(),
@@ -508,7 +531,10 @@ impl Plan {
             remaining = remaining
                 .checked_sub(bytes)
                 .ok_or_else(|| error("54000", "projected row exceeds inline budget"))?;
-            out.push(value);
+            out.push(match value {
+                Scalar::Timestamptz(t) => Scalar::Timestamptz(t.with_timezone(&self.zone)),
+                v => v,
+            });
         }
         Ok(out)
     }
@@ -543,7 +569,7 @@ pub(crate) fn insert(
             continue;
         }
         let term = expr.bind(request, &[])?;
-        row[i] = term.coerce(ty, ty == Type::Text)?.eval(&[])?;
+        row[i] = term.coerce(ty, ty == Type::Text, request.zone)?.eval(&[])?;
     }
     Ok(row)
 }

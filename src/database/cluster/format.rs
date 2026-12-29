@@ -10,6 +10,7 @@ const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const UPDATE: u32 = 1006;
+const TEMPORAL: u32 = 1007;
 const TYPED: u32 = 1003;
 const ACCESS: u32 = 1002;
 const READER: u64 = 1;
@@ -26,6 +27,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     update_readers: [Option<(u64, u64)>; 3],
+    temporal_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
     catalog_readers: [Option<(u64, u64)>; 3],
     acknowledgments: [Option<(u64, u64, u64)>; 3],
@@ -80,7 +82,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, NUMERIC) == Some(PROTECTED) {
+    if catalog_support(msg, TEMPORAL) == Some(PROTECTED) {
+        b"VEDC"
+    } else if catalog_support(msg, NUMERIC) == Some(PROTECTED) {
         b"VED9"
     } else if catalog_support(msg, UPDATE) == Some(PROTECTED) {
         b"VEDB"
@@ -129,6 +133,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.temporal()
+            && !core.temporal_active
+            && !self.readers_ready(term, &self.rollout.temporal_readers)
+        {
+            return false;
         }
         if matches!(cmd, Command::Update(..))
             && !core.update_active
@@ -200,6 +210,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(UPDATE);
         msg.mut_unknown_fields()
             .add_varint(UPDATE, if update { PROTECTED } else { READER });
+        let temporal = self.node.core.temporal_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.temporal()));
+        msg.mut_unknown_fields().remove(TEMPORAL);
+        msg.mut_unknown_fields()
+            .add_varint(TEMPORAL, if temporal { PROTECTED } else { READER });
         let typed =
             self.node.core.typed_active || msg.entries.iter().any(|e| typed_change(&e.data));
         msg.mut_unknown_fields().remove(TYPED);
@@ -243,6 +261,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                TEMPORAL,
+                self.node.core.temporal_active,
+                &mut self.rollout.temporal_readers,
             ),
             (
                 UPDATE,
