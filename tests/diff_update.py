@@ -1,0 +1,89 @@
+"""Synchronize READ COMMITTED row waits and suspended portals with PG18."""
+import random
+import socket
+import struct
+from diff_locks import finish, run, send, session, wait_for
+from visibility import servers
+from wire import packet
+
+
+def schedule(target, pg, extended, isolation, outcome):
+    with session(target) as a, session(target) as b, session(target) as c:
+        assert run(a, "CREATE TABLE t(v int)") == b"CREATE TABLE"
+        assert run(a, "INSERT INTO t VALUES (1)") == b"INSERT 0 1"
+        for conn in [a, b]:
+            assert run(conn, f"BEGIN ISOLATION LEVEL READ {isolation}") == b"BEGIN"
+        assert run(a, "UPDATE t SET v=2 WHERE v=1", extended) == b"UPDATE 1"
+        assert run(a, "SELECT v FROM t") == b"2"
+        assert run(b, "SELECT v FROM t") == b"1"
+        send(b, "UPDATE t SET v=3 WHERE v=1", extended)
+        wait_for(c, b, a, pg)
+        # New matches during the wait do not join B's statement snapshot.
+        assert run(c, "INSERT INTO t VALUES (1)") == b"INSERT 0 1"
+        assert run(a, outcome) == outcome.encode()
+        tag = finish(b)
+        assert tag == (b"UPDATE 0" if outcome == "COMMIT" else b"UPDATE 1"), tag
+        assert run(b, "COMMIT") == b"COMMIT"
+        rows = c.exec_(b"SELECT * FROM t")
+        assert sorted(rows.get_value(i, 0) for i in range(rows.ntuples)) == [
+            b"1", b"2" if outcome == "COMMIT" else b"3"]
+        assert run(c, "DROP TABLE t") == b"DROP TABLE"
+
+
+def generated(target):
+    rng = random.Random(76)
+    with session(target) as conn:
+        assert run(conn, "CREATE TABLE t(a int, b int)") == b"CREATE TABLE"
+        for k in range(10):
+            assert run(conn, f"INSERT INTO t VALUES ({k}, NULL)") == b"INSERT 0 1"
+        for _ in range(32):
+            a, b = rng.sample(["a", "b", "NULL", str(rng.randint(-9, 9))], 2)
+            cond = rng.choice(["a IS NULL", "a IS NOT NULL", "a=b", "b IS NULL",
+                               f"a < {rng.randint(-5, 5)}", "missing=0"])
+            sql = f"UPDATE t SET a={a}, b={b} WHERE {cond}"
+            yield sql, run(conn, sql, rng.choice([False, True]))
+            rows = conn.exec_(b"SELECT a,b FROM t")
+            assert rows.ntuples == 10
+            yield sql, sorted(repr((rows.get_value(i, 0), rows.get_value(i, 1))) for i in range(10))
+        assert run(conn, "DROP TABLE t") == b"DROP TABLE"
+
+
+def portal(target):
+    with session(target) as a, session(target) as b:
+        assert run(a, "CREATE TABLE t(k int, v text)") == b"CREATE TABLE"
+        for k in (1, 2):
+            assert run(a, f"INSERT INTO t VALUES ({k},'old')") == b"INSERT 0 1"
+        assert run(a, "BEGIN") == b"BEGIN"
+        assert a.prepare(b"scan", b"SELECT v FROM t").command_status is not None
+        with socket.fromfd(a.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(4)
+            with sock.makefile("rb") as stream:
+                sock.sendall(packet(b"B", b"p\0scan\0" + bytes(6)))
+                for expected in [b"s", b"C"]:
+                    sock.sendall(packet(b"E", b"p\0" + struct.pack("!i", int(expected == b"s")))
+                                 + packet(b"H"))
+                    values = []
+                    while True:
+                        tag = stream.read(1)
+                        data = stream.read(struct.unpack("!I", stream.read(4))[0] - 4)
+                        assert tag != b"E", data
+                        if tag == b"D":
+                            values.append(data[6:])
+                        if tag == expected:
+                            break
+                    assert values == [b"old"], values
+                    if expected == b"s":
+                        for k in (1, 2):
+                            assert run(b, f"UPDATE t SET v='{'x' * 3000}' WHERE k={k}") == b"UPDATE 1"
+
+
+if __name__ == "__main__":
+    with servers() as targets:
+        for pg, vedb in zip(*(generated(t) for t in targets), strict=True):
+            assert pg == vedb, (pg, vedb)
+        for i, target in enumerate(targets):
+            for extended in [False, True]:
+                for isolation in ["COMMITTED", "UNCOMMITTED"]:
+                    for outcome in ["COMMIT", "ROLLBACK"]:
+                        schedule(target, i == 0, extended, isolation, outcome)
+            portal(target)

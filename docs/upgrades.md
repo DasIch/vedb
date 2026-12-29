@@ -180,3 +180,14 @@ The last safe downgrade point precedes that first proposal, including on
 standalone installations. Dropping every new database does not reverse the
 switch. Keep the upgraded tools, verify restore across the first CREATE and
 publish a fresh base.
+
+## Row updates
+
+Before the first UPDATE, upgrade the recovery reader and every voter.
+Keep updates disabled at the client while rollback remains necessary.
+The primary rejects a nonempty UPDATE with `0A000` until every voter has
+advertised support in its term. Older readers cannot consume the first
+proposal, even if its transaction rolls back. After that point, recover
+with a current executable or restore an earlier backup to a separate
+history and reconcile subsequent writes. Readers must support both
+[typed pages and update records](adr/024-format-upgrades.md#row-updates).

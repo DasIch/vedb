@@ -381,3 +381,50 @@ fn restore_typed_rows_across_format_boundary() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn restore_update_from_before_or_during_relocation() {
+    use crate::core::redo;
+    let archive = Archive::for_test(76);
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table t(v int)",
+        "insert into t values(1)",
+        "begin",
+        "update t set v=2",
+        "commit",
+        "update t set v=3",
+    ] {
+        let index = core.applied + 1;
+        let decision = core.decide(&session, sql, index);
+        decision.reply.unwrap();
+        session = decision.session;
+        let Some(record) = decision.proposal else {
+            continue;
+        };
+        let data = redo::stamp(record, core.commit_floor(), index * 10, false);
+        core.apply_committed(index, &data).unwrap();
+        let bytes = archive
+            .seal(&Entry {
+                index,
+                term: 1,
+                data: data.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        archive.request(index, Some(&bytes)).unwrap();
+        if matches!(index, 2 | 3) {
+            base::publish_base(&archive, index, &core.checkpoint(16384).unwrap()).unwrap();
+        }
+    }
+    for start in [2, 3] {
+        for (cut, expected) in [(Cut::Time(39), 1), (Cut::Time(40), 2), (Cut::Commit(5), 3)] {
+            let (mut restored, _) = replay_to(&archive, archive.load(start).unwrap(), cut).unwrap();
+            restored.abort_open();
+            let result = restored.decide(&session, "select * from t", restored.applied + 1);
+            assert_eq!(result.reply.unwrap().collect_rows(), [expected]);
+        }
+    }
+}

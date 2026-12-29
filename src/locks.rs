@@ -96,7 +96,7 @@ impl Locks {
                 .acquire(self.owner, &key, mode);
             match outcome {
                 Outcome::Granted => return Ok(()),
-                Outcome::Full => return Err(error("53200", "too many locked tables")),
+                Outcome::Full => return Err(error("53200", "too many locks")),
                 Outcome::Waiting | Outcome::Deadlock if nowait => {
                     return Err(error("55P03", "could not obtain lock on relation"));
                 }
@@ -138,10 +138,15 @@ impl Locks {
         let (database, epoch) = state.lock_scope();
         let scope = Scope(database, epoch);
         let mut inspect = None;
+        let mut update = None;
         if state.status() != b'E' {
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
                 Some(Action::Join(tables)) => {
                     tables.map(|name| Some((Key(scope, name), Mode::AccessShare, false)))
+                }
+                Some(Action::Update(table, probe)) => {
+                    update = Some(probe);
+                    [Some((Key(scope, table), Mode::RowExclusive, false)), None]
                 }
                 Some(Action::Acquire(table, mode, nowait)) => {
                     [Some((Key(scope, table), mode, nowait)), None]
@@ -190,6 +195,35 @@ impl Locks {
                 }
                 query = query.with_lock_grant();
             }
+        }
+        // Freeze the statement's matching homes before waiting. A second
+        // barrier rechecks just these rows, excluding concurrent inserts.
+        if let Some(probe) = update {
+            let set = match db.execute_cancellable(state, probe, cancel.clone()).await {
+                Ok(set) => set,
+                Err(error) => {
+                    self.release();
+                    return Err(error);
+                }
+            };
+            for key in set.row_locks() {
+                if let Err(error) = self
+                    .acquire(
+                        conn,
+                        Key(scope, key),
+                        Mode::Exclusive,
+                        false,
+                        state.lock_timeout(),
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    state.fail();
+                    self.release();
+                    return Err(error);
+                }
+            }
+            query = query.recheck(set);
         }
         let result = db
             .execute_cancellable(state, self.resolve(query).await, cancel)

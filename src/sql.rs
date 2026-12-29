@@ -78,6 +78,7 @@ pub(crate) enum Statement {
     Create(Span, Vec<Field>),
     Rename(Span, Span),
     Drop(Span),
+    Update(Span, typed::Update),
     Insert(Span, Vec<Span>, Vec<typed::Expr>),
     Join(Box<typed::Join>),
     Scan(Option<Span>, typed::Select),
@@ -155,14 +156,15 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
         | ["begin", modes @ ..] => match modes {
-            [] | ["isolation", "level", "read", "committed"] => Statement::Begin,
+            [] | ["isolation", "level", "read", "committed" | "uncommitted"] => Statement::Begin,
             _ => return Err(unsupported(&span)),
         },
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
         ["rollback"] | ["rollback", "transaction" | "work"] => Statement::Rollback,
-        ["explain", "analyze", "select", ..] | ["create", "table", ..] | ["insert", "into", ..] => {
-            typed::parse(sql, &tokens, &spans, boundary)?
-        }
+        ["explain", "analyze", "select", ..]
+        | ["update", ..]
+        | ["create", "table", ..]
+        | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
             Statement::Rename(at(2), at(5))
         }

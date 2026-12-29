@@ -1821,3 +1821,62 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
         [73]
     );
 }
+
+#[test]
+fn update_rollout_and_relocation_across_promotion() {
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut writer = Session::default();
+        sim.sql(leader, &mut writer, "create table t(v int)");
+        sim.sql(leader, &mut writer, "insert into t values(1)");
+        sim.tick();
+        let mut old = Message {
+            from: 3,
+            to: 1,
+            term: sim.members[leader].node.voter.leader_term().unwrap(),
+            ..Default::default()
+        };
+        old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+        old.mut_unknown_fields().add_varint(1003, 1);
+        sim.cut = Some(2);
+        assert!(sim.members[leader].compatible(&old));
+        let update = "update t set v=2 where v=1";
+        assert_eq!(
+            sim.try_sql(leader, &mut writer, update).unwrap_err().code,
+            "0A000"
+        );
+        sim.cut = None;
+        sim.sql(leader, &mut writer, "begin");
+        sim.tick();
+        sim.begin_query(leader, &mut writer, update);
+        while !sim.messages.iter().any(|m| format::magic(m) == b"VEDB") {
+            sim.deliver();
+        }
+        let first = sim
+            .messages
+            .iter()
+            .find(|m| format::magic(m) == b"VEDB")
+            .unwrap();
+        let mut bytes = vec![];
+        write_frame(&mut bytes, first, 19).unwrap();
+        assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
+        let decision = sim.tick().unwrap().unwrap();
+        decision.reply.unwrap();
+        writer = decision.session;
+        assert!(!sim.members[leader].compatible(&old));
+        let scan = "select * from t";
+        assert_eq!(sim.sql(leader, &mut writer, scan), [2]);
+        sim.tick();
+        assert_eq!(sim.sql(1, &mut Session::replica(), scan), [1]);
+        if commit {
+            sim.sql(leader, &mut writer, "commit");
+        }
+        sim.tick();
+        let expected = if commit { [2] } else { [1] };
+        assert_eq!(sim.sql(1, &mut Session::replica(), scan), expected);
+        sim.crash(leader);
+        let promoted = sim.elect();
+        assert_eq!(sim.sql(promoted, &mut Session::default(), scan), expected);
+    }
+}
