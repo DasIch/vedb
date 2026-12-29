@@ -1,0 +1,115 @@
+//! HEGEL_SEED=200 cargo test --locked --lib pinned_replay
+use super::*;
+use hegel::{Hegel, Settings, TestCase, generators as gs};
+
+const PRIMARY: usize = 0;
+const READER: usize = 1;
+
+fn check(sim: &mut Sim, voter: usize, session: &mut Session, expected: &[i32]) {
+    let mut rows = sim.sql(voter, session, "select * from t");
+    rows.sort_unstable();
+    assert_eq!(rows, expected, "voter {voter}");
+}
+
+fn replay(split: i32) {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), PRIMARY);
+    let mut writer = Session::default();
+    sim.sql(PRIMARY, &mut writer, "create table t(v int)");
+    sim.sql(PRIMARY, &mut writer, "insert into t values(0)");
+    sim.tick();
+    let mut committed = vec![0];
+
+    let mut early = Session::replica();
+    let mut late = Session::replica();
+    for session in [&mut early, &mut late] {
+        sim.sql(READER, session, "begin isolation level repeatable read");
+    }
+    let first = committed.len();
+    check(&mut sim, READER, &mut early, &committed[..first]);
+    let mut second = None;
+
+    // First replay several appends into the seed page. Then force growth:
+    // More than 690 integer rows with two-byte slots cannot fit on a 4 KiB page.
+    let pause = tempfile::NamedTempFile::new().unwrap();
+    let mut next = 1;
+    const FAILOVER: i32 = 705;
+    for end in [4, split, 700, FAILOVER] {
+        sim.members[READER].pause_file = Some(pause.path().into());
+        let before = committed.len();
+        for v in next..end {
+            sim.sql(PRIMARY, &mut writer, &format!("insert into t values({v})"));
+            committed.push(v);
+        }
+        next = end;
+        for outcome in ["commit", "rollback"] {
+            sim.sql(PRIMARY, &mut writer, "begin");
+            sim.sql(
+                PRIMARY,
+                &mut writer,
+                &format!("insert into t values({next})"),
+            );
+            sim.sql(PRIMARY, &mut writer, outcome);
+            if outcome == "commit" {
+                committed.push(next);
+            }
+            next += 1;
+        }
+        sim.tick();
+        check(
+            &mut sim,
+            READER,
+            &mut Session::replica(),
+            &committed[..before],
+        );
+        check(&mut sim, READER, &mut early, &committed[..first]);
+        if let Some(n) = second {
+            check(&mut sim, READER, &mut late, &committed[..n]);
+        }
+
+        if end == FAILOVER {
+            // Keep the replica sessions alive. Only the primary loses clients.
+            drop(writer);
+            sim.cut = Some(PRIMARY);
+            sim.offline = Some(PRIMARY);
+            assert_eq!(sim.elect(), READER);
+            break;
+        }
+        sim.members[READER].pause_file = None;
+        sim.tick();
+        check(&mut sim, READER, &mut Session::replica(), &committed);
+        check(&mut sim, READER, &mut early, &committed[..first]);
+        // BEGIN preceded the first replay, but this reader's first query did not.
+        let n = *second.get_or_insert(committed.len());
+        check(&mut sim, READER, &mut late, &committed[..n]);
+    }
+
+    check(&mut sim, READER, &mut Session::default(), &committed);
+    check(&mut sim, READER, &mut early, &committed[..first]);
+    let second = second.unwrap();
+    check(&mut sim, READER, &mut late, &committed[..second]);
+    sim.crash(PRIMARY);
+    sim.offline = None;
+    sim.cut = None;
+    for _ in 0..10 {
+        sim.tick();
+    }
+    for i in 0..3 {
+        check(&mut sim, i, &mut Session::replica(), &committed);
+    }
+    check(&mut sim, READER, &mut early, &committed[..first]);
+    check(&mut sim, READER, &mut late, &committed[..second]);
+}
+
+#[test]
+fn pinned_replay_across_promotion() {
+    let seed = std::env::var("HEGEL_SEED").map_or(200, |v| v.parse().unwrap());
+    Hegel::new(move |tc: TestCase| {
+        // Stay below the 1024-entry replay backlog even with a barrier per insert.
+        let split = tc.draw(gs::integers::<i32>().min_value(250).max_value(450));
+        tc.note(&format!("seed {seed}, split {split}"));
+        replay(split);
+    })
+    .settings(Settings::default().seed(Some(seed)).test_cases(3))
+    .run();
+}
