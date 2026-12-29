@@ -27,7 +27,8 @@ CREATE = "CREATE TABLE effects (attempt int, part int)"
 
 @pytest.fixture
 def history(request):
-    events = []
+    build = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    events = [dict(build=build, case=request.node.nodeid, libpq=pq.version())]
     yield events
     path = ROOT / "target" / f"commit-delivery-{request.node.name}.json"
     path.write_text(json.dumps(events, indent=2) + "\n")
@@ -142,6 +143,7 @@ def test_checker():
 
 @pytest.mark.parametrize("index", [0, 1], ids=["postgres", "vedb"])
 def test_explicit_retry(targets, history, index):
+    assert pq.version() // 10000 == 18
     endpoint = targets[index]
     with session(endpoint) as conn:
         if index == 0:
