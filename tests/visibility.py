@@ -184,6 +184,24 @@ def repeatable():
     yield 0, READ
 
 
+def late_conflict(prefix=65):
+    # A full 64-row batch and one more matching home precede the stale
+    # row. The listener must discard the already submitted prefix on error.
+    for _ in range(prefix):
+        yield 1, "INSERT INTO {} VALUES (1)"
+    yield 1, "INSERT INTO {} VALUES (2)"
+    yield 0, RR
+    yield 0, READ
+    yield 1, "UPDATE {} SET v=3 WHERE v=2"
+    yield 0, READ + " WHERE v=2"
+    yield 0, "UPDATE {} SET v=4"
+    yield 1, READ
+    yield 0, READ
+    yield 0, "COMMIT"
+    yield 0, READ
+    yield 1, READ
+
+
 def reverse_commit():
     return [(0, BEGIN), (0, "INSERT INTO {} VALUES (1)"),
             (1, BEGIN), (1, "INSERT INTO {} VALUES (2)"),
@@ -195,6 +213,7 @@ if __name__ == "__main__":
     with servers() as targets:
         check_relation_errors(targets)
         check(targets, "repeatable", list(repeatable()))
+        check(targets, "lateconflict", list(late_conflict()))
         check(targets, "rrreverse", [(who, RR if query == BEGIN else query)
                                      for who, query in reverse_commit()])
         check(targets, "reverse", reverse_commit())

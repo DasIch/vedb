@@ -47,9 +47,13 @@ def check_repeatable(history):
         if sql.startswith("INSERT"):
             changes[i] = (i, int(re.search(r"VALUES *\((-?\d+)\)", sql)[1]))
         elif sql.startswith("UPDATE"):
-            value, old = map(int, re.fullmatch(r"UPDATE T SET V=(-?\d+) WHERE V=(-?\d+)", sql).groups())
+            match = re.fullmatch(r"UPDATE T SET V=(-?\d+)(?: WHERE V=(-?\d+))?", sql)
+            if not match:
+                raise ValueError(sql)
+            value = int(match[1])
+            old = int(match[2]) if match[2] is not None else None
             for key, row in view.items():
-                if row[1] == old:
+                if old is None or row[1] == old:
                     if key not in writes and committed[key] != row:
                         expected = "40001"
                     changes[key] = (i, value)
