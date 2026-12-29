@@ -210,3 +210,28 @@ little-endian u64 cluster role ID. Zero denotes PUBLIC on grants and
 revocations. Authenticated CREATE includes an owner. Later access changes
 use identical old and new names, scoped by database, root and version.
 The previous encodings remain valid for unowned CREATE, rename and drop.
+
+## Sequence reservations
+
+The [sequence rollout](../upgrades.md#sequences) uses field 1008 with
+reader value 1 and protected value 3. VEDD frames protect the first append
+and subsequent traffic after activation, including the other active
+capabilities. Sequence declarations also require typed and catalog support.
+Catalog descriptors prefix the ordinary column encoding with
+`!@column/start/increment/cache;` in decimal. Zero denotes a standalone
+sequence. A positive one-based column number denotes BY DEFAULT and its
+negative denotes ALWAYS. The root is never reused.
+
+Version 1 opcode 48 commits a reservation independently of SQL writer
+outcomes. Its four little-endian words are database and root (u64), then
+first and last values (i64). Replay verifies the exact next range.
+The timed commit envelope also covers reservations. A VES1 checkpoint
+prefix stores the u64 number of allocators followed in database and root
+order by those two u64 IDs, a one-byte endpoint presence flag, and the
+last reserved i64 or zero when absent. Restoring requires a matching
+entry for every sequence root, including aborted and dropped roots.
+Session ranges and currval are volatile.
+
+Run `python3 tests/upgrade.py --sequence PREVIOUS CURRENT` with executable
+paths for a2a388e and the new build to check mixed-version rejection,
+leadership transfer, downgrade refusal and restart.

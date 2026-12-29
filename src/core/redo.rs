@@ -7,12 +7,16 @@ const PROVISIONAL: u8 = 2;
 const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
 const DATABASE: u8 = 34;
+
+const RESERVE: u8 = 48;
 const CATALOG: u8 = 32;
 const PENDING_CATALOG: u8 = 33;
 
 pub(crate) enum Command<'a> {
     Noop,
     Database(super::namespace::Change),
+
+    Reserve(super::Relation, i64, i64),
     Catalog(Change, Option<u64>),
     Outcome(u64, bool),
     Image(DatabaseId, u64, &'a [u8], Option<u64>),
@@ -23,6 +27,10 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn sequence(&self) -> bool {
+        matches!(self, Self::Reserve(..))
+            || matches!(self,Self::Catalog(c,_) if c.descriptor.starts_with("!@"))
+    }
     pub(crate) fn typed(&self) -> bool {
         match self {
             Self::Image(_, _, page, _) => super::tuple::typed(page),
@@ -35,6 +43,7 @@ impl Command<'_> {
         matches!(
             self,
             Self::Database(_)
+                | Self::Reserve(..)
                 | Self::Catalog(_, None)
                 | Self::Outcome(_, true)
                 | Self::Image(_, _, _, None)
@@ -47,6 +56,14 @@ impl Command<'_> {
             Self::Database(change) => {
                 let mut data = vec![VERSION, DATABASE];
                 change.encode(&mut data);
+                data
+            }
+            Self::Reserve(super::Relation(db, root), first, last) => {
+                let mut data = vec![VERSION, RESERVE];
+                data.extend(db.0.to_le_bytes());
+                data.extend((root as u64).to_le_bytes());
+                data.extend(first.to_le_bytes());
+                data.extend(last.to_le_bytes());
                 data
             }
             Self::Catalog(change, writer) => {
@@ -134,7 +151,12 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         } else {
             inner
         };
-        if word(time) == 0 || !matches!(inner, [VERSION, AUTO | COMMIT | CATALOG | DATABASE, ..]) {
+        if word(time) == 0
+            || !matches!(
+                inner,
+                [VERSION, AUTO | COMMIT | CATALOG | DATABASE | RESERVE, ..]
+            )
+        {
             return Err("invalid timed commit");
         }
         return Ok((Some(word(time)), inner));
@@ -152,6 +174,17 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
         [VERSION, DATABASE, body @ ..] => {
             Ok(Command::Database(super::namespace::Change::decode(body)?))
         }
+
+        [VERSION, RESERVE, body @ ..] if body.len() == 32 => Ok(Command::Reserve(
+            super::Relation(
+                DatabaseId(word(body)),
+                word(&body[8..])
+                    .try_into()
+                    .map_err(|_| "invalid sequence root")?,
+            ),
+            word(&body[16..]) as i64,
+            word(&body[24..]) as i64,
+        )),
         [VERSION, CATALOG, body @ ..] => Ok(Command::Catalog(Change::decode(body)?, None)),
         [VERSION, PENDING_CATALOG, body @ ..] if body.len() >= 8 => Ok(Command::Catalog(
             Change::decode(&body[8..])?,
@@ -209,4 +242,8 @@ pub(crate) fn upgrade(data: &[u8]) -> Result<Vec<u8>, InvalidRedo> {
         }
     };
     Ok(command.encode())
+}
+
+pub(crate) fn reserved(bytes: &[u8]) -> bool {
+    matches!(split(bytes), Ok((_, [VERSION, RESERVE, ..])))
 }

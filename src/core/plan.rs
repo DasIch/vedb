@@ -21,6 +21,8 @@ impl Heap {
                 state,
                 term: 0,
                 lease: current.lease.clone(),
+
+                values: current.values.clone(),
                 ..*current
             },
             reply: Ok(result),
@@ -101,6 +103,13 @@ impl Heap {
                 end.session.local_timeout = None;
                 end.session.pending_timeout = None;
                 return end;
+            }
+            Bound::Reserve(id, first, last) => {
+                return success(
+                    session,
+                    result,
+                    Some(Command::Reserve(id, first, last).encode()),
+                );
             }
             Bound::Empty => return success(session, result, None),
             Bound::Lock => {
@@ -189,7 +198,9 @@ impl Heap {
                 return success(session, result, Some(Command::Database(change).encode()));
             }
             Bound::Catalog(change) => {
-                result.tag = if change.before.is_empty() {
+                result.tag = if change.descriptor.starts_with("!@0/") {
+                    "CREATE SEQUENCE"
+                } else if change.before.is_empty() {
                     "CREATE TABLE"
                 } else if matches!(change.edit, Some(Edit::Grant(..))) {
                     "GRANT"

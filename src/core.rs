@@ -20,6 +20,7 @@ use redo::Command;
 mod bind;
 mod plan;
 mod scan;
+mod sequence;
 mod session;
 use bind::Bound;
 pub(crate) use scan::Rows;
@@ -97,6 +98,7 @@ pub(crate) struct Core {
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
     pub(crate) catalog_active: bool,
+    pub(crate) sequence_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
     pub(crate) access_active: bool,
@@ -115,6 +117,7 @@ struct Heap {
     tables: BTreeMap<Relation, Vec<usize>>,
     namespaces: namespace::Namespaces,
     catalog: Catalog,
+    sequences: BTreeMap<Relation, sequence::Allocator>,
 }
 fn storage_error(message: &'static str) -> Diagnostic {
     Diagnostic {
@@ -202,6 +205,7 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
+        let sequence = command.sequence();
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let namespace = matches!(command, Command::Database(..));
@@ -216,6 +220,7 @@ impl Core {
         }
         self.namespace_active |= namespace;
         self.catalog_active |= catalog;
+        self.sequence_active |= sequence;
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
@@ -239,6 +244,16 @@ impl Heap {
         validate_only: bool,
     ) -> Result<(), InvalidRedo> {
         let (database, id, page, writer) = match command {
+            Command::Reserve(id, first, last) => {
+                let seq = self.sequences.get_mut(&id).ok_or("unknown sequence")?;
+                if seq.reservation() != Some((first, last)) {
+                    return Err("invalid sequence reservation");
+                }
+                if !validate_only {
+                    seq.last = Some(last);
+                }
+                return Ok(());
+            }
             Command::Catalog(change, writer) => {
                 let mode = if validate_only {
                     catalog::Apply::Validate
@@ -340,6 +355,8 @@ impl Heap {
                     last_commit: None,
                     state: State::Idle,
                     lease: current.lease.clone(),
+
+                    values: current.values.clone(),
                     ..*current
                 },
                 reply: Err(Diagnostic {
@@ -350,26 +367,33 @@ impl Heap {
                 proposal: None,
             };
         }
+        let mut values = current.values.for_heap(core);
         let result = sql::parse(&request.sql)
-            .and_then(|syntax| self.bind(current, &request, syntax))
+            .and_then(|syntax| self.bind(current, &request, syntax, &mut values))
             .map(|statement| self.plan(core, current, statement, &request, index));
-        result.unwrap_or_else(|error| {
-            let state = match current.state {
-                State::Active(writer) => State::Failed(writer),
-                state => state,
-            };
-            Decision {
-                session: Session {
-                    last_commit: None,
-                    state,
-                    term: 0,
-                    lease: current.lease.clone(),
-                    ..*current
-                },
-                reply: Err(error),
-                proposal: None,
-            }
-        })
+        result
+            .map(|mut d| {
+                d.session.values = values;
+                d
+            })
+            .unwrap_or_else(|error| {
+                let state = match current.state {
+                    State::Active(writer) => State::Failed(writer),
+                    state => state,
+                };
+                Decision {
+                    session: Session {
+                        last_commit: None,
+                        state,
+                        term: 0,
+                        lease: current.lease.clone(),
+                        values: current.values.clone(),
+                        ..*current
+                    },
+                    reply: Err(error),
+                    proposal: None,
+                }
+            })
     }
 }
 #[cfg(test)]

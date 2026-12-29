@@ -7,6 +7,8 @@ use raft::eraftpb::MessageType;
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
 const CATALOG: u32 = 1001;
 const NAMESPACE: u32 = 1005;
+
+const SEQUENCE: u32 = 1008;
 const TYPED: u32 = 1003;
 const ACCESS: u32 = 1002;
 const READER: u64 = 1;
@@ -20,6 +22,8 @@ pub(super) struct Rollout {
     // identity, leader term and exact pre-activation prefix.
     access_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
+
+    sequence_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
     catalog_readers: [Option<(u64, u64)>; 3],
     acknowledgments: [Option<(u64, u64, u64)>; 3],
@@ -74,7 +78,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
+    if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
+        b"VEDD"
+    } else if catalog_support(msg, NAMESPACE) == Some(PROTECTED) {
         b"VEDA"
     } else if catalog_support(msg, TYPED) == Some(PROTECTED) {
         b"VED8"
@@ -113,6 +119,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.sequence()
+            && !core.sequence_active
+            && !self.readers_ready(term, &self.rollout.sequence_readers)
+        {
+            return false;
         }
         if cmd.typed()
             && !core.typed_active
@@ -161,6 +173,15 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(NAMESPACE);
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
+
+        let sequence = self.node.core.sequence_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| crate::core::redo::decode(&e.data).is_ok_and(|cmd| cmd.sequence()));
+        msg.mut_unknown_fields().remove(SEQUENCE);
+        msg.mut_unknown_fields()
+            .add_varint(SEQUENCE, if sequence { PROTECTED } else { READER });
         let typed =
             self.node.core.typed_active || msg.entries.iter().any(|e| typed_change(&e.data));
         msg.mut_unknown_fields().remove(TYPED);
@@ -199,6 +220,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                SEQUENCE,
+                self.node.core.sequence_active,
+                &mut self.rollout.sequence_readers,
             ),
             (
                 TYPED,

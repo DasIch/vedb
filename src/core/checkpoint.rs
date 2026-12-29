@@ -15,7 +15,9 @@ fn word(input: &mut &[u8]) -> io::Result<u64> {
 
 fn encoded_size(heap: &Heap) -> usize {
     let catalog = &heap.catalog.records;
-    usize::from(!catalog.is_empty()) * 12
+    usize::from(!heap.sequences.is_empty()) * 12
+        + heap.sequences.len() * 25
+        + usize::from(!catalog.is_empty()) * 12
         + catalog.len()
         + 36
         + heap.pages.len() * (19 + SIZE)
@@ -26,7 +28,7 @@ fn encoded_size(heap: &Heap) -> usize {
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        19 + SIZE as u64 + 24 + 16 + 12 + 17 + 27 + 3 * 63 + 11;
+        19 + SIZE as u64 + 24 + 16 + 12 + 17 + 27 + 3 * 63 + 11 + 12 + 25;
 
     pub(crate) fn checkpoint_size(&self) -> u64 {
         encoded_size(&self.heap.lock().unwrap()) as u64 + u64::from(self.activated) * 4
@@ -40,6 +42,16 @@ impl Core {
         }
         let mut bytes = Vec::with_capacity(size);
         let catalog = &heap.catalog.records;
+        if !heap.sequences.is_empty() {
+            bytes.extend(b"VES1");
+            bytes.extend((heap.sequences.len() as u64).to_le_bytes());
+            for (Relation(db, id), seq) in &heap.sequences {
+                bytes.extend(db.0.to_le_bytes());
+                bytes.extend((*id as u64).to_le_bytes());
+                bytes.push(u8::from(seq.last.is_some()));
+                bytes.extend(seq.last.unwrap_or_default().to_le_bytes());
+            }
+        }
         if !catalog.is_empty() {
             bytes.extend(b"VEC5");
             bytes.extend((catalog.len() as u64).to_le_bytes());
@@ -88,6 +100,17 @@ impl Core {
         frames: buffer::Pages,
     ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
+        let (mut sequences, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VES1") {
+            let n = usize::try_from(word(&mut input)?).map_err(|_| invalid())?;
+            if n == 0 {
+                return Err(invalid());
+            }
+            input
+                .split_at_checked(n.checked_mul(25).ok_or_else(invalid)?)
+                .ok_or_else(invalid)?
+        } else {
+            (&[][..], bytes)
+        };
         let (mut catalog, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VEC5") {
             let len = usize::try_from(word(&mut input)?).map_err(|_| invalid())?;
             if len == 0 {
@@ -192,6 +215,22 @@ impl Core {
             .map_err(io::Error::other)?;
             catalog = rest;
         }
+        if sequences.len() != heap.sequences.len() * 25 {
+            return Err(invalid());
+        }
+        for (Relation(db, id), seq) in &mut heap.sequences {
+            if word(&mut sequences)? != db.0 || word(&mut sequences)? != *id as u64 {
+                return Err(invalid());
+            }
+            let (&present, rest) = sequences.split_first().ok_or_else(invalid)?;
+            sequences = rest;
+            let last = word(&mut sequences)? as i64;
+            match present {
+                0 if last == 0 => (),
+                1 => seq.restore(last).map_err(io::Error::other)?,
+                _ => return Err(invalid()),
+            }
+        }
         if roots != heap.tables.len() {
             return Err(invalid());
         }
@@ -217,6 +256,7 @@ impl Core {
             namespace_active,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),
+            sequence_active: !heap.sequences.is_empty(),
             typed_active,
             last_time,
             fenced,

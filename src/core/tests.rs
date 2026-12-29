@@ -1305,3 +1305,80 @@ fn database_ddl_requires_idle_administrator_on_primary() {
         assert_eq!(step(&mut core, &mut admin, sql).err().unwrap().code, code);
     }
 }
+
+#[hegel::test]
+fn sequence_ranges_are_disjoint_and_end_at_cache_or_type_boundary(tc: TestCase) {
+    let step = i64::from(tc.draw(gs::integers::<i16>())).clamp(-1000, 1000);
+    let step = if step == 0 { 1 } else { step };
+    let cache = i64::from(tc.draw(gs::integers::<u8>().min_value(1)));
+    let start =
+        i64::from(tc.draw(gs::integers::<u16>().min_value(1).max_value(32767))) * step.signum();
+    let mut allocator =
+        sequence::Allocator::new(&format!("!@0/{start}/{step}/{cache};!sv")).unwrap();
+    let mut expected = start;
+    for _ in 0..10 {
+        if i16::try_from(expected).is_err() {
+            assert!(allocator.reservation().is_none());
+            break;
+        }
+        let (first, last) = allocator.reservation().unwrap();
+        assert_eq!(first, expected);
+        for _ in 0..cache {
+            if i16::try_from(expected).is_err() {
+                break;
+            }
+            expected += step;
+        }
+        assert_eq!(last, expected - step);
+        allocator.last = Some(last);
+    }
+}
+
+#[test]
+fn sequence_replay_validates_ranges_and_checkpoint() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    step(
+        &mut core,
+        &mut s,
+        "create sequence s as smallint start 32759 increment by 3 cache 4 no cycle",
+    )
+    .unwrap();
+    step(&mut core, &mut s, "create sequence t").unwrap();
+    let sql = "select nextval('s')";
+    let pending = core.decide(&s, sql, 3);
+    let bytes = pending.proposal.unwrap();
+    for n in 1..bytes.len() {
+        assert!(redo::decode(&bytes[..n]).is_err());
+    }
+    let mut damaged = bytes.clone();
+    damaged[26] ^= 1;
+    assert!(core.apply_committed(3, &damaged).is_err());
+    let timed = redo::stamp(bytes, 0, 42, false);
+    assert!(!core.apply_through(3, &timed, Some(41)).unwrap());
+    core.apply_committed(3, &timed).unwrap();
+    assert!(core.apply_committed(4, &timed).is_err());
+    s = pending.session;
+    for value in [32759, 32762, 32765] {
+        assert_eq!(
+            step(&mut core, &mut s, sql).unwrap().collect_rows(),
+            [value]
+        );
+    }
+    assert_eq!(step(&mut core, &mut s, sql).err().unwrap().code, "2200H");
+    let checkpoint = core.checkpoint(core.checkpoint_size()).unwrap();
+    assert_eq!(&checkpoint[..4], b"VES1");
+    let restored = Core::restore(3, &checkpoint).unwrap();
+    assert!(restored.sequence_active);
+    assert_eq!(restored.checkpoint(u64::MAX).unwrap(), checkpoint);
+    assert_eq!(
+        restored.decide(&s, sql, 4).reply.err().unwrap().code,
+        "2200H"
+    );
+    for i in [4, 12, 20, 28, 29] {
+        let mut damaged = checkpoint.clone();
+        damaged[i] ^= 1;
+        assert!(Core::restore(3, &damaged).is_err());
+    }
+    assert!(Core::restore(3, &checkpoint[62..]).is_err());
+}

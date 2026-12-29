@@ -24,6 +24,7 @@ pub(crate) enum Op {
     Gt,
 }
 pub(crate) enum Expr {
+    Default,
     Column(Span),
     Parameter(Span),
     Boolean(Box<Self>),
@@ -126,6 +127,7 @@ impl Expr {
                 child.bind(request, fields)?.coerce(Type::Bool, false)?,
                 boolean,
             ),
+            Self::Default => return Err(error("42601", "unexpected DEFAULT")),
             Self::Column(span) => {
                 let i = slot(&request.sql, fields, span)?;
                 Term(Bound::Slot(i), Some(fields[i].ty))
@@ -377,10 +379,12 @@ pub(crate) fn insert(
     fields: &[Field],
     cols: Vec<Span>,
     exprs: Vec<Expr>,
-) -> Result<Row, Diagnostic> {
+    identity: Option<(usize, bool)>,
+) -> Result<(Row, bool), Diagnostic> {
     if exprs.len() > fields.len() || !cols.is_empty() && cols.len() != exprs.len() {
         return Err(error("42601", "INSERT column count mismatch"));
     }
+    let mut generate = identity.is_some();
     let mut row = vec![Scalar::Null; fields.len()];
     let mut seen = vec![false; fields.len()];
     for (pos, expr) in exprs.into_iter().enumerate() {
@@ -393,6 +397,20 @@ pub(crate) fn insert(
             return Err(error("42701", "duplicate column"));
         }
         seen[i] = true;
+        if matches!(expr, Expr::Default) {
+            continue;
+        }
+        if let Some((col, always)) = identity
+            && col == i
+        {
+            if always {
+                return Err(error(
+                    "428C9",
+                    "cannot insert into an ALWAYS identity column",
+                ));
+            }
+            generate = false;
+        }
         let ty = fields[i].ty;
         if ty == Type::Int4
             && let Expr::Parameter(s) = expr
@@ -403,5 +421,12 @@ pub(crate) fn insert(
         let term = expr.bind(request, &[])?;
         row[i] = term.coerce(ty, ty == Type::Text)?.eval(&[])?;
     }
-    Ok(row)
+    if let Some((col, _)) = identity
+        && !generate
+        && row[col] == Scalar::Null
+        && !matches!(request.phase, Phase::Describe)
+    {
+        return Err(error("23502", "null value in identity column"));
+    }
+    Ok((row, generate))
 }

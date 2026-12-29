@@ -44,6 +44,9 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
 }
 
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if descriptor.starts_with("!@") {
+        return sequence::decode(descriptor).map(|d| d.0);
+    }
     let invalid = "invalid table descriptor";
     if let Some(rest) = descriptor.strip_prefix('!') {
         let mut fields = vec![];
