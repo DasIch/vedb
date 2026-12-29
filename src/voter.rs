@@ -15,6 +15,7 @@ pub(crate) struct Resume {
 pub struct Voter {
     node: RawNode<MemStorage>,
     retired: std::collections::BTreeSet<u64>,
+    replicated: u64,
     pending: Option<(Ready, Vec<u8>)>,
 }
 
@@ -45,6 +46,7 @@ impl Voter {
         Ok(Self {
             node,
             retired: resume.retired,
+            replicated: 0,
             pending: None,
         })
     }
@@ -171,6 +173,13 @@ impl Voter {
         for entry in msg.get_entries() {
             validate_command(entry)?;
         }
+        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat
+            && self.current_leader(msg.from, msg.term)
+            && let Some(field) = msg.get_unknown_fields().get(1004)
+            && let [index] = field.varint.as_slice()
+        {
+            self.replicated = (*index).min(msg.commit);
+        }
         self.node.step(msg).map_err(io::Error::other)
     }
     pub(crate) fn campaign(&mut self) -> io::Result<()> {
@@ -244,6 +253,28 @@ impl Voter {
             messages,
             committed,
         }))
+    }
+    pub(crate) fn storage(&self) -> &MemStorage {
+        self.node.store()
+    }
+    // Without an archive, every voter must already have the prefix.
+    pub(crate) fn replicated(&self) -> u64 {
+        if self.leader_term().is_none() {
+            return self.replicated;
+        }
+        let conf = self.membership();
+        if self.changing_membership()
+            || !conf.learners.is_empty()
+            || !conf.voters_outgoing.is_empty()
+        {
+            return 0;
+        }
+        conf.voters
+            .iter()
+            .map(|id| self.node.raft.prs().get(*id).map_or(0, |p| p.matched))
+            .min()
+            .unwrap_or(0)
+            .min(self.committed())
     }
     pub(crate) fn committed(&self) -> u64 {
         self.node.store().rl().hard_state().commit

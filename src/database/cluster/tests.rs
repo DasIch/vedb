@@ -1775,6 +1775,54 @@ fn catalog_requires_capable_members_and_fences_old_peers() {
 mod snapshot_install;
 
 #[test]
+fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut admin = Session::default();
+    sim.sql(leader, &mut admin, "select 1");
+    sim.tick();
+    let mut old = Message {
+        from: 3,
+        to: 1,
+        term: sim.members[leader].node.voter.leader_term().unwrap(),
+        ..Default::default()
+    };
+    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
+    for reader in 1001..=1003 {
+        old.mut_unknown_fields().add_varint(reader, 1);
+    }
+    sim.cut = Some(2);
+    assert!(sim.members[leader].compatible(&old));
+    let create = "create database app";
+    assert_eq!(
+        sim.try_sql(leader, &mut admin, create).unwrap_err().code,
+        "0A000"
+    );
+    sim.cut = None;
+    sim.sql(leader, &mut admin, "select 1");
+    sim.tick();
+    sim.begin_query(leader, &mut admin, create);
+    while !sim.messages.iter().any(|m| format::magic(m) == b"VEDA") {
+        sim.deliver();
+    }
+    sim.tick().unwrap().unwrap().reply.unwrap();
+    assert!(!sim.members[leader].compatible(&old));
+    let (id, _lease) = sim.members[leader].node.core.connect("app").unwrap();
+    let mut writer = Session::new(id);
+    sim.sql(leader, &mut writer, "create table t(v int)");
+    sim.sql(leader, &mut writer, "insert into t values(73)");
+    sim.tick();
+    sim.crash(leader);
+    let promoted = sim.elect();
+    let (current, _lease) = sim.members[promoted].node.core.connect("app").unwrap();
+    assert!(current == id);
+    assert_eq!(
+        sim.sql(promoted, &mut Session::new(current), "select * from t"),
+        [73]
+    );
+}
+
+#[test]
 fn numeric_capability_is_separate_from_typed_tables() {
     let mut sim = Sim::new();
     let leader = sim.elect();

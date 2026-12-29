@@ -15,7 +15,7 @@ mod protocol;
 mod transfer;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use vedb::{Database, DatabaseId, Session};
+use vedb::{Database, Session};
 type Shared = Arc<Server>;
 
 enum Server {

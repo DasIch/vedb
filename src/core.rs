@@ -9,6 +9,7 @@ use std::{
 mod access;
 pub(crate) mod buffer;
 mod catalog;
+mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
 mod tuple;
@@ -98,6 +99,7 @@ pub(crate) struct Core {
     pub(crate) catalog_active: bool,
     pub(crate) numeric_active: bool,
     pub(crate) typed_active: bool,
+    pub(crate) namespace_active: bool,
     pub(crate) access_active: bool,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
@@ -112,6 +114,7 @@ struct Heap {
     outcomes: BTreeMap<u64, Outcome>,
     pages: buffer::Pages,
     tables: BTreeMap<Relation, Vec<usize>>,
+    namespaces: namespace::Namespaces,
     catalog: Catalog,
 }
 fn storage_error(message: &'static str) -> Diagnostic {
@@ -203,7 +206,8 @@ impl Core {
         let numeric = command.numeric();
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
-        let catalog = matches!(command, Command::Catalog(..));
+        let namespace = matches!(command, Command::Database(..));
+        let catalog = namespace || matches!(command, Command::Catalog(..));
         self.heap.lock().unwrap().apply(lsn, command, beyond)?;
         if beyond {
             return Ok(false);
@@ -212,6 +216,7 @@ impl Core {
             self.last_time = time;
             self.fenced = redo::is_fence(data);
         }
+        self.namespace_active |= namespace;
         self.catalog_active |= catalog;
         self.numeric_active |= numeric;
         self.typed_active |= typed;
@@ -245,6 +250,7 @@ impl Heap {
                 };
                 return self.apply_catalog(lsn, change, writer, mode);
             }
+            Command::Database(change) => return self.apply_namespace(lsn, change, validate_only),
             Command::Noop => return Ok(()),
             Command::Outcome(writer, commit) => {
                 let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
@@ -326,13 +332,17 @@ impl Heap {
     ) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
-        if let Some(writer) = current.state.writer()
-            && self.outcomes.get(&writer) != Some(&Outcome::Open)
+        if self.namespaces.expired(current.database)
+            || current
+                .state
+                .writer()
+                .is_some_and(|writer| self.outcomes.get(&writer) != Some(&Outcome::Open))
         {
             return Decision {
                 session: Session {
                     last_commit: None,
                     state: State::Idle,
+                    lease: current.lease.clone(),
                     ..*current
                 },
                 reply: Err(Diagnostic {
@@ -356,6 +366,7 @@ impl Heap {
                     last_commit: None,
                     state,
                     term: 0,
+                    lease: current.lease.clone(),
                     ..*current
                 },
                 reply: Err(error),

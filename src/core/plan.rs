@@ -20,6 +20,7 @@ impl Heap {
                 last_commit,
                 state,
                 term: 0,
+                lease: current.lease.clone(),
                 ..*current
             },
             reply: Ok(result),
@@ -177,6 +178,15 @@ impl Heap {
                 }));
                 result.tag = "SELECT".into();
                 return success(session, result, None);
+            }
+            Bound::Database(change) => {
+                result.tag = if change.create() {
+                    "CREATE DATABASE"
+                } else {
+                    "DROP DATABASE"
+                }
+                .into();
+                return success(session, result, Some(Command::Database(change).encode()));
             }
             Bound::Catalog(change) => {
                 result.tag = if change.before.is_empty() {

@@ -52,6 +52,7 @@ pub struct Journal {
     pub(crate) root: Option<DirectoryLock>,
     checkpoints: checkpoint::Checkpoints,
     used: u64,
+    pub(crate) recycle: checkpoint::Recycle,
     limit: u64,
     reserve: u64,
     engine: u64,
@@ -65,21 +66,47 @@ fn segment(path: &Path, n: u64) -> PathBuf {
     path.join(format!("{n:016x}.wal"))
 }
 
-fn segments(path: &Path) -> io::Result<Vec<PathBuf>> {
+fn remove_obsolete(p: &Path) -> io::Result<()> {
+    let anchor = p.with_extension("anchor");
+    if anchor.try_exists()? {
+        fs::remove_file(anchor)?;
+    }
+    fs::remove_file(p)
+}
+
+fn segments(path: &Path, first: u64) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut obsolete = Vec::new();
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
         let p = entry?.path();
         if p.extension().is_some_and(|s| s == "wal") {
+            if p < segment(path, first) {
+                let n = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| u64::from_str_radix(s, 16).ok());
+                if n.is_some_and(|n| n < first && p == segment(path, n)) {
+                    obsolete.push(p);
+                    continue;
+                }
+            }
             names.push(p);
         }
     }
     names.sort();
     for (i, p) in names.iter().enumerate() {
-        if *p != segment(path, i as u64) {
+        if *p
+            != segment(
+                path,
+                first
+                    .checked_add(i as u64)
+                    .ok_or_else(|| io::Error::other("segment overflow"))?,
+            )
+        {
             return Err(io::Error::other("missing WAL segment"));
         }
     }
-    Ok(names)
+    Ok((names, obsolete))
 }
 
 impl Journal {
@@ -114,7 +141,12 @@ impl Journal {
             File::open(path.canonicalize()?.parent().unwrap())?.sync_all()?;
         }
         let dir = DirectoryLock::acquire(path)?;
-        let names = segments(path)?;
+        let mut checkpoints = checkpoint::Checkpoints::open(path, identity)?;
+        let recycle = checkpoints.bootstrap(path, store)?;
+        let (names, obsolete) = segments(path, recycle.first)?;
+        if recycle.first != 0 && names.is_empty() {
+            return Err(io::Error::other("missing active WAL"));
+        }
         // An unmarked existing journal belongs to a standalone server.
         let member = path.join("member");
         match (identity, member.try_exists()?) {
@@ -130,7 +162,6 @@ impl Journal {
             (Some(id), true) if fs::read_to_string(&member)? == id => {}
             _ => return Err(io::Error::other("Raft membership mismatch")),
         }
-        let mut checkpoints = checkpoint::Checkpoints::open(path, identity)?;
         let mut used = 0;
         for (i, p) in names.iter().enumerate() {
             recover(
@@ -142,16 +173,25 @@ impl Journal {
             used += p.metadata()?.len();
         }
         checkpoints.validate(store)?;
-        let number = names.len().saturating_sub(1) as u64;
+        let number = recycle.first + names.len().saturating_sub(1) as u64;
         let file = File::options()
             .append(true)
             .create(true)
             .open(segment(path, number))?;
         dir.sync_all()?;
+        // A process can die between the checkpoint rename and directory
+        // sync. Stabilize the validated generation before resuming deletion.
+        if !obsolete.is_empty() {
+            for p in obsolete {
+                remove_obsolete(&p)?;
+            }
+            dir.sync_all()?;
+        }
         let heap = crate::config::HeapBudget::configured()?;
         Ok(Self {
             root: None,
             checkpoints,
+            recycle,
             used,
             limit: byte_setting("VEDB_WAL_BYTES", 1024 * 1024 * 1024)?,
             reserve: byte_setting("VEDB_DISK_RESERVE_BYTES", 64 * 1024 * 1024)?
@@ -189,14 +229,15 @@ impl Wal for Journal {
     }
     fn permits(&self, forward: u64, rollback: u64, index: u64) -> bool {
         let needed = forward.saturating_add(rollback);
-        // MemStorage retains the full log. Allow for heap images, metadata
+        // Charge only the resident suffix. Allow for heap images, metadata
         // and Vec growth even for tiny entries such as read barriers.
         let retained = self
             .used
             .saturating_add(needed)
             .saturating_mul(4)
-            .saturating_add(index.saturating_mul(512));
-        retained <= self.engine
+            .saturating_add(index.saturating_sub(self.recycle.index).saturating_mul(512));
+        self.recycle.permits(index)
+            && retained <= self.engine
             && needed <= self.limit.saturating_sub(self.used)
             && available(&self.dir.0).is_ok_and(|free| needed <= free.saturating_sub(self.reserve))
     }
@@ -300,7 +341,7 @@ fn recover(
 /// Convert a stopped VED1 volume into a new directory. Never modify the source.
 pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
     let _source_lock = DirectoryLock::acquire(source)?;
-    let names = segments(source)?;
+    let (names, _) = segments(source, 0)?;
     if names.is_empty() {
         return Err(io::Error::other("no source journal"));
     }
@@ -320,6 +361,7 @@ pub fn upgrade(source: &Path, target: &Path) -> io::Result<()> {
         root: None,
         checkpoints: Default::default(),
         used: 0,
+        recycle: Default::default(),
         limit: 0,
         reserve: 0,
         engine: 0,

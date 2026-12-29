@@ -1246,6 +1246,67 @@ fn legacy_requires_explicit_assignment_and_invalid_access_fails_closed() {
 }
 
 #[test]
+fn database_incarnations_survive_checkpoints() {
+    let mut core = Core::default();
+    let mut admin = Session::default();
+    step(&mut core, &mut admin, "create database app").unwrap();
+    let (old, lease) = core.connect("app").unwrap();
+    let mut stale = Session::new(old);
+    step(&mut core, &mut stale, "create table t(v int)").unwrap();
+    assert_eq!(
+        step(&mut core, &mut admin, "drop database app")
+            .err()
+            .unwrap()
+            .code,
+        "55006"
+    );
+    drop(lease);
+    step(&mut core, &mut admin, "drop database app").unwrap();
+    step(&mut core, &mut admin, "create database app").unwrap();
+    let mut restored = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(restored.namespace_active);
+    let (new, _lease) = restored.connect("app").unwrap();
+    assert!(new != old);
+    let mut fresh = Session::new(new);
+    step(&mut restored, &mut fresh, "create table t(v int)").unwrap();
+    assert_eq!(
+        step(&mut restored, &mut stale, "insert into t values(3)")
+            .err()
+            .unwrap()
+            .code,
+        "08003"
+    );
+    assert!(rows(&restored, &fresh).is_empty());
+}
+
+#[test]
+fn database_ddl_requires_idle_administrator_on_primary() {
+    let mut core = Core::default();
+    let role = RoleId::new(1).unwrap();
+    let mut admin = Session::default().administrator(role);
+    let mut user = Session::default().authenticated(role);
+    let mut replica = Session::replica().administrator(role);
+    let create = "create database sandbox";
+    let drop = "drop database sandbox";
+    for sql in [create, drop] {
+        assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, "42501");
+        assert_eq!(
+            step(&mut core, &mut replica, sql).err().unwrap().code,
+            "25006"
+        );
+        step(&mut core, &mut admin, "begin").unwrap();
+        assert_eq!(
+            step(&mut core, &mut admin, sql).err().unwrap().code,
+            "25001"
+        );
+        step(&mut core, &mut admin, "rollback").unwrap();
+        step(&mut core, &mut admin, sql).unwrap();
+        let code = if sql == create { "42P04" } else { "3D000" };
+        assert_eq!(step(&mut core, &mut admin, sql).err().unwrap().code, code);
+    }
+}
+
+#[test]
 fn numeric_redo_rejects_noncanonical_values_before_publication() {
     let mut core = Core::default();
     let mut session = Session::default();

@@ -97,7 +97,11 @@ impl<W: Wal> Replica<W> {
                 && v.membership().voters.iter().all(|&id| id != msg.from)
             {
                 // Empty learners cannot reconstruct the compacted prefix from WAL.
-                if msg.index < self.origin {
+                if msg.index
+                    < self
+                        .origin
+                        .max(raft::Storage::first_index(v.storage()).map_err(io::Error::other)? - 1)
+                {
                     eprintln!(
                         "Missing prefix, install an archive snapshot for learner {}",
                         msg.from
@@ -141,11 +145,13 @@ impl<W: Wal> Replica<W> {
                 growth |= entry.data.as_ref() == crate::core::redo::ACTIVATE
                     || entry.context.as_ref() == b"read"
                     || crate::core::redo::is_fence(&entry.data);
-                if let Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) =
-                    decode(&entry.data)
-                {
-                    growth = true;
-                    writers += u64::from(writer == Some(entry.index));
+                match decode(&entry.data) {
+                    Ok(Command::Database(_)) => growth = true,
+                    Ok(Command::Image(_, _, _, writer) | Command::Catalog(_, writer)) => {
+                        growth = true;
+                        writers += u64::from(writer == Some(entry.index));
+                    }
+                    _ => {}
                 }
             }
             let stopped = pending > 1024

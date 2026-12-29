@@ -9,7 +9,7 @@ may fail before they run your first query.
 
 | Feature | Supported behavior | Tests |
 | --- | --- | --- |
-| Connection | Protocol 3.0, database `postgres`, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
+| Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields and filter rows | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
@@ -17,8 +17,20 @@ may fail before they run your first query.
 | Extended protocol | Prepared reads, inserts, table definitions, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
 | Replicas | Read-only sessions that may see older data | [Elections](../tests/election.py) |
 
-Specify `dbname=postgres`. If the name is empty or missing, VEDB uses the
-login name. Any other database name fails with `3D000` on either listener.
+Start with `dbname=postgres`. A missing or empty name defaults to the login
+name. Unknown names fail with `3D000` on either listener.
+
+After [upgrading](upgrades.md#database-namespaces), administrators can run
+`CREATE DATABASE app` and `DROP DATABASE app` as standalone commands on the
+primary. Unauthenticated local connections have this authority too. Use
+unquoted names. Reconnect to switch databases. Roles are shared, while tables,
+grants and locks are local to each database.
+
+The bootstrap database is permanent. Disconnect other primary sessions before
+dropping a database or expect `55006`. Replica readers may continue reading
+an older snapshot until replay reaches DROP. Subsequent queries on that
+connection fail with `08003`. Recreating a database starts with an empty
+catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 256 tokens and

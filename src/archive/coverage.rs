@@ -3,7 +3,7 @@
 use super::{Archive, Core, Cut, MemStorage, committed, entry_redo, number, replay_to};
 use std::io;
 
-pub(super) fn configured_base() -> io::Result<Option<u64>> {
+pub(crate) fn configured_base() -> io::Result<Option<u64>> {
     std::env::var_os("VEDB_ARCHIVE_BASE")
         .map(|_| number("VEDB_ARCHIVE_BASE"))
         .transpose()
@@ -24,7 +24,11 @@ pub(super) fn verify_local(
     let budget = crate::config::restore_bytes()?;
     // A snapshot receiver can start beyond its retained archive base.
     // Reverify the bridge before claiming coverage or publishing a suffix.
-    let anchor = archive.load_bounded(base, budget)?;
+    let anchor = if base == 0 {
+        Core::default()
+    } else {
+        archive.load_bounded(base, budget)?
+    };
     let expected = if base < origin {
         replay_to(archive, anchor, Cut::Replay(Some(origin)))?.0
     } else {
