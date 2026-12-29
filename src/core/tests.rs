@@ -2345,6 +2345,79 @@ fn grouped(mut set: ResultSet) -> Result<Vec<sql::Row>, Diagnostic> {
 }
 
 #[test]
+fn dense_page_scans_bound_evaluations_across_filters_and_group_buffers() {
+    use sql::Scalar::{Integer, Null};
+
+    // The spill directory holds 128 keys. Even starting full, one step
+    // can seal at most one directory if it visits at most 128 visible
+    // rows on one page. Smaller evaluation budgets are safe too.
+    const MAX_EVALUATIONS: usize = 128;
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create table t(k smallint)");
+    for _ in 0..129 {
+        run("insert into t values(null)");
+        run("insert into t values(1)");
+    }
+    // A distinct final key exposes a dropped partial batch.
+    run("insert into t values(2)");
+
+    let mut trace = |query, width| {
+        let mut result = run(query);
+        let Rows::Scan(scan) = &result.rows else {
+            panic!("expected heap scan");
+        };
+        assert_eq!((scan.pages, scan.last_count), (1, 259));
+        let end = scan.last_count;
+        let mut buffer = vec![vec![]; width];
+        let mut yields = vec![];
+        let mut rows = vec![];
+        let mut previous = 0;
+        let mut check_step = |next: usize| {
+            assert!(
+                next > previous && next - previous <= MAX_EVALUATIONS,
+                "scan advanced from {previous} to {next}"
+            );
+            previous = next;
+        };
+        loop {
+            match result.pull_rows(&mut buffer).unwrap() {
+                None => {
+                    let Rows::Scan(scan) = &result.rows else {
+                        panic!("expected heap scan");
+                    };
+                    // Every slot is visible and neither query uses index pruning,
+                    // so the slot delta counts evaluations even with no output.
+                    assert!(scan.candidates.is_none());
+                    check_step(scan.slot);
+                    yields.push(scan.slot);
+                }
+                Some(0) => break,
+                Some(n) => rows.extend_from_slice(&buffer[..n]),
+            }
+        }
+        check_step(end);
+        rows.sort();
+        (yields, rows)
+    };
+
+    let (_, rejected) = trace("select k from t where k+0<0", 1);
+    assert!(rejected.is_empty());
+    let query = "select k,count(*),count(k) from t group by k";
+    let narrow = trace(query, 2);
+    assert_eq!(narrow, trace(query, 128));
+    assert_eq!(
+        narrow.1,
+        [
+            vec![Null, Integer(129), Integer(0)],
+            vec![Integer(1), Integer(129), Integer(129)],
+            vec![Integer(2), Integer(1), Integer(1)],
+        ]
+    );
+}
+
+#[test]
 fn nullable_group_batches_flush_partial_buffers_without_early_yields() {
     use sql::Scalar::Integer;
     let mut core = Core::default();
