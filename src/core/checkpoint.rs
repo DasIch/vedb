@@ -157,6 +157,7 @@ impl Core {
         };
         let mut numeric_active = false;
         let mut temporal_active = false;
+        let mut delete_active = false;
         let mut typed_active = false;
         let mut databases = Vec::new();
         for expected in 0..pages {
@@ -168,6 +169,7 @@ impl Core {
             numeric_active |= command.numeric();
             temporal_active |= command.temporal();
             typed_active |= command.typed();
+            delete_active |= command.delete();
             if let Command::Update(db, id, page, writer, homes) = command {
                 let lsn = redo::word(page);
                 if !update_active || !(1..=position).contains(&lsn) {
@@ -310,6 +312,7 @@ impl Core {
             sequence_active: !heap.sequences.is_empty(),
             numeric_active,
             update_active,
+            delete_active,
             temporal_active,
             typed_active,
             last_time,

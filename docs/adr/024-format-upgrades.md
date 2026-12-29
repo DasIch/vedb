@@ -292,3 +292,19 @@ Session ranges and currval are volatile.
 Run `python3 tests/upgrade.py --sequence PREVIOUS CURRENT` with executable
 paths for a2a388e and the new build to check mixed-version rejection,
 leadership transfer, downgrade refusal and restart.
+
+
+## Row deletion
+
+Field 1012 advertises reader (1) or protected (3) support. VEDG framing
+protects the first deletion append and later traffic. Applying a deletion
+also activates typed pages and the update format. Old readers must be
+[upgraded first](../upgrades.md#row-deletion).
+
+Version 1 opcodes 42 (autocommit) and 43 (provisional) use the
+[update layout](#row-updates) with a nonempty home list and an empty
+typed page. Every byte after the page header must be zero. Each home
+receives a tombstone at the page LSN. A visible tombstone ends version
+lookup. Older snapshots and readers of aborted changes can still follow
+the history to the previous version. VECU checkpoints retain these records
+alongside updates, including their original writer IDs.

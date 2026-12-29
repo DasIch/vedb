@@ -107,6 +107,7 @@ pub(crate) struct Core {
     pub(crate) sequence_active: bool,
     pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
+    pub(crate) delete_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
@@ -220,6 +221,7 @@ impl Core {
         let schema = command.schema();
         let sequence = command.sequence();
         let numeric = command.numeric();
+        let deleted = command.delete();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
         let typed = command.typed();
@@ -240,6 +242,7 @@ impl Core {
         self.sequence_active |= sequence;
         self.numeric_active |= numeric;
         self.update_active |= updated;
+        self.delete_active |= deleted;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
         self.access_active |= access;

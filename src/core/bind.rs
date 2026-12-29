@@ -203,11 +203,12 @@ impl Heap {
                     .sequences
                     .get(&binding.relation)
                     .and_then(|s| s.definition.identity);
+                let delete = update.delete;
                 let plan = update.bind(request, &fields, identity)?;
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
-                    Bound::Update(self.update(binding.relation, session, request, plan)?)
+                    Bound::Update(self.update(binding.relation, session, request, plan, delete)?)
                 }
             }
             Statement::Insert(t, cols, values) => {

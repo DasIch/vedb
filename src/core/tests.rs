@@ -2885,3 +2885,107 @@ fn expired_snapshot_discards_uncommitted_search_path() {
         [7]
     );
 }
+
+#[test]
+fn deleted_home_respects_cursor_cutoff_recovery_and_rollback() {
+    for outcome in ["commit", "rollback"] {
+        let mut core = Core::default();
+        let mut writer = Session::default();
+        let mut reader = Session::default();
+        for sql in [
+            "create table t(v int)",
+            "insert into t values(1)",
+            "insert into t values(3)",
+            "update t set v=2 where v=3",
+        ] {
+            step(&mut core, &mut writer, sql).unwrap();
+        }
+        let query = "select v from t where v>=1";
+        let mut old = step(&mut core, &mut reader, query).unwrap();
+        let mut buf = [0];
+        assert_eq!(old.pull(&mut buf).unwrap(), 1);
+        assert_eq!(buf, [1]);
+        step(&mut core, &mut writer, "begin").unwrap();
+        assert_eq!(
+            step(&mut core, &mut writer, "delete from t where v=2")
+                .unwrap()
+                .tag,
+            "DELETE 1"
+        );
+        assert_eq!(
+            step(&mut core, &mut writer, "update t set v=7 where v=2")
+                .unwrap()
+                .tag,
+            "UPDATE 0"
+        );
+        assert_eq!(
+            step(&mut core, &mut writer, "delete from t where v=2")
+                .unwrap()
+                .tag,
+            "DELETE 0"
+        );
+        assert_eq!(rows(&core, &writer), [1]);
+        assert_eq!(rows(&core, &reader), [1, 2]);
+        let seed = core.checkpoint(core.checkpoint_size()).unwrap();
+        let mut replay = Core::restore(core.applied, &seed).unwrap();
+        assert!(replay.delete_active);
+        let mut promoted = Core::restore(core.applied, &seed).unwrap();
+        promoted.abort_open();
+        assert_eq!(rows(&promoted, &reader), [1, 2]);
+        let lsn = core.applied + 1;
+        let end = core.decide(&writer, outcome, lsn);
+        let record = redo::stamp(end.proposal.unwrap(), 0, 100, false);
+        if outcome == "commit" {
+            assert!(!replay.apply_through(lsn, &record, Some(99)).unwrap());
+            assert_eq!(rows(&replay, &reader), [1, 2]);
+        }
+        assert!(replay.apply_through(lsn, &record, Some(100)).unwrap());
+        core.apply_committed(lsn, &record).unwrap();
+        assert_eq!(old.collect_rows(), [2]);
+        let expected = if outcome == "commit" {
+            vec![1]
+        } else {
+            vec![1, 2]
+        };
+        for c in [&mut core, &mut replay] {
+            assert_eq!(rows(c, &reader), expected);
+            assert_eq!(
+                step(c, &mut reader, query).unwrap().collect_rows(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn delete_conflict_and_invalid_tombstone() {
+    let mut core = Core::default();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    step(&mut core, &mut a, "create table t(v int)").unwrap();
+    step(&mut core, &mut a, "insert into t values(1)").unwrap();
+    step(&mut core, &mut a, "begin isolation level repeatable read").unwrap();
+    step(&mut core, &mut a, "select v from t").unwrap();
+    let lsn = core.applied + 1;
+    let data = core.decide(&b, "delete from t", lsn).proposal.unwrap();
+    for at in [1, 27 + 8, 27 + HEADER] {
+        let mut bad = data.clone();
+        bad[at] ^= if at == 1 { 2 } else { 1 };
+        assert!(core.apply_committed(lsn, &bad).is_err());
+    }
+    assert_eq!(rows(&core, &a), [1]);
+    step(&mut core, &mut b, "delete from t").unwrap();
+    assert_eq!(rows(&core, &a), [1]);
+    assert!(rows(&core, &b).is_empty());
+    assert_eq!(
+        step(&mut core, &mut a, "delete from t").err().unwrap().code,
+        "40001"
+    );
+    assert_eq!(
+        step(&mut core, &mut Session::replica(), "delete from t")
+            .err()
+            .unwrap()
+            .code,
+        "25006"
+    );
+}

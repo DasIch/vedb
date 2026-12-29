@@ -47,6 +47,7 @@ pub(crate) enum Expr {
 }
 
 pub(crate) struct Update {
+    pub(crate) delete: bool,
     assignments: Vec<(Span, Expr)>,
     filter: Option<Expr>,
 }

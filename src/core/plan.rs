@@ -353,12 +353,14 @@ impl Heap {
                 return success(session, result, Some(redo));
             }
             Bound::Update(update::Write {
+                delete,
                 homes,
                 mut page,
                 remaining,
             }) => {
                 let affected = request.update_count.unwrap_or(0) + homes.len();
-                result.tag = format!("UPDATE {affected}");
+                let verb = if delete { "DELETE" } else { "UPDATE" };
+                result.tag = format!("{verb} {affected}");
                 if !request.probe {
                     result.update_count = affected;
                 }
