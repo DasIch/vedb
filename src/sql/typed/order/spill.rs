@@ -1,0 +1,260 @@
+//! Private sorted runs live only as long as their portal. Each permit
+//! covers the entire file, including framing, before we create it.
+use super::*;
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::sync::{Arc, LazyLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const MAX_RUNS: usize = 32;
+const MAX_RECORD: usize = 16 * 1024;
+static DISK: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(64 * 1024 * 1024)));
+
+struct Run {
+    file: File,
+    _credit: OwnedSemaphorePermit,
+    remaining: usize,
+    head: Option<Row>,
+}
+
+pub(in super::super) struct Runs {
+    pool: Arc<Semaphore>,
+    runs: Vec<Run>,
+    head_bytes: usize,
+    scratch: Vec<u8>,
+}
+
+fn io_error(_: std::io::Error) -> Diagnostic {
+    error("58030", "query temporary file I/O failed")
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Self {
+            pool: DISK.clone(),
+            runs: vec![],
+            head_bytes: 0,
+            scratch: vec![],
+        }
+    }
+}
+
+impl Runs {
+    pub(in super::super) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub(super) fn write(
+        &mut self,
+        rows: &mut Vec<Row>,
+        keys: &[SortKey],
+        limit: usize,
+    ) -> Result<(), Diagnostic> {
+        rows.sort_unstable_by(|a, b| compare(keys, a, b));
+        rows.truncate(limit);
+        self.write_sorted(rows.drain(..))
+    }
+
+    pub(in super::super) fn write_sorted(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = Row>,
+    ) -> Result<(), Diagnostic> {
+        if self.runs.len() == MAX_RUNS {
+            return Err(error("54000", "spill exceeds merge capacity"));
+        }
+        let credit = self
+            .pool
+            .clone()
+            .try_acquire_many_owned(MAX_BYTES as u32)
+            .map_err(|_| error("53100", "query temporary disk credits exhausted"))?;
+        let mut file = tempfile::tempfile().map_err(io_error)?;
+        let mut remaining = MAX_BYTES;
+        self.scratch.clear();
+        self.scratch.reserve_exact(MAX_RECORD);
+        let record = &mut self.scratch;
+        let count = rows.len();
+        // Keep one head per run. Reserve for the widest row of each
+        // run, even when it is not the first one.
+        let mut widest = 0;
+        for row in rows {
+            widest = widest.max(row_bytes(&row));
+            if self.head_bytes + widest > PAYLOAD {
+                return Err(error("54000", "spill exceeds merge capacity"));
+            }
+            encode(row, record)?;
+            remaining = remaining
+                .checked_sub(record.len())
+                .ok_or_else(|| error("54000", "spill exceeds run size"))?;
+            file.write_all(record).map_err(io_error)?;
+        }
+        self.head_bytes += widest;
+        file.rewind().map_err(io_error)?;
+        self.runs.push(Run {
+            file,
+            _credit: credit,
+            remaining: count,
+            head: None,
+        });
+        Ok(())
+    }
+
+    pub(in super::super) fn merge(
+        &mut self,
+        keys: &[SortKey],
+        output: &mut [Row],
+    ) -> Result<usize, Diagnostic> {
+        for (i, dest) in output.iter_mut().enumerate() {
+            for run in &mut self.runs {
+                if run.head.is_none() && run.remaining > 0 {
+                    run.head = Some(read(&mut run.file, &mut self.scratch)?);
+                    run.remaining -= 1;
+                }
+            }
+            let Some(run) = self
+                .runs
+                .iter_mut()
+                .filter(|run| run.head.is_some())
+                .min_by(|a, b| compare(keys, a.head.as_ref().unwrap(), b.head.as_ref().unwrap()))
+            else {
+                return Ok(i);
+            };
+            *dest = run.head.take().unwrap();
+        }
+        Ok(output.len())
+    }
+}
+
+// This transient format retains unprojected columns and exact scalar
+// types without relying on the output descriptor or session text settings.
+fn encode(row: Row, record: &mut Vec<u8>) -> Result<(), Diagnostic> {
+    record.clear();
+    record.extend([0; 8]);
+    record.extend((row.len() as u16).to_le_bytes());
+    for value in row {
+        let (tag, data) = match value {
+            Scalar::Null => (0, vec![]),
+            Scalar::Bool(b) => (1, vec![b as u8]),
+            Scalar::Integer(n) => (2, n.to_le_bytes().to_vec()),
+            Scalar::Numeric(n) => (3, n.text().into_bytes()),
+            Scalar::Timestamp(_) => (4, value.binary(Type::Timestamp)),
+            Scalar::Timestamptz(_) => (5, value.binary(Type::Timestamptz)),
+            Scalar::Text(s) => (6, s.into_bytes()),
+            Scalar::Bytea(v) => (7, v),
+        };
+        if record.len() + 3 + data.len() > MAX_RECORD {
+            return Err(error("54000", "spill row too wide"));
+        }
+        record.push(tag);
+        record.extend((data.len() as u16).to_le_bytes());
+        record.extend(data);
+    }
+    let len = (record.len() - 8) as u32;
+    let checksum = crc32fast::hash(&record[8..]);
+    record[..4].copy_from_slice(&len.to_le_bytes());
+    record[4..8].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+fn read(file: &mut File, scratch: &mut Vec<u8>) -> Result<Row, Diagnostic> {
+    let invalid = || error("58030", "invalid query temporary record");
+    let mut header = [0; 8];
+    file.read_exact(&mut header).map_err(io_error)?;
+    let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    if len > MAX_RECORD - 8 {
+        return Err(invalid());
+    }
+    scratch.resize(len, 0);
+    file.read_exact(scratch).map_err(io_error)?;
+    if crc32fast::hash(scratch).to_le_bytes() != header[4..] {
+        return Err(invalid());
+    }
+    let [lo, hi, mut_data @ ..] = scratch.as_slice() else {
+        return Err(invalid());
+    };
+    let count = u16::from_le_bytes([*lo, *hi]) as usize;
+    if count > PAYLOAD / size_of::<Scalar>() {
+        return Err(invalid());
+    }
+    let mut data = mut_data;
+    let mut row = Vec::with_capacity(count);
+    for _ in 0..count {
+        let [tag, lo, hi, rest @ ..] = data else {
+            return Err(invalid());
+        };
+        let (field, tail) = rest
+            .split_at_checked(u16::from_le_bytes([*lo, *hi]) as usize)
+            .ok_or_else(invalid)?;
+        data = tail;
+        row.push(match tag {
+            0 if field.is_empty() => Scalar::Null,
+            1 if matches!(field, [0 | 1]) => Scalar::Bool(field[0] != 0),
+            2 => Scalar::Integer(i64::from_le_bytes(field.try_into().map_err(|_| invalid())?)),
+            3 => Scalar::decode_numeric(field).ok_or_else(invalid)?,
+            4 => Scalar::decode_timestamp(Type::Timestamp, field).ok_or_else(invalid)?,
+            5 => Scalar::decode_timestamp(Type::Timestamptz, field).ok_or_else(invalid)?,
+            6 => Scalar::Text(String::from_utf8(field.to_vec()).map_err(|_| invalid())?),
+            7 => Scalar::Bytea(field.to_vec()),
+            _ => return Err(invalid()),
+        });
+    }
+    if !data.is_empty() {
+        return Err(invalid());
+    }
+    Ok(row)
+}
+
+#[test]
+fn cancel_during_spill_returns_disk_credits() {
+    let keys = [SortKey {
+        slot: 0,
+        descending: false,
+        nulls_first: false,
+    }];
+    let pool = Arc::new(Semaphore::new(MAX_BYTES));
+    for fail_admission in [false, true] {
+        let mut op = Ordered::new(&keys, &[], usize::MAX);
+        let Sort::Reading { runs, .. } = &mut op.sort else {
+            unreachable!()
+        };
+        runs.pool = pool.clone();
+        let mut input = vec![vec![]; 24];
+        let feed = |dest: &mut [Row]| {
+            for row in dest.iter_mut() {
+                *row = vec![Scalar::Text("x".repeat(3500))];
+            }
+            Ok(Some(dest.len()))
+        };
+        assert_eq!(op.pull(&keys, &mut input, feed).unwrap(), None);
+        assert_eq!(pool.available_permits(), 0);
+        if fail_admission {
+            assert_eq!(op.pull(&keys, &mut input, feed).unwrap_err().code, "53100");
+        }
+        // Cancellation drops the executing portal and its unfinished sort.
+        drop(op);
+        assert_eq!(pool.available_permits(), MAX_BYTES);
+    }
+}
+
+#[test]
+fn round_trip_and_detect_damaged_record() {
+    let row = vec![
+        Scalar::Null,
+        Scalar::Bool(true),
+        Scalar::Integer(i64::MIN),
+        Scalar::decode_numeric(b"3.140").unwrap(),
+        Scalar::decode_timestamp(Type::Timestamp, &[0; 8]).unwrap(),
+        Scalar::decode_timestamp(Type::Timestamptz, &[0; 8]).unwrap(),
+        Scalar::Text("hello 世界".into()),
+        Scalar::Bytea(vec![0, 255]),
+    ];
+    let mut file = tempfile::tempfile().unwrap();
+    let mut buf = vec![];
+    encode(row.clone(), &mut buf).unwrap();
+    file.write_all(&buf).unwrap();
+    buf[9] ^= 1;
+    file.write_all(&buf).unwrap();
+    file.rewind().unwrap();
+    assert_eq!(read(&mut file, &mut buf).unwrap(), row);
+    assert_eq!(read(&mut file, &mut buf).unwrap_err().code, "58030");
+}

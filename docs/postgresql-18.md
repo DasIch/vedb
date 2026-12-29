@@ -89,10 +89,11 @@ SELECT label FROM sample ORDER BY active DESC NULLS LAST, id LIMIT 3;
 ```
 
 A heap scan has no guaranteed order. Even with a small positive limit,
-sorting needs all qualifying input rows. Sorts allow up to 1,024 rows
-within a 128 KiB buffer per portal, including row slots and all input
-columns. Larger sorts return `54000` before emitting rows. There is no
-disk spill. `LIMIT 0` skips the scan.
+sorting needs all qualifying input rows. Each portal sorts runs of up to
+1,024 rows or 80 KiB of input values, including unprojected columns.
+Larger sorts merge up to 32 temporary runs with at most 80 KiB of merge
+heads. Exceeding those limits or the 16 KiB spill record limit returns
+`54000`. `LIMIT 0` skips the scan.
 
 For joins, qualify ambiguous columns. With GROUP BY, sort on a projected
 group key or a uniquely named count. The sort budget applies to the
@@ -158,12 +159,14 @@ columns with the table name or alias. Grouped joins do not support
 group. Each group yields one row in unspecified order. Empty input yields
 no rows. Project the key and any combination of `count(*)` for all rows
 and `count(column)` for non-NULL values. Counts have type `bigint`.
-Each scan admits 128 distinct keys with up to 32 KiB of combined text,
+Each in-memory run admits 128 distinct keys with up to 32 KiB of combined text,
 bytea and numeric key data. Numeric keys use their text length for this
 limit. Equal values such as 1.2 and 1.20 form one group. Timestamptz keys
 group by instant and display in the session zone. Duplicate keys consume
-no extra group space. Exceeding either limit raises `54000` before any group is returned. The server
-does not spill groups to disk.
+no extra space within a run. At either limit the server spills sorted
+partial counts to temporary files. It combines matching keys across runs
+before projecting rows. The same run count and merge limits apply as for
+`ORDER BY`.
 
 ## Timestamps
 

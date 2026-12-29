@@ -69,7 +69,7 @@ impl Extended {
                 // BEGIN makes the implicit block explicit, keeping its writes.
                 self.implicit = false;
             }
-            let _sort = sort_credit(pool, &set)?;
+            let _workspace = workspace_credit(pool, &set)?;
             let scan = set.is_scan();
             let signal = (!set.fields.is_empty()).then_some(cancel);
             let steps = Pending {

@@ -21,25 +21,42 @@ def run(target, reference):
     if reference:
         assert conn.exec_(b"insert into t select generate_series(1,500000)").status == pq.ExecStatus.COMMAND_OK
     else:
-        for _ in range(4096):
-            assert conn.exec_(b"insert into t values(123456789)").status == pq.ExecStatus.COMMAND_OK
+        for i in range(4096):
+            insert = f"insert into t values({123456789 + i})".encode()
+            assert conn.exec_(insert).status == pq.ExecStatus.COMMAND_OK
     with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     assert conn.exec_(b"commit").status == pq.ExecStatus.COMMAND_OK
     assert conn.exec_(b"create table marker(v int)").status == pq.ExecStatus.COMMAND_OK
-    for extended in (False, True):
+    # Keep output larger than the socket and TLS buffers even on loopback.
+    # Widen the projection without adding input rows or more spill runs.
+    columns = b",".join([b"v"] * 16)
+    queries = [b"select " + columns + b" from t",
+               b"select " + columns + b" from t order by v",
+               b"select " + columns + b",count(*) from t group by v"]
+    for query, extended in [(q, e) for q in queries for e in (False, True)]:
         assert conn.exec_(b"begin").status == pq.ExecStatus.COMMAND_OK
         assert conn.exec_(b"insert into marker values(1)").status == pq.ExecStatus.COMMAND_OK
+        spill = query != queries[0]
         if extended:
-            conn.send_query_params(b"select * from t", [])
+            conn.send_query_params(query, [])
         else:
-            conn.send_query(b"select * from t")
-        assert select.select([conn.socket], [], [], 10)[0]
+            conn.send_query(query)
+        if spill:
+            # Wait for the first merged row so cancellation cannot race
+            # ahead of run creation, even when RowDescription arrives early.
+            conn.set_single_row_mode()
+            assert conn.get_result().status == pq.ExecStatus.SINGLE_TUPLE
+        else:
+            assert select.select([conn.socket], [], [], 10)[0]
         cancel = conn.cancel_conn()
         cancel.blocking()
         cancel.finish()
         result = conn.get_result()
-        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", result.status
+        while spill and result.status == pq.ExecStatus.SINGLE_TUPLE:
+            result = conn.get_result()
+        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", (
+            query, extended, result.status, result.error_message)
         assert conn.get_result() is None
         assert conn.transaction_status == pq.TransactionStatus.INERROR
         error = conn.exec_(b"select 1")

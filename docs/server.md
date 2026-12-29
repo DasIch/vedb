@@ -130,9 +130,16 @@ behind. Heartbeats and retries continue.
   queued frames. A prepared statement holds 16 KiB plus eight times the Parse
   size. A portal adds 16 KiB plus eight times its name and SQL lengths.
   It keeps the statement allocation even after Close.
-  A heap sort reserves another 128 KiB for the statement or bound portal,
-  including suspension. If that reservation fails the statement returns
+  A heap sort reserves another 128 KiB and grouped counts reserve 320 KiB
+  for the statement or bound portal, including suspension. A grouped
+  query with a heap sort holds both reservations. If that reservation fails the statement returns
   `53300`. Close unused portals to release their reservations.
+  Sorts and grouped counts that spill reserve 128 KiB per run from a
+  process-wide 64 MiB pool before opening anonymous files in the system
+  temporary directory. Exhaustion returns `53100`. Closing the portal
+  releases the files and credits.
+  Allow separate space for filesystem overhead and recovery. These credits
+  do not measure free space or reserve blocks on the underlying volume.
 - The engine estimates four times projected journal bytes plus 512 bytes
   per entry and the heap cache. Disk checks allow for dirty pages and one
   new page. Each writer reserves 8 KiB to finish its transaction. Recovery

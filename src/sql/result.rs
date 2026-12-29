@@ -60,8 +60,14 @@ impl ResultSet {
         }
     }
 
-    pub fn sort_bytes(&self) -> u32 {
-        self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
+    pub fn workspace_bytes(&self) -> u32 {
+        let groups = match &self.rows {
+            Rows::Scan(scan) => scan.plan.as_ref().map_or(0, Plan::group_bytes),
+            Rows::View(_, plan, _) => plan.group_bytes(),
+            Rows::Join(join) => join.plan.group_bytes(),
+            _ => 0,
+        };
+        groups + self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
     }
 
     /// Capture the listener-local view after ordinary admission and binding.
@@ -184,6 +190,20 @@ impl ResultSet {
                 } else {
                     pull(buffer)?
                 };
+                // Each input step has now dropped its heap guard and page pins.
+                // Flush a sealed group directory before requesting more input.
+                if step.is_none() {
+                    match &mut self.rows {
+                        Rows::Scan(scan) => {
+                            if let Some(plan) = &mut scan.plan {
+                                plan.flush_groups()?;
+                            }
+                        }
+                        Rows::View(_, plan, _) => plan.flush_groups()?,
+                        Rows::Join(join) => join.plan.flush_groups()?,
+                        _ => unreachable!(),
+                    }
+                }
                 return Ok(self.progress(step));
             }
         }))

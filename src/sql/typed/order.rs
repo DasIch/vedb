@@ -104,9 +104,33 @@ fn compare(keys: &[SortKey], a: &Row, b: &Row) -> Ordering {
 const MAX_ROWS: usize = 1024;
 const MAX_BYTES: usize = 128 * 1024;
 
+mod spill;
+pub(super) use spill::Runs;
+
+// Leave space for the row directory, run metadata and one codec buffer.
+const PAYLOAD: usize = 80 * 1024;
+
+fn row_bytes(row: &Row) -> usize {
+    row.capacity() * size_of::<Scalar>()
+        + row
+            .iter()
+            .map(|x| match x {
+                Scalar::Text(s) => s.capacity(),
+                Scalar::Bytea(v) => v.capacity(),
+                Scalar::Numeric(n) => n.text().len() + 16,
+                _ => 0,
+            })
+            .sum::<usize>()
+}
+
 enum Sort {
     Streaming,
-    Reading { rows: Vec<Row>, free: usize },
+    Reading {
+        rows: Vec<Row>,
+        free: usize,
+        runs: Runs,
+    },
+    Merge(Runs),
     Sorted(std::vec::IntoIter<Row>),
 }
 
@@ -132,7 +156,8 @@ impl Ordered {
             } else {
                 Sort::Reading {
                     rows: vec![],
-                    free: MAX_BYTES - MAX_ROWS * size_of::<Row>(),
+                    free: PAYLOAD,
+                    runs: Runs::default(),
                 }
             },
         }
@@ -157,27 +182,20 @@ impl Ordered {
                 };
                 n
             }
-            Sort::Reading { rows, free } => {
+            Sort::Reading { rows, free, runs } => {
                 let batch = buffer.len().min(128);
                 let Some(n) = input(&mut buffer[..batch])? else {
                     return Ok(None);
                 };
                 if n != 0 {
                     for row in &mut buffer[..n] {
-                        let bytes = row.capacity() * size_of::<Scalar>()
-                            + row
-                                .iter()
-                                .map(|x| match x {
-                                    Scalar::Text(s) => s.capacity(),
-                                    Scalar::Bytea(v) => v.capacity(),
-                                    // Charge the decimal representation plus two limbs
-                                    // for the heap-decoded integer coefficient.
-                                    Scalar::Numeric(n) => n.text().len() + 16,
-                                    _ => 0,
-                                })
-                                .sum::<usize>();
+                        let bytes = row_bytes(row);
+                        if bytes > PAYLOAD {
+                            return Err(error("54000", "ORDER BY row exceeds sort budget"));
+                        }
                         if rows.len() == MAX_ROWS || bytes > *free {
-                            return Err(error("54000", "ORDER BY exceeds in-memory sort budget"));
+                            runs.write(rows, keys, self.remaining)?;
+                            *free = PAYLOAD;
                         }
                         *free -= bytes;
                         if rows.is_empty() {
@@ -187,11 +205,17 @@ impl Ordered {
                     }
                     return Ok(None);
                 }
+                if !runs.is_empty() {
+                    runs.write(rows, keys, self.remaining)?;
+                    self.sort = Sort::Merge(std::mem::take(runs));
+                    return Ok(None);
+                }
                 rows.sort_unstable_by(|a, b| compare(keys, a, b));
                 rows.truncate(self.remaining);
                 self.sort = Sort::Sorted(std::mem::take(rows).into_iter());
                 return Ok(None);
             }
+            Sort::Merge(runs) => runs.merge(keys, &mut buffer[..count])?,
             Sort::Sorted(rows) => {
                 let n = count.min(rows.len());
                 for dest in &mut buffer[..n] {
@@ -249,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_row_cap_then_rejection() {
+    fn exact_row_cap_then_spill() {
         let keys = [SortKey {
             slot: 0,
             descending: false,
@@ -273,12 +297,9 @@ mod tests {
                     break;
                 }
             }
-            if count == MAX_ROWS {
-                assert_eq!(result.unwrap(), Some(1));
-                assert_eq!(buffer[0], [Scalar::Bytea(vec![0])]);
-            } else {
-                assert_eq!(result.unwrap_err().code, "54000");
-            }
+            assert_eq!(result.unwrap(), Some(1));
+            assert_eq!(buffer[0], [Scalar::Bytea(vec![0])]);
+            assert_eq!(matches!(op.sort, Sort::Merge(_)), count > MAX_ROWS);
         }
     }
 

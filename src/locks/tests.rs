@@ -193,7 +193,9 @@ async fn schedule(extended: bool) {
         listen,
         db,
         false,
-        Arc::new(Semaphore::new(1 << 20)),
+        // The observer needs 320 KiB for grouping and 128 KiB for sorting
+        // while the holder and waiter retain their own session credits.
+        Arc::new(Semaphore::new(2 << 20)),
         None,
     ));
     let mut a = Client::connect(addr, extended).await;
