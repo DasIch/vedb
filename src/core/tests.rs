@@ -2295,6 +2295,56 @@ fn temporal_joins_keep_the_bind_zone_through_a_clock_fold() {
 }
 
 #[test]
+fn identity_descriptor_accepts_63_bytes_and_restores_the_reservation() {
+    // A single int4 field is stored as its bare name. Catalog identifiers
+    // are ASCII-only, so vary the name independently of the metadata.
+    let prefix = "!@-1/7/3/2;";
+    let definition = sql::Sequence {
+        identity: Some((0, true)),
+        start: 7,
+        step: 3,
+        cache: 2,
+    };
+    for bytes in [62, 63, 64] {
+        let name = "x".repeat(bytes - prefix.len());
+        let fields = [sql::Field {
+            name: name.clone(),
+            ty: sql::Type::Int4,
+        }];
+        let encoded = sequence::descriptor(&fields, Some(definition));
+        if bytes == 64 {
+            assert_eq!(encoded.unwrap_err().code, "54000");
+            continue;
+        }
+        let text = encoded.unwrap_or_else(|err| panic!("{bytes}-byte descriptor rejected {err:?}"));
+        assert_eq!(text, format!("{prefix}{name}"));
+        let (decoded, seq) = sequence::decode(&text).unwrap();
+        assert_eq!(decoded, fields);
+        assert_eq!(seq.identity, definition.identity);
+        assert_eq!((seq.start, seq.step, seq.cache), (7, 3, 2));
+
+        let mut core = Core::default();
+        let mut session = Session::default();
+        let ddl = format!(
+            "create table t({name} int generated always as identity (start 7 increment by 3 cache 2))"
+        );
+        step(&mut core, &mut session, &ddl).unwrap();
+        let next = format!("select nextval('t_{name}_seq')");
+        let allocate = |core: &mut Core| {
+            let mut session = Session::default();
+            // The first decision commits the reservation before issuing a value.
+            assert!(step(core, &mut session, &next).unwrap().tag.is_empty());
+            step(core, &mut session, &next).unwrap().collect_rows()
+        };
+        assert_eq!(allocate(&mut core), [7]);
+        let checkpoint = core.checkpoint(core.checkpoint_size()).unwrap();
+        let mut restored = Core::restore(core.applied, &checkpoint).unwrap();
+        // The first reservation included 10, even though only 7 was issued.
+        assert_eq!(allocate(&mut restored), [13]);
+    }
+}
+
+#[test]
 fn joins_read_identity_values_without_advancing_the_sequence() {
     let mut core = Core::default();
     let mut user = Session::default();
