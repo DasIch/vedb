@@ -20,7 +20,7 @@ pub(super) struct Versions {
 pub(super) struct Write {
     pub homes: Vec<Home>,
     pub page: Box<Page>,
-    pub remaining: Vec<Home>,
+    pub remaining: sql::Candidates,
 }
 
 impl Heap {
@@ -75,10 +75,10 @@ impl Heap {
         );
         page[9] = 0x80;
         let mut homes = Vec::new();
-        let mut remaining = Vec::new();
-        // Keep only stable handles while awaiting admission. The listener
-        // has 128 lock slots, one of which holds the relation lock.
-        let max = if request.probe { 127 } else { MAX_ROWS };
+        let mut remaining = sql::Candidates::default();
+        // The probe keeps only stable handles, bounded by the scan budget.
+        // The listener packs row locks by home page.
+        const MAX_VISITS: usize = 4096;
         let mut visit = |heap: &mut Self, home: Home| -> Result<bool, Diagnostic> {
             if !heap.visible_insert(db, home, owner, frontier, pin) {
                 return Ok(true);
@@ -133,13 +133,10 @@ impl Heap {
                     });
                 }
                 let encoded = tuple::Encoded::new(&page, &plan.output, row)?;
-                if homes.len() == max || !encoded.fits(&page) {
+                if homes.len() == MAX_ROWS || !encoded.fits(&page) {
                     return Ok(false);
                 }
                 encoded.append(&mut page);
-            }
-            if homes.len() == max {
-                return Err(limit());
             }
             homes.push(home);
             Ok(true)
@@ -147,7 +144,7 @@ impl Heap {
         if let Some(keys) = &request.candidates {
             // Validate membership before dereferencing a returned handle.
             // Appends during a wait cannot change this statement's budget.
-            for (i, &(id, slot)) in keys.iter().enumerate() {
+            for (i, &(id, slot)) in keys.as_slice().iter().enumerate() {
                 if self.tables[&table].binary_search(&id).is_err()
                     || slot >= count(&*self.pages.pin(db, id, true).map_err(storage_error)?)
                 {
@@ -157,13 +154,12 @@ impl Heap {
                     if request.update_count.is_none() || i == 0 {
                         return Err(limit());
                     }
-                    remaining.extend_from_slice(&keys[i..]);
+                    remaining = keys.skip(i);
                     break;
                 }
             }
         } else {
-            // Bound synchronous work inside the proposal gate. Large writers
-            // need a resumable execution path and multiple redo batches.
+            // Bound synchronous work inside the proposal gate.
             let pages = self.tables[&table].len();
             if pages > 64 {
                 return Err(limit());
@@ -173,7 +169,7 @@ impl Heap {
                 let id = self.tables[&table][index];
                 let n = count(&*self.pages.pin(db, id, true).map_err(storage_error)?);
                 visited += n;
-                if visited > 4096 {
+                if visited > MAX_VISITS {
                     return Err(limit());
                 }
                 for slot in 0..n {

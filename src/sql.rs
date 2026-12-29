@@ -3,7 +3,7 @@ pub(crate) mod locking;
 pub use locking::{Action, Mode};
 mod query;
 mod result;
-pub(crate) use query::Phase;
+pub(crate) use query::{Candidates, Phase};
 pub use query::{Kind, Query};
 pub use result::ResultSet;
 pub use typed::SortKey;

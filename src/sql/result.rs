@@ -4,7 +4,7 @@ use crate::core::Rows;
 
 pub struct ResultSet {
     pub(crate) update_count: usize,
-    pub(crate) candidates: Vec<(usize, usize)>,
+    pub(crate) candidates: super::Candidates,
     pub fields: Vec<Field>,
     /// Empty for unordered output. Keys refer to zero-based output slots.
     pub ordering: Vec<SortKey>,
@@ -19,7 +19,7 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
-            candidates: vec![],
+            candidates: Default::default(),
             update_count: 0,
             fields: vec![],
             ordering: vec![],
@@ -32,11 +32,15 @@ impl ResultSet {
         }
     }
     pub fn has_update_candidates(&self) -> bool {
-        !self.candidates.is_empty()
+        !self.candidates.as_slice().is_empty()
+    }
+
+    pub fn update_homes(&self) -> &[(usize, usize)] {
+        self.candidates.as_slice()
     }
 
     pub fn row_locks(&self) -> impl Iterator<Item = String> + '_ {
-        self.candidates
+        self.update_homes()
             .iter()
             .map(|(page, slot)| format!("@{page}/{slot}"))
     }
