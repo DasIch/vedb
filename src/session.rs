@@ -14,7 +14,7 @@ pub(super) async fn session(
     auth: Option<Arc<auth::Auth>>,
     locks: locks::Manager,
 ) -> io::Result<()> {
-    let Some((mut conn, database, role)) = tokio::time::timeout(
+    let Some((mut conn, database, user, role)) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         negotiate(socket, auth.as_deref()),
     )
@@ -49,7 +49,7 @@ pub(super) async fn session(
             state.authenticated(identity.role)
         };
     }
-    let result = serve(conn, &db, &mut state, pool, locks, auth).await;
+    let result = serve(conn, &db, &mut state, pool, locks, auth, user).await;
     if state.status() != b'I' {
         let _ = db.execute_in(&mut state, "ROLLBACK").await;
     }
@@ -63,15 +63,18 @@ async fn serve(
     pool: Arc<tokio::sync::Semaphore>,
     locks: locks::Manager,
     auth: Option<Arc<auth::Auth>>,
+    user: String,
 ) -> io::Result<()> {
     let (backend, key) = cancel::Backend::register()?;
     startup(&mut conn).await?;
     send(&mut conn, b'K', &key).await?;
     let mut extended =
         extended::Extended::new(locks::Locks::new(locks, backend.pid()).with_auth(auth));
+    extended.locks.register(state, user);
     let mut ready = true;
     loop {
         if ready {
+            extended.locks.idle(state);
             send(&mut conn, b'Z', &[state.status()]).await?;
             conn.flush().await?;
             ready = false;
@@ -194,6 +197,7 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
                 pool,
                 locks::Manager::default(),
                 None,
+                "postgres".into(),
             )
             .await
         });

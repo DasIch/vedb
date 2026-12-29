@@ -27,6 +27,7 @@ pub(super) enum Bound {
         Vec<sql::Field>,
         sql::typed::Plan,
     ),
+    View(sql::View, sql::typed::Plan),
     Single(sql::typed::Plan),
 }
 
@@ -138,6 +139,9 @@ impl Heap {
                 Bound::Scalar(value, alias)
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
+            Statement::View(view, select) => {
+                Bound::View(view, select.bind(request, &view.fields())?)
+            }
             Statement::Join(join) => {
                 let mut source = |span: sql::Span| -> Result<_, Diagnostic> {
                     let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;

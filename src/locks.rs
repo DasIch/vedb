@@ -64,6 +64,27 @@ impl Locks {
         query
     }
 
+    pub fn register(&self, state: &Session, user: String) {
+        self.manager
+            .graph
+            .lock()
+            .unwrap()
+            .register(self.owner, state, user);
+    }
+
+    pub fn active(&self, state: &Session, query: &Query) {
+        let (database, epoch) = state.lock_scope();
+        self.manager
+            .graph
+            .lock()
+            .unwrap()
+            .active(self.owner, Scope(database, epoch), query.text());
+    }
+
+    pub fn idle(&self, state: &Session) {
+        self.manager.graph.lock().unwrap().idle(self.owner, state);
+    }
+
     pub fn release(&mut self) {
         if self.manager.graph.lock().unwrap().release(self.owner) {
             self.manager.changes.send_replace(());
@@ -137,6 +158,7 @@ impl Locks {
     ) -> Result<ResultSet, Diagnostic> {
         let (database, epoch) = state.lock_scope();
         let scope = Scope(database, epoch);
+        self.active(state, &query);
         let mut inspect = None;
         let mut update = None;
         if state.status() != b'E' {
@@ -242,12 +264,25 @@ impl Locks {
                     .join(","),
             );
         }
+        if let Err(error) = set.observe(|view| {
+            self.manager
+                .graph
+                .lock()
+                .unwrap()
+                .snapshot(view, state, scope)
+        }) {
+            state.fail();
+            self.release();
+            return Err(error);
+        }
         Ok(set)
     }
 }
 
 impl Drop for Locks {
     fn drop(&mut self) {
-        self.release();
+        if self.manager.graph.lock().unwrap().disconnect(self.owner) {
+            self.manager.changes.send_replace(());
+        }
     }
 }

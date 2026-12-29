@@ -53,6 +53,10 @@ impl Session {
         self
     }
 
+    pub fn can_inspect(&self, role: Option<RoleId>) -> bool {
+        self.admin || self.role == role
+    }
+
     pub fn role(&self) -> Option<RoleId> {
         self.role
     }

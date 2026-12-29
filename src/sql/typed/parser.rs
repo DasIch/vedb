@@ -513,6 +513,33 @@ impl Parser<'_> {
         Ok((order, limit))
     }
 
+    fn source(&mut self) -> Result<(Option<View>, Span), Diagnostic> {
+        // Keep same-named user tables reachable via public.<name>.
+        let schema = if self.words.get(self.at + 1) == Some(&".")
+            && matches!(self.peek(), "pg_catalog" | "public")
+        {
+            self.at += 2;
+            Some(self.words[self.at - 2])
+        } else {
+            None
+        };
+        let view = match self.peek() {
+            _ if schema == Some("public") => None,
+            "pg_stat_activity" => Some(View::Activity),
+            "pg_locks" => Some(View::Locks),
+            _ if schema.is_some() => {
+                return Err(diagnostic(
+                    self.sql,
+                    &self.span(),
+                    "42P01",
+                    "unknown system view",
+                ));
+            }
+            _ => None,
+        };
+        Ok((view, self.ident()?))
+    }
+
     fn select(&mut self) -> Result<Statement, Diagnostic> {
         let projection = self.list(|p| {
             if p.take("*") {
@@ -549,9 +576,12 @@ impl Parser<'_> {
             };
             Ok(Some((target, alias)))
         })?;
+        let mut view = None;
         let analyze = self.words[0] == "explain";
         let table = if self.take("from") {
-            Some(self.ident()?)
+            let (source, table) = self.source()?;
+            view = source;
+            Some(table)
         } else {
             None
         };
@@ -570,7 +600,10 @@ impl Parser<'_> {
                     "unsupported SQL clause",
                 ));
             }
-            let right = self.ident()?;
+            let (right_view, right) = self.source()?;
+            if view.is_some() || right_view.is_some() {
+                return Err(error("0A000", "system views require separate queries"));
+            }
             let b = self
                 .alias()?
                 .unwrap_or_else(|| self.sql[right.clone()].to_ascii_lowercase());
@@ -615,16 +648,17 @@ impl Parser<'_> {
         };
         let group = self.group_by()?;
         let (order, limit) = self.order_limit()?;
-        Ok(Statement::Scan(
-            table,
-            Select {
-                projection,
-                filter,
-                order,
-                limit,
-                group,
-            },
-        ))
+        let select = Select {
+            projection,
+            filter,
+            order,
+            limit,
+            group,
+        };
+        Ok(match view {
+            Some(view) => Statement::View(view, select),
+            None => Statement::Scan(table, select),
+        })
     }
 }
 

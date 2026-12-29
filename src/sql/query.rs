@@ -68,6 +68,7 @@ impl Query {
             }
             Statement::ShowZone
             | Statement::ShowTimeout
+            | Statement::View(..)
             | Statement::Blockers(_)
             | Statement::Join(_)
             | Statement::Sequence(..)
@@ -115,6 +116,13 @@ impl Query {
         ))
     }
 
+    pub fn text(&self) -> &str {
+        &self.sql
+    }
+
+    pub fn observes_listener(&self) -> bool {
+        parse(&self.sql).is_ok_and(|s| matches!(s.statement, Statement::View(..)))
+    }
     pub fn references_relation(&self) -> bool {
         parse(&self.sql).is_ok_and(|s| {
             matches!(

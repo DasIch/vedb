@@ -54,8 +54,19 @@ impl ResultSet {
         self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
     }
 
+    /// Capture the listener-local view after ordinary admission and binding.
+    pub fn observe(
+        &mut self,
+        snapshot: impl FnOnce(super::View) -> Result<Vec<Row>, Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        if let crate::core::Rows::View(view, _, rows) = &mut self.rows {
+            *rows = snapshot(*view)?.into_iter();
+        }
+        Ok(())
+    }
+
     pub fn is_scan(&self) -> bool {
-        matches!(self.rows, Rows::Scan(_) | Rows::Join(_))
+        matches!(self.rows, Rows::View(..) | Rows::Scan(_) | Rows::Join(_))
     }
 
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
@@ -115,8 +126,25 @@ impl ResultSet {
                 self.rows = Rows::Empty;
                 1
             }
-            Rows::Scan(_) | Rows::Join(_) => {
+            Rows::View(..) | Rows::Scan(_) | Rows::Join(_) => {
                 let mut pull = |dest: &mut [Row]| match &mut self.rows {
+                    Rows::View(_, plan, rows) => {
+                        let mut n = 0;
+                        for input in rows.by_ref().take(128) {
+                            if let Some(row) = plan.consume(input)? {
+                                dest[n] = row;
+                                n += 1;
+                                if n == dest.len() {
+                                    break;
+                                }
+                            }
+                        }
+                        if n == 0 && rows.len() == 0 {
+                            plan.drain_groups(dest).map(Some)
+                        } else {
+                            Ok((n != 0).then_some(n))
+                        }
+                    }
                     Rows::Scan(scan) => scan.pull_page(dest),
                     Rows::Join(join) => join.pull(dest),
                     _ => unreachable!(),
@@ -126,6 +154,7 @@ impl ResultSet {
                     if let Some(n) = step {
                         let plan = match &self.rows {
                             Rows::Scan(scan) => scan.plan.as_ref().unwrap(),
+                            Rows::View(_, plan, _) => plan,
                             Rows::Join(join) => &join.plan,
                             _ => unreachable!(),
                         };

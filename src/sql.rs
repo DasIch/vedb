@@ -65,7 +65,48 @@ pub mod simple;
 mod temporal;
 pub(crate) use expression::Value;
 
+#[derive(Clone, Copy)]
+pub enum View {
+    Activity,
+    Locks,
+}
+
+impl View {
+    pub(crate) fn fields(self) -> Vec<Field> {
+        use Type::*;
+        let source = match self {
+            Self::Activity => "pg_stat_activity",
+            Self::Locks => "pg_locks",
+        };
+        let columns: &[(&str, Type)] = match self {
+            Self::Activity => &[
+                ("pid", Int4),
+                ("usename", Text),
+                ("state", Text),
+                ("wait_event_type", Text),
+                ("wait_event", Text),
+                ("query", Text),
+            ],
+            Self::Locks => &[
+                ("locktype", Text),
+                ("vedb_relation", Text),
+                ("pid", Int4),
+                ("mode", Text),
+                ("granted", Bool),
+            ],
+        };
+        columns
+            .iter()
+            .map(|&(name, ty)| Field {
+                name: format!("{source}.{name}"),
+                ty,
+            })
+            .collect()
+    }
+}
+
 pub(crate) enum Statement {
+    View(View, typed::Select),
     Database(Span, bool),
     Access(Access),
     Lock(Span, Mode, bool),
