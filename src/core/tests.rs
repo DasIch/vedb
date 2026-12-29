@@ -1476,9 +1476,26 @@ fn sort_limit_snapshot_and_budget() {
             .collect_rows()
             .is_empty()
     );
+    for q in [
+        "select a,a from t order by a limit 1",
+        "select a,a from t group by a order by a limit 1",
+        "select t.a,a from t group by t.a order by T.a limit 1",
+    ] {
+        assert_eq!(
+            grouped(sql(q).unwrap()).unwrap(),
+            [vec![sql::Scalar::Integer(0); 2]]
+        );
+    }
     for (q, code) in [
         ("select * from t order by a nulls bad", "42601"),
         ("select * from t order by absent", "42703"),
+        ("select a from t order by other.a", "42P01"),
+        (
+            "select count(*),count(a) from t group by a order by count",
+            "42702",
+        ),
+        ("select * from t limit -9223372036854775808", "2201W"),
+        ("select * from t limit -9223372036854775809", "22003"),
         ("select a,b as a from t order by a", "42702"),
         ("select a::text as k from t order by k", "0A000"),
         ("select * from t limit -1", "2201W"),

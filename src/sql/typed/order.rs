@@ -31,7 +31,11 @@ impl OrderBy {
             .enumerate()
             .filter(|(_, field)| self.qualifier.is_none() && field.name == name);
         let slot = if let Some((i, _)) = matches.next() {
-            if matches.next().is_some() {
+            // Repeated names are ambiguous only for different expressions.
+            if matches.any(|(j, _)| match groups {
+                Some(g) => !g.same_output(i, j),
+                None => projection[i] != projection[j],
+            }) {
                 return Err(diagnostic(
                     sql,
                     &self.name,

@@ -55,7 +55,14 @@ def run(target, seed, postgres):
             q = f"select id,v as k from t where id>=1 order by k {direction} {nulls}, id desc {limit}"
             yield sql(q)
             yield q, observe(conn.exec_params(q.encode(), [], result_format=1))
-        for suffix in ["limit -1", "limit", "order by missing", "order by v nulls bad",
+        for q in ["select v,v from t order by v", "select v,v from t group by v order by v",
+                  "select v from t order by t.v", "select v from t order by missing.v",
+                  "select t.v,t.v from t group by t.v order by t.v",
+                  "select v,id as v from t order by v",
+                  "select count(*),count(*) from t group by v order by count",
+                  "select count(v),count(*) from t group by v order by count"]:
+            yield sql(q)
+        for suffix in ["limit -9223372036854775808", "limit -9223372036854775809", "limit -1", "limit", "order by missing", "order by v nulls bad",
                        "order by v asc desc", "limit 9223372036854775808"]:
             yield sql(f"select v from t {suffix}")
         yield sql("create table prices(amount numeric, id int)")

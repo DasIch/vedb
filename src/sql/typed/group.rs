@@ -5,6 +5,7 @@ use super::*;
 const LIMIT: usize = 128;
 const KEY_BYTES: usize = 32 * 1024;
 
+#[derive(PartialEq)]
 enum Output {
     Key,
     Count(Option<usize>),
@@ -74,6 +75,10 @@ impl Groups {
         }
         self.output.push(output);
         Ok(field)
+    }
+
+    pub(super) fn same_output(&self, a: usize, b: usize) -> bool {
+        self.output[a] == self.output[b]
     }
 
     pub(super) fn key_output(&self, slot: usize) -> Result<usize, Diagnostic> {

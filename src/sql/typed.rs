@@ -18,6 +18,7 @@ pub(crate) fn identifier(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'$'))
 }
 
+#[derive(PartialEq)]
 pub(crate) enum Op {
     Arithmetic(u8),
     Round,
@@ -107,6 +108,7 @@ pub(crate) struct Select {
     limit: usize,
 }
 
+#[derive(PartialEq)]
 enum Bound {
     Literal(Scalar),
     Slot(usize),
@@ -549,14 +551,15 @@ impl Select {
                 if let [field] = fields
                     && field.ty == Type::Int4
                     && matches!(
-                        (&expr, field.name.as_str()),
+                        (&expr, field.name.rsplit('.').next().unwrap()),
                         (Expr::Literal(Scalar::Bool(true), _), "true")
                             | (Expr::Literal(Scalar::Bool(false), _), "false")
                             | (Expr::Literal(Scalar::Null, _), "null")
                     )
                 {
                     output.push(Field {
-                        name: alias.unwrap_or_else(|| field.name.clone()),
+                        name: alias
+                            .unwrap_or_else(|| field.name.rsplit('.').next().unwrap().into()),
                         ty: field.ty,
                     });
                     projection.push(Bound::Slot(0));
@@ -588,11 +591,6 @@ impl Select {
                     .coerce(Type::Bool, false, request.zone)
             })
             .transpose()?;
-        if !matches!(request.phase, Phase::Describe) {
-            for expr in projection.iter_mut().chain(&mut filter) {
-                expr.fold()?;
-            }
-        }
         let order = self
             .order
             .into_iter()
@@ -606,6 +604,11 @@ impl Select {
                 )
             })
             .collect::<Result<_, _>>()?;
+        if !matches!(request.phase, Phase::Describe) {
+            for expr in projection.iter_mut().chain(&mut filter) {
+                expr.fold()?;
+            }
+        }
         Ok(Plan {
             order,
             limit: self.limit,

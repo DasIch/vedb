@@ -492,12 +492,18 @@ impl Parser<'_> {
             {
                 return Err(self.syntax());
             }
-            let count = self
-                .peek()
+            let signed;
+            let literal = if negative {
+                signed = format!("-{}", self.peek());
+                &signed
+            } else {
+                self.peek()
+            };
+            let count = literal
                 .parse::<i64>()
                 .map_err(|_| error("22003", "LIMIT out of range"))?;
             self.at += 1;
-            if negative && count != 0 {
+            if count < 0 {
                 return Err(error("2201W", "LIMIT must not be negative"));
             }
             usize::try_from(count).unwrap_or(usize::MAX)
