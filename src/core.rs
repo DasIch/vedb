@@ -100,6 +100,7 @@ pub(crate) struct Core {
     pub(crate) catalog_active: bool,
     pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
+    pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
     pub(crate) access_active: bool,
@@ -208,6 +209,7 @@ impl Core {
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
         let numeric = command.numeric();
         let updated = matches!(command, Command::Update(..));
+        let temporal = command.temporal();
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let namespace = matches!(command, Command::Database(..));
@@ -224,6 +226,7 @@ impl Core {
         self.catalog_active |= catalog;
         self.numeric_active |= numeric;
         self.update_active |= updated;
+        self.temporal_active |= temporal;
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
@@ -376,6 +379,11 @@ impl Heap {
                 proposal: None,
             };
         }
+        let mut request = request;
+        request.zone = current
+            .local_zone
+            .or(current.pending_zone)
+            .unwrap_or(current.zone);
         let result = sql::parse(&request.sql)
             .and_then(|syntax| self.bind(current, &request, syntax))
             .map(|statement| self.plan(core, current, statement, &request, index));
