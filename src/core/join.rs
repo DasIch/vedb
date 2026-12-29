@@ -152,7 +152,7 @@ impl Join {
                 self.report = Some(0);
                 return Ok(None);
             }
-            return Ok(Some(0));
+            return self.plan.drain_groups(buffer).map(Some);
         }
         self.actual[next] = self.actual[next].saturating_add(1);
         let mut row = std::mem::take(&mut buffer[0]);

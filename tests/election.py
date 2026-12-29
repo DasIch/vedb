@@ -147,8 +147,11 @@ def lagging_replica(leader, follower):
     check_database(endpoint)
     show = "show vedb_applied_index"
     read = "select * from lag"
+    grouped = "select k, count(*), count(v) from counts group by k"
+    inserts = [f"insert into counts values ({row})" for row in ("1,4", "1,NULL", "NULL,7")] * 2
     assert sql(replicas[leader], show).returncode != 0
-    sql(ports[leader], "create table lag(v int)", "insert into lag values (1)").check_returncode()
+    sql(ports[leader], "create table counts(k int,v int)",
+        "create table lag(v int)", "insert into lag values (1)").check_returncode()
     args = ["psql", "-d", "postgres", "-XAtq", "-h", HOST, "-p", str(endpoint)]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, env=dict(os.environ, PGSSLMODE="disable",
@@ -176,11 +179,14 @@ def lagging_replica(leader, follower):
 
         try:
             wait_for("1\n")
+            assert query(grouped) == "END 00000\n"
             pause = Path(root) / str(follower) / "pause"
             pause.touch()
             before = query(show)
             sql(ports[leader], "begin", "insert into lag values (2)",
-                "insert into lag values (3)", "commit").check_returncode()
+                "insert into lag values (3)", *inserts, "commit").check_returncode()
+            assert sorted(sql(ports[leader], grouped).stdout.splitlines()) == ["1|4|2", "|2|2"]
+            assert query(grouped) == "END 00000\n"
             assert sql(ports[leader], read).stdout == "1\n2\n3\n"
             assert query(read) == "1\nEND 00000\n"
             assert query(show) == before
@@ -190,6 +196,7 @@ def lagging_replica(leader, follower):
             assert query("rollback") == "END 00000\n"
             pause.unlink()
             wait_for("1\n2\n3\n")
+            assert sorted(query(grouped).splitlines()) == ["1|4|2", "END 00000", "|2|2"]
             assert int(query(show).split()[0]) > int(before.split()[0])
         finally:
             client.terminate()

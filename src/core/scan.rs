@@ -66,7 +66,7 @@ impl Scan {
                 }
                 let (_, p) = pinned.as_ref().unwrap();
                 let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
-                let row = if let Some(plan) = &self.plan {
+                let row = if let Some(plan) = &mut self.plan {
                     let Some(projected) = plan.project(&row)? else {
                         continue;
                     };
@@ -84,6 +84,12 @@ impl Scan {
                 self.page += 1;
                 self.slot = 0;
             }
+        }
+        if written == 0
+            && self.page == self.pages
+            && let Some(plan) = &mut self.plan
+        {
+            return plan.drain_groups(buffer).map(Some);
         }
         Ok((written != 0 || self.page == self.pages).then_some(written))
     }

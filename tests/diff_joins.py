@@ -9,15 +9,15 @@ from visibility import servers
 from wire import packet
 
 
-def portal(conn, query):
+def portal(conn, query, name=b"scan"):
     # libpq has no Execute(maxRows) entry point. Use the negotiated socket.
-    assert conn.prepare(b"scan", query).status == pq.ExecStatus.COMMAND_OK
+    assert conn.prepare(name, query).status == pq.ExecStatus.COMMAND_OK
     assert conn.exec_(b"begin").command_status == b"BEGIN"
     rows = []
     with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(4)
         with sock.makefile("rb") as stream:
-            sock.sendall(packet(b"B", b"p\0scan\0" + bytes(6)))
+            sock.sendall(packet(b"B", b"p\0" + name + bytes(7)))
             while True:
                 sock.sendall(packet(b"E", b"p\0" + struct.pack("!i", 1)) + packet(b"H"))
                 while True:
@@ -95,10 +95,17 @@ def run(target, pg):
                         assert len(rows) == 4 and all(r[0] is not None for r in rows)
                     if case == 4 and not binary and order.startswith("a"):
                         assert portal(conn, query) == bag
-                        # Check inputs for the follow-on grouping and ordering operators.
+                        grouped = b"select a.k,count(*),count(b.v) from a join b on a.k=b.k group by a.k"
+                        assert portal(conn, grouped, b"counts") == {
+                            (b"1", b"4", b"2"): 1, (b"2", b"1", b"1"): 1}
                         assert Counter((k, v) for k, _, v in rows) == {
                             (b"1", b"4"): 2, (b"1", None): 2, (b"2", b"7"): 1}
                     yield case, order, binary, meta, bag
+                    grouped = f"select a.k,count(*),count(b.v) from {order} on b.k=a.k group by a.k".encode()
+                    counts = conn.exec_params(grouped, [], result_format=int(binary))
+                    assert counts.status == pq.ExecStatus.TUPLES_OK, counts.error_message
+                    *fields, groups = observe(counts)
+                    yield case, order, binary, fields, Counter(map(tuple, groups))
                 if not pg:
                     report = conn.exec_(b"explain analyze " + query)
                     lines = [report.get_value(i, 0).decode() for i in range(report.ntuples)]

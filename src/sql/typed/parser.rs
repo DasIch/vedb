@@ -321,8 +321,11 @@ impl Parser<'_> {
                 return Err(error("0A000", "unsupported SQL clause"));
             }
         }
-        // PostgreSQL 18 ColId excludes reserved and type/function keywords
-        // for unquoted relation aliases, even with an explicit AS.
+        Ok(Some(self.sql[self.col_id()?].to_ascii_lowercase()))
+    }
+
+    fn col_id(&mut self) -> Result<Span, Diagnostic> {
+        // PostgreSQL 18 ColId excludes reserved and type/function keywords.
         const RESERVED: &[&str] = &[
             "all",
             "analyse",
@@ -429,7 +432,24 @@ impl Parser<'_> {
         if RESERVED.binary_search(&self.peek()).is_ok() {
             return Err(self.syntax());
         }
-        Ok(Some(self.sql[self.ident()?].to_ascii_lowercase()))
+        self.ident()
+    }
+
+    fn column_name(&mut self) -> Result<Column, Diagnostic> {
+        let name = self.col_id()?;
+        if self.take(".") {
+            Ok((Some(name), self.ident()?))
+        } else {
+            Ok((None, name))
+        }
+    }
+
+    fn group_by(&mut self) -> Result<Option<Column>, Diagnostic> {
+        if !self.take("group") {
+            return Ok(None);
+        }
+        self.require("by")?;
+        self.column_name().map(Some)
     }
 
     fn select(&mut self) -> Result<Statement, Diagnostic> {
@@ -437,7 +457,21 @@ impl Parser<'_> {
             if p.take("*") {
                 return Ok(None);
             }
-            let expr = p.expr(0, 0)?;
+            let target = if p.peek() == "count" && p.words.get(p.at + 1) == Some(&"(") {
+                p.at += 2;
+                let column = if p.take("*") {
+                    None
+                } else {
+                    if matches!(p.peek(), "null" | "true" | "false") {
+                        return Err(error("0A000", "count requires a column or *"));
+                    }
+                    Some(p.column_name()?)
+                };
+                p.require(")")?;
+                Target::Count(column)
+            } else {
+                Target::Value(p.expr(0, 0)?)
+            };
             let alias = if p.take("as") {
                 if p.peek().starts_with('"') {
                     let r = p.span();
@@ -452,7 +486,7 @@ impl Parser<'_> {
             } else {
                 None
             };
-            Ok(Some((expr, alias)))
+            Ok(Some((target, alias)))
         })?;
         let analyze = self.words[0] == "explain";
         let table = if self.take("from") {
@@ -461,7 +495,7 @@ impl Parser<'_> {
             None
         };
         if let Some(left) = table.as_ref()
-            && !matches!(self.peek(), "" | "where")
+            && !matches!(self.peek(), "" | "where" | "group")
         {
             let a = self
                 .alias()?
@@ -488,11 +522,19 @@ impl Parser<'_> {
             } else {
                 None
             };
+            let group = self.group_by()?;
+            if analyze && group.is_some() {
+                return Err(error("0A000", "EXPLAIN ANALYZE does not support grouping"));
+            }
             return Ok(Statement::Join(Box::new(Join {
                 tables: [left.clone(), right],
                 aliases: [a, b],
                 keys: [*x, *y],
-                select: Select { projection, filter },
+                select: Select {
+                    projection,
+                    filter,
+                    group,
+                },
                 analyze,
             })));
         }
@@ -504,7 +546,15 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Statement::Scan(table, Select { projection, filter }))
+        let group = self.group_by()?;
+        Ok(Statement::Scan(
+            table,
+            Select {
+                projection,
+                filter,
+                group,
+            },
+        ))
     }
 }
 
