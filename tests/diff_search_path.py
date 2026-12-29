@@ -33,6 +33,10 @@ def run(target):
                            "PG_CATALOG . ABS(-3::bigint), pg_catalog.round(1.25::numeric, 1)") == (
                 (21, 20, 1700), [(b"2", b"3", b"1.3")])
             assert observe(conn, "select pg_catalog.generate_series(null, null)") == (b"42725", b"8")
+            for args in ("1.25::numeric,1.5::numeric", "true,1", "1,2::bigint"):
+                assert observe(conn, f"select pg_catalog.round({args})") == (b"42883", b"8")
+            assert observe(conn, "select pg_catalog.round(1.25::numeric,1::smallint)") == (
+                (1700,), [(b"1.3",)])
             assert observe(conn, "select pg_catalog.abs(true)") == (b"42883", b"8")
             assert observe(conn, "select generate_series(null, null)") == (b"42725", b"8")
 
