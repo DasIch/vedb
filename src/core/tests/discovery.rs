@@ -279,3 +279,21 @@ fn column_type_names_and_snapshot_budget() {
         ["t"]
     );
 }
+
+#[test]
+fn discovery_order_prefers_output_alias_unless_qualified() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for q in ["create table z(v int)", "create table a(v int)"] {
+        step(&mut core, &mut user, q).unwrap();
+    }
+    for (key, expected) in [("oid", ["a", "z"]), ("c.oid", ["z", "a"])] {
+        let q = format!("select relname as oid from pg_class c order by {key}");
+        let mut set = step(&mut core, &mut user, &q).unwrap();
+        let mut rows = [vec![], vec![]];
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(2));
+        assert_eq!(rows.map(|row| row[0].text()), expected);
+    }
+    let q = "select relname as oid,oid from pg_class order by oid";
+    assert_eq!(step(&mut core, &mut user, q).err().unwrap().code, "42702");
+}

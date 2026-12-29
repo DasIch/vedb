@@ -363,7 +363,30 @@ impl Parser<'_> {
         }
         if self.take("order") {
             self.require("by")?;
-            plan.order = Some(resolve(self.column_name()?)?);
+            let column = self.column_name()?;
+            // Unqualified ORDER BY names prefer the output list. Repeated
+            // aliases are legal only when they denote the same expression.
+            let mut output = None;
+            if column.0.is_none() {
+                for (field, &slot) in plan.fields.iter().zip(&plan.projection) {
+                    if field.name.eq_ignore_ascii_case(&sql[column.1.clone()]) {
+                        let key = (slot, field.ty);
+                        if output.is_some_and(|previous| previous != key) {
+                            return Err(diagnostic(
+                                sql,
+                                &column.1,
+                                "42702",
+                                "ambiguous ORDER BY column",
+                            ));
+                        }
+                        output = Some(key);
+                    }
+                }
+            }
+            plan.order = Some(match output {
+                Some((slot, _)) => slot,
+                None => resolve(column)?,
+            });
             self.take("asc");
         }
         Ok(Some(Statement::Metadata(Box::new(plan))))

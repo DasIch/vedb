@@ -56,12 +56,22 @@ def schedule(target, driver):
                         else:
                             yield value
 
+        assert run(peer, "CREATE TABLE a(v integer)") == b"CREATE TABLE"
+        query = "SELECT relname AS oid FROM pg_class c WHERE relnamespace=2200 ORDER BY "
+        for key, names in (("oid", [b"a", b"discovery"]), ("c.oid", [b"discovery", b"a"])):
+            result = peer.exec_((query + key).encode())
+            assert [result.get_value(i, 0) for i in range(result.ntuples)] == names
         yield from check(peer, "discovery")
         for end in ("ROLLBACK", "COMMIT"):
             assert run(writer, "BEGIN") == b"BEGIN"
             assert run(writer, "ALTER TABLE discovery RENAME TO renamed") == b"ALTER TABLE"
             yield from check(writer, "renamed")
-            yield from check(peer, "discovery")
+            assert run(peer, "CREATE TABLE a(v integer)") == b"CREATE TABLE"
+        query = "SELECT relname AS oid FROM pg_class c WHERE relnamespace=2200 ORDER BY "
+        for key, names in (("oid", [b"a", b"discovery"]), ("c.oid", [b"discovery", b"a"])):
+            result = peer.exec_((query + key).encode())
+            assert [result.get_value(i, 0) for i in range(result.ntuples)] == names
+        yield from check(peer, "discovery")
             assert run(writer, end) == end.encode()
             yield from check(peer, "renamed" if end == "COMMIT" else "discovery")
 
