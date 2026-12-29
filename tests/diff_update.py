@@ -2,8 +2,9 @@
 import random
 import socket
 import struct
-from diff_locks import finish, run, send, session, wait_for
-from visibility import servers
+import pytest
+
+from sessions import finish, run, send, session, wait_for
 from wire import packet
 
 
@@ -103,14 +104,23 @@ def repeatable_batches(target):
         check(reader, 100)
 
 
-if __name__ == "__main__":
-    with servers() as targets:
-        for pg, vedb in zip(*(generated(t) for t in targets), strict=True):
-            assert pg == vedb, (pg, vedb)
-        for i, target in enumerate(targets):
-            for extended in [False, True]:
-                for isolation in ["COMMITTED", "UNCOMMITTED"]:
-                    for outcome in ["COMMIT", "ROLLBACK"]:
-                        schedule(target, i == 0, extended, isolation, outcome)
-            repeatable_batches(target)
-            portal(target)
+def test_generated_updates(targets):
+    for pg, vedb in zip(*(generated(t) for t in targets), strict=True):
+        assert pg == vedb
+
+
+@pytest.mark.parametrize("isolation", ["COMMITTED", "UNCOMMITTED"])
+@pytest.mark.parametrize("outcome", ["COMMIT", "ROLLBACK"])
+def test_update_after_wait(targets, extended, isolation, outcome):
+    for i, target in enumerate(targets):
+        schedule(target, i == 0, extended, isolation, outcome)
+
+
+def test_repeatable_batches(targets):
+    for target in targets:
+        repeatable_batches(target)
+
+
+def test_suspended_portal(targets):
+    for target in targets:
+        portal(target)

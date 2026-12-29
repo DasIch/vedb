@@ -1,8 +1,7 @@
 """Compare every simple-query response and the final ReadyForQuery via libpq."""
 import random
 
-from diff_locks import session, run, wait_for
-from visibility import servers
+from sessions import session, run, wait_for
 from psycopg import pq
 
 
@@ -84,7 +83,7 @@ def check(target, pg):
             yield seed, batch(c, "ROLLBACK; SELECT * FROM t")
 
 
-if __name__ == "__main__":
-    with servers() as (postgres, vedb):
-        for expected, actual in zip(check(postgres, True), check(vedb, False), strict=True):
-            assert actual == expected, (expected, actual)
+def test_batches(targets):
+    postgres, vedb = targets
+    for expected, actual in zip(check(postgres, True), check(vedb, False), strict=True):
+        assert actual == expected, (expected, actual)

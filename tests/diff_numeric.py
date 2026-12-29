@@ -6,9 +6,7 @@ import tempfile
 from contextlib import contextmanager
 
 from psycopg import pq
-from diff_typed import observe
-from diff_expressions import check
-from visibility import servers
+from comparison import check, observe
 
 
 @contextmanager
@@ -72,6 +70,7 @@ def run(pg, data):
                 assert compare(pg, db, query, binary) is None
 
 
-if __name__ == "__main__":
-    with servers() as (target, _), connection(target) as pg, tempfile.TemporaryDirectory() as data:
+def test_numeric(targets):
+    target, _ = targets
+    with connection(target) as pg, tempfile.TemporaryDirectory() as data:
         run(pg, data)

@@ -5,15 +5,13 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 
 from psycopg import pq
-from visibility import servers
+from deploy.kubernetes import routes
+from servers import servers
 
 ROOT = Path.cwd()
-sys.path.insert(0, str(ROOT / "deploy/kubernetes"))
-import routes
 
 BINARY = ROOT / "target/debug/vedb"
 NAMES = routes.NAMES
@@ -139,17 +137,20 @@ def exercise():
             conn.finish()
 
 
-verifier = credentials()
-with tempfile.TemporaryDirectory() as work:
-    os.chdir(work)
+def test_routes(tmp_path, monkeypatch):
+    global ports, voters, pods
+    verifier = credentials()
+    monkeypatch.chdir(tmp_path)
     subprocess.run([sys.executable, ROOT / "tests/peer_tls.py", "credentials"], check=True)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
                     "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
                     "-subj", "/CN=vedb", "-addext", "subjectAltName=DNS:vedb,DNS:vedb-repl",
                     "-keyout", "sql.key", "-out", "sql.pem"], capture_output=True, check=True)
     Path("roles").write_bytes(b"VEDB-SQL-1 42\n1 router " + verifier + b"\n")
-    os.environ.update(PGHOST="vedb", PGUSER="router", PGPASSWORD="test", PGSSLMODE="verify-full",
-                      PGCHANNELBINDING="require", PGSSLROOTCERT="sql.pem", PGGSSENCMODE="disable")
+    environment = dict(PGHOST="vedb", PGUSER="router", PGPASSWORD="test", PGSSLMODE="verify-full",
+                       PGCHANNELBINDING="require", PGSSLROOTCERT="sql.pem", PGGSSENCMODE="disable")
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
     with ExitStack() as stack:
         ports = {(name, port): stack.enter_context(socket.create_server(("127.0.0.1", 0))).getsockname()[1]
                  for name in NAMES for port in (PRIMARY, REPLICA, 5600)}

@@ -1,7 +1,7 @@
 """Small PG18 oracle for relation shadowing, casts and overload ambiguity."""
-from diff_locks import session
+from discovery import DRIVER
+from sessions import session
 from psycopg import pq
-from visibility import servers
 
 
 def observe(conn, sql):
@@ -62,7 +62,6 @@ def transactional(target):
 
 
 def discovery(target):
-    from discovery import DRIVER
     with session(target) as conn:
         identities = {}
         for schema in ("east", "west", "east"):
@@ -83,9 +82,8 @@ def discovery(target):
         assert observe(conn, query)[1] == [(s, b"t") for s in (b"east", b"fresh", b"west")]
 
 
-if __name__ == "__main__":
-    with servers() as targets:
-        for target in targets:
-            run(target)
-            transactional(target)
-            discovery(target)
+def test_search_path(targets):
+    for target in targets:
+        run(target)
+        transactional(target)
+        discovery(target)

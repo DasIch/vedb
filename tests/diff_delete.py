@@ -1,6 +1,7 @@
 """Compare DELETE command tags and rechecks after waiting for another writer."""
-from diff_locks import finish, run, send, session, wait_for
-from visibility import servers
+import pytest
+
+from sessions import finish, run, send, session, wait_for
 
 
 def recheck(target, pg, extended, outcome):
@@ -38,10 +39,12 @@ def batches(target):
         assert run(reader, "DELETE FROM t WHERE k=69") == b"40001"
 
 
-if __name__ == "__main__":
-    with servers() as targets:
-        for i, target in enumerate(targets):
-            for extended in [False, True]:
-                for outcome in ["COMMIT", "ROLLBACK"]:
-                    recheck(target, i == 0, extended, outcome)
-            batches(target)
+@pytest.mark.parametrize("outcome", ["COMMIT", "ROLLBACK"])
+def test_delete_recheck(targets, extended, outcome):
+    for i, target in enumerate(targets):
+        recheck(target, i == 0, extended, outcome)
+
+
+def test_delete_batches(targets):
+    for target in targets:
+        batches(target)

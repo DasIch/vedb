@@ -164,7 +164,7 @@ without the bind override require equivalent network plumbing.
 
 Run `kubeconform -strict -summary *.yaml` and `python3 -B test.py` with
 PyYAML here. From the repository root build VEDB and run
-`python3 -B tests/diff_routes.py` with the visibility suite prerequisites.
+`python -m pytest tests/diff_routes.py` with the visibility suite prerequisites.
 That drill uses a simulated Pod API and three real authenticated voter
 processes. It exercises paused replay, delayed labels, transfer, restart
 and learner replacement. It cannot validate scheduling, CSI or kube-proxy.
