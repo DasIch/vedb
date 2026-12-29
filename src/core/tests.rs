@@ -2363,7 +2363,14 @@ fn nullable_group_batches_flush_partial_buffers_without_early_yields() {
     assert_eq!(result.pull_rows(&mut buffer).unwrap(), Some(0));
     assert_eq!(grouped(run(query)).unwrap(), expected);
     assert_eq!(
-        grouped(run("select k,count(*) from t where v>0 group by k")).unwrap(),
+        grouped(run(
+            "select k,count(*) from t where v>0 and (k=1 or k=2) group by k"
+        ))
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        grouped(run("select k,count(*) from t where v+0>0 group by k")).unwrap(),
         expected
     );
 }

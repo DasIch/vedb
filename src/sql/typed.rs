@@ -448,6 +448,21 @@ impl Expr {
 }
 
 impl Bound {
+    // Moving a filter ahead of earlier aggregate updates must not change
+    // which error is observed first. Keep casts and arithmetic scalar.
+    fn batch_safe(&self) -> bool {
+        match self {
+            Self::Slot(_) | Self::Literal(_) => true,
+            Self::Is(child, ..) | Self::Not(child) => child.batch_safe(),
+            Self::Binary(
+                Op::And | Op::Or | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge,
+                a,
+                b,
+            ) => a.batch_safe() && b.batch_safe(),
+            _ => false,
+        }
+    }
+
     // Fold constants before opening a scan, even for empty tables. Dead
     // AND/OR arms are skipped in the same order as during row evaluation.
     fn fold(&mut self) -> Result<bool, Diagnostic> {
@@ -752,11 +767,7 @@ impl Plan {
     pub(crate) fn batch_groups(&self) -> bool {
         self.groups.is_some()
             && self.limit != 0
-            && match &self.filter {
-                None | Some(Bound::Slot(_) | Bound::Literal(_)) => true,
-                Some(Bound::Is(value, _, _)) => matches!(**value, Bound::Slot(_)),
-                _ => false,
-            }
+            && self.filter.as_ref().is_none_or(Bound::batch_safe)
     }
 
     pub(crate) fn consume_groups(&mut self, rows: &mut [Row]) -> Result<(), Diagnostic> {
