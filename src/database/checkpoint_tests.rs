@@ -97,6 +97,51 @@ fn checkpoint_preserves_writer_until_suffix_commit() {
 }
 
 #[test]
+fn sequence_restart_requires_an_aligned_endpoint() {
+    use sha2::{Digest, Sha256};
+
+    let next = "select nextval('s')";
+    for start in [1_i32, -1] {
+        for damage in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut db = Database::open(path).unwrap();
+            db.execute(&format!(
+                "create sequence s start {start} increment by {} cache 1",
+                5 * start
+            ))
+            .unwrap();
+            for value in [start, 6 * start, 11 * start] {
+                assert_eq!(db.execute(next).unwrap().collect_rows(), [value]);
+            }
+            publish(&db, None).unwrap();
+            let size = db.node.lock().unwrap().core.checkpoint_size() as usize;
+            drop(db);
+
+            if damage {
+                let name = path.join("checkpoint.v1");
+                let mut bytes = fs::read(&name).unwrap();
+                let (payload, digest) = bytes.split_last_chunk_mut::<32>().unwrap();
+                // VES1, count, database, relation, present flag, then the endpoint.
+                let (_, core) = payload.split_at_mut(payload.len() - size);
+                assert_eq!(&core[..4], b"VES1");
+                assert_eq!(&core[29..37], &i64::from(11 * start).to_le_bytes());
+                core[29..37].copy_from_slice(&i64::from(12 * start).to_le_bytes());
+                digest.copy_from_slice(&Sha256::digest(payload));
+                fs::write(name, bytes).unwrap();
+                let error = Database::open(path)
+                    .err()
+                    .expect("restarted with an off-step sequence endpoint");
+                assert_eq!(error.to_string(), "invalid sequence high water mark");
+            } else {
+                let mut db = Database::open(path).unwrap();
+                assert_eq!(db.execute(next).unwrap().collect_rows(), [16 * start]);
+            }
+        }
+    }
+}
+
+#[test]
 fn reject_torn_damaged_and_foreign_checkpoints() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
