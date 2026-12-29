@@ -32,7 +32,24 @@ impl Heap {
                     | Bound::Catalog(..)
             )
         {
-            snapshot = Some(self.pin_snapshot(core));
+            snapshot = self.pin_snapshot(core);
+            if snapshot.is_none() {
+                return Decision {
+                    session: Session {
+                        state: State::Failed(session.writer()),
+                        snapshot: None,
+                        lease: current.lease.clone(),
+                        values: current.values.clone(),
+                        ..*current
+                    },
+                    reply: Err(Diagnostic {
+                        code: "53300",
+                        message: "snapshot budget exhausted",
+                        position: 0,
+                    }),
+                    proposal: None,
+                };
+            }
         }
         let success = |state, result, proposal| Decision {
             session: Session {

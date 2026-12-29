@@ -200,6 +200,8 @@ if __name__ == "__main__":
         check(targets, "reverse", reverse_commit())
         for index, trace in enumerate(small_schedules()):
             check(targets, f"small{index}", trace)
+            check(targets, f"pinned{index}", [(who, RR if query == BEGIN else query)
+                                               for who, query in trace])
         for seed in map(int, sys.argv[1:]) if sys.argv[1:] else range(32):
             print(f"seed={seed}", flush=True)
             check(targets, seed)

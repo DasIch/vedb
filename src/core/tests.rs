@@ -2486,3 +2486,40 @@ fn repeatable_read_retains_old_versions_and_own_commands() {
     step(&mut core, &mut r, "rollback").unwrap();
     assert_eq!(rows(&core, &r), [2, 3, 5]);
 }
+
+#[test]
+fn repeatable_snapshot_budget_returns_on_disconnect() {
+    let mut core = Core::default();
+    let mut readers = Vec::new();
+    for _ in 0..128 {
+        let mut reader = Session::default();
+        step(
+            &mut core,
+            &mut reader,
+            "begin isolation level repeatable read",
+        )
+        .unwrap();
+        step(&mut core, &mut reader, "select 1").unwrap();
+        readers.push(reader);
+    }
+    let mut next = Session::default();
+    step(
+        &mut core,
+        &mut next,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    assert_eq!(
+        step(&mut core, &mut next, "select 1").err().unwrap().code,
+        "53300"
+    );
+    step(&mut core, &mut next, "rollback").unwrap();
+    readers.pop();
+    step(
+        &mut core,
+        &mut next,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    step(&mut core, &mut next, "select 1").unwrap();
+}

@@ -7,7 +7,7 @@ pub(super) struct Snapshot {
     heap: Weak<Mutex<Heap>>,
     pub frontier: u64,
     pages: usize,
-    bounds: Mutex<BTreeMap<usize, usize>>,
+    bounds: Mutex<Vec<u16>>,
 }
 
 impl Snapshot {
@@ -21,22 +21,39 @@ impl Snapshot {
                 .bounds
                 .lock()
                 .unwrap()
-                .get(&page)
-                .is_none_or(|&end| slot < end)
+                .get(page)
+                .is_some_and(|&end| slot < usize::from(end))
     }
 }
 
 impl Heap {
-    pub(super) fn pin_snapshot(&mut self, core: &Core) -> Arc<Snapshot> {
+    pub(super) fn pin_snapshot(&mut self, core: &Core) -> Option<Arc<Snapshot>> {
+        // Reserve every watermark up front. Applying a committed append must
+        // never allocate per reader or depend on local admission success.
+        const PIN_LIMIT: usize = 128;
+        const WATERMARKS: usize = 4 * 1024 * 1024; // 8 MiB per heap
+        self.snapshots.retain(|p| p.strong_count() != 0);
+        let used: usize = self
+            .snapshots
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|p| p.pages)
+            .sum();
+        let pages = self.pages.len();
+        if self.snapshots.len() >= PIN_LIMIT || pages > WATERMARKS - used {
+            return None;
+        }
+        let mut bounds = Vec::new();
+        bounds.try_reserve_exact(pages).ok()?;
+        bounds.resize(pages, u16::MAX);
         let pin = Arc::new(Snapshot {
             heap: Arc::downgrade(&core.heap),
             frontier: core.applied,
-            pages: self.pages.len(),
-            bounds: Default::default(),
+            pages,
+            bounds: Mutex::new(bounds),
         });
-        self.snapshots.retain(|p| p.strong_count() != 0);
         self.snapshots.push(Arc::downgrade(&pin));
-        pin
+        Some(pin)
     }
 
     // Autocommit inserts have no writer and overwrite the page LSN.
@@ -47,7 +64,9 @@ impl Heap {
                 return false;
             };
             if page < pin.pages {
-                pin.bounds.lock().unwrap().entry(page).or_insert(slot);
+                let mut bounds = pin.bounds.lock().unwrap();
+                // A slot fits in a 4 KiB page.
+                bounds[page] = bounds[page].min(slot as u16);
             }
             true
         });
