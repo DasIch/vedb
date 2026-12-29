@@ -55,6 +55,11 @@ at startup. Enable [journal recycling](docs/server.md#journal-recycling) to recl
 
 ## Contributing
 
+Use the [ubiquitous language and UML diagram](docs/domain.md) when describing VEDB.
+When domain terms, meanings or relationships change, update both the glossary
+and diagram in the same change. Highlight each new term and its definition
+under **New domain definitions** in the PR description, including drafts.
+
 See the [design decisions](docs/adr/README.md) for architectural context.
 Run `./scripts/check` before submitting changes. It needs rustfmt, Clippy,
 OpenSSL, Python 3 and `psql`. See the [testing guide](docs/testing.md) for

@@ -9,6 +9,10 @@ Adapted from [Matt Pocock's PR workflow](https://github.com/mattpocock/skills/bl
 
 Resolve the target branch and exact commits to publish. Record the remote head or branch absence. Check for an existing PR for the proposed branch and target. Reuse an existing PR for authorized updates. Inspect the proposed diff for unrelated files and secrets.
 
+Check the diff against the [ubiquitous language](../../../docs/domain.md).
+For added, renamed, redefined or retired concepts and changed relationships,
+verify that both the glossary and UML diagram reflect the change.
+
 ## 2. Review
 
 Run the [code review](../code-review/SKILL.md) on the intended target and committed head, including for drafts. Resolve findings within scope and repeat the review after changes. If the review cannot reach **Ready**, report the remaining issues and stop before publication.
@@ -34,6 +38,12 @@ Verify the published target, head SHA, draft status and body. Return the PR link
 ### Summary
 
 Explain the problem and resulting behavior. Include a Mermaid diagram when the change affects component relationships, state transitions or the order of interactions. Use a UML class diagram for relationships, a UML state diagram for transitions or a sequence diagram for interactions. Limit the diagram to the changed behavior and the context needed to read it.
+
+### New domain definitions
+
+Include this section only when introducing definitions. List each **term**
+with its meaning in VEDB and link to the updated glossary. Apply this to
+drafts and refresh the list when updating a PR.
 
 ### Evidence
 
