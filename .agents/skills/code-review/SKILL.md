@@ -24,13 +24,13 @@ Run two read-only reviews in parallel with fresh-context agents when supported. 
 
 ## Fault injection
 
-For an important correctness property, ask what plausible domain fault could
-violate it while the tests still pass. Check the mutation report and existing
-evidence. If automatic mutations miss the fault, try one focused change in a
-disposable copy of the reviewed revision, keeping the review checkout intact.
-Run the relevant regression before and after with the same seed. Report the
-fault, command, seed and outcome, or explain any verification gap. Judge a
-survivor against the required behavior before requesting a new assertion.
+For important correctness properties, consider which domain faults could
+escape the tests. Use the mutation report and existing evidence to decide
+which faults are worth trying manually. Test each independently in a
+disposable copy of the reviewed revision. Compare the relevant tests with
+and without the fault using the same seed. Report the commands, seeds and
+outcomes for each fault, or explain any verification gaps. Judge survivors
+against the required behavior before requesting new assertions.
 
 ## Findings and verdict
 
