@@ -102,6 +102,7 @@ Use whole bytes or append a case-sensitive unit. For example, `64MiB`,
 | `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
 | `VEDB_DIRTY_BYTES` | Half the heap cache, rounded down to at least one page | Maximum dirty frames before synchronous writeback |
 | `VEDB_CHECKPOINT_BYTES` | `64MiB` | Separate staging budget for a local checkpoint, including up to 1 MiB for metadata |
+| `VEDB_RECYCLE_BYTES` | Disabled | Target retained WAL size before attempting reclamation |
 | `VEDB_WAL_BYTES` | `1GiB` | Retained journal threshold, including prior segments |
 | `VEDB_DISK_RESERVE_BYTES` | `64MiB` | Filesystem space withheld from ordinary writes |
 
@@ -176,16 +177,46 @@ Watch for skipped checkpoint diagnostics if staging space runs low.
 
 Protect `checkpoint.v1` like the journal. Startup checks the file, member
 identity and journal history before restoring the heap and membership.
-A missing file causes full replay from the original seed or empty state.
+Before recycling, a missing file causes full replay from the original seed or empty state.
 A damaged, mismatched or oversized file stops startup. Check the volume
 identity and staging limit first. With the server stopped and the complete
 original journal and seed available, move the suspect checkpoint aside
 and restart. VEDB ignores interrupted writes in `checkpoint.tmp`.
 
-The journal still supplies Raft history for peer catch-up and archive
-uploads. Checkpoints never authorize journal deletion. Older binaries
-ignore these local files. The existing [format upgrade](upgrades.md)
-and backup procedures still apply.
+### Journal recycling
+
+Set `VEDB_RECYCLE_BYTES` below the WAL and engine growth thresholds, for
+example `16MiB` with the defaults. This is a one-way storage upgrade.
+Enable it only after upgrading every recovery binary. Preserve
+`checkpoint.v1`, the numbered `.anchor`, the retained WAL and any seed
+together. After recycling, a missing checkpoint stops recovery. Restore
+from backup if the restart boundary is lost.
+
+At a fully applied log tip the server syncs a complete recovery image and
+switches to an empty WAL segment. This replaces periodic local checkpoints
+after the first switch. Set the checkpoint budget high enough for the
+entire database and metadata. Insufficient staging space stops growth.
+An I/O failure during publication stops the voter. Removing
+the setting stops future switches and preserves the existing boundary.
+
+With archiving, configure a retained `VEDB_ARCHIVE_BASE` on all cluster
+members. Keep it and its suffix available for recovery. Recycling waits
+for verified contiguous upload through the applied tip. Standalone
+servers can also verify from the beginning of history. Restart rechecks
+coverage before upload resumes. Install an archive snapshot on a voter
+missing the retained prefix. If the leader advances past the handoff,
+retry with a newer snapshot.
+
+Without archiving, every current voter must match the committed tip
+before recycling. Restore connectivity to release that constraint.
+Empty replacements cannot acquire retired history without a backup.
+While uploads or followers lag, ordinary WAL, disk and engine admission
+limits still apply. Set `VEDB_ARCHIVE_LAG_ENTRIES` to a positive maximum
+distance between a proposed index and the verified archive frontier for
+a separate admission limit. With this setting, growth waits for the first
+verified frontier on startup. By default only resource limits apply.
+Leave headroom for rollback and checkpoint staging.
+Retry refused writes after the backlog clears.
 
 ## Observe replication and recovery
 

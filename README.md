@@ -42,7 +42,7 @@ server with Ctrl+C. Restart it from the same directory and run just the
 
 Set `VEDB_PORT` to change the port or `VEDB_DATA_DIR` to store data outside
 `./vedb-data`. Give each server its own directory. VEDB replays the journal
-at startup. The journal grows without compaction.
+at startup. Enable [journal recycling](docs/server.md#journal-recycling) to reclaim its committed prefix.
 
 ## Documentation
 
