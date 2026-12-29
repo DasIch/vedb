@@ -245,7 +245,32 @@ impl Locks {
                     return Err(error);
                 }
             }
-            query = query.recheck(set);
+            // Re-enter the proposal gate for each page so unrelated writers
+            // can progress. Never carry a private page across the gate.
+            let autocommit = state.status() == b'I';
+            let mut previous = set;
+            let result = loop {
+                let batch = query.clone().update_batch(previous);
+                match db.execute_cancellable(state, batch, cancel.clone()).await {
+                    Ok(next) if next.has_update_candidates() => previous = next,
+                    result => break result,
+                }
+            };
+            if result.is_err() {
+                state.fail();
+            }
+            if autocommit && state.status() != b'I' {
+                // Cleanup must survive cancellation of the originating query.
+                let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                if let Err(error) = db.execute_in(state, end).await {
+                    self.release();
+                    return Err(error);
+                }
+            }
+            if result.is_err() {
+                self.release();
+            }
+            return result;
         }
         let result = db
             .execute_cancellable(state, self.resolve(query).await, cancel)

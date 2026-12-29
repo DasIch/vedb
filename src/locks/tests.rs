@@ -576,3 +576,37 @@ fn observation_masks_before_projection_and_excludes_other_epochs() {
         256
     );
 }
+
+#[tokio::test]
+async fn batched_update_returns_one_tag_and_one_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table t(v int)").unwrap();
+    for i in 0..65 {
+        db.execute(&format!("insert into t values({i})")).unwrap();
+    }
+    let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
+    let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listen.local_addr().unwrap();
+    let task = tokio::spawn(listener::listen(
+        listen,
+        db,
+        false,
+        Arc::new(Semaphore::new(1 << 20)),
+        None,
+    ));
+    for extended in [false, true] {
+        let mut writer = Client::connect(addr, extended).await;
+        let mut observer = Client::connect(addr, false).await;
+        assert_eq!(writer.query("begin").await, "BEGIN");
+        assert_eq!(writer.query("update t set v=42").await, "UPDATE 65");
+        assert_eq!(observer.query("select v from t where v=0").await, "0");
+        assert_eq!(writer.query("rollback").await, "ROLLBACK");
+        assert_eq!(writer.query("update t set v=0").await, "UPDATE 65");
+        assert_eq!(
+            observer.query("select v from t where v<>0").await,
+            "SELECT 0"
+        );
+    }
+    task.abort();
+}
