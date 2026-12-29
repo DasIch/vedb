@@ -107,6 +107,10 @@ fn driver_lookup_freezes_the_composite_name_at_bind() {
             .unwrap()
     };
     let bound = fetch(&core, &user, Some("public.discovery"));
+    assert_eq!(
+        one(fetch(&core, &user, Some("PUBLIC.Discovery")))[0],
+        "discovery"
+    );
     step(
         &mut core,
         &mut user,

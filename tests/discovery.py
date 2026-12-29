@@ -20,6 +20,9 @@ def schedule(target, driver):
     with session(target) as writer, session(target) as peer:
         assert run(writer, "CREATE TABLE discovery(v integer)") == b"CREATE TABLE"
         identities = {}
+        if driver:
+            qualified = peer.exec_params(DRIVER.encode(), [b"PUBLIC.Discovery"])
+            assert qualified.ntuples == 1 and qualified.get_value(0, 0) == b"discovery"
 
         # Quoted OIDs use octal for leading zeros. Resolve each server's
         # own OID so this comparison also works after other allocations.
