@@ -25,7 +25,7 @@ def portal(conn, query):
     assert conn.exec_(b"rollback").command_status == b"ROLLBACK"
 
 
-def run(target, seed, postgres):
+def run(target, seed):
     rng = random.Random(seed)
     conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
     try:
@@ -86,14 +86,17 @@ def run(target, seed, postgres):
                 assert [row[0] for row in result[1][-1]] == [str(i).encode() for i in ids], result
                 yield result
                 yield q, observe(conn.exec_params(q.encode(), [], result_format=1))
-        if not postgres:
-            assert sql("create table wide(v text)")[1][1] == b"CREATE TABLE"
-            for _ in range(35):
-                assert sql(f"insert into wide values('{'x'*3500}')")[1][1] == b"INSERT 0 1"
+        # Force multiple sorted runs and check every row via both protocols.
+        yield sql("create table wide(id int, v text)")
+        for i in range(72):
+            value = "null" if i % 11 == 0 else "'" + str(i % 7) * 3500 + "'"
+            yield sql(f"insert into wide values({i},{value})")
+        for suffix in ["", " limit 3"]:
+            q = f"select id,v from wide order by v desc nulls last,id{suffix}"
             for mode in [conn.exec_, lambda q: conn.exec_params(q, [])]:
-                rejected = observe(mode(b"select v from wide order by v limit 3"))
-                assert rejected[2] == b"54000" and not rejected[-1], rejected
-                assert observe(mode(b"select 1"))[-1] == [[b"1"]]
+                result = observe(mode(q.encode()))
+                assert len(result[-1]) == (3 if suffix else 72), result
+                yield q, result
     finally:
         conn.finish()
 
@@ -101,6 +104,6 @@ def run(target, seed, postgres):
 if __name__ == "__main__":
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 102
     with servers() as targets:
-        streams = [run(t, seed, i == 0) for i, t in enumerate(targets)]
+        streams = [run(t, seed) for t in targets]
         for i, (pg, vedb) in enumerate(zip(*streams, strict=True)):
             assert pg == vedb, f"seed={seed} step={i} PostgreSQL={pg} VEDB={vedb}"

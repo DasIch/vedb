@@ -1593,7 +1593,8 @@ fn sort_limit_snapshot_and_budget() {
         .map(|_| scan.pull_rows(&mut buffer))
         .find(|x| !matches!(x, Ok(None)))
         .expect("sort did not terminate");
-    assert_eq!(outcome.unwrap_err().code, "54000");
+    assert_eq!(outcome.unwrap(), Some(1));
+    assert_eq!(buffer[0], [sql::Scalar::Integer(0)]);
     drop(scan);
     assert_eq!(
         sql("select a from t where a=0 order by a nulls first limit all")

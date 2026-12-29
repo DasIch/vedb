@@ -90,10 +90,11 @@ SELECT label FROM sample ORDER BY active DESC NULLS LAST, id LIMIT 3;
 ```
 
 A heap scan has no guaranteed order. Even with a small positive limit,
-sorting needs all qualifying input rows. Sorts allow up to 1,024 rows
-within a 128 KiB buffer per portal, including row slots and all input
-columns. Larger sorts return `54000` before emitting rows. There is no
-disk spill. `LIMIT 0` skips the scan.
+sorting needs all qualifying input rows. Each portal sorts runs of up to
+1,024 rows or 80 KiB of input values, including unprojected columns.
+Larger sorts merge up to 32 temporary runs with at most 80 KiB of merge
+heads. Exceeding those limits or the 16 KiB spill record limit returns
+`54000`. `LIMIT 0` skips the scan.
 
 For joins, qualify ambiguous columns. With GROUP BY, sort on a projected
 group key or a uniquely named count. The sort budget applies to the

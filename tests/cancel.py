@@ -27,18 +27,27 @@ def run(target, reference):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     assert conn.exec_(b"commit").status == pq.ExecStatus.COMMAND_OK
     assert conn.exec_(b"create table marker(v int)").status == pq.ExecStatus.COMMAND_OK
-    for extended in (False, True):
+    for extended, spill in [(False, False), (True, False), (False, True), (True, True)]:
         assert conn.exec_(b"begin").status == pq.ExecStatus.COMMAND_OK
         assert conn.exec_(b"insert into marker values(1)").status == pq.ExecStatus.COMMAND_OK
+        query = b"select * from t order by v" if spill else b"select * from t"
         if extended:
-            conn.send_query_params(b"select * from t", [])
+            conn.send_query_params(query, [])
         else:
-            conn.send_query(b"select * from t")
-        assert select.select([conn.socket], [], [], 10)[0]
+            conn.send_query(query)
+        if spill:
+            # Wait for the first merged row so cancellation cannot race
+            # ahead of run creation, even when RowDescription arrives early.
+            conn.set_single_row_mode()
+            assert conn.get_result().status == pq.ExecStatus.SINGLE_TUPLE
+        else:
+            assert select.select([conn.socket], [], [], 10)[0]
         cancel = conn.cancel_conn()
         cancel.blocking()
         cancel.finish()
         result = conn.get_result()
+        while spill and result.status == pq.ExecStatus.SINGLE_TUPLE:
+            result = conn.get_result()
         assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", result.status
         assert conn.get_result() is None
         assert conn.transaction_status == pq.TransactionStatus.INERROR
