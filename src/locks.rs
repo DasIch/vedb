@@ -140,6 +140,9 @@ impl Locks {
         let mut inspect = None;
         if state.status() != b'E' {
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
+                Some(Action::Join(tables)) => {
+                    tables.map(|name| Some((Key(scope, name), Mode::AccessShare, false)))
+                }
                 Some(Action::Acquire(table, mode, nowait)) => {
                     [Some((Key(scope, table), mode, nowait)), None]
                 }

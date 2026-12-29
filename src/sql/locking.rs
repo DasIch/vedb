@@ -45,6 +45,7 @@ impl Mode {
 }
 
 pub enum Action {
+    Join([String; 2]),
     Acquire(String, Mode, bool),
     Reserve(Option<String>, String),
     Blockers(u32),
@@ -75,6 +76,11 @@ impl Query {
                 return Some(Action::Reserve(
                     Some(self.sql[t].to_ascii_lowercase()),
                     self.sql[new].to_ascii_lowercase(),
+                ));
+            }
+            Join(join) => {
+                return Some(Action::Join(
+                    join.tables.map(|span| self.sql[span].to_ascii_lowercase()),
                 ));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),

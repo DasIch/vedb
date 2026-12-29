@@ -18,6 +18,7 @@ use catalog::{Binding, Catalog, Change};
 pub(crate) mod redo;
 use redo::Command;
 mod bind;
+mod join;
 mod plan;
 mod scan;
 mod session;

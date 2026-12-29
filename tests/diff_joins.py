@@ -1,0 +1,107 @@
+"""Compare two-table inner joins with PostgreSQL 18, including suspended portals."""
+from collections import Counter
+import socket
+import struct
+
+from psycopg import pq
+from diff_typed import observe
+from visibility import servers
+from wire import packet
+
+
+def portal(conn, query):
+    # libpq has no Execute(maxRows) entry point. Use the negotiated socket.
+    assert conn.prepare(b"scan", query).status == pq.ExecStatus.COMMAND_OK
+    assert conn.exec_(b"begin").command_status == b"BEGIN"
+    rows = []
+    with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(4)
+        with sock.makefile("rb") as stream:
+            sock.sendall(packet(b"B", b"p\0scan\0" + bytes(6)))
+            while True:
+                sock.sendall(packet(b"E", b"p\0" + struct.pack("!i", 1)) + packet(b"H"))
+                while True:
+                    tag = stream.read(1)
+                    body = stream.read(struct.unpack("!I", stream.read(4))[0] - 4)
+                    if tag == b"D":
+                        row = []
+                        pos = 2
+                        for _ in range(struct.unpack_from("!H", body)[0]):
+                            size = struct.unpack_from("!i", body, pos)[0]
+                            pos += 4
+                            row.append(None if size == -1 else body[pos:pos+size])
+                            pos += max(size, 0)
+                        rows.append(tuple(row))
+                    elif tag in (b"s", b"C"):
+                        break
+                    else:
+                        assert tag == b"2", (tag, body)
+                if tag == b"C":
+                    break
+            sock.sendall(packet(b"S"))
+            assert stream.read(6) == b"Z\0\0\0\x05T"
+    assert conn.exec_(b"rollback").command_status == b"ROLLBACK"
+    return Counter(rows)
+
+
+def run(target, pg):
+    conn = pq.PGconn.connect(f"{target} user=postgres dbname=postgres sslmode=disable".encode())
+    try:
+        assert conn.server_version // 10000 == 18
+
+        def command(sql):
+            result = conn.exec_(sql.encode())
+            assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
+
+        for case, (left, right) in enumerate([
+            ([], []), ([], [1, 1]), ([1, 1], []),
+            ([1, 1, None], [1, 1, None]),
+            ([1, 1, 2, None], [1, 1, 2, None]),
+            ([1] * 30 + [2, None], [1] * 23 + [3] * 9),
+            ([2] * 160, [1, 2]),
+        ]):
+            for name, keys, ty in [("a", left, "int"), ("b", right, "bigint")]:
+                command(f"create table {name}(k {ty},v int)")
+                for i, key in enumerate(keys):
+                    val = [4, "NULL", 7, 9][i] if case == 4 and name == "b" else i
+                    command(f"insert into {name} values({key if key else 'NULL'},{val})")
+            for order in ["a inner join b", "b join a"]:
+                query = f"select a.k,a.v,b.v from {order} on b.k=a.k".encode()
+                if case == 0:
+                    for projection, key in [("k", "a.k"), ("z.k", "a.k"),
+                                            ("a.id", "a.k"), ("a.k", "a.missing")]:
+                        sql = f"select {projection} from {order} on {key}=b.k"
+                        result = conn.exec_(sql.encode())
+                        assert result.status == pq.ExecStatus.FATAL_ERROR
+                        yield sql, result.error_field(pq.DiagnosticField.SQLSTATE)
+                for binary in (False, True):
+                    result = conn.exec_params(query, [], result_format=1) if binary else conn.exec_(query)
+                    assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                    *meta, rows = observe(result)
+                    bag = Counter(map(tuple, rows))
+                    if case == 3:
+                        assert len(rows) == 4 and all(r[0] is not None for r in rows)
+                    if case == 4 and not binary and order.startswith("a"):
+                        assert portal(conn, query) == bag
+                        # Check inputs for the follow-on grouping and ordering operators.
+                        assert Counter((k, v) for k, _, v in rows) == {
+                            (b"1", b"4"): 2, (b"1", None): 2, (b"2", b"7"): 1}
+                    yield case, order, binary, meta, bag
+                if not pg:
+                    report = conn.exec_(b"explain analyze " + query)
+                    lines = [report.get_value(i, 0).decode() for i in range(report.ntuples)]
+                    assert len(lines) == 3 and all("estimated rows=" in line for line in lines)
+                    assert lines[0].endswith(f"actual rows={len(rows)}")
+                    if len(left) == len(right):
+                        assert lines[1].startswith(f"Outer Scan on {order[0]} ")
+                    print(case, order, lines)
+            command("drop table a")
+            command("drop table b")
+    finally:
+        conn.finish()
+
+
+if __name__ == "__main__":
+    with servers() as targets:
+        for pg, vedb in zip(run(targets[0], True), run(targets[1], False), strict=True):
+            assert pg == vedb, (pg, vedb)

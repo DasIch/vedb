@@ -1,4 +1,4 @@
-//! Name and type resolution for a single source. The projection preserves
+//! Name and type resolution for typed sources. The projection preserves
 //! field order. An empty ordering key means no guaranteed output ordering.
 use super::{types::error, *};
 
@@ -24,7 +24,7 @@ pub(crate) enum Op {
     Gt,
 }
 pub(crate) enum Expr {
-    Column(Span),
+    Column(Option<Span>, Span),
     Parameter(Span),
     Boolean(Box<Self>),
     Sign(Box<Self>, bool),
@@ -50,11 +50,78 @@ enum Bound {
     Binary(Op, Box<Self>, Box<Self>),
 }
 
-fn slot(sql: &str, fields: &[Field], span: Span) -> Result<usize, Diagnostic> {
-    fields
-        .iter()
-        .position(|f| f.name.eq_ignore_ascii_case(&sql[span.clone()]))
-        .ok_or_else(|| diagnostic(sql, &span, "42703", "unknown column"))
+fn slot(
+    sql: &str,
+    fields: &[Field],
+    qualifier: Option<Span>,
+    span: Span,
+) -> Result<usize, Diagnostic> {
+    let mut found = None;
+    let mut known = qualifier.is_none();
+    for (i, f) in fields.iter().enumerate() {
+        let (source, name) = f.name.split_once('.').unwrap_or(("", &f.name));
+        if let Some(q) = &qualifier
+            && !source.eq_ignore_ascii_case(&sql[q.clone()])
+        {
+            continue;
+        }
+        known = true;
+        if name.eq_ignore_ascii_case(&sql[span.clone()]) && found.replace(i).is_some() {
+            return Err(diagnostic(sql, &span, "42702", "ambiguous column"));
+        }
+    }
+    if let Some(q) = qualifier
+        && !known
+    {
+        return Err(diagnostic(sql, &q, "42P01", "unknown table"));
+    }
+    found.ok_or_else(|| diagnostic(sql, &span, "42703", "unknown column"))
+}
+
+pub(crate) struct Join {
+    pub tables: [Span; 2],
+    aliases: [String; 2],
+    keys: [Expr; 2],
+    select: Select,
+    pub analyze: bool,
+}
+
+impl Join {
+    // Normalize the equality to logical FROM order before considering
+    // either physical order. Only base column pairs can be join keys.
+    pub(crate) fn bind(
+        self,
+        request: &Query,
+        inputs: [&[Field]; 2],
+    ) -> Result<([usize; 2], Plan), Diagnostic> {
+        if self.aliases[0] == self.aliases[1] {
+            return Err(error("42712", "duplicate table name"));
+        }
+        let split = inputs[0].len();
+        let mut fields = Vec::new();
+        for (alias, source) in self.aliases.iter().zip(inputs) {
+            fields.extend(source.iter().map(|f| Field {
+                name: format!("{alias}.{}", f.name),
+                ty: f.ty,
+            }));
+        }
+        let key = |expr: Expr| match expr {
+            Expr::Column(q, s) => slot(&request.sql, &fields, q, s),
+            _ => Err(error("0A000", "expected join column")),
+        };
+        let [a, b] = self.keys;
+        let mut keys = [key(a)?, key(b)?];
+        keys.sort_unstable();
+        let [left, right] = keys;
+        if left >= split || right < split {
+            return Err(error("0A000", "join must compare both inputs"));
+        }
+        let (x, y) = (fields[left].ty, fields[right].ty);
+        if x != y && !(x.integer() && y.integer()) {
+            return Err(error("42883", "operator does not exist"));
+        }
+        Ok(([left, right - split], self.select.bind(request, &fields)?))
+    }
 }
 
 struct Term(Bound, Option<Type>);
@@ -92,13 +159,13 @@ impl Term {
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
-            Self::Column(s) => sql[s.clone()].to_ascii_lowercase(),
+            Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Cast(child, ty) => {
                 let mut expr = child.as_ref();
                 while let Self::Cast(inner, _) = expr {
                     expr = inner;
                 }
-                if let Self::Column(s) = expr {
+                if let Self::Column(_, s) = expr {
                     sql[s.clone()].to_ascii_lowercase()
                 } else {
                     ty.name().into()
@@ -126,8 +193,8 @@ impl Expr {
                 child.bind(request, fields)?.coerce(Type::Bool, false)?,
                 boolean,
             ),
-            Self::Column(span) => {
-                let i = slot(&request.sql, fields, span)?;
+            Self::Column(qualifier, span) => {
+                let i = slot(&request.sql, fields, qualifier, span)?;
                 Term(Bound::Slot(i), Some(fields[i].ty))
             }
             Self::Parameter(s) if request.infer_insert => {
@@ -308,7 +375,10 @@ impl Select {
                 if fields.is_empty() {
                     return Err(error("42601", "no relation for wildcard"));
                 }
-                output.extend_from_slice(fields);
+                output.extend(fields.iter().map(|f| Field {
+                    name: f.name.rsplit('.').next().unwrap().into(),
+                    ty: f.ty,
+                }));
                 projection.extend((0..fields.len()).map(Bound::Slot));
             }
             if output.len() > 32 {
@@ -387,7 +457,7 @@ pub(crate) fn insert(
         let i = if cols.is_empty() {
             pos
         } else {
-            slot(&request.sql, fields, cols[pos].clone())?
+            slot(&request.sql, fields, None, cols[pos].clone())?
         };
         if seen[i] {
             return Err(error("42701", "duplicate column"));

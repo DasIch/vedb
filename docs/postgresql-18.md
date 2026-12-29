@@ -11,6 +11,7 @@ may fail before they run your first query.
 | --- | --- | --- |
 | Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields and filter rows | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py) |
+| Joins | Two heap inputs with one column equality and optional WHERE | [Both input orders](../tests/diff_joins.py) |
 | Table privileges | Ownership, SELECT and INSERT grants, revocation and prepared access checks on both SQL listeners | [PG18 comparison](../tests/diff_access.py), [failover](../tests/auth.rs) |
 | Scalar queries | Signed 32-bit arithmetic, text literals and aliases | [Expressions](../tests/diff_expressions.py) |
 | Transactions | Read Committed, including rollback and recovery after errors | [Two sessions](../tests/visibility.py) |
@@ -247,3 +248,28 @@ seeds 0–31 with PostgreSQL, psql and libpq 18.7 and psycopg 3.3.11.
 Only visibility compared both servers then. That build rejected arithmetic
 and text literals and did not verify TLS or prepared statements.
 See the [original report and probe](https://github.com/DasIch/vedb/blob/c4f4f1fa26f96530a1fb2d46a593223dde70f74e/docs/postgresql-18.md) for reproduction steps.
+
+## Inner joins
+
+Use unquoted table names or aliases. Qualify columns that appear on both
+sides. Keys must have matching types or both be integers. Each matching
+pair produces a row. A NULL key never matches, including another NULL.
+
+```sql
+CREATE TABLE orders (customer_id int, amount bigint);
+CREATE TABLE customers (id int, region text);
+SELECT c.region, o.amount FROM customers c JOIN orders o ON c.id = o.customer_id;
+EXPLAIN ANALYZE SELECT * FROM orders INNER JOIN customers ON customer_id = id;
+```
+
+For these joins, `EXPLAIN ANALYZE` executes the query and returns three
+VEDB-specific lines. The nested loop reports output rows after filtering.
+The outer and inner scans count visible rows across all passes. An outer NULL
+skips its inner pass. The planner estimates 128 rows for each older page,
+uses the final page's physical slot count and assumes 1% equality selectivity.
+Estimates ignore visibility, NULL frequency, skew and WHERE selectivity.
+
+The planner compares both loop orders, charging 100 units per page and one
+per scanned row. Ties use FROM order. The executor retains one outer row
+and restarts the inner scan at its original snapshot, so work can grow with
+the product of the input sizes. No output order is guaranteed.

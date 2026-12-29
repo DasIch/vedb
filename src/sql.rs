@@ -79,6 +79,7 @@ pub(crate) enum Statement {
     Rename(Span, Span),
     Drop(Span),
     Insert(Span, Vec<Span>, Vec<typed::Expr>),
+    Join(Box<typed::Join>),
     Scan(Option<Span>, typed::Select),
     Empty,
     Parameter(Span, bool),
@@ -159,7 +160,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         },
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
         ["rollback"] | ["rollback", "transaction" | "work"] => Statement::Rollback,
-        ["create", "table", ..] | ["insert", "into", ..] => {
+        ["explain", "analyze", "select", ..] | ["create", "table", ..] | ["insert", "into", ..] => {
             typed::parse(sql, &tokens, &spans, boundary)?
         }
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {

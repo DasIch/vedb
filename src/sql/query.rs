@@ -59,6 +59,7 @@ impl Query {
             Statement::ResetTimeout | Statement::Timeout(..) => (Kind::Setting, None),
             Statement::ShowTimeout
             | Statement::Blockers(_)
+            | Statement::Join(_)
             | Statement::Scan(..)
             | Statement::HeapStats
             | Statement::LastCommit
@@ -104,6 +105,7 @@ impl Query {
             matches!(
                 s.statement,
                 Statement::Insert(..)
+                    | Statement::Join(_)
                     | Statement::Scan(Some(_), _)
                     | Statement::Access(..)
                     | Statement::Lock(..)

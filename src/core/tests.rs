@@ -1305,3 +1305,192 @@ fn database_ddl_requires_idle_administrator_on_primary() {
         assert_eq!(step(&mut core, &mut admin, sql).err().unwrap().code, code);
     }
 }
+
+#[test]
+fn join_restarts_only_the_inner_cursor_and_preserves_bind_bounds() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for q in [
+        "create table a(k int,v text)",
+        "create table b(v bigint,k smallint)",
+        "insert into a values(1,'x')",
+        "insert into a values(1,'y')",
+        "insert into a values(null,'z')",
+        "insert into b values(7,1)",
+        "insert into b values(8,1)",
+        "insert into b values(9,null)",
+    ] {
+        step(&mut core, &mut user, q).unwrap();
+    }
+    let sql = "select b.v::int from a inner join b on b.k=a.k";
+    let query = sql::Query::from(sql);
+    assert!(matches!(query.lock_action(false),Some(sql::Action::Join(names)) if names==["a","b"]));
+    assert!(query.references_relation());
+    let mut set = step(&mut core, &mut user, sql).unwrap();
+    assert!(set.is_scan() && set.ordering.is_empty());
+    assert_eq!(set.fields[0].name, "v");
+    let mut buf = [0];
+    assert_eq!(set.pull_step(&mut buf).unwrap(), None);
+    assert_eq!(set.pull_step(&mut buf).unwrap(), Some(1));
+    assert_eq!(buf, [7]);
+    for q in [
+        "insert into a values(1,'new')",
+        "insert into b values(10,1)",
+    ] {
+        step(&mut core, &mut user, q).unwrap();
+    }
+    assert_eq!(set.collect_rows(), [8, 7, 8]);
+    let query = "select b.v::int from a as l join b on l.k=b.k where l.v='x'";
+    assert_eq!(
+        step(&mut core, &mut user, query).unwrap().collect_rows(),
+        [7, 8, 10]
+    );
+
+    // Larger left input forces the right side to become the physical outer.
+    step(&mut core, &mut user, "insert into a values(2,'other')").unwrap();
+    assert_eq!(
+        step(&mut core, &mut user, query).unwrap().collect_rows(),
+        [7, 8, 10]
+    );
+    let mut explain = step(&mut core, &mut user, &format!("explain analyze {sql}")).unwrap();
+    let mut rows = vec![];
+    let mut buf = [vec![]];
+    loop {
+        match explain.pull_rows(&mut buf).unwrap() {
+            None => continue,
+            Some(0) => break,
+            Some(1) => rows.push(buf[0][0].clone()),
+            _ => panic!(),
+        }
+    }
+    assert_eq!(explain.tag, "EXPLAIN");
+    assert_eq!(
+        rows,
+        [
+            "Nested Loop estimated rows=1 actual rows=9",
+            "Outer Scan on b estimated rows=4 actual rows=4",
+            "Inner Scan on a estimated rows=20 actual rows=15",
+        ]
+        .map(|s| sql::Scalar::Text(s.into()))
+    );
+    assert_eq!(explain.pull_rows(&mut buf).unwrap(), Some(0));
+    let mut error = step(
+        &mut core,
+        &mut user,
+        "select a.v::int from a join b on a.k=b.k",
+    )
+    .unwrap();
+    assert_eq!(error.pull_rows(&mut buf).unwrap(), None);
+    assert_eq!(error.pull_rows(&mut buf).unwrap_err().code, "22P02");
+}
+
+#[test]
+fn join_checks_both_roots_and_rejects_illegal_keys() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    for q in [
+        "create table a(k int,v text)",
+        "create table b(k int)",
+        "grant select on a to public",
+    ] {
+        step(&mut core, &mut owner, q).unwrap();
+    }
+    let sql = "select * from a join b on a.k=b.k";
+    assert_eq!(
+        step(&mut core, &mut reader, sql).err().unwrap().code,
+        "42501"
+    );
+    step(&mut core, &mut owner, "grant select on b to public").unwrap();
+    let (_, kind, _) = sql::Query::prepare(sql, None).unwrap();
+    assert!(kind == sql::Kind::Read);
+    let set = step(&mut core, &mut reader, sql).unwrap();
+    assert_eq!(
+        set.fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["k", "v", "k"]
+    );
+    step(&mut core, &mut owner, "drop table b").unwrap();
+    step(&mut core, &mut owner, "create table b(k int)").unwrap();
+    assert!(!set.same_relation(&step(&mut core, &mut owner, sql).unwrap()));
+    for (q, state) in [
+        ("select k from a join b on a.k=b.k", "42702"),
+        ("select z.k from a join b on a.k=b.k", "42P01"),
+        ("select * from a join b on a.v=b.k", "42883"),
+        ("select * from a join a on a.k=a.k", "42712"),
+        ("select * from a join b on a.k=a.k", "0A000"),
+        ("select * from a join b on a.k=1", "0A000"),
+        ("select * from a join b on a.k>b.k", "0A000"),
+        ("explain analyze select * from a", "0A000"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut owner, q).err().unwrap().code,
+            state,
+            "{q}"
+        );
+    }
+    assert!(
+        step(
+            &mut core,
+            &mut owner,
+            "select x.k from a x join a y on x.k=y.k"
+        )
+        .unwrap()
+        .collect_rows()
+        .is_empty()
+    );
+}
+
+#[hegel::test]
+fn join_preserves_each_matching_pair(tc: TestCase) {
+    use sql::Scalar::Integer;
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let [a, b] = ["a", "b"].map(|table| {
+        step(
+            &mut core,
+            &mut session,
+            &format!("create table {table}(k int,id int)"),
+        )
+        .unwrap();
+        let keys = tc.draw(gs::vecs(gs::integers::<usize>().max_value(3)).max_size(8));
+        for (i, &key) in keys.iter().enumerate() {
+            let value = ["null", "-1", "0", "1"][key];
+            step(
+                &mut core,
+                &mut session,
+                &format!("insert into {table} values({value},{i})"),
+            )
+            .unwrap();
+        }
+        keys
+    });
+    let mut expected = vec![];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            if *x != 0 && x == y {
+                expected.push(vec![Integer(i as i64), Integer(j as i64)]);
+            }
+        }
+    }
+    for order in ["a join b", "b join a"] {
+        let sql = format!("select a.id,b.id from {order} on b.k=a.k");
+        let mut set = step(&mut core, &mut session, &sql).unwrap();
+        let mut actual = vec![];
+        let mut buffer = [vec![]];
+        // At most eight outer rows, eight candidates plus EOF per pass and final EOF.
+        for _ in 0..=80 {
+            match set.pull_rows(&mut buffer).unwrap() {
+                None => continue,
+                Some(0) => break,
+                Some(1) => actual.push(std::mem::take(&mut buffer[0])),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(set.tag, format!("SELECT {}", expected.len()));
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+}

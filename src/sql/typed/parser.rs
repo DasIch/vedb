@@ -121,7 +121,12 @@ impl Parser<'_> {
                 }),
             )
         } else {
-            Expr::Column(self.ident()?)
+            let name = self.ident()?;
+            if self.take(".") {
+                Expr::Column(Some(name), self.ident()?)
+            } else {
+                Expr::Column(None, name)
+            }
         };
         let mut compared = false;
         loop {
@@ -202,6 +207,27 @@ impl Parser<'_> {
             }
         }
     }
+    fn alias(&mut self) -> Result<Option<String>, Diagnostic> {
+        if self.take("as")
+            || (identifier(self.peek())
+                && !matches!(
+                    self.peek(),
+                    "inner"
+                        | "join"
+                        | "on"
+                        | "where"
+                        | "left"
+                        | "right"
+                        | "full"
+                        | "cross"
+                        | "natural"
+                ))
+        {
+            return Ok(Some(self.sql[self.ident()?].to_ascii_lowercase()));
+        }
+        Ok(None)
+    }
+
     fn select(&mut self) -> Result<Statement, Diagnostic> {
         let projection = self.list(|p| {
             if p.take("*") {
@@ -224,11 +250,51 @@ impl Parser<'_> {
             };
             Ok(Some((expr, alias)))
         })?;
+        let analyze = self.words[0] == "explain";
         let table = if self.take("from") {
             Some(self.ident()?)
         } else {
             None
         };
+        if let Some(left) = table.as_ref()
+            && !matches!(self.peek(), "" | "where")
+        {
+            let a = self
+                .alias()?
+                .unwrap_or_else(|| self.sql[left.clone()].to_ascii_lowercase());
+            self.take("inner");
+            if !self.take("join") {
+                return Err(diagnostic(
+                    self.sql,
+                    &self.span(),
+                    "0A000",
+                    "unsupported SQL clause",
+                ));
+            }
+            let right = self.ident()?;
+            let b = self
+                .alias()?
+                .unwrap_or_else(|| self.sql[right.clone()].to_ascii_lowercase());
+            self.require("on")?;
+            let Expr::Binary(Op::Eq, x, y) = self.expr(0, 0)? else {
+                return Err(error("0A000", "expected inner equijoin"));
+            };
+            let filter = if self.take("where") {
+                Some(self.expr(0, 0)?)
+            } else {
+                None
+            };
+            return Ok(Statement::Join(Box::new(Join {
+                tables: [left.clone(), right],
+                aliases: [a, b],
+                keys: [*x, *y],
+                select: Select { projection, filter },
+                analyze,
+            })));
+        }
+        if analyze {
+            return Err(error("0A000", "only joins support EXPLAIN ANALYZE"));
+        }
         let filter = if self.take("where") {
             Some(self.expr(0, 0)?)
         } else {
@@ -248,7 +314,7 @@ pub(crate) fn parse(
         sql,
         words,
         spans,
-        at: 1,
+        at: if words[0] == "explain" { 3 } else { 1 },
         end,
     };
     let stmt = match words[0] {

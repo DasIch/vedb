@@ -1,12 +1,13 @@
 use super::{Diagnostic, Field, Row, Scalar};
+use crate::core::Rows;
 
 pub struct ResultSet {
     pub fields: Vec<Field>,
     /// Empty for unordered output. Future ordered plans specify output ordinals.
     pub ordering: Vec<usize>,
-    pub(crate) relation: Option<crate::core::Relation>,
+    pub(crate) relations: Vec<crate::core::Relation>,
     pub text: Option<String>,
-    pub(crate) rows: crate::core::Rows,
+    pub(crate) rows: Rows,
     pub tag: String,
     pub(crate) returned: usize,
 }
@@ -16,20 +17,20 @@ impl ResultSet {
         Self {
             fields: vec![],
             ordering: vec![],
-            relation: None,
+            relations: vec![],
             text: None,
-            rows: crate::core::Rows::Empty,
+            rows: Rows::Empty,
             returned: 0,
             tag: String::new(),
         }
     }
     /// A bound portal retains rows from a specific database and root.
     pub fn same_relation(&self, current: &Self) -> bool {
-        self.relation == current.relation
+        self.relations == current.relations
     }
 
     pub fn is_scan(&self) -> bool {
-        matches!(self.rows, crate::core::Rows::Scan(_))
+        matches!(self.rows, Rows::Scan(_) | Rows::Join(_))
     }
 
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
@@ -57,7 +58,7 @@ impl ResultSet {
         Ok(n)
     }
 
-    /// Inspect at most one page. None means the page had no visible rows
+    /// Inspect at most one page. None means the operator made progress without output
     /// and the caller should yield before trying again. Some(n) reports
     /// the initialized prefix of the nonempty buffer. Some(0) is permanent EOF.
     ///
@@ -66,7 +67,6 @@ impl ResultSet {
     /// returning. Check cancellation between steps and drop the result on
     /// cancellation or I/O error. An error never signals successful EOF.
     pub fn pull_rows(&mut self, buffer: &mut [Row]) -> Result<Option<usize>, Diagnostic> {
-        use crate::core::Rows;
         assert!(!buffer.is_empty());
         if let Some(text) = self.text.take() {
             buffer[0] = vec![Scalar::Text(text)];
@@ -91,17 +91,26 @@ impl ResultSet {
                 1
             }
             Rows::Scan(scan) => {
-                let Some(n) = scan.pull_page(buffer)? else {
-                    return Ok(None);
-                };
-                self.returned += n;
-                if n == 0 {
-                    self.tag = format!("SELECT {}", self.returned);
-                    self.rows = Rows::Empty;
-                }
-                n
+                let step = scan.pull_page(buffer)?;
+                return Ok(self.progress(step));
+            }
+            Rows::Join(join) => {
+                let step = join.pull(buffer)?;
+                return Ok(self.progress(step));
             }
         }))
+    }
+
+    fn progress(&mut self, step: Option<usize>) -> Option<usize> {
+        let n = step?;
+        self.returned += n;
+        if n == 0 {
+            if self.tag == "SELECT" {
+                self.tag = format!("SELECT {}", self.returned);
+            }
+            self.rows = Rows::Empty;
+        }
+        Some(n)
     }
 
     #[cfg(test)]
