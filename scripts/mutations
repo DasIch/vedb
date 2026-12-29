@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
+export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-100}
+echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
+mkdir -p target
+args=(--no-shuffle --cargo-arg=--locked --cargo-arg=--lib --cargo-arg=--bins)
+if [[ -n ${VEDB_MUTATION_FILE:-} ]]; then
+    if [[ ! -f "$VEDB_MUTATION_FILE" ]]; then
+        echo "Missing mutation target $VEDB_MUTATION_FILE" >&2
+        exit 1
+    fi
+    args+=(--file "$VEDB_MUTATION_FILE")
+else
+    base=${VEDB_MUTATION_BASE:-$(git merge-base origin/main HEAD)}
+    echo "VEDB_MUTATION_BASE=$base"
+    git diff --no-color --no-ext-diff "$base" HEAD -- 'src/*.rs' > target/mutations.diff
+    args+=(--in-diff target/mutations.diff)
+fi
+if [[ -n ${VEDB_MUTATION_SHARD:-} ]]; then
+    args+=(--shard "$VEDB_MUTATION_SHARD")
+fi
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    args+=(--in-place)
+fi
+echo "cargo mutants ${args[*]}"
+cargo mutants "${args[@]}"

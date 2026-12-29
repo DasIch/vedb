@@ -61,6 +61,41 @@ workloads that support `--seed`. Hypothesis generates and shrinks integer
 arithmetic examples separately. Rerun a failure using the values it prints
 with `@example` or the local Hypothesis example database.
 
+## Mutation testing
+
+The Mutation testing workflow runs four shards on the proposed merge.
+It changes one expression or function at a time on lines added or modified
+relative to the PR base. Each shard runs the library and binary unit tests
+with 100 Hegel cases and the same run seed for the baseline and each mutant.
+A surviving mutant, timeout or baseline failure fails the check. Mutants
+that do not compile are reported separately. An empty shard succeeds.
+
+Nightly runs rotate through the sequence, snapshot and scan modules.
+Use **Run workflow** to check a specific Rust file. The job summary lists
+counts and up to 50 misses and timeouts per category. Download the shard's
+artifact for the complete diffs and logs.
+
+Install the CI version with `cargo install cargo-mutants --version 27.1.0 --locked`.
+To reproduce a shard, check out the tested revision and copy the seed,
+base SHA and zero-based shard from the job log. For a file run substitute
+`VEDB_MUTATION_FILE` for `VEDB_MUTATION_BASE`.
+
+```sh
+HEGEL_SEED=42 VEDB_MUTATION_BASE="$base_sha" VEDB_MUTATION_SHARD=0/4 ./scripts/mutations
+HEGEL_SEED=42 VEDB_MUTATION_FILE=src/core/sequence.rs ./scripts/mutations
+```
+
+Omit the shard to run all candidates. By default the script compares
+committed HEAD with its merge base with origin/main. Local runs test a
+copy of the working tree, so start with a clean checkout. Results go to
+`mutants.out/`.
+
+For a survivor, check the contract and the diff. Integration tests and
+PostgreSQL comparisons run separately and may already catch it. Add a
+focused regression for a real gap. Explain equivalent behavior in review.
+For faults outside the generated set, follow the
+[code review fault injection guidance](../.agents/skills/code-review/SKILL.md#fault-injection).
+
 ## Reproduce a failure
 
 CI uses the GitHub Actions run ID as `HEGEL_SEED`. Substitute the failing

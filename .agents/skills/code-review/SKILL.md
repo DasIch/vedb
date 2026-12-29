@@ -22,6 +22,16 @@ Run two read-only reviews in parallel with fresh-context agents when supported. 
 - **Standards.** Follow the [standards review](references/standards-review.md) through verification. Return coverage gaps and findings with applicable standard IDs and ADRs.
 - **Spec.** Give this reviewer the original requirements. Account for every acceptance criterion as satisfied, partial, missing or unverifiable. Cite implementation and verification evidence or identify what is missing. Flag incorrect results and unrequested scope. Cite the requirement for each finding. If no requirements are available, report Spec unavailable and explain the uncertainty.
 
+## Fault injection
+
+For important correctness properties, consider which domain faults could
+escape the tests. Use the mutation report and existing evidence to decide
+which faults are worth trying manually. Test each independently in a
+disposable copy of the reviewed revision. Compare the relevant tests with
+and without the fault using the same seed. Report the commands, seeds and
+outcomes for each fault, or explain any verification gaps. Judge survivors
+against the required behavior before requesting new assertions.
+
 ## Findings and verdict
 
 Reconcile findings against the reviewed snapshot and evidence. Apply these rules to both passes.
