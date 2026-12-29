@@ -21,6 +21,22 @@ def schedule(target, driver):
         assert run(writer, "CREATE TABLE discovery(v integer)") == b"CREATE TABLE"
         identities = {}
 
+        # Quoted OIDs use octal for leading zeros. Resolve each server's
+        # own OID so this comparison also works after other allocations.
+        oid = int(run(peer, "SELECT oid FROM pg_class WHERE relname='discovery'"))
+        for literal in (f"0{oid:o}", hex(oid)):
+            assert run(peer, f"SELECT relname FROM pg_class WHERE oid='{literal}'") == b"discovery"
+        for condition, state in (
+            ("oid='bogus'", b"22P02"),
+            ("oid='016384'", b"22P02"),
+            ("oid='4294967296'", b"22003"),
+            ("oid ~ '^(bad)$'", b"42883"),
+            ("oid=ANY(array['3'])", b"42883"),
+        ):
+            assert run(peer, f"SELECT relname FROM pg_class WHERE {condition}") == state
+        assert run(peer, "SELECT column_name FROM information_schema.columns "
+                         "WHERE table_name='discovery' AND ordinal_position='01'") == b"v"
+
         def check(conn, visible):
             for name in ("discovery", "renamed"):
                 result = (conn.exec_params(DRIVER.encode(), [name.encode()]) if driver else

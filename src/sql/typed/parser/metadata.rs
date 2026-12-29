@@ -82,8 +82,56 @@ impl Source {
     }
 }
 
+// PostgreSQL parses quoted OIDs with base zero. For example, '040000'
+// denotes 16384, while '016384' contains an invalid octal digit.
+fn oid_literal(raw: &str) -> Result<Scalar, Diagnostic> {
+    let raw = raw.trim_ascii();
+    let negative = raw.starts_with('-');
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    let (radix, digits) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, hex)
+    } else if digits.starts_with('0') {
+        (8, digits)
+    } else {
+        (10, digits)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Err(error("22P02", "invalid input syntax for type oid"));
+    }
+    let overflow = || error("22003", "oid out of range");
+    let magnitude = u32::from_str_radix(digits, radix).map_err(|_| overflow())?;
+    if negative && magnitude > 1 << 31 {
+        return Err(overflow());
+    }
+    Ok(Scalar::Integer(i64::from(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })))
+}
+
+fn literal(ty: Type, mut value: String) -> Result<Scalar, Diagnostic> {
+    match ty {
+        Type::Oid => oid_literal(&value),
+        Type::Int2 | Type::Int4 => Scalar::Text(value).cast(ty, chrono_tz::UTC),
+        Type::Name => {
+            value.truncate(value.floor_char_boundary(63));
+            Ok(Scalar::Text(value))
+        }
+        Type::Char => {
+            value.truncate(value.floor_char_boundary(1));
+            Ok(Scalar::Text(value))
+        }
+        Type::Varchar => Ok(Scalar::Text(value)),
+        _ => Err(error("0A000", "unsupported catalog comparison")),
+    }
+}
+
 enum Filter {
-    Values(usize, Vec<String>),
+    Values(usize, Vec<Scalar>),
     TypeParameter,
 }
 
@@ -105,7 +153,7 @@ impl Metadata {
 
     pub fn matches(&self, row: &Row, parameter: Option<&str>) -> bool {
         self.filters.iter().all(|f| match f {
-            Filter::Values(slot, values) => values.contains(&row[*slot].text()),
+            Filter::Values(slot, values) => values.contains(&row[*slot]),
             Filter::TypeParameter => parameter.is_some_and(|s| {
                 let name = s.strip_prefix("public.").unwrap_or(s);
                 row[1].text().eq_ignore_ascii_case(name)
@@ -259,6 +307,11 @@ impl Parser<'_> {
             loop {
                 let slot = resolve(self.column_name()?)?;
                 let regex = self.catalog_operator()?;
+                let ty = columns[slot].2;
+                let numeric = matches!(ty, Type::Oid | Type::Int2 | Type::Int4);
+                if numeric && (regex || self.peek() == "any") {
+                    return Err(error("42883", "operator does not exist"));
+                }
                 let filter = if regex {
                     // Only anchored literal names have equality semantics.
                     let pattern = self.catalog_literal()?;
@@ -272,12 +325,12 @@ impl Parser<'_> {
                         self.require(".")?;
                         self.require("default")?;
                     }
-                    Filter::Values(slot, vec![exact.into()])
+                    Filter::Values(slot, vec![Scalar::Text(exact.into())])
                 } else if self.take("any") {
                     self.require("(")?;
                     self.require("array")?;
                     self.require("[")?;
-                    let values = self.list(|p| p.catalog_literal())?;
+                    let values = self.list(|p| p.catalog_literal().map(Scalar::Text))?;
                     self.require("]")?;
                     self.require(")")?;
                     Filter::Values(slot, values)
@@ -286,16 +339,16 @@ impl Parser<'_> {
                     self.require("$1")?;
                     self.require(")")?;
                     Filter::TypeParameter
-                } else if matches!(columns[slot].2, Type::Oid | Type::Int2 | Type::Int4)
+                } else if numeric
                     && self
                         .peek()
                         .bytes()
                         .next()
                         .is_some_and(|b| b.is_ascii_digit())
                 {
-                    Filter::Values(slot, vec![self.number()?.to_string()])
+                    Filter::Values(slot, vec![Scalar::Integer(self.number()?)])
                 } else {
-                    Filter::Values(slot, vec![self.catalog_literal()?])
+                    Filter::Values(slot, vec![literal(ty, self.catalog_literal()?)?])
                 };
                 plan.filters.push(filter);
                 if !self.take("and") {
