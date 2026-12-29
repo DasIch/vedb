@@ -8,6 +8,7 @@ const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
 const DATABASE: u8 = 34;
 
+const RESERVE: u8 = 48;
 const UPDATE: u8 = 40;
 const PENDING_UPDATE: u8 = 41;
 const CATALOG: u8 = 32;
@@ -16,6 +17,8 @@ const PENDING_CATALOG: u8 = 33;
 pub(crate) enum Command<'a> {
     Noop,
     Database(super::namespace::Change),
+
+    Reserve(super::Relation, i64, i64),
     Catalog(Change, Option<u64>),
     Outcome(u64, bool),
     Update(
@@ -33,6 +36,10 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn sequence(&self) -> bool {
+        matches!(self, Self::Reserve(..))
+            || matches!(self,Self::Catalog(c,_) if c.descriptor.starts_with("!@"))
+    }
     pub(crate) fn numeric(&self) -> bool {
         self.has_field(&['n'])
     }
@@ -48,6 +55,10 @@ impl Command<'_> {
             Self::Catalog(change, _) => &change.descriptor,
             _ => return false,
         };
+        // Identity metadata precedes the ordinary field descriptor.
+        let descriptor = descriptor
+            .split_once(';')
+            .map_or(descriptor, |(_, fields)| fields);
         descriptor
             .strip_prefix('!')
             .is_some_and(|fields| fields.split(',').any(|field| field.starts_with(codes)))
@@ -66,6 +77,7 @@ impl Command<'_> {
         matches!(
             self,
             Self::Database(_)
+                | Self::Reserve(..)
                 | Self::Update(_, _, _, None, _)
                 | Self::Catalog(_, None)
                 | Self::Outcome(_, true)
@@ -79,6 +91,14 @@ impl Command<'_> {
             Self::Database(change) => {
                 let mut data = vec![VERSION, DATABASE];
                 change.encode(&mut data);
+                data
+            }
+            Self::Reserve(super::Relation(db, root), first, last) => {
+                let mut data = vec![VERSION, RESERVE];
+                data.extend(db.0.to_le_bytes());
+                data.extend((root as u64).to_le_bytes());
+                data.extend(first.to_le_bytes());
+                data.extend(last.to_le_bytes());
                 data
             }
             Self::Catalog(change, writer) => {
@@ -189,7 +209,11 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         if word(time) == 0
             || !matches!(
                 inner,
-                [VERSION, AUTO | COMMIT | CATALOG | DATABASE | UPDATE, ..]
+                [
+                    VERSION,
+                    AUTO | COMMIT | CATALOG | DATABASE | UPDATE | RESERVE,
+                    ..
+                ]
             )
         {
             return Err("invalid timed commit");
@@ -216,6 +240,17 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
         [VERSION, DATABASE, body @ ..] => {
             Ok(Command::Database(super::namespace::Change::decode(body)?))
         }
+
+        [VERSION, RESERVE, body @ ..] if body.len() == 32 => Ok(Command::Reserve(
+            super::Relation(
+                DatabaseId(word(body)),
+                word(&body[8..])
+                    .try_into()
+                    .map_err(|_| "invalid sequence root")?,
+            ),
+            word(&body[16..]) as i64,
+            word(&body[24..]) as i64,
+        )),
         [VERSION, op @ (UPDATE | PENDING_UPDATE), n, body @ ..]
             if body.len() == 24 + SIZE + 10 * usize::from(*n) =>
         {
@@ -302,4 +337,8 @@ pub(crate) fn upgrade(data: &[u8]) -> Result<Vec<u8>, InvalidRedo> {
         }
     };
     Ok(command.encode())
+}
+
+pub(crate) fn reserved(bytes: &[u8]) -> bool {
+    matches!(split(bytes), Ok((_, [VERSION, RESERVE, ..])))
 }

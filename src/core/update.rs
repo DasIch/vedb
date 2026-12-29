@@ -45,7 +45,7 @@ impl Heap {
         table: Relation,
         owner: Option<u64>,
         request: &sql::Query,
-        plan: sql::typed::Plan,
+        mut plan: sql::typed::Plan,
     ) -> Result<Write, Diagnostic> {
         let limit = || Diagnostic {
             code: "54000",
@@ -89,6 +89,18 @@ impl Heap {
                     return Err(Diagnostic {
                         code: "55P03",
                         message: "row locked by another transaction",
+                        position: 0,
+                    });
+                }
+                if let Some((col, _)) = heap
+                    .sequences
+                    .get(&table)
+                    .and_then(|s| s.definition.identity)
+                    && row[col] == sql::Scalar::Null
+                {
+                    return Err(Diagnostic {
+                        code: "23502",
+                        message: "null value in identity column",
                         position: 0,
                     });
                 }

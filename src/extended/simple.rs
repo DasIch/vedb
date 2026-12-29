@@ -12,16 +12,19 @@ impl Extended {
         db: &Shared,
         state: &mut Session,
         backend: &cancel::Backend,
+        pool: &Arc<Semaphore>,
     ) -> Result<(), Failure> {
         self.simple();
         let result = match batch(sql) {
             Ok(None) => {
-                query(conn, sql, db.clone(), state, backend, &mut self.locks).await?;
+                query(conn, sql, db.clone(), state, backend, &mut self.locks, pool).await?;
                 return Ok(self.sync(db, state).await?);
             }
             Ok(Some(commands)) => {
                 let cancel = backend.begin();
-                let result = self.commands(conn, commands, db, state, &cancel).await;
+                let result = self
+                    .commands(conn, commands, db, state, &cancel, pool)
+                    .await;
                 backend.finish();
                 result
             }
@@ -41,6 +44,7 @@ impl Extended {
         db: &Server,
         state: &mut Session,
         cancel: &tokio::sync::watch::Receiver<bool>,
+        pool: &Arc<Semaphore>,
     ) -> Result<(), Failure> {
         if commands.is_empty() {
             self.sync(db, state).await?;
@@ -65,6 +69,7 @@ impl Extended {
                 // BEGIN makes the implicit block explicit, keeping its writes.
                 self.implicit = false;
             }
+            let _sort = sort_credit(pool, &set)?;
             let scan = set.is_scan();
             let signal = (!set.fields.is_empty()).then_some(cancel);
             let steps = Pending {

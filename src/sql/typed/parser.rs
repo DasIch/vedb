@@ -42,6 +42,57 @@ impl Parser<'_> {
         self.at += 1;
         Ok(span)
     }
+    fn number(&mut self) -> Result<i64, Diagnostic> {
+        let negative = self.take("-");
+        if !negative {
+            self.take("+");
+        }
+        let n = self.peek().parse::<u64>().map_err(|_| self.syntax())?;
+        self.at += 1;
+        i64::try_from(if negative {
+            -i128::from(n)
+        } else {
+            i128::from(n)
+        })
+        .map_err(|_| error("22003", "sequence value out of range"))
+    }
+    fn sequence(
+        &mut self,
+        ty: Type,
+        identity: Option<(usize, bool)>,
+    ) -> Result<Sequence, Diagnostic> {
+        let (mut step, mut start, mut cache) = (None, None, None);
+        let options = identity.is_none() || self.take("(");
+        if options {
+            while !matches!(self.peek(), "" | ")") {
+                if step.is_none() && self.take("increment") {
+                    self.take("by");
+                    step = Some(self.number()?);
+                } else if start.is_none() && self.take("start") {
+                    self.take("with");
+                    start = Some(self.number()?);
+                } else if cache.is_none() && self.take("cache") {
+                    cache = Some(self.number()?);
+                } else if self.take("no") {
+                    self.require("cycle")?;
+                } else {
+                    return Err(error("0A000", "unsupported sequence option"));
+                }
+            }
+            if identity.is_some() {
+                self.require(")")?;
+            }
+        }
+        let step = step.unwrap_or(1);
+        let seq = Sequence {
+            start: start.unwrap_or(step.signum()),
+            step,
+            cache: cache.unwrap_or(1),
+            identity,
+        };
+        seq.limit(ty)?;
+        Ok(seq)
+    }
     fn ty(&mut self) -> Result<Type, Diagnostic> {
         let ty = Type::parse(self.peek())
             .ok_or_else(|| diagnostic(self.sql, &self.span(), "42704", "unknown type"))?;
@@ -161,7 +212,12 @@ impl Parser<'_> {
                 )
             }
         } else {
-            Expr::Column(self.ident()?)
+            let name = self.ident()?;
+            if self.take(".") {
+                Expr::Column(Some(name), self.ident()?)
+            } else {
+                Expr::Column(None, name)
+            }
         };
         let mut compared = false;
         loop {
@@ -248,12 +304,235 @@ impl Parser<'_> {
             }
         }
     }
+    fn alias(&mut self) -> Result<Option<String>, Diagnostic> {
+        let explicit = self.take("as");
+        if !explicit {
+            if matches!(
+                self.peek(),
+                "inner" | "join" | "on" | "where" | "left" | "right" | "full" | "cross" | "natural"
+            ) || !identifier(self.peek())
+            {
+                return Ok(None);
+            }
+            // ORDER and GROUP introduce clauses. PostgreSQL diagnoses
+            // the next token when the required BY is missing.
+            if self.take("order") || self.take("group") {
+                self.require("by")?;
+                return Err(error("0A000", "unsupported SQL clause"));
+            }
+        }
+        Ok(Some(self.sql[self.col_id()?].to_ascii_lowercase()))
+    }
+
+    fn col_id(&mut self) -> Result<Span, Diagnostic> {
+        // PostgreSQL 18 ColId excludes reserved and type/function keywords.
+        const RESERVED: &[&str] = &[
+            "all",
+            "analyse",
+            "analyze",
+            "and",
+            "any",
+            "array",
+            "as",
+            "asc",
+            "asymmetric",
+            "authorization",
+            "binary",
+            "both",
+            "case",
+            "cast",
+            "check",
+            "collate",
+            "collation",
+            "column",
+            "concurrently",
+            "constraint",
+            "create",
+            "cross",
+            "current_catalog",
+            "current_date",
+            "current_role",
+            "current_schema",
+            "current_time",
+            "current_timestamp",
+            "current_user",
+            "default",
+            "deferrable",
+            "desc",
+            "distinct",
+            "do",
+            "else",
+            "end",
+            "except",
+            "false",
+            "fetch",
+            "for",
+            "foreign",
+            "freeze",
+            "from",
+            "full",
+            "grant",
+            "group",
+            "having",
+            "ilike",
+            "in",
+            "initially",
+            "inner",
+            "intersect",
+            "into",
+            "is",
+            "isnull",
+            "join",
+            "lateral",
+            "leading",
+            "left",
+            "like",
+            "limit",
+            "localtime",
+            "localtimestamp",
+            "natural",
+            "not",
+            "notnull",
+            "null",
+            "offset",
+            "on",
+            "only",
+            "or",
+            "order",
+            "outer",
+            "overlaps",
+            "placing",
+            "primary",
+            "references",
+            "returning",
+            "right",
+            "select",
+            "session_user",
+            "similar",
+            "some",
+            "symmetric",
+            "system_user",
+            "table",
+            "tablesample",
+            "then",
+            "to",
+            "trailing",
+            "true",
+            "union",
+            "unique",
+            "user",
+            "using",
+            "variadic",
+            "verbose",
+            "when",
+            "where",
+            "window",
+            "with",
+        ];
+        if RESERVED.binary_search(&self.peek()).is_ok() {
+            return Err(self.syntax());
+        }
+        self.ident()
+    }
+
+    fn column_name(&mut self) -> Result<Column, Diagnostic> {
+        let name = self.col_id()?;
+        if self.take(".") {
+            Ok((Some(name), self.ident()?))
+        } else {
+            Ok((None, name))
+        }
+    }
+
+    fn group_by(&mut self) -> Result<Option<Column>, Diagnostic> {
+        if !self.take("group") {
+            return Ok(None);
+        }
+        self.require("by")?;
+        self.column_name().map(Some)
+    }
+
+    fn order_limit(&mut self) -> Result<(Vec<OrderBy>, usize), Diagnostic> {
+        let order = if self.take("order") {
+            self.require("by")?;
+            self.list(|p| {
+                let (qualifier, name) = p.column_name()?;
+                let descending = p.take("desc");
+                if !descending {
+                    p.take("asc");
+                }
+                let nulls_first = if !p.take("nulls") {
+                    descending
+                } else if p.take("first") {
+                    true
+                } else {
+                    p.require("last")?;
+                    false
+                };
+                if matches!(p.peek(), "asc" | "desc" | "nulls") {
+                    return Err(p.syntax());
+                }
+                Ok(OrderBy {
+                    qualifier,
+                    name,
+                    descending,
+                    nulls_first,
+                })
+            })?
+        } else {
+            vec![]
+        };
+        let limit = if self.take("limit") && !self.take("all") && !self.take("null") {
+            let negative = self.take("-");
+            if !self
+                .peek()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            {
+                return Err(self.syntax());
+            }
+            let signed;
+            let literal = if negative {
+                signed = format!("-{}", self.peek());
+                &signed
+            } else {
+                self.peek()
+            };
+            let count = literal
+                .parse::<i64>()
+                .map_err(|_| error("22003", "LIMIT out of range"))?;
+            self.at += 1;
+            if count < 0 {
+                return Err(error("2201W", "LIMIT must not be negative"));
+            }
+            usize::try_from(count).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        Ok((order, limit))
+    }
+
     fn select(&mut self) -> Result<Statement, Diagnostic> {
         let projection = self.list(|p| {
             if p.take("*") {
                 return Ok(None);
             }
-            let expr = p.expr(0, 0)?;
+            let target = if p.peek() == "count" && p.words.get(p.at + 1) == Some(&"(") {
+                p.at += 2;
+                let column = if p.take("*") {
+                    None
+                } else {
+                    if matches!(p.peek(), "null" | "true" | "false") {
+                        return Err(error("0A000", "count requires a column or *"));
+                    }
+                    Some(p.column_name()?)
+                };
+                p.require(")")?;
+                Target::Count(column)
+            } else {
+                Target::Value(p.expr(0, 0)?)
+            };
             let alias = if p.take("as") {
                 if p.peek().starts_with('"') {
                     let r = p.span();
@@ -268,9 +547,10 @@ impl Parser<'_> {
             } else {
                 None
             };
-            Ok(Some((expr, alias)))
+            Ok(Some((target, alias)))
         })?;
         let mut view = None;
+        let analyze = self.words[0] == "explain";
         let table = if self.take("from") {
             // Keep same-named user tables reachable via public.<name>.
             let schema = if self.words.get(self.at + 1) == Some(&".")
@@ -299,12 +579,76 @@ impl Parser<'_> {
         } else {
             None
         };
+        if let Some(left) = table.as_ref()
+            && !matches!(self.peek(), "" | "where" | "group" | "order" | "limit")
+        {
+            let a = self
+                .alias()?
+                .unwrap_or_else(|| self.sql[left.clone()].to_ascii_lowercase());
+            self.take("inner");
+            if !self.take("join") {
+                return Err(diagnostic(
+                    self.sql,
+                    &self.span(),
+                    "0A000",
+                    "unsupported SQL clause",
+                ));
+            }
+            if view.is_some() || matches!(self.peek(), "pg_stat_activity" | "pg_locks") {
+                return Err(error("0A000", "system views require separate queries"));
+            }
+            let right = self.ident()?;
+            let b = self
+                .alias()?
+                .unwrap_or_else(|| self.sql[right.clone()].to_ascii_lowercase());
+            self.require("on")?;
+            let Expr::Binary(Op::Eq, x, y) = self.expr(0, 0)? else {
+                return Err(error("0A000", "expected inner equijoin"));
+            };
+            let filter = if self.take("where") {
+                Some(self.expr(0, 0)?)
+            } else {
+                None
+            };
+            let group = self.group_by()?;
+            if analyze && (group.is_some() || matches!(self.peek(), "order" | "limit")) {
+                return Err(error(
+                    "0A000",
+                    "EXPLAIN ANALYZE does not support grouping, ordering or limits",
+                ));
+            }
+            let (order, limit) = self.order_limit()?;
+            return Ok(Statement::Join(Box::new(Join {
+                tables: [left.clone(), right],
+                aliases: [a, b],
+                keys: [*x, *y],
+                select: Select {
+                    order,
+                    limit,
+                    projection,
+                    filter,
+                    group,
+                },
+                analyze,
+            })));
+        }
+        if analyze {
+            return Err(error("0A000", "only joins support EXPLAIN ANALYZE"));
+        }
         let filter = if self.take("where") {
             Some(self.expr(0, 0)?)
         } else {
             None
         };
-        let select = Select { projection, filter };
+        let group = self.group_by()?;
+        let (order, limit) = self.order_limit()?;
+        let select = Select {
+            projection,
+            filter,
+            order,
+            limit,
+            group,
+        };
         Ok(match view {
             Some(view) => Statement::View(view, select),
             None => Statement::Scan(table, select),
@@ -322,25 +666,52 @@ pub(crate) fn parse(
         sql,
         words,
         spans,
-        at: 1,
+        at: if words[0] == "explain" { 3 } else { 1 },
         end,
     };
     let stmt = match words[0] {
+        "create" if p.take("sequence") => {
+            let t = p.ident()?;
+            let ty = if p.take("as") { p.ty()? } else { Type::Int8 };
+            Statement::Create(
+                t,
+                vec![Field {
+                    name: "v".into(),
+                    ty,
+                }],
+                Some(p.sequence(ty, None)?),
+            )
+        }
         "create" => {
             p.require("table")?;
             let t = p.ident()?;
             p.require("(")?;
+            let mut seq = None;
+            let mut col = 0;
             let fields = p.list(|p| {
                 if matches!(p.peek(), "true" | "false" | "null") {
                     return Err(p.syntax());
                 }
-                Ok(Field {
-                    name: sql[p.ident()?].to_ascii_lowercase(),
-                    ty: p.ty()?,
-                })
+                let name = sql[p.ident()?].to_ascii_lowercase();
+                let ty = p.ty()?;
+                if p.take("generated") {
+                    if seq.is_some() {
+                        return Err(error("0A000", "only one identity column supported"));
+                    }
+                    let always = p.take("always");
+                    if !always {
+                        p.require("by")?;
+                        p.require("default")?;
+                    }
+                    p.require("as")?;
+                    p.require("identity")?;
+                    seq = Some(p.sequence(ty, Some((col, always)))?);
+                }
+                col += 1;
+                Ok(Field { name, ty })
             })?;
             p.require(")")?;
-            Statement::Create(t, fields)
+            Statement::Create(t, fields, seq)
         }
         "update" => {
             let t = p.ident()?;
@@ -373,10 +744,22 @@ pub(crate) fn parse(
             } else {
                 vec![]
             };
-            p.require("values")?;
-            p.require("(")?;
-            let values = p.list(|p| p.expr(0, 0))?;
-            p.require(")")?;
+            let values = if p.take("default") {
+                p.require("values")?;
+                vec![]
+            } else {
+                p.require("values")?;
+                p.require("(")?;
+                let values = p.list(|p| {
+                    if p.take("default") {
+                        Ok(Expr::Default)
+                    } else {
+                        p.expr(0, 0)
+                    }
+                })?;
+                p.require(")")?;
+                values
+            };
             Statement::Insert(t, cols, values)
         }
         _ => p.select()?,

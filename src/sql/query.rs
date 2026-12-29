@@ -70,6 +70,8 @@ impl Query {
             | Statement::ShowTimeout
             | Statement::View(..)
             | Statement::Blockers(_)
+            | Statement::Join(_)
+            | Statement::Sequence(..)
             | Statement::Scan(..)
             | Statement::HeapStats
             | Statement::LastCommit
@@ -126,6 +128,7 @@ impl Query {
             matches!(
                 s.statement,
                 Statement::Insert(..)
+                    | Statement::Join(_)
                     | Statement::Update(..)
                     | Statement::Scan(Some(_), _)
                     | Statement::Access(..)

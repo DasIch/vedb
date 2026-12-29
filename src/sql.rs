@@ -6,6 +6,7 @@ mod result;
 pub(crate) use query::Phase;
 pub use query::{Kind, Query};
 pub use result::ResultSet;
+pub use typed::SortKey;
 #[derive(Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
@@ -58,6 +59,8 @@ mod access;
 mod expression;
 pub(crate) use access::{Access, Operation, Rights};
 mod scan;
+mod sequence;
+pub(crate) use sequence::Sequence;
 pub mod simple;
 mod temporal;
 pub(crate) use expression::Value;
@@ -71,6 +74,10 @@ pub enum View {
 impl View {
     pub(crate) fn fields(self) -> Vec<Field> {
         use Type::*;
+        let source = match self {
+            Self::Activity => "pg_stat_activity",
+            Self::Locks => "pg_locks",
+        };
         let columns: &[(&str, Type)] = match self {
             Self::Activity => &[
                 ("pid", Int4),
@@ -91,7 +98,7 @@ impl View {
         columns
             .iter()
             .map(|&(name, ty)| Field {
-                name: name.into(),
+                name: format!("{source}.{name}"),
                 ty,
             })
             .collect()
@@ -115,11 +122,13 @@ pub(crate) enum Statement {
     Begin,
     Commit,
     Rollback,
-    Create(Span, Vec<Field>),
+    Create(Span, Vec<Field>, Option<Sequence>),
+    Sequence(String, bool),
     Rename(Span, Span),
     Drop(Span),
     Update(Span, typed::Update),
     Insert(Span, Vec<Span>, Vec<typed::Expr>),
+    Join(Box<typed::Join>),
     Scan(Option<Span>, typed::Select),
     Empty,
     Parameter(Span, bool),
@@ -217,9 +226,19 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         },
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
         ["rollback"] | ["rollback", "transaction" | "work"] => Statement::Rollback,
-        ["update", ..] | ["create", "table", ..] | ["insert", "into", ..] => {
-            typed::parse(sql, &tokens, &spans, boundary)?
+        ["select", function @ ("nextval" | "currval"), "(", name, ")"]
+            if name.starts_with('\'') =>
+        {
+            let name = scan::text(name);
+            if !typed::identifier(&name) {
+                return Err(unsupported(&span));
+            }
+            Statement::Sequence(name, *function == "nextval")
         }
+        ["explain", "analyze", "select", ..]
+        | ["update", ..]
+        | ["create", "table" | "sequence", ..]
+        | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
             Statement::Rename(at(2), at(5))
         }
@@ -245,6 +264,8 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
                             | "true"
                             | "false"
                             | "where"
+                            | "order"
+                            | "limit"
                             | "cast"
                             | "timestamp"
                             | "timestamptz"

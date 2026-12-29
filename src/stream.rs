@@ -6,11 +6,17 @@ pub(super) async fn query(
     state: &mut Session,
     backend: &cancel::Backend,
     locks: &mut locks::Locks,
+    pool: &Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
     let cancel = backend.begin();
     let result = locks
         .execute(conn, &db, state, sql.into(), cancel.clone(), false)
         .await;
+    let mut _sort = None;
+    let result = result.and_then(|set| {
+        _sort = extended::sort_credit(pool, &set).inspect_err(|_| state.fail())?;
+        Ok(set)
+    });
     if state.status() == b'I' && !result.as_ref().is_ok_and(|set| set.is_scan()) {
         locks.release();
     }
@@ -130,6 +136,7 @@ async fn disconnect_while_writing_a_scan() {
     };
     let (backend, _) = cancel::Backend::register().unwrap();
     let mut locks = locks::Locks::new(locks::Manager::default(), backend.pid());
+    let pool = Arc::new(tokio::sync::Semaphore::new(0));
     let (result, ()) = tokio::join!(
         query(
             &mut writer,
@@ -137,7 +144,8 @@ async fn disconnect_while_writing_a_scan() {
             db.clone(),
             &mut session,
             &backend,
-            &mut locks
+            &mut locks,
+            &pool,
         ),
         read
     );
@@ -169,6 +177,7 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             &mut state,
             &backend,
             &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
+            &Arc::new(tokio::sync::Semaphore::new(0)),
         )
         .await
         .unwrap();
@@ -179,6 +188,7 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             &mut state,
             &backend,
             &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
+            &Arc::new(tokio::sync::Semaphore::new(0)),
         )
         .await
         .unwrap();

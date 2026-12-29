@@ -445,3 +445,44 @@ async fn revoked_access_rechecks_statement_portal_and_suspended_scan() {
     };
     assert_eq!(e.code, "42501");
 }
+
+#[tokio::test]
+async fn suspended_sort_reserves_memory_until_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut local = vedb::Database::open(dir.path()).unwrap();
+    local.execute("CREATE TABLE t(v int)").unwrap();
+    for n in [2, 1] {
+        local
+            .execute(&format!("insert into t values({n})"))
+            .unwrap();
+    }
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(local))));
+    let budget = 1 << 20;
+    let pool = Arc::new(Semaphore::new(budget));
+    let (mut c, task) = connect(db, pool.clone()).await;
+    let pressure = pool.try_acquire_many(768 * 1024).unwrap();
+    write(&mut c, &[(b'Q', b"SELECT * FROM t ORDER BY v\0")]).await;
+    assert!(read(&mut c, b"E").await.windows(6).any(|s| s == b"C53300"));
+    assert_eq!(read(&mut c, b"Z").await, b"I");
+    drop(pressure);
+    write(
+        &mut c,
+        &[
+            (b'Q', b"BEGIN\0"),
+            (b'P', b"s\0SELECT * FROM t ORDER BY v LIMIT 2\0\0\0"),
+            (b'B', b"p\0s\0\0\0\0\0\0\0"),
+            (b'E', b"p\0\0\0\0\x01"),
+            (b'S', b""),
+        ],
+    )
+    .await;
+    assert_eq!(read(&mut c, b"CZ12DsZ").await, b"T");
+    let held = pool.available_permits();
+    assert!(held <= budget - 128 * 1024);
+    write(&mut c, &[(b'C', b"Pp\0"), (b'S', b"")]).await;
+    assert_eq!(read(&mut c, b"3Z").await, b"T");
+    assert!(pool.available_permits() >= held + 128 * 1024);
+    write(&mut c, &[(b'X', b"")]).await;
+    task.await.unwrap().unwrap();
+    assert_eq!(pool.available_permits(), budget);
+}

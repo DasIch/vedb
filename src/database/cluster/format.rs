@@ -9,6 +9,7 @@ const CATALOG: u32 = 1001;
 const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
+const SEQUENCE: u32 = 1008;
 const UPDATE: u32 = 1006;
 const TEMPORAL: u32 = 1007;
 const TYPED: u32 = 1003;
@@ -26,6 +27,7 @@ pub(super) struct Rollout {
     numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
+    sequence_readers: [Option<(u64, u64)>; 3],
     update_readers: [Option<(u64, u64)>; 3],
     temporal_readers: [Option<(u64, u64)>; 3],
     typed_readers: [Option<(u64, u64)>; 3],
@@ -82,7 +84,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, TEMPORAL) == Some(PROTECTED) {
+    if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
+        b"VEDD"
+    } else if catalog_support(msg, TEMPORAL) == Some(PROTECTED) {
         b"VEDC"
     } else if catalog_support(msg, NUMERIC) == Some(PROTECTED) {
         b"VED9"
@@ -133,6 +137,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.sequence()
+            && !core.sequence_active
+            && !self.readers_ready(term, &self.rollout.sequence_readers)
+        {
+            return false;
         }
         if cmd.temporal()
             && !core.temporal_active
@@ -202,6 +212,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
 
+        let sequence = self.node.core.sequence_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| crate::core::redo::decode(&e.data).is_ok_and(|cmd| cmd.sequence()));
+        msg.mut_unknown_fields().remove(SEQUENCE);
+        msg.mut_unknown_fields()
+            .add_varint(SEQUENCE, if sequence { PROTECTED } else { READER });
         let update = self.node.core.update_active
             || msg
                 .entries
@@ -261,6 +279,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                SEQUENCE,
+                self.node.core.sequence_active,
+                &mut self.rollout.sequence_readers,
             ),
             (
                 TEMPORAL,

@@ -219,3 +219,22 @@ Treat the first temporal CREATE proposal as the downgrade boundary,
 even if the transaction rolls back. Earlier binaries cannot read the new
 descriptors or join an activated cluster. Keep a verified pre-activation
 backup for rollback, which loses later writes. Prefer a forward fix.
+
+## Sequences
+
+Follow the [typed heap procedure](#typed-rows) and withhold
+CREATE SEQUENCE and identity declarations during rollout. Upgrade all
+voters, standalone servers and backup readers. The first declaration
+requires acknowledgments from both peers in the current term. If it
+returns `0A000`, verify the deployed versions and replication before
+retrying.
+
+The final safe downgrade point precedes the first sequence or identity
+proposal. Even a transaction that rolls back can leave unreadable records
+for earlier binaries. Keep the new recovery reader and verify a new base
+plus suffix restore. After interruption restart with compatible binaries.
+Restoring an older backup to downgrade can lose subsequent writes and
+reuse values already issued to clients. Fence the original cluster and
+reconcile external identifiers before using a restored history.
+
+See [ADR 024](adr/024-format-upgrades.md#sequence-reservations) for formats.

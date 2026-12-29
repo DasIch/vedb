@@ -182,6 +182,20 @@ fn retain(
         .map_err(|_| error("53300", "extended query memory exhausted"))
 }
 
+pub(super) fn sort_credit(
+    pool: &Arc<Semaphore>,
+    set: &ResultSet,
+) -> Result<Option<OwnedSemaphorePermit>, Diagnostic> {
+    let bytes = set.sort_bytes();
+    if bytes == 0 {
+        return Ok(None);
+    }
+    pool.clone()
+        .try_acquire_many_owned(bytes)
+        .map(Some)
+        .map_err(|_| error("53300", "ORDER BY memory exhausted"))
+}
+
 impl Extended {
     pub fn new(locks: crate::locks::Locks) -> Self {
         Self {
@@ -297,7 +311,7 @@ impl Extended {
                     binary.resize(statement.fields.len(), binary[0]);
                 }
                 frame.finish()?;
-                let credit = retain(
+                let mut credit = retain(
                     pool,
                     name.len() + statement.sql_bytes,
                     statement.query.observes_listener(),
@@ -326,6 +340,11 @@ impl Extended {
                     && set.fields != statement.fields
                 {
                     return Err(error("0A000", "cached plan must not change result type").into());
+                }
+                if let Some(set) = &result
+                    && let Some(sort) = sort_credit(pool, set)?
+                {
+                    credit.merge(sort);
                 }
                 self.portals.insert(
                     name.into(),

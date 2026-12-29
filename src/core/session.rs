@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(super) values: sequence::Values,
     pub(super) zone: chrono_tz::Tz,
     pub(super) pending_zone: Option<chrono_tz::Tz>,
     pub(super) local_zone: Option<chrono_tz::Tz>,

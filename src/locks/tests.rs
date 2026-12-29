@@ -240,6 +240,26 @@ async fn schedule(extended: bool) {
         );
     }
     assert_eq!(
+        observer
+            .query("SELECT pg_locks.pid FROM pg_locks ORDER BY granted LIMIT 1")
+            .await,
+        b.pid.to_string()
+    );
+    assert_eq!(
+        observer
+            .query("SELECT count(*) AS n FROM pg_locks GROUP BY vedb_relation ORDER BY n LIMIT 1")
+            .await,
+        "2"
+    );
+    assert_eq!(
+        observer
+            .query(
+                "SELECT * FROM pg_locks JOIN pg_stat_activity ON pg_locks.pid=pg_stat_activity.pid"
+            )
+            .await,
+        "0A000"
+    );
+    assert_eq!(
         observer.query("SELECT * FROM pg_catalog.unknown").await,
         "42P01"
     );
@@ -278,6 +298,11 @@ async fn schedule(extended: bool) {
     assert_eq!(b.query("BEGIN").await, "BEGIN");
     assert_eq!(b.query("LOCK TABLE b").await, "LOCK TABLE");
     assert_eq!(a.query("SELECT * FROM b").await, "55P03");
+    assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
+    // A join waits for the second relation. Failure releases the first lock.
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("SET LOCAL lock_timeout TO '2ms'").await, "SET");
+    assert_eq!(a.query("SELECT * FROM a JOIN b ON a.v=b.v").await, "55P03");
     assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
     assert_eq!(a.query("SHOW lock_timeout").await, "1s");
     assert_eq!(a.query("RESET lock_timeout").await, "RESET");
