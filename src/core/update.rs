@@ -13,11 +13,13 @@ pub(super) struct Batch {
 #[derive(Default)]
 pub(super) struct Versions {
     pub batches: BTreeMap<usize, Batch>,
+    deletions: BTreeSet<usize>,
     targets: BTreeMap<Home, Vec<(usize, usize)>>,
     pub slots: usize,
 }
 
 pub(super) struct Write {
+    pub delete: bool,
     pub homes: Vec<Home>,
     pub page: Box<Page>,
     pub remaining: Vec<Home>,
@@ -32,7 +34,7 @@ impl Heap {
         owner: Option<u64>,
         frontier: u64,
         command: u64,
-    ) -> Home {
+    ) -> Option<Home> {
         if let Some(chain) = self.updates.targets.get(&home) {
             for &(id, slot) in chain.iter().rev() {
                 let batch = &self.updates.batches[&id];
@@ -46,11 +48,13 @@ impl Heap {
                         }
                     }
                 {
-                    return (id, slot);
+                    // A visible tombstone ends lookup. Falling through to an
+                    // older version would resurrect the deleted row.
+                    return (!self.updates.deletions.contains(&id)).then_some((id, slot));
                 }
             }
         }
-        home
+        Some(home)
     }
 
     pub(super) fn update(
@@ -59,10 +63,15 @@ impl Heap {
         session: &Session,
         request: &sql::Query,
         mut plan: sql::typed::Plan,
+        delete: bool,
     ) -> Result<Write, Diagnostic> {
         let limit = || Diagnostic {
             code: "54000",
-            message: "UPDATE exceeds single batch limit",
+            message: if delete {
+                "DELETE exceeds single batch limit"
+            } else {
+                "UPDATE exceeds single batch limit"
+            },
             position: 0,
         };
         let db = table.0;
@@ -83,7 +92,9 @@ impl Heap {
             if !heap.visible_insert(db, home, owner, frontier, pin) {
                 return Ok(true);
             }
-            let (target, i) = heap.version(home, owner, frontier, u64::MAX);
+            let Some((target, i)) = heap.version(home, owner, frontier, u64::MAX) else {
+                return Ok(true);
+            };
             let pin = heap.pages.pin(db, target, true).map_err(storage_error)?;
             let row = tuple::read(&pin, i, &plan.output).map_err(storage_error)?;
             if request.probe {
@@ -95,7 +106,7 @@ impl Heap {
                     return Ok(true);
                 };
                 if session.snapshot.is_some()
-                    && (target, i) != heap.version(home, owner, u64::MAX, u64::MAX)
+                    && Some((target, i)) != heap.version(home, owner, u64::MAX, u64::MAX)
                 {
                     return Err(Diagnostic {
                         code: "40001",
@@ -119,6 +130,13 @@ impl Heap {
                         message: "row locked by another transaction",
                         position: 0,
                     });
+                }
+                if delete {
+                    if homes.len() == MAX_ROWS {
+                        return Ok(false);
+                    }
+                    homes.push(home);
+                    return Ok(true);
                 }
                 if let Some((col, _)) = heap
                     .sequences
@@ -184,6 +202,7 @@ impl Heap {
             }
         }
         Ok(Write {
+            delete,
             homes,
             page,
             remaining,
@@ -205,7 +224,11 @@ impl Heap {
             || !tuple::typed(page)
             || batch.homes.is_empty()
             || batch.homes.len() > MAX_ROWS
-            || batch.homes.len() != count(page)
+            || if count(page) == 0 {
+                page[HEADER..].iter().any(|&b| b != 0)
+            } else {
+                batch.homes.len() != count(page)
+            }
             || !batch.homes.windows(2).all(|pair| pair[0] < pair[1])
         {
             return Err(invalid);
@@ -236,6 +259,9 @@ impl Heap {
         if batch.writer == Some(lsn) && matches!(mode, catalog::Apply::Redo) {
             self.open.insert(lsn);
             self.outcomes.insert(lsn, Outcome::Open);
+        }
+        if count(page) == 0 {
+            self.updates.deletions.insert(id);
         }
         for (slot, &home) in batch.homes.iter().enumerate() {
             self.updates

@@ -56,7 +56,11 @@ impl Scan {
                     continue;
                 }
                 evaluated += 1;
-                let (target, slot) = heap.version((id, i), self.writer, frontier, self.frontier);
+                let Some((target, slot)) =
+                    heap.version((id, i), self.writer, frontier, self.frontier)
+                else {
+                    continue;
+                };
                 // Yield when the direct target changes. A one-frame pool
                 // can evict the home before fetching a relocated tuple.
                 if pinned.as_ref().is_some_and(|(page, _)| *page != target) {

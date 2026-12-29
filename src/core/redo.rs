@@ -11,6 +11,10 @@ const DATABASE: u8 = 34;
 const RESERVE: u8 = 48;
 const UPDATE: u8 = 40;
 const PENDING_UPDATE: u8 = 41;
+// DELETE reuses UPDATE's home list and immutable page allocation. An
+// empty typed page represents one tombstone for each listed home.
+const DELETE: u8 = 42;
+const PENDING_DELETE: u8 = 43;
 const CATALOG: u8 = 32;
 const PENDING_CATALOG: u8 = 33;
 
@@ -36,6 +40,9 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn delete(&self) -> bool {
+        matches!(self, Self::Update(_,_,page,..) if super::count(page) == 0)
+    }
     pub(crate) fn schema(&self) -> bool {
         matches!(self, Self::Catalog(c,_) if c.qualified())
     }
@@ -127,10 +134,11 @@ impl Command<'_> {
             Self::Update(db, id, page, writer, homes) => {
                 let mut data = vec![
                     VERSION,
-                    if writer.is_some() {
-                        PENDING_UPDATE
-                    } else {
-                        UPDATE
+                    match (super::count(page) == 0, writer.is_some()) {
+                        (true, true) => PENDING_DELETE,
+                        (true, false) => DELETE,
+                        (false, true) => PENDING_UPDATE,
+                        (false, false) => UPDATE,
                     },
                     homes.len() as u8,
                 ];
@@ -214,7 +222,7 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
                 inner,
                 [
                     VERSION,
-                    AUTO | COMMIT | CATALOG | DATABASE | UPDATE | RESERVE,
+                    AUTO | COMMIT | CATALOG | DATABASE | UPDATE | DELETE | RESERVE,
                     ..
                 ]
             )
@@ -228,7 +236,12 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
 
 pub(super) fn checkpoint_record_size(data: &[u8]) -> usize {
     match data {
-        [VERSION, UPDATE | PENDING_UPDATE, n, ..] => 27 + SIZE + 10 * usize::from(*n),
+        [
+            VERSION,
+            UPDATE | PENDING_UPDATE | DELETE | PENDING_DELETE,
+            n,
+            ..,
+        ] => 27 + SIZE + 10 * usize::from(*n),
         _ => 19 + SIZE,
     }
 }
@@ -254,11 +267,16 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
             word(&body[16..]) as i64,
             word(&body[24..]) as i64,
         )),
-        [VERSION, op @ (UPDATE | PENDING_UPDATE), n, body @ ..]
-            if body.len() == 24 + SIZE + 10 * usize::from(*n) =>
-        {
+        [
+            VERSION,
+            op @ (UPDATE | PENDING_UPDATE | DELETE | PENDING_DELETE),
+            n,
+            body @ ..,
+        ] if body.len() == 24 + SIZE + 10 * usize::from(*n) => {
             let writer = word(&body[16..]);
-            if (writer != 0) != (*op == PENDING_UPDATE)
+            let page = body[24..24 + SIZE].try_into().unwrap();
+            if (writer != 0) != matches!(*op, PENDING_UPDATE | PENDING_DELETE)
+                || (super::count(page) == 0) != matches!(*op, DELETE | PENDING_DELETE)
                 || *n == 0
                 || usize::from(*n) > super::update::MAX_ROWS
             {
@@ -278,7 +296,7 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
             Ok(Command::Update(
                 DatabaseId(word(body)),
                 word(&body[8..]) as usize,
-                body[24..24 + SIZE].try_into().unwrap(),
+                page,
                 (writer != 0).then_some(writer),
                 homes,
             ))

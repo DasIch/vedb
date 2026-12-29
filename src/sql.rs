@@ -274,6 +274,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         }
         ["explain", "analyze", "select", ..]
         | ["update", ..]
+        | ["delete", ..]
         | ["create", "table" | "sequence", ..]
         | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {

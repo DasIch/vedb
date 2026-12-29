@@ -192,6 +192,16 @@ with a current executable or restore an earlier backup to a separate
 history and reconcile subsequent writes. Readers must support both
 [typed pages and update records](adr/024-format-upgrades.md#row-updates).
 
+## Row deletion
+
+Before issuing DELETE, upgrade the recovery reader and every voter, even
+if the cluster already supports UPDATE. The primary rejects nonempty
+deletes with `0A000` until every voter advertises support in its term.
+The first [deletion record](adr/024-format-upgrades.md#row-deletion)
+prevents downgrade, including when its transaction aborts. Use an upgraded
+reader for recovery or restore a backup from before that record on a
+separate history and reconcile subsequent writes.
+
 ## Numeric columns
 
 Roll out the new binary to all voters and recovery readers before creating

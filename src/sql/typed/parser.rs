@@ -739,14 +739,22 @@ pub(crate) fn parse(
             p.require(")")?;
             Statement::Create(t, fields, seq)
         }
-        "update" => {
+        "update" | "delete" => {
+            let delete = words[0] == "delete";
+            if delete {
+                p.require("from")?;
+            }
             let t = p.relation()?;
-            p.require("set")?;
-            let assignments = p.list(|p| {
-                let col = p.ident()?;
-                p.require("=")?;
-                Ok((col, p.expr(0, 0)?))
-            })?;
+            let assignments = if delete {
+                Vec::new()
+            } else {
+                p.require("set")?;
+                p.list(|p| {
+                    let col = p.ident()?;
+                    p.require("=")?;
+                    Ok((col, p.expr(0, 0)?))
+                })?
+            };
             let filter = if p.take("where") {
                 Some(p.expr(0, 0)?)
             } else {
@@ -755,6 +763,7 @@ pub(crate) fn parse(
             Statement::Update(
                 t,
                 Update {
+                    delete,
                     assignments,
                     filter,
                 },

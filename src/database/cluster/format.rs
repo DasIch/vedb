@@ -10,6 +10,7 @@ const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
+const DELETE: u32 = 1012;
 const SEQUENCE: u32 = 1008;
 const UPDATE: u32 = 1006;
 const TEMPORAL: u32 = 1007;
@@ -28,6 +29,7 @@ pub(super) struct Rollout {
     numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
+    delete_readers: [Option<(u64, u64)>; 3],
     schema_readers: [Option<(u64, u64)>; 3],
     sequence_readers: [Option<(u64, u64)>; 3],
     update_readers: [Option<(u64, u64)>; 3],
@@ -86,7 +88,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, SCHEMA) == Some(PROTECTED) {
+    if catalog_support(msg, DELETE) == Some(PROTECTED) {
+        b"VEDG"
+    } else if catalog_support(msg, SCHEMA) == Some(PROTECTED) {
         b"VEDF"
     } else if catalog_support(msg, SEQUENCE) == Some(PROTECTED) {
         b"VEDD"
@@ -141,6 +145,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.delete()
+            && !core.delete_active
+            && !self.readers_ready(term, &self.rollout.delete_readers)
+        {
+            return false;
         }
         if cmd.schema()
             && !core.schema_active
@@ -223,6 +233,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
 
+        let delete = self.node.core.delete_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.delete()));
+        msg.mut_unknown_fields().remove(DELETE);
+        msg.mut_unknown_fields()
+            .add_varint(DELETE, if delete { PROTECTED } else { READER });
         let schema = self.node.core.schema_active
             || msg
                 .entries
@@ -299,6 +317,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                DELETE,
+                self.node.core.delete_active,
+                &mut self.rollout.delete_readers,
             ),
             (
                 SCHEMA,

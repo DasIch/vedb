@@ -37,8 +37,7 @@ catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 256 tokens and
-expressions allow 32 levels of nesting. Applications that need deletes,
-stronger isolation or
+expressions allow 32 levels of nesting. Applications that need stronger isolation or
 [PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
 
 ## Typed rows
@@ -129,6 +128,19 @@ aborted inserts. Up to 64 matching rows must fit together on one new
 Every nonempty update allocates a page. VEDB retains all older versions,
 including those from aborted writers.
 
+## Row deletion
+
+After [upgrading all readers](upgrades.md#row-deletion), use
+`DELETE FROM sample WHERE id = 42` to remove matching rows. Omitting
+WHERE deletes every visible row. The command tag gives the number of rows
+deleted. Both SQL protocols support DELETE with UPDATE's locking, predicate
+rechecks and scan bounds. The listener writes up to 64 deletion markers per
+page and commits all pages together. The embedded API accepts one page per
+statement. Old snapshots retain access to removed rows. Space is not reclaimed.
+
+Authenticated users need the same privileges as for UPDATE. Separate
+DELETE grants, USING and RETURNING are unsupported.
+
 ## Grouped counts
 
 ```sql
@@ -218,7 +230,7 @@ SELECT * FROM numbers;
 ```
 
 Plain `BEGIN` and `BEGIN ISOLATION LEVEL READ UNCOMMITTED` use the same isolation level. Each statement sees earlier
-inserts and updates in its transaction and other sessions' commits as of statement
+inserts, updates and deletes in its transaction and other sessions' commits as of statement
 start. Use `COMMIT` to keep changes. After an error, use `ROLLBACK` before
 continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
@@ -226,8 +238,8 @@ and transaction metadata. If the connection drops during a commit,
 
 Use `BEGIN ISOLATION LEVEL REPEATABLE READ` on either SQL listener to
 keep the same snapshot of table rows from the first query until transaction
-end. The primary also sees its own writes. If a matching row was updated by
-another transaction after the snapshot, an attempt to update it fails with
+end. The primary also sees its own writes. If another transaction updated or deleted a matching row after the snapshot,
+an attempt to update or delete it fails with
 SQLSTATE `40001`. Roll back and retry the whole transaction. Two transactions
 can still read the same rows and change disjoint rows successfully.
 
@@ -299,7 +311,7 @@ SELECT * FROM numbers;
 COMMIT;
 ```
 
-Scans request ACCESS SHARE. Inserts and updates request ROW EXCLUSIVE. In the example
+Scans request ACCESS SHARE. Inserts, updates and deletes request ROW EXCLUSIVE. In the example
 other sessions can read while their inserts wait. Locks last until transaction
 end, failure or disconnect. A session can hold locks on up to 128 distinct
 keys, including row locks and name reservations. During a wait, the server buffers up to 4 KiB of subsequent frontend
