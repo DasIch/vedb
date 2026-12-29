@@ -19,6 +19,7 @@ pub(crate) struct Scan {
     pub(crate) plan: Option<sql::typed::Plan>,
     pub(super) pages: usize,
     pub(super) last_count: usize,
+    pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) frontier: u64,
     pub(super) writer: Option<u64>,
     pub(super) page: usize,
@@ -48,14 +49,13 @@ impl Scan {
             while self.slot < end && evaluated < 128 {
                 let i = self.slot;
                 self.slot += 1;
-                if let Some(&writer) = heap.writers.get(&(database, id, i))
-                    && self.writer != Some(writer)
-                    && !matches!(heap.outcomes[&writer], Outcome::Committed(at) if at <= self.frontier)
-                {
+                let pin = self.snapshot.as_deref();
+                let frontier = pin.map_or(self.frontier, |s| s.frontier);
+                if !heap.visible_insert(database, (id, i), self.writer, frontier, pin) {
                     continue;
                 }
                 evaluated += 1;
-                let (target, slot) = heap.version((id, i), self.writer, self.frontier);
+                let (target, slot) = heap.version((id, i), self.writer, frontier, self.frontier);
                 // Yield when the direct target changes. A one-frame pool
                 // can evict the home before fetching a relocated tuple.
                 if pinned.as_ref().is_some_and(|(page, _)| *page != target) {

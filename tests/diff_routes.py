@@ -96,6 +96,7 @@ def exercise():
     followers = [n for n in NAMES if n != leader]
     assert wait(ready) == leader
     replica = connect(followers[0], REPLICA)
+    assert replica.exec_(b"begin isolation level repeatable read").command_status == b"BEGIN"
     for name in followers:
         Path("pause-" + name).touch()
     assert old.exec_(b"insert into t values (42)").status == pq.ExecStatus.COMMAND_OK
@@ -105,6 +106,12 @@ def exercise():
     for name in followers:
         Path("pause-" + name).unlink()
     assert wait(ready) == leader
+
+    fresh = connect(followers[0], REPLICA)
+    wait(lambda: fresh.exec_(b"select * from t").ntuples == 1)
+    fresh.finish()
+    pinned = replica.exec_(b"select * from t")
+    assert pinned.status == pq.ExecStatus.TUPLES_OK and pinned.ntuples == 0
 
     # Leave the old selector results in place through a planned transfer.
     target = followers[0]

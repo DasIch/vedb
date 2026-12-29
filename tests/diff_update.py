@@ -77,6 +77,32 @@ def portal(target):
                             assert run(b, f"UPDATE t SET v='{'x' * 3000}' WHERE k={k}") == b"UPDATE 1"
 
 
+def repeatable_batches(target):
+    with session(target) as reader, session(target) as writer:
+        def check(conn, start):
+            rows = conn.exec_(b"SELECT k FROM batch_rows")
+            assert rows.ntuples == 70, rows.error_message
+            assert sorted(int(rows.get_value(i, 0)) for i in range(70)) == list(range(start, start + 70))
+
+        assert run(writer, "CREATE TABLE batch_rows(k int)") == b"CREATE TABLE"
+        for k in range(70):
+            assert run(writer, f"INSERT INTO batch_rows VALUES ({k})") == b"INSERT 0 1"
+        assert run(reader, "BEGIN ISOLATION LEVEL REPEATABLE READ") == b"BEGIN"
+        check(reader, 0)
+        for outcome in ("ROLLBACK", "COMMIT"):
+            assert run(writer, "BEGIN") == b"BEGIN"
+            assert run(writer, "UPDATE batch_rows SET k=k+100") == b"UPDATE 70"
+            check(writer, 100)
+            check(reader, 0)
+            assert run(writer, outcome) == outcome.encode()
+            check(reader, 0)
+            check(writer, 100 if outcome == "COMMIT" else 0)
+        # A conflicting row in the second physical batch must fail the statement.
+        assert run(reader, "UPDATE batch_rows SET k=0 WHERE k=69") == b"40001"
+        assert run(reader, "ROLLBACK") == b"ROLLBACK"
+        check(reader, 100)
+
+
 if __name__ == "__main__":
     with servers() as targets:
         for pg, vedb in zip(*(generated(t) for t in targets), strict=True):
@@ -86,4 +112,5 @@ if __name__ == "__main__":
                 for isolation in ["COMMITTED", "UNCOMMITTED"]:
                     for outcome in ["COMMIT", "ROLLBACK"]:
                         schedule(target, i == 0, extended, isolation, outcome)
+            repeatable_batches(target)
             portal(target)

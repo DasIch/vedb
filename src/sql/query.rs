@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Query {
     pub(crate) probe: bool,
+    pub(crate) update_count: Option<usize>,
     pub(crate) candidates: Option<Vec<(usize, usize)>>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
@@ -28,6 +29,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             zone: Default::default(),
             granted: false,
             probe: false,
+            update_count: None,
             candidates: None,
             grantee: None,
             infer_insert: false,
@@ -60,7 +62,7 @@ impl Query {
         }
         let cast = matches!(syntax.statement, Statement::Parameter(_, true));
         let (kind, slot) = match syntax.statement {
-            Statement::Begin => (Kind::Begin, None),
+            Statement::Begin(_) => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
             Statement::Lock(..) => (Kind::Lock, None),
             Statement::Zone(..) | Statement::ResetTimeout | Statement::Timeout(..) => {
@@ -106,6 +108,7 @@ impl Query {
                 zone: Default::default(),
                 granted: false,
                 probe: false,
+                update_count: None,
                 candidates: None,
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
@@ -137,6 +140,13 @@ impl Query {
                     | Statement::Rename(..)
             )
         })
+    }
+
+    /// Resume under the same row locks and transaction. If a batch opens
+    /// an implicit transaction the caller must finish it before replying.
+    pub fn update_batch(mut self, previous: ResultSet) -> Self {
+        self.update_count = Some(previous.update_count);
+        self.recheck(previous)
     }
 
     pub fn recheck(mut self, probe: ResultSet) -> Self {
@@ -180,6 +190,7 @@ impl Query {
             zone: Default::default(),
             granted: false,
             probe: false,
+            update_count: None,
             candidates: None,
             grantee: None,
             infer_insert: self.infer_insert,

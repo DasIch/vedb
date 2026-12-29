@@ -37,6 +37,8 @@ pub struct Locks {
     owner: Owner,
     auth: Option<Arc<crate::auth::Auth>>,
     pub pending: Cursor<Vec<u8>>,
+    #[cfg(test)]
+    after_update_page: Option<Box<dyn FnMut(bool) + Send + Sync>>,
 }
 
 impl Locks {
@@ -46,6 +48,8 @@ impl Locks {
             auth: None,
             owner: Owner(pid),
             pending: Cursor::default(),
+            #[cfg(test)]
+            after_update_page: None,
         }
     }
 
@@ -245,7 +249,44 @@ impl Locks {
                     return Err(error);
                 }
             }
-            query = query.recheck(set);
+            // Re-enter the proposal gate for each page so unrelated writers
+            // can progress. Never carry a private page across the gate.
+            let autocommit = state.status() == b'I';
+            let mut previous = set;
+            let result = loop {
+                let batch = query.clone().update_batch(previous);
+                let result = db.execute_cancellable(state, batch, cancel.clone()).await;
+                #[cfg(test)]
+                if let Ok(page) = &result
+                    && let Some(hook) = &mut self.after_update_page
+                {
+                    hook(page.has_update_candidates());
+                }
+                // A provisional page is durable but the outcome is still
+                // undecided. Honor cancellation until we submit COMMIT.
+                if result.is_ok() && state.status() == b'T' && *cancel.borrow() {
+                    break Err(state.cancel_statement());
+                }
+                match result {
+                    Ok(next) if next.has_update_candidates() => previous = next,
+                    result => break result,
+                }
+            };
+            if result.is_err() {
+                state.fail();
+            }
+            if autocommit && state.status() != b'I' {
+                // Cleanup must survive cancellation of the originating query.
+                let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                if let Err(error) = db.execute_in(state, end).await {
+                    self.release();
+                    return Err(error);
+                }
+            }
+            if result.is_err() {
+                self.release();
+            }
+            return result;
         }
         let result = db
             .execute_cancellable(state, self.resolve(query).await, cancel)

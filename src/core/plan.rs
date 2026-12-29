@@ -1,7 +1,7 @@
 use super::*;
 impl Heap {
     pub(super) fn plan(
-        &self,
+        &mut self,
         core: &Core,
         current: &Session,
         statement: Bound,
@@ -12,11 +12,48 @@ impl Heap {
         let mut session = current.state;
         let last_commit = match statement {
             _ if matches!(request.phase, sql::Phase::Describe) => current.last_commit,
-            Bound::Begin | Bound::Commit | Bound::Rollback => None,
+            Bound::Begin(_) | Bound::Commit | Bound::Rollback => None,
             _ => current.last_commit,
         };
+        let mut snapshot = current.snapshot.clone();
+        if current.repeatable
+            && snapshot.is_none()
+            && !matches!(request.phase, sql::Phase::Describe)
+            && matches!(
+                statement,
+                Bound::Scalar(..)
+                    | Bound::Single(..)
+                    | Bound::Scan(..)
+                    | Bound::Join(..)
+                    | Bound::View(..)
+                    | Bound::Insert(..)
+                    | Bound::Update(..)
+                    | Bound::Reserve(..)
+                    | Bound::Catalog(..)
+            )
+        {
+            snapshot = self.pin_snapshot(core);
+            if snapshot.is_none() {
+                return Decision {
+                    session: Session {
+                        state: State::Failed(session.writer()),
+                        snapshot: None,
+                        lease: current.lease.clone(),
+                        values: current.values.clone(),
+                        ..*current
+                    },
+                    reply: Err(Diagnostic {
+                        code: "53300",
+                        message: "snapshot budget exhausted",
+                        position: 0,
+                    }),
+                    proposal: None,
+                };
+            }
+        }
         let success = |state, result, proposal| Decision {
             session: Session {
+                snapshot: snapshot.clone(),
                 last_commit,
                 state,
                 term: 0,
@@ -118,6 +155,8 @@ impl Heap {
                 if commit && let Some(zone) = current.pending_zone {
                     end.session.zone = zone;
                 }
+                end.session.snapshot = None;
+                end.session.repeatable = false;
                 end.session.pending_zone = None;
                 end.session.local_zone = None;
                 end.session.local_timeout = None;
@@ -181,12 +220,16 @@ impl Heap {
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
-            Bound::Begin => {
+            Bound::Begin(rr) => {
                 if matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
                 result.tag = "BEGIN".into();
-                return success(session, result, None);
+                let mut begin = success(session, result, None);
+                if matches!(current.state, State::Idle) {
+                    begin.session.repeatable = rr;
+                }
+                return begin;
             }
             Bound::Scalar(value, _) => {
                 match value {
@@ -213,7 +256,11 @@ impl Heap {
             }
             Bound::Join(join) => {
                 result.tag = if join.analyze { "EXPLAIN" } else { "SELECT" }.into();
-                result.rows = Rows::Join(Box::new(join.open(core, session.writer())));
+                result.rows = Rows::Join(Box::new(join.open(
+                    core,
+                    session.writer(),
+                    snapshot.clone(),
+                )));
                 return success(session, result, None);
             }
             Bound::Scan(table, pages, last, fields, plan) => {
@@ -226,6 +273,7 @@ impl Heap {
                     plan: Some(plan),
                     pages,
                     last_count: count(&last),
+                    snapshot: snapshot.clone(),
                     frontier: core.applied,
                     writer: session.writer(),
                     page: 0,
@@ -274,12 +322,26 @@ impl Heap {
                 };
                 return success(session, result, Some(redo));
             }
-            Bound::Update(update::Write { homes, mut page }) => {
-                result.tag = format!("UPDATE {}", homes.len());
+            Bound::Update(update::Write {
+                homes,
+                mut page,
+                remaining,
+            }) => {
+                let affected = request.update_count.unwrap_or(0) + homes.len();
+                result.tag = format!("UPDATE {affected}");
+                if !request.probe {
+                    result.update_count = affected;
+                }
                 if request.probe || homes.is_empty() {
                     result.candidates = homes;
                     return success(session, result, None);
                 }
+                // Keep the one-record fast path for small autocommit writes.
+                // Every non-final page needs an outcome, even in simple SQL.
+                if !remaining.is_empty() && matches!(session, State::Idle) {
+                    session = State::Active(None);
+                }
+                result.candidates = remaining;
                 page[..8].copy_from_slice(&index.to_le_bytes());
                 let writer = session.begin_write(index);
                 let redo =

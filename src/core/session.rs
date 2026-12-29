@@ -13,6 +13,8 @@ pub struct Session {
     pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     pub(super) database: DatabaseId,
     pub(crate) lease: Option<Arc<()>>,
+    pub(super) repeatable: bool,
+    pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) state: State,
     pub(crate) replica: bool,
     pub(crate) term: u64,
@@ -87,6 +89,7 @@ impl Session {
 
     pub fn fail(&mut self) {
         self.last_commit = None;
+        self.snapshot = None;
         if let State::Active(writer) = self.state {
             self.state = State::Failed(writer);
         }
