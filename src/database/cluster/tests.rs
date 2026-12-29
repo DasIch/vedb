@@ -1887,6 +1887,7 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
     );
 }
 
+mod pinned_replay;
 mod replacement;
 mod sequences;
 #[test]
