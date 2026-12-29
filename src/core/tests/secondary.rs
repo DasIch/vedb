@@ -1,0 +1,150 @@
+use super::*;
+
+fn indexed(mut set: ResultSet, first: i32) -> ResultSet {
+    let mut one = [0];
+    assert_eq!(set.pull(&mut one).unwrap(), 1);
+    assert_eq!(one, [first]);
+    let Rows::Scan(scan) = &set.rows else {
+        panic!()
+    };
+    let candidates = scan.candidates.as_ref().unwrap();
+    assert!(candidates.contains(&false));
+    set
+}
+
+#[test]
+fn secondary_rechecks_old_and_new_versions_after_splits() {
+    for outcome in ["commit", "rollback"] {
+        let mut core = Core::default();
+        let mut a = Session::default();
+        let mut b = Session::default();
+        step(&mut core, &mut a, "create table t(k int,id int,v text)").unwrap();
+        for n in 0..96 {
+            step(
+                &mut core,
+                &mut a,
+                &format!("insert into t values({},{n},'a')", n / 2),
+            )
+            .unwrap();
+        }
+        let query = "select id from t where k>=46";
+        let heap = "select id from t where k+0>=46";
+        let old = indexed(step(&mut core, &mut a, query).unwrap(), 92);
+        let old_heap = step(&mut core, &mut a, heap).unwrap();
+        step(&mut core, &mut b, "begin").unwrap();
+        step(
+            &mut core,
+            &mut b,
+            &format!("update t set k=9,v='{}' where id=94", "x".repeat(3000)),
+        )
+        .unwrap();
+        let exact = "select id from t where k=9";
+        assert_eq!(
+            indexed(step(&mut core, &mut b, exact).unwrap(), 18).collect_rows(),
+            [19, 94]
+        );
+        assert_eq!(
+            step(&mut core, &mut a, exact).unwrap().collect_rows(),
+            [18, 19]
+        );
+        let open = core.checkpoint(u64::MAX).unwrap();
+        let mut promoted = Core::restore(core.applied, &open).unwrap();
+        promoted.abort_open();
+        assert_eq!(
+            indexed(step(&mut promoted, &mut a, query).unwrap(), 92).collect_rows(),
+            [93, 94, 95]
+        );
+        let index = core.applied + 1;
+        let end = core.decide(&b, outcome, index);
+        let record = redo::stamp(end.proposal.unwrap(), 0, 100, false);
+        if outcome == "commit" {
+            assert!(!core.apply_through(index, &record, Some(99)).unwrap());
+            assert_eq!(
+                indexed(step(&mut core, &mut a, query).unwrap(), 92).collect_rows(),
+                [93, 94, 95]
+            );
+        }
+        assert!(core.apply_through(index, &record, Some(100)).unwrap());
+        assert_eq!(old.collect_rows(), [93, 94, 95]);
+        assert_eq!(old_heap.collect_rows(), [92, 93, 94, 95]);
+        core = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+        let expected = if outcome == "commit" {
+            vec![92, 93, 95]
+        } else {
+            vec![92, 93, 94, 95]
+        };
+        assert_eq!(
+            step(&mut core, &mut a, heap).unwrap().collect_rows(),
+            expected
+        );
+        assert_eq!(
+            indexed(step(&mut core, &mut a, query).unwrap(), 92).collect_rows(),
+            expected[1..]
+        );
+        assert_eq!(
+            step(&mut core, &mut a, exact).unwrap().collect_rows(),
+            step(&mut core, &mut a, "select id from t where k+0=9")
+                .unwrap()
+                .collect_rows()
+        );
+    }
+}
+
+#[test]
+fn secondary_counts_each_home_once_across_key_changes_and_nulls() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for q in [
+        "create table t(k int)",
+        "insert into t values(3)",
+        "insert into t values(4)",
+        "update t set k=null where k=3",
+        "update t set k=1 where k is null",
+        "update t set k=2 where k=1",
+        "update t set k=3 where k=2",
+    ] {
+        step(&mut core, &mut s, q).unwrap();
+    }
+    for op in ["=", ">", ">=", "<", "<="] {
+        let run = |k: &str| {
+            core.decide(
+                &s,
+                &format!("select k from t where {k}{op}3"),
+                core.applied + 1,
+            )
+            .reply
+            .unwrap()
+            .collect_rows()
+        };
+        assert_eq!(run("k"), run("k+0"));
+    }
+}
+
+#[test]
+fn secondary_rejects_rewritten_homes() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    step(&mut core, &mut s, "create table t(v int)").unwrap();
+    step(&mut core, &mut s, "insert into t values(3)").unwrap();
+    let n = core.applied + 1;
+    let mut page = *core
+        .heap
+        .lock()
+        .unwrap()
+        .pages
+        .pin(s.database, 0, true)
+        .unwrap();
+    page[..8].copy_from_slice(&n.to_le_bytes());
+    page[SIZE - 4..].copy_from_slice(&5i32.to_le_bytes());
+    let image = Command::Image(s.database, 0, &page, None).encode();
+    assert_eq!(
+        core.apply_committed(n, &image),
+        Err("changed existing heap slot")
+    );
+    assert_eq!(
+        step(&mut core, &mut s, "select v from t where v=3")
+            .unwrap()
+            .collect_rows(),
+        [3]
+    );
+}

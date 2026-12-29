@@ -25,6 +25,7 @@ pub(crate) struct Scan {
     pub(super) writer: Option<u64>,
     pub(super) page: usize,
     pub(super) slot: usize,
+    pub(super) candidates: Option<Vec<bool>>,
 }
 
 impl Scan {
@@ -38,10 +39,17 @@ impl Scan {
             // Even a long run of invisible rows releases the lock between pages.
             let mut heap = self.heap.lock().unwrap();
             let id = heap.tables[&self.table][self.page];
-            let end = if self.page + 1 == self.pages {
-                self.last_count
-            } else {
-                count(&*heap.pages.pin(database, id, true).map_err(storage_error)?)
+            let tail = (self.page + 1 == self.pages).then_some(self.last_count);
+            if self.slot == 0 {
+                self.candidates = self.plan.as_ref().and_then(|plan| {
+                    let range = plan.integer_range(secondary::column(&self.fields)?)?;
+                    heap.secondary.candidates(id, tail, range)
+                });
+            }
+            let end = match (&self.candidates, tail) {
+                (Some(slots), _) => slots.len(),
+                (None, Some(n)) => n,
+                (None, None) => count(&*heap.pages.pin(database, id, true).map_err(storage_error)?),
             };
             let mut pinned = None;
             // Bound expensive predicates even if no row matches.
@@ -50,6 +58,9 @@ impl Scan {
             while self.slot < end && evaluated < 128 {
                 let i = self.slot;
                 self.slot += 1;
+                if self.candidates.as_ref().is_some_and(|slots| !slots[i]) {
+                    continue;
+                }
                 let pin = self.snapshot.as_deref();
                 let frontier = pin.map_or(self.frontier, |s| s.frontier);
                 if !heap.visible_insert(database, (id, i), self.writer, frontier, pin) {

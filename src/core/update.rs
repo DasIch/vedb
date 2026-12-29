@@ -206,7 +206,7 @@ impl Heap {
         {
             return Err(invalid);
         }
-        tuple::validate(page)?;
+        let keys = tuple::validate(page, 0)?;
         for &(home, slot) in &batch.homes {
             let anchor = self.pages.pin(db, home, true)?;
             if self.updates.batches.contains_key(&home)
@@ -229,6 +229,9 @@ impl Heap {
             return Err("unknown update writer");
         }
         self.pages.install(db, id, *page)?;
+        for (&home, key) in batch.homes.iter().zip(keys) {
+            self.secondary.record(home, key);
+        }
         if batch.writer == Some(lsn) && matches!(mode, catalog::Apply::Redo) {
             self.open.insert(lsn);
             self.outcomes.insert(lsn, Outcome::Open);

@@ -724,6 +724,28 @@ impl Plan {
         }
     }
 
+    // Restrict pruning to a complete, infallible comparison. Skipping
+    // rows in just one arm of a boolean expression can suppress errors.
+    pub(crate) fn integer_range(&self, column: usize) -> Option<std::ops::RangeInclusive<i64>> {
+        let Bound::Binary(op, left, right) = self.filter.as_ref()? else {
+            return None;
+        };
+        let (Bound::Slot(i), Bound::Literal(Scalar::Integer(n))) = (&**left, &**right) else {
+            return None;
+        };
+        if *i != column {
+            return None;
+        }
+        Some(match op {
+            Op::Eq => *n..=*n,
+            Op::Ge => *n..=i64::MAX,
+            Op::Gt => n.checked_add(1)?..=i64::MAX,
+            Op::Le => i64::MIN..=*n,
+            Op::Lt => i64::MIN..=n.checked_sub(1)?,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn matches(&self, row: &[Scalar]) -> Result<bool, Diagnostic> {
         Ok(match &self.filter {
             None => true,
