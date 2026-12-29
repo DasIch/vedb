@@ -28,6 +28,9 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             out.push(',');
         }
         out.push(match field.ty {
+            Type::Char | Type::Varchar | Type::Name | Type::Oid => {
+                return Err(error("0A000", "catalog type cannot be stored"));
+            }
             Type::Int2 => 's',
             Type::Int4 => 'i',
             Type::Int8 => 'l',
@@ -207,6 +210,7 @@ pub(super) fn read(page: &Page, i: usize, fields: &[Field]) -> Result<Row, Inval
             }
             Type::Text => Scalar::Text(std::str::from_utf8(data).map_err(|_| invalid)?.into()),
             Type::Bytea => Scalar::Bytea(data.to_vec()),
+            Type::Char | Type::Varchar | Type::Name | Type::Oid => return Err(invalid),
         });
     }
     if !bytes.is_empty() {

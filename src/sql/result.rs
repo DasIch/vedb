@@ -66,7 +66,10 @@ impl ResultSet {
     }
 
     pub fn is_scan(&self) -> bool {
-        matches!(self.rows, Rows::View(..) | Rows::Scan(_) | Rows::Join(_))
+        matches!(
+            self.rows,
+            Rows::Metadata(..) | Rows::View(..) | Rows::Scan(_) | Rows::Join(_)
+        )
     }
 
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
@@ -110,6 +113,13 @@ impl ResultSet {
         }
         Ok(Some(match &mut self.rows {
             Rows::Empty => 0,
+            Rows::Metadata(rows) => {
+                let n = rows.len().min(buffer.len());
+                for (dest, row) in buffer.iter_mut().zip(rows) {
+                    *dest = row;
+                }
+                return Ok(self.progress(Some(n)));
+            }
             Rows::Constant(plan) => {
                 let row = plan.project(&[])?;
                 self.rows = Rows::Empty;

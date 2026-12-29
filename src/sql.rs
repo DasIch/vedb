@@ -106,6 +106,7 @@ impl View {
 }
 
 pub(crate) enum Statement {
+    Metadata(Box<typed::Metadata>),
     View(View, typed::Select),
     Database(Span, bool),
     Access(Access),

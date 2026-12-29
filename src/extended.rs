@@ -72,6 +72,23 @@ impl<'a> Frame<'a> {
             _ => Err(malformed()),
         }
     }
+    fn text_parameter(&mut self) -> Result<Option<&'a str>, Diagnostic> {
+        self.binary()?;
+        if self.short()? != 1 {
+            return Err(malformed());
+        }
+        let len = self.int()?;
+        if len == -1 {
+            return Ok(None);
+        }
+        let bytes = self.bytes(usize::try_from(len).map_err(|_| malformed())?)?;
+        if bytes.contains(&0) {
+            return Err(error("22021", "invalid text parameter"));
+        }
+        Ok(Some(
+            std::str::from_utf8(bytes).map_err(|_| error("22021", "invalid UTF-8"))?,
+        ))
+    }
     fn parameter(&mut self, expected: bool) -> Result<Option<i32>, Diagnostic> {
         let binary = self.binary()?;
         if self.short()? != u16::from(expected) {
@@ -294,7 +311,12 @@ impl Extended {
                 if state.status() == b'E' && statement.kind != Kind::End {
                     return Err(error("25P02", "current transaction is aborted").into());
                 }
-                let value = frame.parameter(statement.parameter)?;
+                let (value, bound) = if statement.query.expects_text() {
+                    (None, statement.query.bind_text(frame.text_parameter()?))
+                } else {
+                    let value = frame.parameter(statement.parameter)?;
+                    (value, statement.query.bind(value))
+                };
                 let count = frame.short()? as usize;
                 if count > 1 && count != statement.fields.len() {
                     return Err(malformed().into());
@@ -314,20 +336,13 @@ impl Extended {
                 let mut credit = retain(
                     pool,
                     name.len() + statement.sql_bytes,
-                    statement.query.observes_listener(),
+                    statement.query.retains_snapshot(),
                 )?;
                 // PostgreSQL freezes a SELECT's statement snapshot at Bind.
                 let result = if statement.kind == Kind::Read {
                     Some(
                         self.locks
-                            .execute(
-                                conn,
-                                db,
-                                state,
-                                statement.query.bind(value),
-                                cancel.clone(),
-                                self.implicit,
-                            )
+                            .execute(conn, db, state, bound, cancel.clone(), self.implicit)
                             .await?,
                     )
                 } else {
@@ -377,7 +392,9 @@ impl Extended {
                 let (statement, binary) = if target == b'S' {
                     let stmt = self.statements.get(name).ok_or_else(missing_statement)?;
                     stmt.recheck(db, state, &self.locks, None, cancel).await?;
-                    let types: &[u8] = if stmt.parameter {
+                    let types: &[u8] = if stmt.query.expects_text() {
+                        &[0, 1, 0, 0, 0, 25]
+                    } else if stmt.parameter {
                         &[0, 1, 0, 0, 0, 23]
                     } else {
                         &[0, 0]

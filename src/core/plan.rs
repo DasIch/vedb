@@ -31,6 +31,7 @@ impl Heap {
         let mut result = ResultSet::empty();
         let mut column = None;
         match &statement {
+            Bound::Metadata(fields, _) => result.fields = fields.clone(),
             Bound::Join(join) => {
                 result
                     .relations
@@ -199,6 +200,11 @@ impl Heap {
                     sql::Value::Text(text) => result.text = Some(text),
                 }
                 result.tag = "SELECT 1".into();
+                return success(session, result, None);
+            }
+            Bound::Metadata(_, rows) => {
+                result.tag = "SELECT".into();
+                result.rows = Rows::Metadata(rows.into_iter());
                 return success(session, result, None);
             }
             Bound::View(view, plan) => {

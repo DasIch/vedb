@@ -348,9 +348,42 @@ to read a user table with the same name.
   including SQL literals. Backend identities and query text stay local
   to SQL and never become telemetry dimensions.
 
+## Discover a table
+
+Use the current database's catalog to connect a table to its composite
+type, namespace and columns. For example, after creating table `t` run
+
+```sql
+SELECT c.oid, c.reltype, n.nspname, c.relname
+FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n
+ON n.oid = c.relnamespace WHERE c.relname = 't';
+SELECT oid, typrelid, typarray FROM pg_type WHERE typname = 't';
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 't' ORDER BY ordinal_position;
+```
+
+The relation OID matches `typrelid` and `pg_attribute.attrelid`.
+The composite type OID matches `reltype`. A rename preserves these IDs.
+Dropping and recreating a table allocates fresh IDs. A transaction sees
+its own rename while peers see the committed name. Extended queries retain
+the rows visible at Bind. Catalog snapshots have a 96 KiB result budget
+and return `54000` on overflow.
+
+The views cover supported user tables in `public`, with sequence rows in
+`pg_class`. Administrators, owners and roles with SELECT or INSERT can
+discover those tables. This also applies to `information_schema.tables`.
+System objects and general PostgreSQL catalog joins remain outside this
+subset.
+
+`tests/discovery.py` compares the psycopg `TypeInfo.fetch` composite
+type lookup and the table-selection query captured from
+`pg_dump -t public.discovery` against PostgreSQL 18. The lookup accepts
+one text parameter to `to_regtype($1)`. The dump query supports literal
+names in anchored patterns. Full dump generation is untested.
+
 ## Prepared statements
 
-Parse one statement at a time. Bind one `int4` as decimal text,
+Parse one statement at a time. Outside the catalog lookup above, bind one `int4` as decimal text,
 four big-endian bytes or NULL. Use `SELECT $1::int4`, `SELECT $1` with parameter
 OID 23, or `INSERT INTO numbers VALUES ($1)`. An unspecified INSERT parameter
 requires an int4 target column or a direct int4 cast. Other inferred types

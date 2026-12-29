@@ -331,3 +331,152 @@ pub(super) fn empty_page(lsn: u64, table: &str, descriptor: &str) -> Page {
     }
     page
 }
+
+impl Heap {
+    /// Resolve under the same heap guard and writer as ordinary table binding.
+    /// The relation root survives every rename and is never allocated twice.
+    pub(super) fn metadata(
+        &self,
+        session: &Session,
+        request: &sql::Query,
+        plan: &sql::typed::Metadata,
+    ) -> Result<Vec<sql::Row>, Diagnostic> {
+        use sql::{
+            Scalar::{Integer, Text},
+            typed::Source,
+        };
+        let fail = |code, message| Diagnostic {
+            code,
+            message,
+            position: 0,
+        };
+        if plan.text_parameter() && matches!(request.phase, sql::Phase::Simple) {
+            return Err(fail("42P02", "missing parameter"));
+        }
+        if matches!(request.phase, sql::Phase::Describe) {
+            return Ok(vec![]);
+        }
+        let mut rows = vec![];
+        let mut budget = 96 * 1024usize;
+        let mut emit = |mut row: sql::Row| -> Result<(), Diagnostic> {
+            if plan.joined {
+                row.extend([Integer(2200), Text("public".into())]);
+            }
+            if !plan.matches(&row, request.text_value.as_deref()) {
+                return Ok(());
+            }
+            let projected = plan.project(&row);
+            let key = plan.order.map(|i| row[i].clone());
+            let bytes = projected
+                .iter()
+                .chain(key.iter())
+                .map(|v| {
+                    std::mem::size_of::<sql::Scalar>()
+                        + match v {
+                            Text(s) => s.len(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>();
+            budget = budget
+                .checked_sub(bytes + 128)
+                .ok_or_else(|| fail("54000", "catalog result exceeds snapshot budget"))?;
+            rows.push((key, projected));
+            Ok(())
+        };
+        if plan.source == Source::Namespace {
+            emit(vec![Integer(2200), Text("public".into())])?;
+        } else {
+            for ((db, name), versions) in &self.catalog.names {
+                if *db != session.database {
+                    continue;
+                }
+                let Some(binding) = versions
+                    .iter()
+                    .rev()
+                    .find(|v| self.visible_version(v.writer, session.state.writer()))
+                    .and_then(|v| v.row.as_ref())
+                else {
+                    continue;
+                };
+                if !session.can_inspect(binding.owner)
+                    && !self.permits(session, binding, Usage::Read)
+                    && !self.permits(session, binding, Usage::Insert)
+                {
+                    continue;
+                }
+                let sequence = binding.descriptor.starts_with("!@0/");
+                if sequence && plan.source != Source::Class {
+                    continue;
+                }
+                // Stable, disjoint IDs for the relation, array and composite type.
+                let root = binding.relation.1;
+                if root > (u32::MAX as usize - 16386) / 3 {
+                    return Err(fail("54000", "catalog OID range exhausted"));
+                }
+                let oid = 16384 + 3 * root as i64;
+                let public = || Text("public".into());
+                let table = || Text(name.clone());
+                match plan.source {
+                    Source::Class => emit(vec![
+                        Integer(oid),
+                        table(),
+                        Integer(2200),
+                        Text(if sequence { "S" } else { "r" }.into()),
+                        Integer(if sequence { 0 } else { oid + 2 }),
+                    ])?,
+                    Source::Types => emit(vec![
+                        Integer(oid + 2),
+                        table(),
+                        Integer(oid + 1),
+                        Text(",".into()),
+                        Integer(oid),
+                        Integer(2200),
+                    ])?,
+                    Source::Tables => emit(vec![public(), table(), Text("BASE TABLE".into())])?,
+                    Source::Columns | Source::Attribute => {
+                        for (i, f) in tuple::fields(&binding.descriptor)
+                            .map_err(storage_error)?
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let ordinal = Integer(i as i64 + 1);
+                            if plan.source == Source::Columns {
+                                emit(vec![
+                                    public(),
+                                    table(),
+                                    Text(f.name),
+                                    ordinal,
+                                    Text(
+                                        match f.ty {
+                                            sql::Type::Int2 => "smallint",
+                                            sql::Type::Int4 => "integer",
+                                            sql::Type::Int8 => "bigint",
+                                            sql::Type::Bool => "boolean",
+                                            sql::Type::Timestamp => "timestamp without time zone",
+                                            sql::Type::Timestamptz => "timestamp with time zone",
+                                            ty => ty.name(),
+                                        }
+                                        .into(),
+                                    ),
+                                ])?;
+                            } else {
+                                emit(vec![
+                                    Integer(oid),
+                                    Text(f.name),
+                                    Integer(f.ty as i64),
+                                    ordinal,
+                                ])?;
+                            }
+                        }
+                    }
+                    Source::Namespace => unreachable!(),
+                }
+            }
+        }
+        if plan.order.is_some() {
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+}
