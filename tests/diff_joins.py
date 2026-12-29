@@ -112,6 +112,19 @@ def run(target, pg):
                 *meta, rows = observe(result)
                 assert len(rows) == (3 if b"n x" in query else 1)
                 yield query, binary, meta, Counter(map(tuple, rows))
+        command("set time zone 'Europe/Berlin'")
+        command("create table civil(k timestamp)")
+        command("create table moments(k timestamptz)")
+        for value in ["'2025-10-26 02:30:00'", "NULL"]:
+            command(f"insert into civil values({value})")
+        for value in ["'2025-10-26 00:30:00+00'", "'2025-10-26 01:30:00+00'"]:
+            command(f"insert into moments values({value})")
+        for order in ["civil join moments", "moments join civil"]:
+            query = f"select civil.k,moments.k from {order} on civil.k=moments.k".encode()
+            for binary in (False, True):
+                result = conn.exec_params(query, [], result_format=int(binary))
+                assert result.ntuples == 1, result.error_message
+                yield query, binary, observe(result)
     finally:
         conn.finish()
 

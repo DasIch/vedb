@@ -2,6 +2,7 @@ use super::*;
 pub(super) enum Bound {
     Lock,
     Timeout(u32, bool),
+    Zone(Option<chrono_tz::Tz>, bool),
     ResetTimeout,
     ShowTimeout,
     HeapStats,
@@ -94,6 +95,8 @@ impl Heap {
             Statement::Blockers(_) => {
                 Bound::Scalar(sql::Value::Text(String::new()), "vedb_blocking_pids".into())
             }
+            Statement::Zone(zone, local) => Bound::Zone(zone, local),
+            Statement::ShowZone => Bound::Setting("TimeZone", request.zone.name()),
             Statement::ResetTimeout => Bound::ResetTimeout,
             Statement::Timeout(ms, local) => Bound::Timeout(ms, local),
             Statement::ShowTimeout => Bound::ShowTimeout,

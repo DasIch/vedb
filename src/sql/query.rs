@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub struct Query {
     pub(crate) probe: bool,
     pub(crate) candidates: Option<Vec<(usize, usize)>>,
+    pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
     pub(crate) granted: bool,
@@ -24,6 +25,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
     fn from(sql: &T) -> Self {
         Self {
             sql: sql.as_ref().into(),
+            zone: Default::default(),
             granted: false,
             probe: false,
             candidates: None,
@@ -61,8 +63,11 @@ impl Query {
             Statement::Begin => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
             Statement::Lock(..) => (Kind::Lock, None),
-            Statement::ResetTimeout | Statement::Timeout(..) => (Kind::Setting, None),
-            Statement::ShowTimeout
+            Statement::Zone(..) | Statement::ResetTimeout | Statement::Timeout(..) => {
+                (Kind::Setting, None)
+            }
+            Statement::ShowZone
+            | Statement::ShowTimeout
             | Statement::Blockers(_)
             | Statement::Join(_)
             | Statement::Scan(..)
@@ -96,6 +101,7 @@ impl Query {
         Ok((
             Self {
                 sql: sql.into(),
+                zone: Default::default(),
                 granted: false,
                 probe: false,
                 candidates: None,
@@ -162,6 +168,7 @@ impl Query {
     pub fn bind(&self, value: Option<i32>) -> Self {
         Self {
             sql: self.sql.clone(),
+            zone: Default::default(),
             granted: false,
             probe: false,
             candidates: None,

@@ -164,7 +164,7 @@ impl Join {
             self.outer = Some(row);
             return Ok(None);
         };
-        if !key.matches_key(&held[self.keys[outer]])? {
+        if !self.plan.matches_key(key, &held[self.keys[outer]])? {
             return Ok(None);
         }
         if outer == 0 {
