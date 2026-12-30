@@ -157,8 +157,11 @@ def exercise():
 
 
 def test_routes(request, tmp_path, monkeypatch):
-    if supervised(request):
-        return
+    if not supervised(request):
+        run_cluster(tmp_path, monkeypatch, exercise)
+
+
+def run_cluster(tmp_path, monkeypatch, workload):
     global ports, voters, pods
     verifier = credentials()
     monkeypatch.chdir(tmp_path)
@@ -177,6 +180,6 @@ def test_routes(request, tmp_path, monkeypatch):
                  for name in NAMES for port in (PRIMARY, REPLICA, 5600)}
     voters, pods = [], {}
     try:
-        exercise()
+        workload()
     finally:
         stop()

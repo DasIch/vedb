@@ -172,5 +172,4 @@ def test_three_voters(tmp_path, monkeypatch, history, case):
         cluster.start(ids)
         converged(history, "restarted")
 
-    monkeypatch.setattr(cluster, "exercise", exercise)
-    cluster.test_routes(tmp_path, monkeypatch)
+    cluster.run_cluster(tmp_path, monkeypatch, exercise)
