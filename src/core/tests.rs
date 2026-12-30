@@ -3145,6 +3145,7 @@ fn quoted_catalog_calls_preserve_case_and_labels() {
     for (sql, code) in [
         (r#"select "ABS"(1)"#, "42883"),
         (r#"select 1::"INT2""#, "42704"),
+        (r#"select 1::"public"."int2""#, "42704"),
         (r#"select "generate_series"(null,null)"#, "42725"),
     ] {
         assert_eq!(step(&mut core, &mut session, sql).err().unwrap().code, code);

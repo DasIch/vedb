@@ -31,6 +31,7 @@ def quoted_overloads(conn, value):
         for ty in ("INT2", "integer"):
             sql = f'select 1::{prefix}"{ty}"'
             assert observe(conn, sql) == (b"42704", b"11"), sql
+    assert observe(conn, 'select 1::"public"."int2"') == (b"42704", b"11")
     assert observe(conn, 'select "abs"(1)') == ((23,), [(b"1",)])
     assert observe(conn, 'select "round"(1.25, 1)') == ((1700,), [(b"1.3",)])
 
