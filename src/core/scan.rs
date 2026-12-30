@@ -28,6 +28,20 @@ pub(crate) struct Scan {
     pub(super) candidates: Option<Vec<bool>>,
 }
 
+#[cfg(any(test, feature = "scan-bench"))]
+fn benchmark_batch(eligible: bool, mode: Option<&str>) -> bool {
+    eligible && mode != Some("scalar")
+}
+
+#[test]
+fn scalar_override_only_disables_batching() {
+    for eligible in [false, true] {
+        assert_eq!(benchmark_batch(eligible, None), eligible);
+        assert_eq!(benchmark_batch(eligible, Some("batch")), eligible);
+        assert!(!benchmark_batch(eligible, Some("scalar")));
+    }
+}
+
 impl Scan {
     pub(crate) fn pull_page(
         &mut self,
@@ -56,7 +70,7 @@ impl Scan {
             let mut evaluated = 0;
             let batch = self.plan.as_ref().is_some_and(|p| p.can_batch());
             #[cfg(feature = "scan-bench")]
-            let batch = batch && option_env!("VEDB_SCAN_BENCH") != Some("scalar");
+            let batch = benchmark_batch(batch, option_env!("VEDB_SCAN_BENCH"));
             // A compacted prefix may survive several fills of the remaining buffer.
             let mut projected = 0;
             while self.slot < end && evaluated < 128 {

@@ -298,11 +298,9 @@ fn resumed_spills_watch_the_current_execute() {
         let (old, first) = tokio::sync::watch::channel(false);
         result.set_spill_cancel(&first);
         let mut row = [vec![]];
-        let first_row = loop {
-            if let Some(n) = result.pull_rows(&mut row).unwrap() {
-                break n;
-            }
-        };
+        let first_row = (0..10_000)
+            .find_map(|_| result.pull_rows(&mut row).unwrap())
+            .unwrap_or_else(|| panic!("no progress after 10000 pulls for {query}"));
         assert_eq!(first_row, 1);
         old.send_replace(true);
         let (active, next) = tokio::sync::watch::channel(false);
