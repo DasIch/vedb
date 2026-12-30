@@ -18,12 +18,49 @@ python -m pip install -r tests/requirements.txt
 | `./scripts/check visibility` | Client cancellation, transaction histories and PostgreSQL comparisons |
 | `./scripts/check differential` | Only the independent Python comparisons, after `cargo build --locked` |
 | `./scripts/check coverage` | Rust coverage including the archive emulator |
+| `./scripts/check pressure` | Containerized resource pressure profiles |
 | `./scripts/check all` | Default checks, visibility and coverage |
 
 For just the Rust suite, run `cargo test --locked`. For a quick end-to-end
 check, run `cargo build --locked && bash tests/psql.sh`. The script
 deliberately sends an unsupported query and kills its temporary server
 to check error recovery and persistence.
+
+## Resource pressure
+
+Run `cargo test --locked pressure` for the portable tests. They also run in
+the normal Rust suite. A one-byte socket holds a sort or grouped query
+mid-row while a competing query requests the same workspace and an unrelated
+write must progress. The test cancels or disconnects the reader at fixed
+frame boundaries and checks that the next query regains admission. A separate
+test exhausts spill credits and retries after the holder releases its runs.
+
+Run the Linux workloads with a running Podman or Docker engine and cgroup v2.
+On macOS start the Linux VM first. Allow at least 5 GiB for the initial Rust
+build. The runner prefers Podman. Set `VEDB_CONTAINER_ENGINE=docker` to select
+Docker. The manual **Resource pressure** GitHub workflow runs the same command
+and uploads the log.
+
+```sh
+./scripts/check pressure                     # all five profiles
+./scripts/check pressure control combined    # selected profiles in order
+```
+
+Each profile gets a fresh Linux volume and shares its limits across the
+Python driver, PostgreSQL 18 and VEDB. Each run first writes and syncs a
+64 MiB file to populate reclaimable cache. The control inherits the engine's
+limits. The other profiles cap memory at 128 MiB with no swap (`memory`),
+CPU at half a core (`cpu`), reads and writes at 10 MiB/s each (`io`), or
+all three (`combined`). The runner checks cgroup settings and verifies
+write accounting on the volume before measuring I/O. If discovery fails,
+set `VEDB_IO_DEVICE` to the Linux disk backing the engine's volumes.
+A missing controller or mismatched device fails the run.
+
+Compare the sort and group cancellation, short-write latency, sampled VEDB
+RSS, scalar and batch scan throughput, and cgroup counters against the
+control on the same host. Timings are observations. SQL results, admission,
+cleanup and forward progress are checked on each run. These opt-in workloads
+are separate from `./scripts/check all`.
 
 ## Compare with PostgreSQL 18
 

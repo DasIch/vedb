@@ -6,7 +6,7 @@ import tempfile
 
 
 @contextmanager
-def servers():
+def servers(binary="target/debug/vedb"):
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "pg"
         subprocess.run(["initdb", "-D", data, "-A", "trust", "-U", "postgres",
@@ -14,7 +14,7 @@ def servers():
         subprocess.run(["pg_ctl", "-D", data, "-l", Path(tmp) / "log",
                         "-o", f"-k {tmp} -h '' -p 5432", "-w", "start"], check=True)
         try:
-            with subprocess.Popen(["target/debug/vedb"], stdout=subprocess.PIPE, text=True,
+            with subprocess.Popen([binary], stdout=subprocess.PIPE, text=True,
                                   env=dict(os.environ, VEDB_PORT="0", VEDB_DATA_DIR=tmp+"/vedb")) as db:
                 try:
                     port = int(db.stdout.readline().split(":")[-1])

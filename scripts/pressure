@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+engine=${VEDB_CONTAINER_ENGINE:-podman}
+if [[ -z ${VEDB_CONTAINER_ENGINE:-} ]] && ! command -v podman >/dev/null; then
+    engine=docker
+fi
+image=vedb-pressure:local
+args=("$engine" build)
+if [[ $engine == podman ]]; then
+    args+=(--ignorefile tests/pressure.Dockerfile.dockerignore)
+fi
+"${args[@]}" -t "$image" -f tests/pressure.Dockerfile .
+if (( $# == 0 )); then
+    set -- control memory cpu io combined
+fi
+device=${VEDB_IO_DEVICE:-}
+run=("$engine" run --rm --network=none -v /pressure)
+for profile in "$@"; do
+    case "$profile" in
+        control|memory|cpu|io|combined) ;;
+        *) echo "Unknown pressure profile $profile" >&2; exit 2 ;;
+    esac
+    limits=("${run[@]}")
+    if [[ $profile == memory || $profile == combined ]]; then
+        limits+=(--memory=128m --memory-swap=128m)
+    fi
+    if [[ $profile == cpu || $profile == combined ]]; then
+        limits+=(--cpus=0.5)
+    fi
+    if [[ $profile == io || $profile == combined ]]; then
+        if [[ -z $device ]]; then
+            device=$("${run[@]}" "$image" device) || {
+                echo "Set VEDB_IO_DEVICE to the Linux block device backing container volumes" >&2
+                exit 1
+            }
+        fi
+        limits+=(--device-read-bps "$device:10485760" --device-write-bps "$device:10485760")
+    fi
+    echo "Running $profile"
+    "${limits[@]}" "$image" "$profile"
+done

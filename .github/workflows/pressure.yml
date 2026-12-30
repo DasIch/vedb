@@ -1,0 +1,24 @@
+name: Resource pressure
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pressure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pressure profiles
+        env:
+          VEDB_CONTAINER_ENGINE: docker
+        run: |
+          set -o pipefail
+          ./scripts/check pressure 2>&1 | tee pressure.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pressure-results
+          path: pressure.log

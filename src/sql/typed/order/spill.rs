@@ -303,3 +303,23 @@ fn cancel_after_first_record_discards_only_unfinished_run() {
     drop(runs);
     assert_eq!(pool.available_permits(), 2 * MAX_BYTES);
 }
+
+#[test]
+fn disk_pressure_rejects_before_consuming_rows_and_recovers() {
+    let mut holder = Runs::default();
+    let pool = holder.isolate_disk(1);
+    let mut contender = Runs {
+        pool: pool.clone(),
+        ..Runs::default()
+    };
+    let row = || [vec![Scalar::Integer(1)]].into_iter();
+    holder.write_sorted(row()).unwrap();
+    let blocked = row().inspect(|_| panic!("consumed input without disk credits"));
+    assert_eq!(contender.write_sorted(blocked).unwrap_err().code, "53100");
+    assert_eq!(pool.available_permits(), 0);
+    drop(holder);
+    contender.write_sorted(row()).unwrap();
+    assert_eq!(pool.available_permits(), 0);
+    drop(contender);
+    assert_eq!(pool.available_permits(), MAX_BYTES);
+}
