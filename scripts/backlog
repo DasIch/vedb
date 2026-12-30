@@ -3,6 +3,7 @@
 import argparse
 from graphlib import CycleError, TopologicalSorter
 import json
+from pathlib import Path
 import re
 import subprocess
 
@@ -10,10 +11,10 @@ BLOCK = "Blocked by"
 PAIRS = ("Conflicts with", "Shares interface with")
 
 
-def fetch():
+def fetch(endpoint, fields):
     result = subprocess.run([
-        "gh", "api", "--paginate", "repos/{owner}/{repo}/issues?state=all&per_page=100",
-        "--jq", ".[] | select(.pull_request == null) | {number,title,state,body}",
+        "gh", "api", "--paginate", "repos/{owner}/{repo}/" + endpoint + "?state=all&per_page=100",
+        "--jq", ".[] | " + fields,
     ], check=True, stdout=subprocess.PIPE, text=True)
     return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -34,7 +35,39 @@ def links(body, label):
     return targets
 
 
-def plan(issues):
+def progress(opened, pulls, evidence, main, warnings):
+    rows = {n: dict(open_prs=[], merged_prs=[], outstanding="", passed="",
+                    updated_at=i.get("updated_at")) for n, i in opened.items()}
+    for pr in sorted(pulls, key=lambda p: p["number"]):
+        if not pr["merged_at"] and pr["state"] != "open":
+            continue
+        # Explicit issue links only. Incidental references can describe other work.
+        refs = re.findall(r"(?:^for|\b(?:refs?|closes|fixes|resolves)) (#[0-9]+(?:,? (?:and )?#[0-9]+)*)",
+                          pr["title"] + "\n" + (pr["body"] or ""), re.I | re.M)
+        for n in set(map(int, re.findall(r"#([0-9]+)", " ".join(refs)))) & rows.keys():
+            if pr["merged_at"]:
+                rows[n]["merged_prs"].append(pr["number"])
+            else:
+                rows[n]["open_prs"].append(dict(number=pr["number"], scope=pr["title"]))
+
+    for n, row in rows.items():
+        note = evidence.get(str(n))
+        if note is None:
+            continue
+        if not isinstance(note, dict) or not all(
+            isinstance(note.get(k), str) for k in ("outstanding", "passed", "main", "updated_at")
+        ):
+            raise ValueError(f"Invalid evidence for #{n}")
+        row["outstanding"] = note["outstanding"].strip()
+        if (main and note.get("main") == main and row["updated_at"]
+                and row["updated_at"] == note.get("updated_at")):
+            row["passed"] = note["passed"].strip()
+        else:
+            warnings.append(f"#{n} recheck acceptance against current main and issue")
+    return rows
+
+
+def plan(issues, pulls=(), evidence=None, main=None):
     known = {i["number"]: i for i in issues}
     opened = {n: i for n, i in sorted(known.items()) if i["state"].lower() == "open"}
     warnings, invalid = [], set()
@@ -75,14 +108,29 @@ def plan(issues):
 
     batches = []
     ready = [n for n in opened if not blockers[n] and n not in invalid]
-    for n in ready:
+    rows = progress(opened, pulls, evidence or {}, main, warnings)
+    for n, row in rows.items():
+        if n not in ready:
+            row["status"] = "unresolved" if n in invalid else "blocked"
+        elif row["open_prs"]:
+            row["status"] = "in progress"
+        elif row["passed"] and not row["outstanding"]:
+            row["status"] = "closure candidate"
+        elif row["merged_prs"] or row["outstanding"]:
+            row["status"] = "partially implemented"
+            if not row["outstanding"]:
+                row["outstanding"] = "Reconcile merged scope with acceptance test"
+        else:
+            row["status"] = "ready"
+        if row["status"] not in ("ready", "partially implemented"):
+            continue
         for batch in batches:
             if neighbors[n].isdisjoint(batch):
                 batch.append(n)
                 break
         else:
             batches.append([n])
-    return dict(titles={n: i["title"] for n, i in opened.items()}, unblocked=ready,
+    return dict(progress=rows, main=main, titles={n: i["title"] for n, i in opened.items()}, unblocked=ready,
                 blockers={n: sorted(refs) for n, refs in blockers.items() if refs},
                 unresolved=sorted(invalid), relationships=pairs, batches=batches, warnings=warnings)
 
@@ -92,8 +140,17 @@ def report(data):
         return " ".join(f"#{n}" for n in items) or "None"
 
     print(f"{len(data['titles'])} open, {len(data['unblocked'])} unblocked")
-    for n in data["unblocked"]:
-        print(f"  #{n} {data['titles'][n]}")
+    print("Main", data["main"])
+    for n, row in data["progress"].items():
+        print(f"  #{n} {data['titles'][n]} [{row['status']}]")
+        for pr in row["open_prs"]:
+            print(f"    Open #{pr['number']} {pr['scope']}")
+        if row["merged_prs"]:
+            print("    Merged", numbers(row["merged_prs"]))
+        if row["outstanding"]:
+            print("    Outstanding", row["outstanding"])
+        if row["passed"]:
+            print("    Passed", row["passed"])
     for index, batch in enumerate(data["batches"], 1):
         print(f"Suggested batch {index}  {numbers(batch)}")
     for n, refs in data["blockers"].items():
@@ -108,8 +165,20 @@ def report(data):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit the plan as JSON")
+    parser.add_argument("--evidence", type=Path, help="acceptance notes JSON (see parallel-work skill)")
     args = parser.parse_args()
-    data = plan(fetch())
+    notes = args.evidence
+    if notes is None:
+        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], text=True).strip()
+        notes = Path(common) / "backlog-evidence.json"
+    evidence = json.loads(notes.read_text()) if args.evidence or notes.exists() else {}
+    if not isinstance(evidence, dict):
+        parser.error("evidence must be an object keyed by issue number")
+    main = subprocess.check_output(["gh", "api", "repos/{owner}/{repo}/commits/main",
+                                    "--jq", ".sha"], text=True).strip()
+    issues = fetch("issues", "select(.pull_request == null) | {number,title,state,body,updated_at}")
+    pulls = fetch("pulls", 'select(.base.ref == "main") | {number,title,state,body,merged_at}')
+    data = plan(issues, pulls, evidence, main)
     if args.json:
         print(json.dumps(data))
     else:
