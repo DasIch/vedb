@@ -51,12 +51,16 @@ fn malformed_messages() {
 }
 
 async fn read(conn: &mut Connection, tags: &[u8]) -> Vec<u8> {
-    let mut body = vec![];
-    for tag in tags {
-        assert_eq!(conn.read_u8().await.unwrap(), *tag);
-        body = payload(conn, 1024).await.unwrap();
-    }
-    body
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut body = vec![];
+        for tag in tags {
+            assert_eq!(conn.read_u8().await.unwrap(), *tag);
+            body = payload(conn, 1024).await.unwrap();
+        }
+        body
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {:?}", String::from_utf8_lossy(tags)))
 }
 
 async fn write(conn: &mut Connection, messages: &[(u8, &[u8])]) {

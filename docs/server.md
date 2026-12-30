@@ -97,6 +97,9 @@ Use whole bytes or append a case-sensitive unit. For example, `64MiB`,
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
+| `VEDB_NODE_BYTES` | Disabled | Total budget used at startup to cap SQL admission |
+| `VEDB_RECOVERY_BYTES` | Required with a node budget | Memory withheld from SQL for recovery and replication progress |
+| `VEDB_HEADROOM_BYTES` | Required with a node budget | Allowance for untracked memory such as runtime stacks and allocator overhead |
 | `VEDB_FOREGROUND_BYTES` | `64MiB` | SQL requests across both listeners, including queued work and streaming results |
 | `VEDB_ENGINE_BYTES` | `512MiB` | Growth threshold for the in-memory log and heap |
 | `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
@@ -108,6 +111,26 @@ Use whole bytes or append a case-sensitive unit. For example, `64MiB`,
 
 These thresholds control new work. Leave room for connections, recovery,
 Raft, the runtime and the operating system. Replay can exceed the thresholds.
+
+### Cap SQL admission across both listeners
+
+Set `VEDB_NODE_BYTES` below the container memory limit. Set positive recovery
+and headroom allowances using peak measurements for your workload, including
+restart and catch-up under load. At startup VEDB subtracts the larger of the
+engine and heap limits, then checkpoint staging, recovery and headroom. The
+engine threshold already includes the heap. The remaining bytes cap
+`VEDB_FOREGROUND_BYTES`. Startup fails if the reservations leave no room.
+Without a node budget the existing foreground limit applies directly.
+
+For example, with the default engine and checkpoint limits, a 608 MiB budget,
+10 MiB for recovery and 14 MiB headroom leave 8 MiB for SQL. These numbers
+illustrate the arithmetic. The cap withholds capacity from SQL admission.
+It does not preallocate memory, guarantee recovery or enforce an RSS limit.
+
+Sorts and grouped counts check cancellation between temporary records and
+during merging. A pending filesystem operation may delay cancellation.
+An unfinished run releases its disk credits on error. Closing the portal
+releases earlier runs and its workspace.
 
 ## When the server runs out of space
 

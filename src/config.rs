@@ -1,8 +1,32 @@
 use std::io;
 
+pub(crate) const DEFAULT_ENGINE: u64 = 512 << 20;
+pub(crate) const DEFAULT_CHECKPOINT: u64 = 64 << 20;
+
 /// Read the shared SQL listener budget in bytes.
 pub fn foreground_bytes() -> io::Result<usize> {
-    let bytes = byte_setting("VEDB_FOREGROUND_BYTES", 64 * 1024 * 1024)?;
+    let mut bytes = byte_setting("VEDB_FOREGROUND_BYTES", 64 << 20)?;
+    if std::env::var_os("VEDB_NODE_BYTES").is_some() {
+        let node = byte_setting("VEDB_NODE_BYTES", 0)?;
+        let progress = byte_setting("VEDB_RECOVERY_BYTES", 0)?;
+        let headroom = byte_setting("VEDB_HEADROOM_BYTES", 0)?;
+        if progress == 0 || headroom == 0 {
+            return Err(io::Error::other(
+                "VEDB_NODE_BYTES requires positive VEDB_RECOVERY_BYTES and VEDB_HEADROOM_BYTES",
+            ));
+        }
+        // Journal admission already subtracts the heap cache from the
+        // engine threshold. The cache may itself exceed that threshold.
+        let engine = byte_setting("VEDB_ENGINE_BYTES", DEFAULT_ENGINE)?;
+        let heap = HeapBudget::configured()?.capacity;
+        let checkpoint = byte_setting("VEDB_CHECKPOINT_BYTES", DEFAULT_CHECKPOINT)?;
+        let available = [engine.max(heap), checkpoint, progress, headroom]
+            .into_iter()
+            .try_fold(node, u64::checked_sub)
+            .filter(|&n| n != 0)
+            .ok_or_else(|| io::Error::other("no SQL memory left in VEDB_NODE_BYTES"))?;
+        bytes = bytes.min(available);
+    }
     usize::try_from(bytes).map_err(|_| io::Error::other("VEDB_FOREGROUND_BYTES too large"))
 }
 
@@ -67,6 +91,76 @@ fn parse_bytes(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_budget_protects_progress_and_caps_both_listeners() {
+        // Use a fresh process for each startup environment. Other tests
+        // open databases concurrently and must retain their own limits.
+        if let Ok(expected) = std::env::var("VEDB_TEST_FOREGROUND") {
+            match expected.as_str() {
+                "error" => assert!(foreground_bytes().is_err()),
+                _ => assert_eq!(
+                    foreground_bytes().unwrap(),
+                    expected.parse::<usize>().unwrap()
+                ),
+            }
+            return;
+        }
+        let check = |settings: &[(&str, &str)], expected: &str| {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::node_budget_protects_progress_and_caps_both_listeners",
+                ])
+                .env_remove("VEDB_NODE_BYTES")
+                .env_remove("VEDB_FOREGROUND_BYTES")
+                .env_remove("VEDB_ENGINE_BYTES")
+                .env_remove("VEDB_CHECKPOINT_BYTES")
+                .env_remove("VEDB_HEAP_BYTES")
+                .env_remove("VEDB_DIRTY_BYTES")
+                .env("VEDB_RECOVERY_BYTES", "10MiB")
+                .env("VEDB_HEADROOM_BYTES", "14MiB")
+                .env("VEDB_TEST_FOREGROUND", expected)
+                .envs(settings.iter().copied())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{settings:?}");
+        };
+        check(&[], "67108864");
+        check(&[("VEDB_NODE_BYTES", "608MiB")], "8388608");
+        check(
+            &[
+                ("VEDB_NODE_BYTES", "1GiB"),
+                ("VEDB_FOREGROUND_BYTES", "5MiB"),
+            ],
+            "5242880",
+        );
+        check(&[("VEDB_NODE_BYTES", "600MiB")], "error");
+        check(
+            &[("VEDB_NODE_BYTES", "1GiB"), ("VEDB_HEADROOM_BYTES", "0")],
+            "error",
+        );
+        check(
+            &[("VEDB_NODE_BYTES", "1GiB"), ("VEDB_RECOVERY_BYTES", "0")],
+            "error",
+        );
+        check(
+            &[
+                ("VEDB_NODE_BYTES", "100MiB"),
+                ("VEDB_ENGINE_BYTES", "1MiB"),
+                ("VEDB_HEAP_BYTES", "10MiB"),
+                ("VEDB_CHECKPOINT_BYTES", "64MiB"),
+            ],
+            "2097152",
+        );
+        check(
+            &[
+                ("VEDB_NODE_BYTES", "1GiB"),
+                ("VEDB_CHECKPOINT_BYTES", "18446744073709551615"),
+            ],
+            "error",
+        );
+    }
 
     #[test]
     fn byte_counts_and_units() {

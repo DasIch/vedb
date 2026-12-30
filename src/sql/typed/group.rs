@@ -26,6 +26,14 @@ pub(super) struct Groups {
     pending: Option<Group>,
 }
 
+impl Plan {
+    pub(crate) fn set_spill_cancel(&mut self, signal: &tokio::sync::watch::Receiver<bool>) {
+        if let Some(groups) = &mut self.groups {
+            groups.runs.cancel = Some(signal.clone());
+        }
+    }
+}
+
 impl Groups {
     pub(super) fn new(key: usize) -> Box<Self> {
         Box::new(Self {
