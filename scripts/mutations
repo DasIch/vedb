@@ -14,13 +14,15 @@ import sys
 import tempfile
 import time
 
+import bounded
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/mutations"
 CARGO_ARGS = ["--cargo-arg=" + arg for arg in ("--locked", "--lib", "--bins", "--test=startup")]
 
 
 def output(*args, **kwargs):
-    return subprocess.check_output(args, text=True, **kwargs).strip()
+    return bounded.output(args, text=True, **kwargs).strip()
 
 
 def git(*args):
@@ -28,12 +30,12 @@ def git(*args):
 
 
 def working_diff(base):
-    patch = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-color",
-                                     base, "--", "src/*.rs"])
+    patch = bounded.output(["git", "diff", "--no-ext-diff", "--no-color",
+                            base, "--", "src/*.rs"])
     for path in git("ls-files", "-z", "--others", "--exclude-standard", "--", "src/*.rs").split("\0"):
         if path:
-            diff = subprocess.run(["git", "diff", "--no-index", "--no-color", "--no-ext-diff",
-                                   "--", "/dev/null", path], stdout=subprocess.PIPE)
+            diff = bounded.run(["git", "diff", "--no-index", "--no-color", "--no-ext-diff",
+                                "--", "/dev/null", path], stdout=subprocess.PIPE, check=False)
             if diff.returncode != 1:
                 sys.exit(f"Cannot diff {path}")
             patch += diff.stdout
@@ -43,8 +45,8 @@ def working_diff(base):
 def snapshot(dest, index=None):
     if index:
         # Only materialize an explicitly selected, locally available revision.
-        subprocess.run(["git", "checkout-index", "--all", "--prefix=" + str(dest) + "/"],
-                       env=index, check=True)
+        bounded.run(["git", "checkout-index", "--all", "--prefix=" + str(dest) + "/"],
+                    env=index)
         return
     paths = git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
     for path in filter(None, paths.split("\0")):
@@ -139,7 +141,7 @@ def run(args, work, temp):
         if not wanted:
             sys.exit("No failures in that group")
         index = dict(env, GIT_INDEX_FILE=str(temp / "index"))
-        subprocess.run(["git", "read-tree", revision], env=index, check=True)
+        bounded.run(["git", "read-tree", revision], env=index)
         snapshot(work, index)
         cmd += selection(wanted, work, diff)
         shard = ""
@@ -208,8 +210,8 @@ def run(args, work, temp):
                 print(f"Reused successful local results: {summary}")
                 return 0
     print(f"Results: {target}/mutants.out", flush=True)
-    result = subprocess.run([*cmd, "--in-place", "--output", str(target), "--caught"],
-                            cwd=work, env=env)
+    result = bounded.run([*cmd, "--in-place", "--output", str(target), "--caught"],
+                         cwd=work, env=env, timeout=args.timeout, check=False)
     report = dict(key=cache, merge=revision, base=base, seed=seed, cases=int(cases),
                   total=total, selected=names, exit=result.returncode,
                   seconds=round(time.monotonic() - started, 2))
@@ -240,10 +242,11 @@ def main():
     parser.add_argument("--all", action="store_true", help="Select all candidates in quick mode")
     parser.add_argument("--refresh", action="store_true", help="Ignore a prior local success")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--timeout", type=int, default=7200, help="Mutation campaign deadline in seconds")
     parser.add_argument("--broad", action="store_true", help="Use the original test order")
     args = parser.parse_args()
-    if args.limit < 1 or (args.mode == "replay") != bool(args.report):
-        parser.error("Use a positive limit and supply --report only for replay")
+    if args.timeout < 1 or args.limit < 1 or (args.mode == "replay") != bool(args.report):
+        parser.error("Use positive limits and supply --report only for replay")
     if not shutil.which("cargo-mutants"):
         sys.exit("Install cargo-mutants via ./scripts/doctor --bootstrap --check mutations")
     OUT.mkdir(parents=True, exist_ok=True)
@@ -261,5 +264,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

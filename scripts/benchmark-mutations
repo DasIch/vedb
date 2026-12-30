@@ -4,9 +4,10 @@ import argparse
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
+
+import bounded
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/mutations/benchmark"
@@ -16,14 +17,14 @@ def inventory(revision, bases):
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         folder = Path(directory)
         env = dict(os.environ, GIT_INDEX_FILE=str(folder / "index"))
-        subprocess.run(["git", "read-tree", revision], env=env, check=True)
-        subprocess.run(["git", "checkout-index", "-a", "--prefix", directory + "/"],
-                       env=env, check=True)
+        bounded.run(["git", "read-tree", revision], env=env)
+        bounded.run(["git", "checkout-index", "-a", "--prefix", directory + "/"],
+                    env=env)
         for base in bases:
             patch = folder / "scope.diff"
-            patch.write_bytes(subprocess.check_output(
+            patch.write_bytes(bounded.output(
                 ["git", "diff", "--no-ext-diff", "--no-color", base, revision, "--", "src/*.rs"]))
-            yield set(subprocess.check_output(
+            yield set(bounded.output(
                 ["cargo-mutants", "mutants", "--list", "--in-diff", patch],
                 cwd=folder, text=True).splitlines())
 
@@ -36,7 +37,7 @@ def replay(label, revision, fixture, names, expected, broad):
         command.append("--broad")
     report = OUT.parent / "replay/report.json"
     previous = report.stat().st_mtime_ns if report.exists() else None
-    status = subprocess.run(command).returncode
+    status = bounded.run(command, timeout=7500, check=False).returncode
     if not report.exists() or report.stat().st_mtime_ns == previous:
         sys.exit(f"{label} did not produce fresh results")
     results = json.loads(report.read_text())

@@ -7,12 +7,17 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = SourceFileLoader("mutations", str(ROOT / "scripts/mutations"))
 mutations = module_from_spec(spec_from_loader(loader.name, loader))
-loader.exec_module(mutations)
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    loader.exec_module(mutations)
+finally:
+    sys.path.pop(0)
 
 
 class Repository(unittest.TestCase):
@@ -51,6 +56,24 @@ class Repository(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", label)
         return self.git("rev-parse", "HEAD")
+
+    def test_stalled_baseline_interrupts_descendants(self):
+        script = """import signal, subprocess, sys, time
+signal.signal(signal.SIGINT, lambda *_: None)
+proc = subprocess.Popen([sys.executable, "-c", '''
+import signal, sys, time
+from pathlib import Path
+def interrupted(*_):
+    Path("interrupted").touch()
+    sys.exit(0)
+signal.signal(signal.SIGINT, interrupted)
+time.sleep(60)
+'''])
+proc.wait()
+"""
+        with self.assertRaises(subprocess.TimeoutExpired):
+            mutations.bounded.run([sys.executable, "-c", script], cwd=self.root, timeout=1)
+        self.assertTrue((self.root / "interrupted").exists())
 
     def test_merge_parent_is_the_tested_base(self):
         resolve = ROOT / "scripts/pr-base"

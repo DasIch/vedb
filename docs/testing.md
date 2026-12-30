@@ -114,7 +114,9 @@ Start with `./scripts/doctor --bootstrap --check mutations` in a new
 worktree. Run the first sample when the changed Rust code compiles. Keep
 implementing or reviewing while it runs. The runner takes a private
 snapshot of tracked and non-ignored untracked files. Rerun after edits.
-Only one mutation run uses a worktree's build cache at a time.
+Only one mutation run uses a worktree's build cache at a time. Set
+`--timeout SECONDS` to change the two-hour campaign deadline. Discovery
+and Git commands have separate two-minute deadlines.
 
 ```sh
 ./scripts/check mutations --list
