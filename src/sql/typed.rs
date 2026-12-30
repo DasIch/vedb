@@ -137,11 +137,11 @@ pub(crate) struct Select {
     limit: usize,
 }
 
-#[cfg(feature = "scan-bench")]
+#[cfg(any(test, feature = "scan-bench"))]
 #[derive(Default)]
 struct Tick(std::sync::atomic::AtomicI64);
 
-#[cfg(feature = "scan-bench")]
+#[cfg(any(test, feature = "scan-bench"))]
 impl PartialEq for Tick {
     fn eq(&self, other: &Self) -> bool {
         // Separate volatile call sites are never interchangeable in ORDER BY.
@@ -149,11 +149,34 @@ impl PartialEq for Tick {
     }
 }
 
+#[test]
+fn volatile_calls_are_distinct_and_advance_only_when_evaluated() {
+    fn bind(sql: &str) -> Result<Plan, Diagnostic> {
+        let Statement::Scan(None, select) = super::parse(sql)?.statement else {
+            panic!("expected a constant select");
+        };
+        select.bind(BindContext::new(&Query::from(sql), &|_| false), &[])
+    }
+
+    let plan = bind(r#"select "vedb_tick"(), "vedb_tick"() where true"#).unwrap();
+    assert!(!plan.can_batch());
+    let first = &plan.projection[0];
+    let second = &plan.projection[1];
+    assert!(first.eq(first));
+    assert!(first != second);
+    assert_eq!(first.eval(&[]).unwrap(), Scalar::Integer(1));
+    assert_eq!(first.eval(&[]).unwrap(), Scalar::Integer(2));
+    assert_eq!(second.eval(&[]).unwrap(), Scalar::Integer(1));
+    for sql in [r#"select "vedb_tick"(1)"#, r#"select "other"()"#] {
+        assert_eq!(bind(sql).err().unwrap().code, "42883");
+    }
+}
+
 #[derive(PartialEq)]
 enum Bound {
     // One counter per bound call site. The scan benchmark compares it to
     // PostgreSQL nextval without involving the replicated sequence allocator.
-    #[cfg(feature = "scan-bench")]
+    #[cfg(any(test, feature = "scan-bench"))]
     Tick(Tick),
     Literal(Scalar),
     Slot(usize),
@@ -364,7 +387,7 @@ impl Expr {
                     ));
                 }
                 let failure = |code, msg| diagnostic(&request.sql, &(start..name.end), code, msg);
-                #[cfg(feature = "scan-bench")]
+                #[cfg(any(test, feature = "scan-bench"))]
                 if function == "vedb_tick" && args.is_empty() {
                     return Ok(Term(Bound::Tick(Default::default()), Some(Type::Int8)));
                 }
@@ -580,7 +603,7 @@ impl Bound {
     fn fold(&mut self) -> Result<bool, Diagnostic> {
         let constant = match self {
             Self::Literal(_) => return Ok(true),
-            #[cfg(feature = "scan-bench")]
+            #[cfg(any(test, feature = "scan-bench"))]
             Self::Tick(_) => return Ok(false),
             Self::Slot(_) => return Ok(false),
             Self::Abs(child, _)
@@ -616,7 +639,7 @@ impl Bound {
     fn eval(&self, row: &[Scalar]) -> Result<Scalar, Diagnostic> {
         use Scalar::{Bool, Null};
         Ok(match self {
-            #[cfg(feature = "scan-bench")]
+            #[cfg(any(test, feature = "scan-bench"))]
             Self::Tick(count) => {
                 Scalar::Integer(count.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
             }
