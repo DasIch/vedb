@@ -2775,6 +2775,7 @@ dependencies = [
  "pgwire",
  "protobuf",
  "raft",
+ "rustix",
  "rustls",
  "serde_json",
  "sha2",

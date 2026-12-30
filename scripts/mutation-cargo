@@ -23,6 +23,7 @@ FOCUS = {
     "src/database/cluster/format.rs": ("index_rollout", "activation"),
     "src/database/cluster/membership.rs": ("index_rollout", "membership"),
     "src/database/cluster.rs": ("index_rollout",),
+    "src/database/heap_file": ("heap_file",),
     "src/database.rs": ("secondary_standalone",),
     "src/core.rs": ("secondary",),
 }

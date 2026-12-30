@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Local cgroup v2 comparison on fresh anonymous Linux volumes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ${VEDB_RESOURCES:-} != container ]]; then
+    exec ./scripts/with-resources container bash ./scripts/data-io "$@"
+fi
+engine=${VEDB_CONTAINER_ENGINE:-podman}
+image=vedb-data-io:local
+if [[ $# == 0 ]]; then
+    "$engine" build --ignorefile deploy/kubernetes/ignore \
+        -f deploy/kubernetes/DataIO.Containerfile -t "$image" .
+else
+    image=$1
+fi
+run=("$engine" run --rm --timeout 1800 --network=none --cpus=1 --memory=1g --memory-swap=1g
+     -v /data -e TMPDIR=/data -e VEDB_TEST_VOLUME=/data
+     -e VEDB_TEST_STORAGE_CLASS=local-volume -e VEDB_CHECKPOINT_ENTRIES=1024
+     -e VEDB_ACTIVATE_INDEX_READER=/volume-test -e VEDB_ENGINE_BYTES=768MiB
+     -e VEDB_HEAP_BYTES=8MiB -e VEDB_DIRTY_BYTES=4MiB)
+run_test() {
+    "${run[@]}" "$@" | awk '{print} /^test result: ok. 1 passed;/ {passed=1} END {exit !passed}'
+}
+run_test -e VEDB_REQUIRE_DIRECT=1 "$image" --exact \
+    database::heap_file::tests::secondary_repair_survives_another_crash --nocapture
+for mode in buffered direct; do
+    run_test -e VEDB_DATA_IO="$mode" "$image" --ignored --exact \
+        database::heap_file::volume::matched_volume --nocapture
+done

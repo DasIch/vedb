@@ -342,7 +342,7 @@ impl Core {
             }
         }
         heap.pages
-            .sync(position, buffer::SyncPoint::RestoredSeed)
+            .sync(position, buffer::SyncPoint::RestoredSeed, &heap.secondary)
             .map_err(io::Error::other)?;
         Ok(Self {
             applied: position,

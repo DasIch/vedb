@@ -1,0 +1,50 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: vedb-io-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: REPLACE_WITH_NODE
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: test
+          image: REPLACE_WITH_IMAGE_DIGEST
+          args: [--ignored, --exact, "database::heap_file::volume::matched_volume", --nocapture]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "1", memory: 1Gi}
+          env:
+            - {name: TMPDIR, value: /data}
+            - {name: VEDB_TEST_VOLUME, value: /data}
+            - {name: VEDB_TEST_STORAGE_CLASS, value: REPLACE_WITH_CLASS}
+            - {name: VEDB_DATA_IO, value: buffered}
+            - {name: VEDB_ACTIVATE_INDEX_READER, value: /volume-test}
+            - {name: VEDB_ENGINE_BYTES, value: 768MiB}
+            - {name: VEDB_HEAP_BYTES, value: 8MiB}
+            - {name: VEDB_DIRTY_BYTES, value: 4MiB}
+            - {name: VEDB_CHECKPOINT_ENTRIES, value: "1024"}
+            - {name: VEDB_REQUIRE_DIRECT, value: "1"}
+          volumeMounts:
+            - {name: scratch, mountPath: /data}
+      volumes:
+        - name: scratch
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                storageClassName: REPLACE_WITH_CLASS
+                accessModes: [ReadWriteOncePod]
+                resources:
+                  requests: {storage: 10Gi}

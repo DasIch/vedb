@@ -8,6 +8,7 @@ base64 = "0.23"
 getrandom = "0.4"
 crc32fast = "1.5.6"
 libc = "0.2"
+rustix = { version = "1.1.7", features = ["fs"] }
 pgwire = { version = "0.44", default-features = false, features = ["server-api-aws-lc-rs"] }
 protobuf = "2"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
@@ -41,3 +42,5 @@ undocumented_unsafe_blocks = "deny"
 join-bench = []
 # Allow tests/batch_scan.py to compile a scalar baseline for identical SQL.
 scan-bench = []
+# Requires an isolated cgroup and dedicated volume.
+data-io-bench = []
