@@ -148,3 +148,63 @@ fn secondary_rejects_rewritten_homes() {
         [3]
     );
 }
+
+#[test]
+fn secondary_saturated_range_tracks_unread_deletion_through_recovery() {
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    let mut reader = Session::default();
+    step(&mut core, &mut writer, "create table t(k int,id int)").unwrap();
+    // Fill one partition with 32 different keys for each of 64 homes.
+    for id in 0..64 {
+        step(
+            &mut core,
+            &mut writer,
+            &format!("insert into t values(0,{id})"),
+        )
+        .unwrap();
+    }
+    for k in 1..32 {
+        step(&mut core, &mut writer, &format!("update t set k={k}")).unwrap();
+    }
+    step(&mut core, &mut writer, "update t set k=32 where id>=62").unwrap();
+    let query = "select id from t where k>=32";
+    let heap = "select id from t where k+0>=32";
+    let old = indexed(step(&mut core, &mut reader, query).unwrap(), 62);
+    let old_heap = step(&mut core, &mut reader, heap).unwrap();
+    step(&mut core, &mut writer, "begin").unwrap();
+    step(&mut core, &mut writer, "delete from t where id=63").unwrap();
+    let checkpoint = core.checkpoint(core.checkpoint_size()).unwrap();
+    let mut recovered = Core::restore(core.applied, &checkpoint).unwrap();
+    let mut promoted = Core::restore(core.applied, &checkpoint).unwrap();
+    promoted.abort_open();
+    let lsn = core.applied + 1;
+    let commit = core.decide(&writer, "commit", lsn).proposal.unwrap();
+    let record = redo::stamp(commit, 0, 100, false);
+    assert!(!recovered.apply_through(lsn, &record, Some(99)).unwrap());
+    for c in [&mut promoted, &mut recovered] {
+        assert_eq!(
+            indexed(step(c, &mut reader, query).unwrap(), 62).collect_rows(),
+            [63]
+        );
+        assert_eq!(step(c, &mut reader, heap).unwrap().collect_rows(), [62, 63]);
+    }
+    assert!(recovered.apply_through(lsn, &record, Some(100)).unwrap());
+    core.apply_committed(lsn, &record).unwrap();
+    assert_eq!(old.collect_rows(), [63]);
+    assert_eq!(old_heap.collect_rows(), [62, 63]);
+    for c in [&mut core, &mut recovered] {
+        assert!(
+            indexed(step(c, &mut reader, query).unwrap(), 62)
+                .collect_rows()
+                .is_empty()
+        );
+        assert_eq!(step(c, &mut reader, heap).unwrap().collect_rows(), [62]);
+        assert!(
+            step(c, &mut reader, "select id from t where k=33")
+                .unwrap()
+                .collect_rows()
+                .is_empty()
+        );
+    }
+}
