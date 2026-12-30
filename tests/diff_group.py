@@ -59,6 +59,9 @@ def run(target, seed):
                           "v + 0 > 1 and (k is null or k <= 3)",
                           "not (k = 1 or v <> 2)", "not (k + 0 = 1 or v <> 2)"):
             yield from compare(f"select k,count(*),count(v) from t where {predicate} group by k")
+            yield from compare(f"select v is null as missing,k,v from t where {predicate}")
+        # A filtered-out denominator must never be evaluated.
+        yield from compare("select k,10/(v-1) as ratio from t where v <> 1")
         for _ in range(24):
             key = rng.choice(["k", "v"])
             column = rng.choice(["k", "v", "*"])

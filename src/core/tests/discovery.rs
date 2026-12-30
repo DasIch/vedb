@@ -6,8 +6,13 @@ fn discovery_uses_database_scoped_identity_and_transactional_acl() {
         let mut set = step(core, who, sql).unwrap();
         let mut out = vec![];
         let mut chunk = [vec![]];
-        while set.pull_rows(&mut chunk).unwrap() != Some(0) {
-            out.push(std::mem::take(&mut chunk[0]));
+        for _ in query_steps() {
+            match set.pull_rows(&mut chunk).unwrap() {
+                Some(0) => break,
+                Some(1) => out.push(std::mem::take(&mut chunk[0])),
+                None => continue,
+                _ => unreachable!(),
+            }
         }
         out
     }

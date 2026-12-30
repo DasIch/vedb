@@ -91,10 +91,17 @@ impl ResultSet {
     /// Fill a nonempty reusable buffer. Zero indicates completion, at which
     /// point the SELECT tag includes the total number of rows returned.
     pub fn pull(&mut self, buffer: &mut [i32]) -> std::io::Result<usize> {
+        // Fixture queries must finish even when a broken operator yields forever.
+        #[cfg(test)]
+        let mut yields = 0..10_000;
         loop {
             if let Some(n) = self.pull_step(buffer)? {
                 return Ok(n);
             }
+            #[cfg(test)]
+            yields
+                .next()
+                .expect("query yielded 10000 times without output");
         }
     }
 
@@ -226,12 +233,13 @@ impl ResultSet {
     pub(crate) fn collect_rows(mut self) -> Vec<i32> {
         let mut rows = Vec::new();
         let mut batch = [0; 16];
-        loop {
+        for _ in 0..10_000 {
             let n = self.pull(&mut batch).unwrap();
             if n == 0 {
                 return rows;
             }
             rows.extend_from_slice(&batch[..n]);
         }
+        panic!("query failed to reach EOF in 10000 batches")
     }
 }

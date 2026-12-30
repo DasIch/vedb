@@ -54,7 +54,9 @@ impl Scan {
             let mut pinned = None;
             // Bound expensive predicates even if no row matches.
             let mut evaluated = 0;
-            let batch = self.plan.as_ref().is_some_and(|p| p.batch_groups());
+            let batch = self.plan.as_ref().is_some_and(|p| p.can_batch());
+            // A compacted prefix may survive several fills of the remaining buffer.
+            let mut projected = 0;
             while self.slot < end && evaluated < 128 {
                 let i = self.slot;
                 self.slot += 1;
@@ -94,8 +96,15 @@ impl Scan {
                     if written == buffer.len() {
                         // A narrow output buffer must not force a scheduler
                         // yield before the normal page or evaluation bound.
-                        self.plan.as_mut().unwrap().consume_groups(buffer)?;
-                        written = 0;
+                        projected += self
+                            .plan
+                            .as_mut()
+                            .unwrap()
+                            .consume_batch(&mut buffer[projected..])?;
+                        written = projected;
+                        if written == buffer.len() {
+                            return Ok(Some(written));
+                        }
                     }
                     continue;
                 }
@@ -113,12 +122,13 @@ impl Scan {
                     return Ok(Some(written));
                 }
             }
-            if batch && written != 0 {
-                self.plan
-                    .as_mut()
-                    .unwrap()
-                    .consume_groups(&mut buffer[..written])?;
-                written = 0;
+            if batch && projected != written {
+                written = projected
+                    + self
+                        .plan
+                        .as_mut()
+                        .unwrap()
+                        .consume_batch(&mut buffer[projected..written])?;
             }
             if self.slot == end {
                 self.page += 1;
