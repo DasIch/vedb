@@ -575,7 +575,11 @@ async fn savepoint_rollback_closes_only_child_portals() {
                 (b'Q', b"SAVEPOINT s\0"),
                 (b'B', b"new\0q\0\0\0\0\0\0\0"),
                 (b'S', b""),
-                (b'Q', b"ROLLBACK TO s\0"),
+                // No Sync before resuming the named portals. Execute must
+                // invalidate the child immediately.
+                (b'P', b"\0ROLLBACK TO s\0\0\0"),
+                (b'B', &[0; 8]),
+                (b'E', &[0; 5]),
                 (b'E', b"old\0\0\0\0\0"),
                 (b'E', b"new\0\0\0\0\0"),
                 (b'S', b""),
@@ -583,7 +587,7 @@ async fn savepoint_rollback_closes_only_child_portals() {
             ],
         )
         .await;
-        assert_eq!(read(&mut c, b"CZ12ZCZ2ZCZDCEZ").await, b"E");
+        assert_eq!(read(&mut c, b"CZ12ZCZ2Z12CDCEZ").await, b"E");
         session_exit(task).await.unwrap();
     })
     .await;

@@ -423,3 +423,19 @@ fn savepoint_prefix_replays_on_followers_and_promotion() {
         );
     }
 }
+
+#[test]
+fn catalog_heartbeat_before_savepoint_activation() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    sim.sql(leader, &mut Session::default(), "create table t(v text)");
+    let heartbeat = sim.members[leader].advertise(Message::default());
+    assert_eq!(
+        heartbeat.get_unknown_fields().get(1001).unwrap().varint,
+        [3]
+    );
+    assert_eq!(
+        heartbeat.get_unknown_fields().get(1015).unwrap().varint,
+        [1]
+    );
+}

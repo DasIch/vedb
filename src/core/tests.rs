@@ -3580,3 +3580,16 @@ fn savepoint_history(tc: TestCase) {
     step(&mut core, &mut tx, "commit").unwrap();
     assert_eq!(rows(&core, &Session::default()), expected);
 }
+
+#[test]
+fn savepoint_checkpoint_rejects_spurious_update_header() {
+    let mut core = Core::default();
+    let mut tx = Session::default();
+    step(&mut core, &mut tx, "begin").unwrap();
+    step(&mut core, &mut tx, "savepoint s").unwrap();
+    let image = core.checkpoint(u64::MAX).unwrap();
+    assert!(Core::restore(core.applied, &image).is_ok());
+    let mut invalid = b"VECU".to_vec();
+    invalid.extend(image);
+    assert!(Core::restore(core.applied, &invalid).is_err());
+}
