@@ -3644,3 +3644,20 @@ fn savepoint_survives_snapshot_pressure_but_expires_with_writer() {
     );
     assert_eq!(tx.savepoint_depth(), 0);
 }
+
+#[test]
+fn savepoint_checkpoint_rejects_foreign_or_future_writer() {
+    // The catalog follows the full outcome table during restore. Even
+    // an existing writer cannot own an earlier marker or outlive commit.
+    let mut heap = Heap::default();
+    heap.outcomes.insert(2, Outcome::Committed(4));
+    for (lsn, writer) in [(1, 2), (4, 2), (5, 2), (3, 1)] {
+        assert_eq!(
+            heap.mark(lsn, writer, 0, true),
+            Err("invalid savepoint writer")
+        );
+    }
+    assert!(heap.catalog.records.is_empty());
+    heap.mark(3, 2, 0, true).unwrap();
+    assert_eq!(heap.markers.owner(3), Some(2));
+}
