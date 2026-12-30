@@ -144,6 +144,10 @@ pub(crate) struct Ordered {
 }
 
 impl Ordered {
+    pub(crate) fn fits_fixed(rows: usize, width: usize) -> bool {
+        rows <= MAX_ROWS && rows.saturating_mul(width) <= PAYLOAD / size_of::<Scalar>()
+    }
+
     pub(crate) fn set_spill_cancel(&mut self, signal: &tokio::sync::watch::Receiver<bool>) {
         if let Sort::Reading { runs, .. } | Sort::Merge(runs) = &mut self.sort {
             runs.cancel = Some(signal.clone());
@@ -243,6 +247,16 @@ impl Ordered {
 mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
+
+    #[test]
+    fn fixed_sort_checks_row_and_payload_limits_independently() {
+        let slots = PAYLOAD / size_of::<Scalar>();
+        assert!(Ordered::fits_fixed(1, slots));
+        assert!(!Ordered::fits_fixed(1, slots + 1));
+        assert!(Ordered::fits_fixed(MAX_ROWS, 1));
+        assert!(!Ordered::fits_fixed(MAX_ROWS + 1, 1));
+        assert!(!Ordered::fits_fixed(2, usize::MAX));
+    }
 
     #[test]
     fn matching_prefix_pulls_exactly_the_limit() {

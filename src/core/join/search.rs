@@ -21,7 +21,7 @@ pub(super) struct Plan {
 impl Graph {
     // When sorting is free, prefixes with the same subset have identical
     // continuation costs regardless of their first input.
-    fn useful_order(&self) -> Option<usize> {
+    pub(super) fn useful_order(&self) -> Option<usize> {
         self.ordered.filter(|_| self.sort_cost > 0)
     }
 

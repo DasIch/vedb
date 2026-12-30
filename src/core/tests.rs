@@ -3346,3 +3346,91 @@ fn delete_conflict_and_invalid_tombstone() {
         "25006"
     );
 }
+
+#[test]
+fn nested_loop_preserves_outer_order_and_limits_matches() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for table in ["a", "b", "c", "d"] {
+        step(
+            &mut core,
+            &mut session,
+            &format!("create table {table}(k int,v int)"),
+        )
+        .unwrap();
+        for v in [1, 2] {
+            step(
+                &mut core,
+                &mut session,
+                &format!("insert into {table} values (0,{v})"),
+            )
+            .unwrap();
+        }
+    }
+    let from = "from a join b on a.k=b.k join c on a.k=c.k join d on a.k=d.k";
+    let greedy = cfg!(feature = "join-bench") && option_env!("VEDB_JOIN_BENCH") == Some("greedy");
+    for (suffix, pushed) in [
+        ("order by c.v desc, c.k limit 9", !greedy),
+        ("order by c.v desc, a.v limit 9", false),
+        ("where c.k=0 order by c.v desc limit 9", false),
+    ] {
+        let sql = format!("select c.v {from} {suffix}");
+        let result = step(&mut core, &mut session, &sql).unwrap();
+        let Rows::Join(join) = &result.rows else {
+            panic!("expected join")
+        };
+        assert_eq!(join.outer_sort.is_some(), pushed);
+        assert_eq!(result.workspace_bytes(), 128 * 1024);
+        assert_eq!(result.collect_rows(), [2, 2, 2, 2, 2, 2, 2, 2, 1]);
+    }
+}
+
+#[test]
+fn outer_sort_requires_safe_keys_and_positive_savings() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table a(k int,v int)",
+        "create table b(k int,v int)",
+        "create table c(k bigint,v int)",
+        "create table d(k int,v text)",
+        "insert into a values(1,1)",
+        "insert into b values(1,1)",
+        "insert into c values(1,1)",
+        "insert into d values(1,'x')",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    let mut check = |from: &str, pushed: bool| {
+        let sql = format!("select x.k from {from} on x.k=y.k order by x.v");
+        let result = step(&mut core, &mut session, &sql).unwrap();
+        let Rows::Join(join) = &result.rows else {
+            panic!("expected join")
+        };
+        assert_eq!(join.outer_sort.is_some(), pushed, "{sql}");
+        assert_eq!(result.collect_rows(), [1]);
+    };
+    check("a x join b y", true);
+    check("a x join c y", false);
+    check("d x join b y", false);
+    // Two rows of two fields tie the estimated four-field result.
+    for table in ["a", "b"] {
+        step(
+            &mut core,
+            &mut session,
+            &format!("insert into {table} values(2,2)"),
+        )
+        .unwrap();
+    }
+    let result = step(
+        &mut core,
+        &mut session,
+        "select a.k from a join b on a.k=b.k order by a.v",
+    )
+    .unwrap();
+    let Rows::Join(join) = &result.rows else {
+        panic!("expected join")
+    };
+    assert!(join.outer_sort.is_none());
+    assert_eq!(result.collect_rows(), [1, 2]);
+}

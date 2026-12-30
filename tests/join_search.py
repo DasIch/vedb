@@ -201,6 +201,34 @@ def ordered_prefix(sizes):
               f"search_excess={selected-ordered[0]} search_peak_bytes={peak} search_ns={ns}")
 
 
+def ordered_join(binary, strategy, n):
+    # All plans have identical scan costs. Ordering on the third input
+    # rewards preserving a prefix outside the cheapest two at depth one.
+    sizes = [2] * n
+    exact = n * (2 ** n - 1 + 2 ** (n - 1) - 2)
+    budget = {"exact": exact, "greedy": n * n, "beam": n + 2 * n * (n - 1),
+              "default": 512}[strategy]
+    saving = 2 * n - 4  # One estimated joined row versus two outer rows.
+    peak, ns, plan, attempts = probe(sizes, budget, 2, saving)
+    assert (plan[0] == 2) == (strategy != "greedy"), (strategy, plan)
+
+    def prepare(conn):
+        base = workload(conn, sizes).split(b" order by")[0]
+        return b"select t2.v from " + base.split(b" from ")[1] + b" order by t2.v desc limit 9"
+
+    with servers(binary) as targets, session(targets[0]) as pg, session(targets[1]) as db:
+        assert pg.server_version // 10000 == 18
+        query = prepare(pg)
+        assert prepare(db) == query
+        reference = pg.exec_(query)
+        assert reference.ntuples == 9, reference.error_message
+        assert observe(reference) == observe(db.exec_(query))
+        bind, execute = zip(*(elapsed(db, query, 9) for _ in range(9)))
+        print("outer sort", strategy, n, plan, f"budget={budget} expanded={attempts}",
+              f"search_peak_bytes={peak} search_ns={ns}",
+              f"bind_us={median(bind)} execute_us={median(execute)}")
+
+
 def calibrate(binaries):
     # The repeated 34s fill narrow beams before the 37-row leaf. Taking
     # that leaf third instead lowers the estimated size of the next scan.
@@ -208,6 +236,8 @@ def calibrate(binaries):
         sizes = [10, 37, 23, 34, 34, 34, 34, 34][:n]
         print("skew", sizes)
         ordered_prefix(sizes)
+        for name, binary in binaries.items():
+            ordered_join(binary, name, n)
         results = {name: compare(binary, name, sizes) for name, binary in binaries.items()}
         expected = {"greedy": 131 if n == 4 else 128, "beam": 0 if n == 4 else 128,
                     "exact": 0, "default": 0}

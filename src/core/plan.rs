@@ -77,7 +77,7 @@ impl Heap {
                 result
                     .relations
                     .extend(join.sources.iter().map(|s| s.relation));
-                result.set_order(&join.plan);
+                result.ordering = join.plan.ordering();
                 result.fields = if join.analyze {
                     vec![sql::Field {
                         name: "QUERY PLAN".into(),
@@ -88,7 +88,7 @@ impl Heap {
                 };
             }
             Bound::Scan(_, _, _, _, plan) | Bound::View(_, plan) | Bound::Single(plan) => {
-                result.set_order(plan);
+                result.set_order(plan, &[]);
                 result.fields = plan.output.clone();
                 if let Bound::Scan(table, ..) = &statement {
                     result.relations.push(*table);
@@ -282,11 +282,14 @@ impl Heap {
             }
             Bound::Join(join) => {
                 result.tag = if join.analyze { "EXPLAIN" } else { "SELECT" }.into();
-                result.rows = Rows::Join(Box::new(join.open(
-                    core,
-                    session.writer(),
-                    snapshot.clone(),
-                )));
+                let join = join.open(core, session.writer(), snapshot.clone());
+                let provided = if join.outer_sort.is_some() {
+                    join.plan.order.as_slice()
+                } else {
+                    &[]
+                };
+                result.set_order(&join.plan, provided);
+                result.rows = Rows::Join(Box::new(join));
                 return success(session, result, None);
             }
             Bound::Scan(table, pages, last, fields, plan) => {

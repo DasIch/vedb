@@ -390,7 +390,9 @@ debug binary. Add `--release` to restore the release binary. Strategy selection 
 at compile time under the `join-bench` feature and creates no SQL setting.
 
 Each build runs the same four-, six-, seven- and eight-input star joins.
-Six and seven straddle the default 512-expansion cutoff for exact search.
+Six and seven straddle the default 512-expansion cutoff for unordered exact
+search. The extra ordered alternatives raise the six-input bound from 378
+to 558 attempts, so the default policy uses a beam in that case.
 Eight is the largest supported join. Each table fits
 one page and contributes two rows with the same hot key. Compare the ordered
 rows and descriptors with PostgreSQL 18. The plan report omits the final sort
@@ -398,6 +400,16 @@ because EXPLAIN ANALYZE only supports unordered joins. The search uses heap
 scans with no guaranteed ordering. The Rust permutation tests cover synthetic
 ordering requirements. When a sort would cost extra, beams of width two
 or greater retain a slot for the cheapest ordered prefix if one exists.
+
+The `outer sort` case uses two hot rows per input. The query projects the
+third input's value in descending order with LIMIT 9. Every scan order
+has the same scan cost, so preserving the third input as the outer loop
+saves the difference between sorting an estimated joined row (2N fields)
+and two input rows (four fields). Compare each server's result with PG18
+and measure Bind and Execute. The order and expansions on these lines
+come from replaying the graph in the probes. The Rust test
+`nested_loop_preserves_outer_order_and_limits_matches` checks the actual
+sort placement and workspace charge in a four-input query.
 
 The standalone probes also replay the skew case with a hypothetical
 ordered scan on the largest leaf. Charge one cost unit more for the

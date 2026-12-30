@@ -50,11 +50,11 @@ impl ResultSet {
         self.relations == current.relations
     }
 
-    pub(crate) fn set_order(&mut self, plan: &Plan) {
+    pub(crate) fn set_order(&mut self, plan: &Plan, provided: &[SortKey]) {
         self.ordering = plan.ordering();
         if !plan.order.is_empty() || plan.limit != usize::MAX {
             self.ordered = Some(Box::new((
-                Ordered::new(&plan.order, &[], plan.limit),
+                Ordered::new(&plan.order, provided, plan.limit),
                 plan.order.clone(),
             )));
         }
@@ -82,7 +82,13 @@ impl ResultSet {
         let groups = match &self.rows {
             Rows::Scan(scan) => scan.plan.as_ref().map_or(0, Plan::group_bytes),
             Rows::View(_, plan, _) => plan.group_bytes(),
-            Rows::Join(join) => join.plan.group_bytes(),
+            Rows::Join(join) => {
+                join.plan.group_bytes()
+                    + join
+                        .outer_sort
+                        .as_ref()
+                        .map_or(0, |(sort, _)| sort.sort_bytes())
+            }
             _ => 0,
         };
         groups + self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
@@ -271,13 +277,17 @@ fn resumed_spills_watch_the_current_execute() {
             .unwrap();
     }
     db.execute("commit").unwrap();
-    for query in [
-        "select v from t order by v",
-        "select v,count(*) from t group by v",
-        "select x.v,count(*) from t x join t y on x.v=y.v group by x.v",
-        "select pid,count(*) from pg_locks group by pid",
+    for (query, kib) in [
+        ("select v from t order by v", 128),
+        ("select v,count(*) from t group by v", 320),
+        (
+            "select x.v,count(*) from t x join t y on x.v=y.v group by x.v",
+            320,
+        ),
+        ("select pid,count(*) from pg_locks group by pid", 320),
     ] {
         let mut result = db.execute(query).unwrap();
+        assert_eq!(result.workspace_bytes(), kib * 1024, "{query}");
         result
             .observe(|_| {
                 Ok((0..129)
