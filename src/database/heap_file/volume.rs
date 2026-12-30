@@ -1,4 +1,4 @@
-//! Run the same release test executable once per fresh, isolated PVC.
+//! Run the same test executable once per fresh, isolated PVC.
 //! See deploy/kubernetes/data-io.md for controls and interpretation.
 use crate::Database;
 use std::{env, fs, os::unix::fs::MetadataExt, path::Path, time::Instant};

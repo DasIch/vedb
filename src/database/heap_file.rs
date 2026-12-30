@@ -35,7 +35,11 @@ fn locked(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(
+            rustix::fs::OFlags::NOFOLLOW
+                .union(rustix::fs::OFlags::NONBLOCK)
+                .bits() as i32,
+        )
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
@@ -70,26 +74,30 @@ fn offset(id: usize) -> Result<u64, &'static str> {
 #[repr(align(4096))]
 struct Aligned(Page);
 
-impl Aligned {
-    // A truncated page can end at any byte. Retrying a short transfer with
-    // an unaligned suffix would itself fail under O_DIRECT.
-    fn read(&mut self, file: &File, id: usize) -> Result<bool, &'static str> {
-        loop {
-            match file.read_at(&mut self.0, offset(id)?) {
-                Ok(n) => return Ok(n == SIZE),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err("data page read failed"),
-            }
+// A short transfer may leave an unaligned suffix. Only retry if the
+// kernel reports an interruption before any bytes were transferred.
+fn transfer(mut operation: impl FnMut() -> io::Result<usize>) -> Result<usize, io::ErrorKind> {
+    loop {
+        match operation().map_err(|error| error.kind()) {
+            Err(io::ErrorKind::Interrupted) => continue,
+            result => return result,
         }
+    }
+}
+
+impl Aligned {
+    fn read(&mut self, file: &File, id: usize) -> Result<bool, &'static str> {
+        let start = offset(id)?;
+        transfer(|| file.read_at(&mut self.0, start))
+            .map(|n| n == SIZE)
+            .map_err(|_| "data page read failed")
     }
 
     fn write(&self, file: &File, id: usize) -> Result<(), &'static str> {
-        loop {
-            match file.write_at(&self.0, offset(id)?) {
-                Ok(SIZE) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                _ => return Err("data page write failed"),
-            }
+        let start = offset(id)?;
+        match transfer(|| file.write_at(&self.0, start)) {
+            Ok(SIZE) => Ok(()),
+            _ => Err("data page write failed"),
         }
     }
 }
@@ -153,4 +161,5 @@ impl Backing for DataFiles {
 mod tests;
 
 #[cfg(test)]
+#[cfg(feature = "data-io-bench")]
 mod volume;

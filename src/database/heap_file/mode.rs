@@ -12,7 +12,14 @@ pub(super) fn configure(heap: &File, index: &File, setting: &str) -> io::Result<
             ));
         }
     }
-    if enable(heap, index)? {
+    #[cfg(target_os = "linux")]
+    let active = enable(heap, index)?;
+    #[cfg(not(target_os = "linux"))]
+    let active = {
+        let _ = (heap, index);
+        false
+    };
+    if active {
         eprintln!("VEDB_DATA_IO active=direct");
         Ok(())
     } else if setting == "auto" {
@@ -26,16 +33,11 @@ pub(super) fn configure(heap: &File, index: &File, setting: &str) -> io::Result<
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn enable(_: &File, _: &File) -> io::Result<bool> {
-    Ok(false)
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn compatible(memory: u32, offset: u32) -> bool {
     [memory, offset]
         .into_iter()
-        .all(|n| n != 0 && SIZE.is_multiple_of(n as usize))
+        .all(|n| SIZE.is_multiple_of(n as usize))
 }
 
 #[cfg(target_os = "linux")]
@@ -48,15 +50,17 @@ fn enable(heap: &File, index: &File) -> io::Result<bool> {
             Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP | Errno::PERM) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
-        if info.stx_mask & StatxFlags::DIOALIGN.bits() == 0
-            || !compatible(info.stx_dio_mem_align, info.stx_dio_offset_align)
-        {
+        if !supported(
+            info.stx_mask,
+            info.stx_dio_mem_align,
+            info.stx_dio_offset_align,
+        ) {
             return Ok(false);
         }
     }
     let original = fcntl_getfl(heap)?;
     for file in [heap, index] {
-        match fcntl_setfl(file, fcntl_getfl(file)? | OFlags::DIRECT) {
+        match fcntl_setfl(file, fcntl_getfl(file)?.union(OFlags::DIRECT)) {
             Ok(()) => (),
             Err(Errno::INVAL | Errno::OPNOTSUPP) => {
                 fcntl_setfl(heap, original)?;
@@ -76,4 +80,19 @@ fn page_alignment() {
         assert!(!compatible(n, 512));
         assert!(!compatible(4096, n));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn supported(mask: u32, memory: u32, offset: u32) -> bool {
+    use rustix::fs::StatxFlags;
+    StatxFlags::from_bits_retain(mask).contains(StatxFlags::DIOALIGN) && compatible(memory, offset)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn alignment_requires_a_valid_statx_field() {
+    let mask = rustix::fs::StatxFlags::DIOALIGN.bits();
+    assert!(supported(mask, 512, 4096));
+    assert!(!supported(0, 512, 4096));
+    assert!(!supported(mask, 8192, 4096));
 }

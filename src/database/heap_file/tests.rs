@@ -249,3 +249,104 @@ fn shared_index_file_is_never_opened_for_writes() {
     assert!(open(dir.path()).is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"private");
 }
+
+#[test]
+fn retry_only_interrupted_transfers() {
+    for result in [Ok(117), Ok(SIZE), Err(io::ErrorKind::PermissionDenied)] {
+        let mut responses = [Err(io::ErrorKind::Interrupted), result].into_iter();
+        let actual = transfer(|| {
+            responses
+                .next()
+                .expect("unexpected retry")
+                .map_err(io::Error::from)
+        });
+        assert_eq!(actual, result);
+        assert!(responses.next().is_none());
+    }
+}
+
+#[test]
+fn data_files_reject_links_and_unlock_even_with_inherited_descriptors() {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let dir = tempfile::tempdir().unwrap();
+    let heap = dir.path().join("heap");
+    let index = dir.path().join("index");
+    let files = DataFiles {
+        heap: locked(&heap).unwrap(),
+        index: locked(&index).unwrap(),
+    };
+    let link = dir.path().join("alias");
+    std::os::unix::fs::symlink(&heap, &link).unwrap();
+    let inherited = [
+        files.heap.try_clone().unwrap(),
+        files.index.try_clone().unwrap(),
+    ];
+    for file in &inherited {
+        assert!(fcntl_getfl(file).unwrap().contains(OFlags::NONBLOCK));
+    }
+    drop(files);
+    assert!(locked(&link).is_err());
+    drop(locked(&heap).unwrap());
+    drop(locked(&index).unwrap());
+    drop(inherited);
+}
+
+#[test]
+fn exact_replay_and_transfer_failures() {
+    let f = files();
+    f.write(0, &[1; SIZE]).unwrap();
+    assert!(f.matches(0, &[1; SIZE]).unwrap());
+    assert!(!f.matches(0, &[2; SIZE]).unwrap());
+    assert!(!f.matches(1, &[0; SIZE]).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let directory = File::open(dir.path()).unwrap();
+    let mut image = Aligned([0; SIZE]);
+    assert!(image.read(&directory, 0).is_err());
+    assert!(image.write(&directory, 0).is_err());
+}
+
+#[test]
+fn unsupported_storage_rejects_strict_but_allows_auto() {
+    let unsupported = File::open("/dev/null").unwrap();
+    let f = files();
+    assert_eq!(
+        mode::configure(&f.heap, &unsupported, "direct")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    mode::configure(&f.heap, &unsupported, "auto").unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(
+        !rustix::fs::fcntl_getfl(&f.heap)
+            .unwrap()
+            .contains(rustix::fs::OFlags::DIRECT)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auto_uses_direct_on_capable_filesystems() {
+    use rustix::fs::{AtFlags, OFlags, StatxFlags, fcntl_getfl, fcntl_setfl, statx};
+    let f = files();
+    let probe = tempfile::tempfile().unwrap();
+    let Ok(info) = statx(&probe, "", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN) else {
+        return;
+    };
+    if info.stx_mask & StatxFlags::DIOALIGN.bits() == 0
+        || !SIZE.is_multiple_of(info.stx_dio_mem_align as usize)
+        || !SIZE.is_multiple_of(info.stx_dio_offset_align as usize)
+        || fcntl_setfl(&probe, fcntl_getfl(&probe).unwrap().union(OFlags::DIRECT)).is_err()
+    {
+        return;
+    }
+    for mode_name in ["buffered", "auto", "direct"] {
+        mode::configure(&f.heap, &f.index, mode_name).unwrap();
+        for file in [&f.heap, &f.index] {
+            assert_eq!(
+                fcntl_getfl(file).unwrap().contains(OFlags::DIRECT),
+                mode_name != "buffered"
+            );
+        }
+    }
+}
