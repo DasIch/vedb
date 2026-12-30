@@ -203,6 +203,13 @@ impl Numeric {
     }
 }
 
+impl std::hash::Hash for Numeric {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Canonical base-10000 digits omit trailing zeros and display scale.
+        self.groups().hash(state);
+    }
+}
+
 impl Ord for Numeric {
     fn cmp(&self, rhs: &Self) -> Ordering {
         match self.align(rhs) {

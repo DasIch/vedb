@@ -56,7 +56,15 @@ write accounting on the volume before measuring I/O. If discovery fails,
 set `VEDB_IO_DEVICE` to the Linux disk backing the engine's volumes.
 A missing controller or mismatched device fails the run.
 
-Compare the sort and group cancellation, short-write latency, sampled VEDB
+Each spill run sets a node budget of 96 MiB plus 960 KiB. After 48 MiB
+for the engine, 8 MiB each for checkpoint staging and recovery, and 32 MiB
+for headroom, SQL has 960 KiB. The test checks that a second grouped sort
+fails during a blocked merge and succeeds after cancellation. Linux reports
+the process peak RSS and the difference between the node budget and that
+peak, including during restart. This difference includes unused reservations.
+Check the cgroup counters separately for file cache and other processes.
+
+Compare the sort and hash aggregate cancellation, short-write latency, sampled VEDB
 RSS, scalar and batch scan throughput, and cgroup counters against the
 control on the same host. Timings are observations. SQL results, admission,
 cleanup and forward progress are checked on each run. These opt-in workloads

@@ -2,8 +2,8 @@
 
 For a constrained run, set memory.max and io.max on a cgroup containing
 this command and its children. Set VEDB_NODE_BYTES, VEDB_HEADROOM_BYTES
-and VEDB_RECOVERY_BYTES to leave at least 960 KiB for SQL. The harness
-caps VEDB_FOREGROUND_BYTES at 960 KiB for the admission probe. Compare with an
+and VEDB_RECOVERY_BYTES to leave exactly 960 KiB for SQL after engine and
+checkpoint reservations. Without a node cap the harness limits SQL directly. Compare with an
 unconstrained control on the same filesystem. RSS samples cover VEDB
 alone. The client and PostgreSQL also count toward the cgroup limit.
 """
@@ -59,6 +59,17 @@ def result(conn, query, grouped):
     assert response.status == pq.ExecStatus.TUPLES_OK, response.error_message
     assert response.ntuples == 0 and conn.get_result() is None
     return observe(response), Counter(rows) if grouped else rows
+
+
+def headroom(pid):
+    # The Linux runner supplies the node budget in bytes. VmHWM covers
+    # startup and recovery too, including peaks between RSS samples.
+    node = os.getenv("VEDB_NODE_BYTES", "")
+    if sys.platform != "linux" or not node.isdecimal():
+        return ""
+    status = Path(f"/proc/{pid}/status").read_text().splitlines()
+    peak = next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
+    return f"peak_rss_bytes={peak} node_minus_peak_rss_bytes={int(node) - peak}"
 
 
 def hold_spill(process, reader, query):
@@ -147,6 +158,7 @@ def restart(binary, cases):
                     populate(reader)
                 for query, grouped, expected in cases:
                     assert result(reader, query, grouped) == expected
+                print(binary, "startup", attempt, headroom(db.pid), flush=True)
                 if attempt == 2:
                     break
                 with socket.fromfd(reader.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -163,7 +175,7 @@ def restart(binary, cases):
 
 
 def benchmark(binary):
-    os.environ["VEDB_FOREGROUND_BYTES"] = "960KiB"
+    os.environ["VEDB_FOREGROUND_BYTES"] = "64MiB" if "VEDB_NODE_BYTES" in os.environ else "960KiB"
     cases = []
     with (servers(binary) as (reference, target), session(reference) as pg, session(target) as reader,
           session(target) as writer, session(target) as blocker, session(target) as waiter):
@@ -192,7 +204,7 @@ def benchmark(binary):
                 metrics = pressure(process, reader, writer, blocker, waiter, query)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
             assert result(reader, query, grouped) == expected
-            print(binary, name, metrics, flush=True)
+            print(binary, name, metrics, headroom(process.pid), flush=True)
     restart(binary, cases)
 
 

@@ -159,7 +159,7 @@ columns with the table name or alias. Grouped joins do not support
 group. Each group yields one row in unspecified order. Empty input yields
 no rows. Project the key and any combination of `count(*)` for all rows
 and `count(column)` for non-NULL values. Counts have type `bigint`.
-Each in-memory run admits 128 distinct keys with up to 32 KiB of combined text,
+Each in-memory hash table admits 128 distinct keys with up to 32 KiB of combined text,
 bytea and numeric key data. Numeric keys use their text length for this
 limit. Equal values such as 1.2 and 1.20 form one group. Timestamptz keys
 group by instant and display in the session zone. Duplicate keys consume
