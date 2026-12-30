@@ -356,6 +356,14 @@ and tests a missing segment separately. Its position calculation assumes
 idle clients and stable leadership. For live traffic use
 [`SHOW vedb_last_commit`](backups.md#choose-a-commit).
 
+The shared-page case keeps a writer open across six rounds of WAL
+recycling on three voters with 8 KiB heap caches. Each round moves four
+rows and commits an update to a fifth, independent row. Restore targets
+are the last independent commit and the writer's commit. The drill
+compares every row on both restored clusters. It samples each voter's
+resident memory with `ps` after each round. Samples can miss temporary
+allocations during checkpoints.
+
 ## Coverage
 
 Install cargo-llvm-cov and the Rust llvm-tools-preview component, then

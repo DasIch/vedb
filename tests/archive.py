@@ -414,6 +414,7 @@ with tempfile.TemporaryDirectory() as work:
 
 def disaster_recovery():
     from contextlib import contextmanager, ExitStack
+    import select
     import socket
     import xml.etree.ElementTree as ET
 
@@ -477,6 +478,68 @@ def disaster_recovery():
     def source():
         listing = ET.fromstring(s3("GET", "?prefix=17/14/"))
         return {key.text: s3("GET", "/" + key.text) for key in listing.iterfind(".//{*}Key")}
+
+    def wait_for_rotation(indices, before):
+        for _ in range(100):
+            if all(not p.exists() for p in before) and all(
+                    (root / str(i) / "checkpoint.v1").exists() for i in indices):
+                return
+            time.sleep(0.1)
+        raise AssertionError("retained WAL did not rotate")
+
+    # Keep one writer open across multiple verified WAL rotations.
+    # Disjoint updates share a home page. Each group relocates four rows
+    # while the last row commits independently of the open writer.
+    root = Path("batches")
+    root.mkdir()
+    env.update(VEDB_ARCHIVE_HISTORY="55")
+    groups = 6
+    wide = "x" * 3000
+    with quorum(root, "17", "55", True) as client:
+        base = cut("CREATE TABLE t(id int,k int,v text)",
+                   *(f"INSERT INTO t VALUES ({i},{i // 4},'old')" for i in range(groups * 4 + 1)))
+        inspect("archive-backup", base, "8388608")
+    limits = dict(VEDB_ARCHIVE_BASE=base, VEDB_HEAP_BYTES="8KiB", VEDB_DIRTY_BYTES="4KiB",
+                  VEDB_RECYCLE_BYTES="12KiB", VEDB_WAL_BYTES="80KiB")
+    env.update(limits)
+    with quorum(root, "17", "55") as client, ExitStack() as stack:
+        writer = stack.enter_context(subprocess.Popen(client, stdin=subprocess.PIPE,
+                                                     stdout=subprocess.PIPE, text=True))
+        stack.callback(writer.terminate)
+
+        def step(statement):
+            writer.stdin.write(statement + ";\n\\echo done\n")
+            writer.stdin.flush()
+            assert select.select([writer.stdout], [], [], 20)[0], statement
+            assert writer.stdout.readline() == "done\n"
+
+        step("BEGIN")
+        rss = []
+        for group in range(groups):
+            previous = [list((root / str(i)).glob("*.wal")) for i in (1, 2, 3)]
+            assert all(previous)
+            step(f"UPDATE t SET v='{wide}' WHERE k={group}")
+            before = str(identified(sql(f"UPDATE t SET v='{group}' WHERE k={groups}", show),
+                                    "17", "55"))
+            wait_for_rotation((1, 2, 3), [p for paths in previous for p in paths])
+            rss.append([int(subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(servers[port].pid)], timeout=5))
+                for port in ports[3:6]])
+        print(f"shared page voter RSS KiB after each rotation: {rss}", flush=True)
+        result, _ = writer.communicate(f"COMMIT; {show};\n", timeout=20)
+        assert writer.returncode == 0
+        after = archived(identified(result, "17", "55"))
+    for name in limits:
+        del env[name]
+    for target, value in [(before, "old"), (after, wide)]:
+        copy = "batches-" + target
+        result = inspect("archive-restore", base, target, copy, peers)
+        ids = dict(field.split("=") for field in result.split())
+        assert ids["position"] == target and ids["open"] == "0"
+        with quorum(copy, ids["cluster"], ids["history"]) as client:
+            expected = [f"{i}|{value}" for i in range(groups * 4)]
+            expected.append(f"{groups * 4}|{groups - 1}")
+            assert sql("SELECT id,v FROM t ORDER BY id").splitlines() == expected
 
     # Recover the key change from the log, independently of restoring
     # a base that already contains the new version. Include a rolled-back
@@ -662,14 +725,6 @@ def disaster_recovery():
     env["VEDB_RECYCLE_BYTES"] = "1"
     root = Path("local")
     root.mkdir()
-
-    def wait_for_rotation(indices, before):
-        for _ in range(100):
-            if all(not p.exists() for p in before) and all(
-                    (root / str(i) / "checkpoint.v1").exists() for i in indices):
-                return
-            time.sleep(0.1)
-        raise AssertionError("all-voter match did not release the retained WAL")
 
     with quorum(root, "17", "54", True) as client:
         sql("CREATE TABLE numbers (answer integer)")
