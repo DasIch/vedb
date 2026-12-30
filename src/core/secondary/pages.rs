@@ -272,6 +272,30 @@ mod tests {
     }
 
     #[test]
+    fn secondary_checkpoint_checks_home_slot_bounds() {
+        let mut index = Secondary::default();
+        index.append(3, 0, vec![None]);
+        let validate = |index: &Secondary, n| {
+            index.validated(Source::Checkpoint, vec![None; n], None, 3)
+        };
+        // A NULL key still has a home. A page with no homes cannot own a partition.
+        assert!(validate(&index, 1).is_ok());
+        assert!(validate(&index, 0).is_err());
+
+        // Old postings can outlive the current key, but never their home slot.
+        index.record((3, 1), Some(7));
+        assert!(validate(&index, 2).is_ok());
+        assert!(validate(&index, 1).is_err());
+        index.pages.get_mut(&3).unwrap().overflow = Some(Overflow {
+            low: 8,
+            high: 9,
+            slots: vec![false, false, true],
+        });
+        assert!(validate(&index, 3).is_ok());
+        assert!(validate(&index, 2).is_err());
+    }
+
+    #[test]
     fn secondary_checkpoint_enforces_partition_and_total_limits() {
         fn restore(index: &Secondary) -> Result<Secondary, InvalidRedo> {
             let mut bytes = vec![];
