@@ -149,3 +149,17 @@ fn secondary_global_capacity_keeps_indexed_homes() {
     index.append(100, 0, vec![Some(4)]);
     assert!(index.candidates(100, None, 4..=4).is_none());
 }
+
+#[test]
+fn secondary_page_limit_preserves_the_last_admitted_page() {
+    let mut index = Secondary::default();
+    for id in 0..=PAGE_LIMIT {
+        index.append(id, 0, vec![Some(1)]);
+    }
+    assert!(index.candidates(PAGE_LIMIT, None, 1..=1).is_none());
+    index.append(PAGE_LIMIT - 1, 1, vec![Some(2)]);
+    assert_eq!(
+        index.candidates(PAGE_LIMIT - 1, None, 2..=2).unwrap(),
+        [false, true]
+    );
+}
