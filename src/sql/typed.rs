@@ -84,6 +84,7 @@ impl Update {
         context: BindContext<'_>,
         fields: &[Field],
         identity: Option<(usize, bool)>,
+        key_column: Option<usize>,
     ) -> Result<(Plan, bool), Diagnostic> {
         let request = context.request;
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
@@ -120,7 +121,7 @@ impl Update {
                 projection,
                 filter,
             },
-            seen[0],
+            key_column.is_some_and(|i| seen[i]),
         ))
     }
 }

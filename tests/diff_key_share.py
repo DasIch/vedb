@@ -13,12 +13,13 @@ def schedule(target, pg, extended):
         def share(c, key):
             return execute(c, f"SELECT v FROM t WHERE k={key} FOR KEY SHARE")
 
-        assert execute(a, "CREATE TABLE t(k int PRIMARY KEY,v int)") == b"CREATE TABLE"
+        assert execute(a, "CREATE TABLE t(label text,k int PRIMARY KEY,v int)") == b"CREATE TABLE"
         for key in (1, 2):
-            assert execute(a, f"INSERT INTO t VALUES ({key},0)") == b"INSERT 0 1"
+            assert execute(a, f"INSERT INTO t VALUES ('a',{key},0)") == b"INSERT 0 1"
         assert execute(a, "BEGIN") == b"BEGIN"
         assert share(a, 1) == b"0"
         assert execute(b, "SET lock_timeout='2s'") == b"SET"
+        assert execute(b, "UPDATE t SET label='b' WHERE k=1") == b"UPDATE 1"
         assert execute(b, "UPDATE t SET v=7 WHERE k=1") == b"UPDATE 1"
         assert share(b, 1) == b"7"
         # Relocation did not invalidate the original lock. Cancel a key change.
@@ -42,7 +43,7 @@ def schedule(target, pg, extended):
         assert execute(a, "DELETE FROM t WHERE k=1") == b"DELETE 1"
         send(b, "SELECT v FROM t WHERE k=1 FOR KEY SHARE", extended)
         wait_for(observer, b, a, pg)
-        assert execute(a, "INSERT INTO t VALUES (1,8)") == b"INSERT 0 1"
+        assert execute(a, "INSERT INTO t VALUES ('a',1,8)") == b"INSERT 0 1"
         assert execute(a, "COMMIT") == b"COMMIT"
         assert finish(b) == b"SELECT 0"
 
@@ -51,7 +52,7 @@ def schedule(target, pg, extended):
         for c, key, expected in ((a, 1, b"8"), (b, 2, b"0")):
             assert execute(c, "BEGIN") == b"BEGIN"
             assert share(c, key) == expected
-            assert execute(c, f"INSERT INTO t VALUES ({key + 2},9)") == b"INSERT 0 1"
+            assert execute(c, f"INSERT INTO t VALUES ('a',{key + 2},9)") == b"INSERT 0 1"
         send(a, "DELETE FROM t WHERE k=2", extended)
         wait_for(observer, a, b, pg)
         send(b, "DELETE FROM t WHERE k=1", extended)

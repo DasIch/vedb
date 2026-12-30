@@ -263,18 +263,20 @@ impl Heap {
                     .get(&binding.relation)
                     .and_then(|s| s.definition.identity);
                 let delete = update.delete;
-                let (plan, assigns_first) = update.bind(
+                let constraint = unique::constraint(&binding.descriptor);
+                let key_column = constraint.and_then(|_| secondary::column(&fields));
+                let (plan, assigns_key) = update.bind(
                     sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &fields,
                     identity,
+                    key_column,
                 )?;
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
                     let write = self.update(binding.relation, session, request, plan, delete)?;
-                    let constraint = unique::constraint(&binding.descriptor);
                     if request.probe {
-                        let mode = if delete || (constraint.is_some() && assigns_first) {
+                        let mode = if delete || assigns_key {
                             sql::Mode::Exclusive
                         } else {
                             sql::Mode::ShareUpdateExclusive

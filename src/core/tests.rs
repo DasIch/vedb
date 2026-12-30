@@ -3482,11 +3482,17 @@ fn key_share_rechecks_only_locked_homes_and_rejects_stale_snapshots() {
 fn key_share_admission_and_writer_modes() {
     let mut core = Core::default();
     let mut s = Session::default();
-    step(&mut core, &mut s, "create table t(k int unique,v int)").unwrap();
-    step(&mut core, &mut s, "insert into t values(1,7)").unwrap();
+    step(
+        &mut core,
+        &mut s,
+        "create table t(label text,k int unique,v int)",
+    )
+    .unwrap();
+    step(&mut core, &mut s, "insert into t values('a',1,7)").unwrap();
     for (q, mode) in [
         ("update t set k=2", sql::Mode::Exclusive),
         ("delete from t", sql::Mode::Exclusive),
+        ("update t set label='b'", sql::Mode::ShareUpdateExclusive),
         ("update t set v=2", sql::Mode::ShareUpdateExclusive),
     ] {
         let Some(sql::Action::Update(_, probe)) = sql::Query::from(q).lock_action(true) else {
