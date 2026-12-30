@@ -30,9 +30,7 @@ impl Graph {
         if prefix.mask & bit != 0 || (prefix.mask != 0 && self.adjacent[input] & prefix.mask == 0) {
             return None;
         }
-        let mut order = Vec::with_capacity(prefix.order.len() + 1);
-        order.extend_from_slice(&prefix.order);
-        order.push(input);
+        let order = prefix.order.iter().copied().chain([input]).collect();
         let scans = self.rows[prefix.mask as usize];
         let mut plan = Plan {
             order,
@@ -93,7 +91,7 @@ impl Graph {
                             Entry::Vacant(slot) => {
                                 slot.insert(candidate);
                             }
-                            Entry::Occupied(mut slot) if candidate < *slot.get() => {
+                            Entry::Occupied(mut slot) if candidate.cmp(slot.get()).is_lt() => {
                                 slot.insert(candidate);
                             }
                             Entry::Occupied(_) => {}
