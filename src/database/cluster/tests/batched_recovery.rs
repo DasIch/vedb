@@ -211,6 +211,11 @@ fn shared_page_abort_pressure() {
     use std::time::Instant;
 
     let mut sim = Sim::new();
+    // Bound each voter independently. The 100 provisional images compete
+    // with the shared home page and the short writer's version pages.
+    for member in &mut sim.members {
+        member.node.core = Core::with_simulated_heap(2, 1);
+    }
     assert_eq!(sim.elect(), 0);
     let mut writer = Session::default();
     let mut short = Session::default();
@@ -256,6 +261,25 @@ fn shared_page_abort_pressure() {
     }
     while !sim.messages.is_empty() {
         assert!(sim.deliver().is_none());
+    }
+    // The writer must reload its own provisional versions. Replica reads
+    // must still skip those versions even when they are resident.
+    let before = sim.members[0].node.core.cache_reads_at_capacity();
+    let new = format!("select k from t where v='{}'", "x".repeat(3000));
+    assert_eq!(sim.sql(0, &mut writer, &new), (0..100).collect::<Vec<_>>());
+    // At most two of the hundred version pages could already be resident.
+    assert!(sim.members[0].node.core.cache_reads_at_capacity() >= before + 98);
+    sim.tick();
+    for i in 0..sim.members.len() {
+        let mut reader = Session::replica();
+        assert_eq!(sim.sql(i, &mut reader, OLD), (0..100).collect::<Vec<_>>());
+        assert_eq!(
+            sim.sql(i, &mut reader, "select k from t where v='100'"),
+            [100]
+        );
+        if i != 0 {
+            sim.members[i].node.core.cache_reads_at_capacity();
+        }
     }
     let traffic = sim.traffic.as_ref().unwrap();
     assert!(traffic.provisional >= 200 * crate::core::SIZE);

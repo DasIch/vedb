@@ -47,6 +47,25 @@ fn cache(capacity: usize, dirty: usize) -> (Pages, Arc<Mutex<Disk>>) {
     )
 }
 
+impl Core {
+    pub(crate) fn with_simulated_heap(capacity: usize, dirty: usize) -> Self {
+        let core = Self::with_pages(cache(capacity, dirty).0);
+        core.sync_heap(SyncPoint::EndOfRecovery).unwrap();
+        core
+    }
+
+    pub(crate) fn cache_reads_at_capacity(&self) -> u64 {
+        let heap = self.heap.lock().unwrap();
+        let pool = &heap.pages.pool;
+        eprintln!("{}", heap.pages.stats());
+        let limits = heap.pages.limits.as_ref().unwrap();
+        assert_eq!(pool.peak, limits.capacity);
+        assert_eq!(pool.peak_dirty, limits.dirty);
+        assert!(pool.evictions > 0);
+        pool.reads
+    }
+}
+
 #[hegel::test]
 fn pin_pressure_and_writeback_retries(tc: TestCase) {
     let capacity = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
