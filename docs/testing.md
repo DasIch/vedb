@@ -547,3 +547,62 @@ minimum budget or guarantee optimality on other graphs.
   sorting, row delivery and client reads. Use these as workload diagnostics
   only. Compare optimized builds under controlled load before changing the
   production budget.
+
+## SERIALIZABLE prototype
+
+[ADR 030](adr/030-serializable-enforcement.md) remains an experiment.
+Both listeners still reject SERIALIZABLE with 0A000. The test driver
+owns every primary session and records logical predicates, including misses,
+and written keys alongside real Repeatable Read statements. It controls
+snapshot and commit order. The server supplies visibility, same-row checks,
+streaming and durable SQL outcomes. The driver returns 40001 and issues
+ROLLBACK on a conflict. It cannot protect clients outside the workload.
+
+Run after preparing the visibility group and activating the environment.
+
+```sh
+python -m pytest tests/diff_serializable.py tests/diff_routes.py
+python tests/benchmark_serializable.py
+```
+
+The tracker reserves commits under a lock, retains all overlapping history
+through quiescence and stops admission at 32 transaction records. Each read
+or write set holds eight ranges, escalating to relation coverage and then
+global coverage on overflow. A deferrable reader polls for admission with
+no outstanding possible writer. A leadership change fences every approval.
+The route test transfers leadership before COMMIT and checks the uncommitted
+insert stays absent after restart. A production integration would need to
+derive predicates inside execution, bind validation to the Raft proposal
+order and automate epoch fencing before enabling SQL.
+
+The oracle replays permutations of committed inserts for all 90 interleavings
+of three start/finish pairs and 27 choices of point predicates. Each writer
+inserts a distinct key, so same-row conflicts remain in the separate
+[waiting writer tests](../tests/diff_waiting_writer.py). The SQL tests also
+compare empty-range and populated write skew with PG18.
+
+### Local comparison
+
+One run on macOS 27.0.1, Python 3.15.3 and the debug server at f62999b
+used a fresh local store per candidate. Each of 20 deterministic rounds
+overlapped a 128-insert writer with three transactions that read then
+inserted one row. The short transaction alternated between a key outside
+and inside the writer's read set. Each failure allowed one immediate retry.
+Both runs verified 2,620 final rows and completed all 20 large writes.
+The nearest-rank retry-inclusive p99 is the maximum of 20 observations.
+
+| Class | SSI p99 ms | Commit-order p99 ms | Retries per candidate |
+| --- | ---: | ---: | ---: |
+| Large writer | 1779.88 | 1725.10 | 10 |
+| Full scan | 79.45 | 88.31 | 20 |
+| Sparse | 34.35 | 35.12 | 0 |
+| Short | 19.71 | 21.86 | 0 |
+
+SSI completed 3.32 logical operations per second and commit-order validation
+3.37. Each retained up to three prior commits. Peak sampled tracker sizes
+were 7,973 and 6,246 bytes respectively, measured recursively with
+`sys.getsizeof` before reservations. This includes Python object overhead,
+excludes validation scratch space and server memory, and depends on
+interpreter allocation history. The runs include sampling and loopback cost.
+No writer exhausted the retry budget. This small, interleaved local workload
+cannot establish starvation freedom or select a production mechanism.
