@@ -68,8 +68,9 @@ if __name__ == "__main__":
         cache.flush()
         os.fsync(cache.fileno())
         try:
-            subprocess.run([sys.executable, "tests/spill_pressure.py"], check=True, timeout=150)
             for mode, binary in (("scalar", "/scalar/vedb"), ("batch", "target/debug/vedb")):
+                subprocess.run([sys.executable, "tests/spill_pressure.py", binary],
+                               check=True, timeout=150)
                 subprocess.run([sys.executable, "-u", __file__, "scan", mode, binary],
                                check=True, timeout=300)
         finally:

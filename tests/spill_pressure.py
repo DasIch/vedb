@@ -11,6 +11,7 @@ from collections import Counter
 import os
 import signal
 import socket
+import sys
 from time import perf_counter_ns
 
 import psutil
@@ -23,13 +24,17 @@ from sessions import finish, run, send, session, wait_for
 
 
 def populate(conn):
-    command(conn, "create table report(k text)")
+    command(conn, "create table report(k text,v int)")
     for i in range(512):
         if i % 64 == 0:
             command(conn, "begin")
         # Repeat keys across runs. Keep 256 groups, each wide enough for a
         # backpressured merge when the client stops consuming after one row.
-        command(conn, f"insert into report values('{i % 256:03}{'x' * 765}')")
+        # Keep every key in the first pass. Skew the second toward key
+        # zero and mix rejected rows with selected NULLs across runs.
+        key = 0 if i >= 256 and i % 3 == 0 else i % 256
+        v = "null" if i % 7 == 0 else (2 if i < 256 else i % 5)
+        command(conn, f"insert into report values('{key:03}{'x' * 765}',{v})")
         if i % 64 == 63:
             command(conn, "commit")
 
@@ -97,9 +102,9 @@ def pressure(process, reader, writer, blocker, waiter, query):
             f"update_p99_us={sorted(writes)[98]/1000:.1f} cancel_us={elapsed/1000:.1f}")
 
 
-def benchmark():
+def benchmark(binary):
     os.environ["VEDB_FOREGROUND_BYTES"] = "960KiB"
-    with (servers() as (reference, target), session(reference) as pg, session(target) as reader,
+    with (servers(binary) as (reference, target), session(reference) as pg, session(target) as reader,
           session(target) as writer, session(target) as blocker, session(target) as waiter):
         process, = [p for p in psutil.Process().children() if p.name() == "vedb"]
         assert pg.server_version // 10000 == 18
@@ -109,8 +114,12 @@ def benchmark():
             command(writer, f"create table {table}(v int)")
             command(writer, f"insert into {table} values(0)")
         columns = b",".join([b"k"] * 24)
-        for grouped in (False, True):
-            suffix = b", count(*) from report group by k" if grouped else b" from report order by k"
+        for name, suffix in (
+            ("sort", b" from report order by k"),
+            ("group", b", count(*) from report group by k"),
+            ("filtered", b", count(*), count(v) from report where v > 1 or v is null group by k"),
+        ):
+            grouped = name != "sort"
             query = b"select " + columns + suffix
             expected = result(pg, query, grouped)
             assert result(reader, query, grouped) == expected
@@ -120,7 +129,7 @@ def benchmark():
                 metrics = pressure(process, reader, writer, blocker, waiter, query)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
             assert result(reader, query, grouped) == expected
-            print("group" if grouped else "sort", metrics, flush=True)
+            print(binary, name, metrics, flush=True)
 
 
 if __name__ == "__main__":
@@ -129,4 +138,4 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(120)
-    benchmark()
+    benchmark(sys.argv[1] if len(sys.argv) > 1 else "target/debug/vedb")
