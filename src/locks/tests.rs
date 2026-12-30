@@ -856,3 +856,40 @@ fn row_modes_preserve_the_strongest_grant_and_queue_conflicts() {
     assert!(graph.release(b));
     assert_eq!(graph.acquire(c, &row, share), Granted);
 }
+
+#[tokio::test]
+async fn key_share_survives_non_key_update_and_blocks_delete() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute("create table t(k int primary key,v int)")
+            .unwrap();
+        db.execute("insert into t values(1,2)").unwrap();
+        let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
+        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listen.local_addr().unwrap();
+        let task = tokio::spawn(listener::listen(
+            listen,
+            db,
+            false,
+            Arc::new(Semaphore::new(2 << 20)),
+            None,
+        ));
+        let mut a = Client::connect(addr, true).await;
+        let mut b = Client::connect(addr, false).await;
+        let mut observer = Client::connect(addr, false).await;
+        let share = "select v from t where k=1 for key share";
+        assert_eq!(a.query("begin").await, "BEGIN");
+        assert_eq!(a.query(share).await, "2");
+        assert_eq!(b.query("update t set v=3 where k=1").await, "UPDATE 1");
+        assert_eq!(b.query(share).await, "3");
+        b.start("delete from t where k=1").await;
+        observer.wait_for(b.pid, &a.pid.to_string()).await;
+        assert_eq!(a.query("commit").await, "COMMIT");
+        assert_eq!(b.finish().await, "DELETE 1");
+        assert_eq!(a.query(share).await, "SELECT 0");
+        task.abort();
+    })
+    .await
+    .unwrap();
+}

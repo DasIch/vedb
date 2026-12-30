@@ -313,6 +313,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
                     || matches!(
                         *t,
                         "from"
+                            | "for"
                             | "null"
                             | "true"
                             | "false"
