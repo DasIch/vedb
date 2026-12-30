@@ -82,6 +82,9 @@ impl Heap {
     ) -> bool {
         let (page, slot) = home;
         if let Some(&writer) = self.writers.get(&(db, page, slot)) {
+            let Some(writer) = self.markers.owner(writer) else {
+                return false;
+            };
             return owner == Some(writer)
                 || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
         }

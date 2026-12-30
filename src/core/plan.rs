@@ -39,6 +39,7 @@ impl Heap {
                     session: Session {
                         state: State::Failed(session.writer()),
                         snapshot: None,
+                        savepoints: current.savepoints.clone(),
                         lease: current.lease.clone(),
                         values: current.values.clone(),
                         search_path: current.search_path.clone(),
@@ -60,6 +61,7 @@ impl Heap {
                 last_commit,
                 state,
                 term: 0,
+                savepoints: current.savepoints.clone(),
                 lease: current.lease.clone(),
                 search_path: current.search_path.clone(),
                 pending_path: current.pending_path.clone(),
@@ -153,6 +155,28 @@ impl Heap {
         }
         let failed = matches!(session, State::Failed(_));
         let (id, mut page, key) = match statement {
+            Bound::Savepoint(action) => {
+                result.tag = match &action {
+                    sql::Savepoint::Create(_) => "SAVEPOINT",
+                    sql::Savepoint::Release(_) => "RELEASE",
+                    sql::Savepoint::Rollback(_) => "ROLLBACK",
+                }
+                .into();
+                let mut decision = success(session, result, None);
+                let cleaned = failed
+                    && current.rewound
+                    && matches!(&action,sql::Savepoint::Rollback(name) if current.savepoints.last().is_some_and(|s|s.name==*name));
+                if cleaned {
+                    decision.session.state = State::Active(session.writer());
+                } else {
+                    decision.proposal = decision.session.change_savepoint(action, index);
+                }
+                decision.session.rewound = matches!(request.phase, sql::Phase::AbortFailed);
+                if decision.session.rewound {
+                    decision.session.state = State::Failed(session.writer());
+                }
+                return decision;
+            }
             Bound::Commit | Bound::Rollback => {
                 let commit = !failed && matches!(statement, Bound::Commit);
                 let proposal = session.writer().map(|id| outcome(id, commit));
@@ -174,6 +198,8 @@ impl Heap {
                 {
                     end.session.search_path = Some(path);
                 }
+                end.session.rewound = false;
+                end.session.savepoints = Default::default();
                 end.session.snapshot = None;
                 end.session.repeatable = false;
                 end.session.pending_zone = None;

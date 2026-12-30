@@ -283,20 +283,32 @@ fn unique_ddl_rejects_missing_reader_and_fences_old_members() {
 
 #[test]
 fn unique_activation_discards_join_from_before_the_capability_change() {
+    check_join_fence("create table t(k int unique)", 1014, b"VEDI");
+}
+
+#[test]
+fn savepoint_activation_discards_join_from_before_the_capability_change() {
+    check_join_fence("savepoint s", 1015, b"VEDJ");
+}
+
+fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     let mut sim = Sim::new();
     assert_eq!(sim.elect(), 0);
     let mut session = Session::default();
-    // Activate typed catalog records first so only the unique capability changes.
+    // Activate typed catalog records first so only the tested capability changes.
     sim.sql(0, &mut session, "create table old(v text)");
     sim.tick();
     let core = &sim.members[0].node.core;
     assert!(core.catalog_active && core.typed_active && !core.unique_active);
-    sim.begin_query(0, &mut session, "create table t(k int unique)");
+    if feature == 1015 {
+        sim.sql(0, &mut session, "begin");
+    }
+    sim.begin_query(0, &mut session, sql);
     for _ in 0..200 {
         if sim
             .messages
             .iter()
-            .any(|m| !m.entries.is_empty() && format::magic(m) == b"VEDI")
+            .any(|m| !m.entries.is_empty() && format::magic(m) == magic)
         {
             break;
         }
@@ -305,7 +317,7 @@ fn unique_activation_discards_join_from_before_the_capability_change() {
     assert!(
         sim.messages
             .iter()
-            .any(|m| !m.entries.is_empty() && format::magic(m) == b"VEDI")
+            .any(|m| !m.entries.is_empty() && format::magic(m) == magic)
     );
     let mut join = Message {
         from: 6,
@@ -314,13 +326,135 @@ fn unique_activation_discards_join_from_before_the_capability_change() {
     };
     join.set_msg_type(MessageType::MsgPropose);
     let mut legacy = sim.members[2].advertise(join);
-    legacy.mut_unknown_fields().remove(1014);
+    legacy.mut_unknown_fields().remove(feature);
     sim.members[0].receive(legacy.clone()).unwrap();
     assert_eq!(sim.members[0].join, Some(6));
     sim.tick().unwrap().unwrap().reply.unwrap();
     let leader = &mut sim.members[0];
-    assert!(leader.node.core.unique_active);
+    assert_eq!(leader.node.core.unique_active, feature == 1014);
+    assert_eq!(leader.node.core.savepoint_active, feature == 1015);
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());
+}
+
+#[test]
+fn savepoint_fences_incompatible_peers_before_first_marker() {
+    let (mut sim, response) = ready();
+    let mut legacy = response.clone();
+    legacy.mut_unknown_fields().remove(1015);
+    let primary = &mut sim.members[0];
+    let index = primary.node.voter.next_index();
+    let tx = primary
+        .node
+        .core
+        .decide(&Session::default(), "begin", index)
+        .session;
+    let redo = primary
+        .node
+        .core
+        .decide(&tx, "savepoint s", index)
+        .proposal
+        .unwrap();
+    assert!(primary.compatible(&legacy));
+    assert!(!primary.catalog_ready(response.term, &redo));
+    assert!(primary.compatible(&response));
+    assert!(primary.catalog_ready(response.term, &redo));
+    let mut msg = Message::default();
+    msg.mut_entries().push(raft::eraftpb::Entry {
+        data: redo.into(),
+        ..Default::default()
+    });
+    let append = primary.advertise(msg);
+    assert_eq!(format::magic(&append), b"VEDJ");
+    // Marker records use the ordered catalog stream even in an empty database.
+    assert_eq!(append.get_unknown_fields().get(1001).unwrap().varint, [3]);
+    let mut bytes = vec![];
+    write_frame(&mut bytes, &append, 19).unwrap();
+    assert!(read_frame(&bytes[..], 19).is_ok());
+    let mut session = Session::default();
+    sim.sql(0, &mut session, "begin");
+    sim.sql(0, &mut session, "savepoint s");
+    assert!(sim.members[0].node.core.catalog_active);
+    assert!(!sim.members[0].compatible(&legacy));
+}
+
+#[test]
+fn savepoint_prefix_replays_on_followers_and_promotion() {
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut tx = Session::default();
+        for sql in [
+            "create table t(v int primary key)",
+            "insert into t values(1)",
+            "begin",
+            "insert into t values(2)",
+            "savepoint s",
+            "insert into t values(3)",
+            "savepoint s",
+            "delete from t where v=1",
+        ] {
+            sim.sql(leader, &mut tx, sql);
+        }
+        assert_eq!(
+            sim.try_sql(leader, &mut tx, "insert into t values(2)")
+                .unwrap_err()
+                .code,
+            "23505"
+        );
+        for sql in [
+            "rollback to s",
+            "release s",
+            "update t set v=4 where v=1",
+            "rollback to s",
+            "insert into t values(5)",
+            "release s",
+        ] {
+            sim.sql(leader, &mut tx, sql);
+        }
+        let query = "select v from t where v>=1 order by v";
+        assert_eq!(sim.sql(leader, &mut tx, query), [1, 2, 5]);
+        sim.tick();
+        assert_eq!(sim.sql(1, &mut Session::replica(), query), [1]);
+        if commit {
+            sim.sql(leader, &mut tx, "commit");
+            sim.tick();
+            assert_eq!(sim.sql(1, &mut Session::replica(), query), [1, 2, 5]);
+        }
+        sim.crash(leader);
+        let successor = sim.elect();
+        let expected = if commit { vec![1, 2, 5] } else { vec![1] };
+        assert_eq!(sim.sql(successor, &mut Session::default(), query), expected);
+        let core = &sim.members[successor].node.core;
+        assert!(core.unfinished().is_empty());
+        let image = core.checkpoint(u64::MAX).unwrap();
+        let restored = Core::restore(core.applied, &image).unwrap();
+        assert!(restored.savepoint_active);
+        assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
+        assert_eq!(
+            restored
+                .decide(&Session::default(), query, restored.applied + 1)
+                .reply
+                .unwrap()
+                .collect_rows(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn catalog_heartbeat_before_savepoint_activation() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    sim.sql(leader, &mut Session::default(), "create table t(v text)");
+    let heartbeat = sim.members[leader].advertise(Message::default());
+    assert_eq!(
+        heartbeat.get_unknown_fields().get(1001).unwrap().varint,
+        [3]
+    );
+    assert_eq!(
+        heartbeat.get_unknown_fields().get(1015).unwrap().varint,
+        [1]
+    );
 }
