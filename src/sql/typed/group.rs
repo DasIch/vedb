@@ -21,8 +21,12 @@ impl Group {
         let mut row = Vec::new();
         row.try_reserve_exact(1 + width)
             .map_err(order::allocation_error)?;
+        // An undersized reservation would let push or extend allocate
+        // infallibly after the checked reservation had succeeded.
+        let reserved = row.capacity();
         row.push(self.key);
         row.extend(self.counts.into_iter().take(width).map(Scalar::Integer));
+        debug_assert_eq!(row.capacity(), reserved);
         Ok(row)
     }
 }

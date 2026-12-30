@@ -338,3 +338,25 @@ fn disk_pressure_rejects_before_consuming_rows_and_recovers() {
     drop(contender);
     assert_eq!(pool.available_permits(), MAX_BYTES);
 }
+
+#[test]
+fn spill_accounts_for_widest_row_of_every_run() {
+    let mut runs = Runs::default();
+    let disk = runs.isolate_disk(6);
+    // Five 15 KiB heads fit the 80 KiB payload. Each first row is
+    // small, so charging only the initial merge heads would admit six.
+    let rows = || {
+        [
+            Ok(vec![Scalar::Text("a".into())]),
+            Ok(vec![Scalar::Text("z".repeat(15 * 1024))]),
+        ]
+        .into_iter()
+    };
+    for _ in 0..5 {
+        runs.write_sorted(rows()).unwrap();
+    }
+    assert_eq!(runs.write_sorted(rows()).unwrap_err().code, "54000");
+    assert_eq!(disk.available_permits(), MAX_BYTES);
+    drop(runs);
+    assert_eq!(disk.available_permits(), 6 * MAX_BYTES);
+}
