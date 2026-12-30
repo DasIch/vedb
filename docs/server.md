@@ -234,6 +234,36 @@ VEDB syncs at checkpoints, after seed restore, after recovery and after
 an apply batch brings pending images to at least 256. `first_images` counts each page's
 first committed image per group, even across evictions.
 
+### Choose data file I/O
+
+`VEDB_DATA_IO` applies to both `heap.v1` and `index.v1`. Restart to change
+the mode. Keep WAL, checkpoint envelopes and the data directory together.
+Protect both data files like the journal. Both require exclusive ownership
+and a single hard link.
+
+* `buffered` is the portable default while volume validation is pending.
+* `direct` requires Linux, reported `STATX_DIOALIGN` requirements compatible
+  with aligned 4,096-byte operations and accepted `O_DIRECT` on both files.
+  Startup fails if those checks fail. Use this mode for comparisons.
+* `auto` tries direct mode and logs the selected mode. It falls back to
+  buffered I/O on other platforms, unavailable alignment information,
+  incompatible alignment or an unsupported direct flag. A runtime I/O
+  failure still stops the operation.
+
+WAL and checkpoint envelopes stay buffered. The local index file holds
+the same sorted leaves as the in-memory secondary index in checkpoint
+encoding, padded to a page boundary. At each heap sync VEDB compares
+the file against the committed tree and repairs changed pages before
+finishing the sync. Recovery reconstructs the tree from authoritative
+history before checking the local file. Queries still use the resident
+tree. Budget additional space for the local copy and its temporary
+encoding during sync (under 3 MiB each at the current limits).
+
+A direct flag alone cannot certify cache bypass or persistence. Follow
+the [volume comparison](../deploy/kubernetes/data-io.md) before choosing
+a mode. Earlier releases ignore the local index copy. On downgrade keep
+the existing [format activation limits](upgrades.md#secondary-index-pages).
+
 ### Local restart checkpoints
 
 Each voter attempts a checkpoint every 1,024 applied entries. Set

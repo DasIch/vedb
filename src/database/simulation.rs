@@ -249,7 +249,7 @@ fn short_wal_writes_never_release_heap_writeback() {
     };
     struct UnexpectedWrite;
     impl Backing for UnexpectedWrite {
-        fn sync(&self) -> Result<(), &'static str> {
+        fn sync(&self, _: &[u8]) -> Result<(), &'static str> {
             Ok(())
         }
         fn read(&self, _: usize, _: &mut Page) -> Result<(), &'static str> {

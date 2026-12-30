@@ -12,7 +12,7 @@ struct Disk {
 }
 
 impl Backing for Arc<Mutex<Disk>> {
-    fn sync(&self) -> Result<(), &'static str> {
+    fn sync(&self, _: &[u8]) -> Result<(), &'static str> {
         if self.lock().unwrap().fail_sync {
             return Err("sync failed");
         }
@@ -164,13 +164,13 @@ fn writeback_requires_the_committed_lsn_and_a_covering_image() {
     let position = pages.directory[0].lsn;
     pages.directory[0].first_image = position + 1;
     assert_eq!(
-        pages.sync(position, SyncPoint::EndOfRecovery),
+        pages.sync(position, SyncPoint::EndOfRecovery, &Default::default()),
         Err("missing first-dirty image")
     );
     pages.directory[0].first_image = position;
     pages.directory[0].lsn += 1;
     assert_eq!(
-        pages.sync(position, SyncPoint::EndOfRecovery),
+        pages.sync(position, SyncPoint::EndOfRecovery, &Default::default()),
         Err("uncommitted heap page")
     );
     assert!(disk.lock().unwrap().writes.is_empty());
@@ -191,10 +191,15 @@ fn first_dirty_survives_eviction_until_the_covering_sync() {
     assert_eq!(pages.directory[0].first_image, 1);
     assert_eq!(pages.pool.first_images, 2);
     disk.lock().unwrap().fail_sync = true;
-    assert_eq!(pages.sync(3, SyncPoint::EndOfRecovery), Err("sync failed"));
+    assert_eq!(
+        pages.sync(3, SyncPoint::EndOfRecovery, &Default::default()),
+        Err("sync failed")
+    );
     assert_eq!(pages.pool.synced_through, 0);
     disk.lock().unwrap().fail_sync = false;
-    pages.sync(3, SyncPoint::EndOfRecovery).unwrap();
+    pages
+        .sync(3, SyncPoint::EndOfRecovery, &Default::default())
+        .unwrap();
     assert_eq!(pages.pool.synced_through, 3);
     assert!(pages.install(db, 0, page(3)).is_err());
     pages.install(db, 0, page(4)).unwrap();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub(crate) trait Backing: Send + Sync {
     fn read(&self, id: usize, page: &mut Page) -> Result<(), InvalidRedo>;
     fn write(&self, id: usize, page: &Page) -> Result<(), InvalidRedo>;
-    fn sync(&self) -> Result<(), InvalidRedo>;
+    fn sync(&self, index: &[u8]) -> Result<(), InvalidRedo>;
     // Only during replay. Missing or partial pages can always be rebuilt.
     fn matches(&self, _id: usize, _image: &Page) -> Result<bool, InvalidRedo> {
         Ok(false)
@@ -178,7 +178,12 @@ impl Pages {
     // A data flush is not permission to discard journal history. On
     // restart the complete committed prefix still supplies page identities,
     // checksums, first images and transaction outcomes.
-    pub(super) fn sync(&mut self, applied: u64, point: SyncPoint) -> Result<(), InvalidRedo> {
+    pub(super) fn sync(
+        &mut self,
+        applied: u64,
+        point: SyncPoint,
+        secondary: &super::secondary::Secondary,
+    ) -> Result<(), InvalidRedo> {
         const GROUP: usize = 256;
         let Some(limits) = &mut self.limits else {
             return Ok(());
@@ -196,7 +201,11 @@ impl Pages {
             for id in dirty {
                 pool.flush(limits, id, &self.directory[id])?;
             }
-            limits.backing.sync()?;
+            // Only materialize the bounded leaf stream at a real flush.
+            // Like the heap, this image comes solely from committed replay.
+            let mut index = Vec::with_capacity(secondary.size());
+            secondary.write(&mut index);
+            limits.backing.sync(&index)?;
             pool.syncs += 1;
             pool.synced_through = applied;
             pool.pending = 0;

@@ -153,11 +153,12 @@ impl Core {
     }
 
     pub(crate) fn sync_heap(&self, point: buffer::SyncPoint) -> std::io::Result<()> {
-        self.heap
-            .lock()
-            .unwrap()
-            .pages
-            .sync(self.applied, point)
+        let mut heap = self.heap.lock().unwrap();
+        let Heap {
+            pages, secondary, ..
+        } = &mut *heap;
+        pages
+            .sync(self.applied, point, secondary)
             .map_err(std::io::Error::other)
     }
 

@@ -41,3 +41,6 @@ undocumented_unsafe_blocks = "deny"
 join-bench = []
 # Allow tests/batch_scan.py to compile a scalar baseline for identical SQL.
 scan-bench = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
