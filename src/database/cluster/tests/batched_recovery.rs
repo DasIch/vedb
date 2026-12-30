@@ -114,7 +114,18 @@ fn batched_recovery() {
         let mut batch = sim.execute(0, &mut writer, probe).unwrap();
         assert_eq!(batch.update_homes(), [(0, 0), (0, 1), (0, 2)]);
         let mut bytes = 0;
-        for page in 1..=3 {
+        let end = if matches!(cut, Cut::Provisional) {
+            2
+        } else {
+            3
+        };
+        for page in [1, end] {
+            if page == end {
+                // Both images are the same size as the first one. Allow
+                // exactly two plus the writer outcome, or one byte less.
+                let needed = 2 * bytes as u64 + 3 * OVERHEAD;
+                sim.members[0].node.journal.remaining = Some(needed - u64::from(end == 2));
+            }
             batch = sim
                 .execute(0, &mut writer, query.clone().update_batch(batch))
                 .unwrap();
@@ -122,14 +133,17 @@ fn batched_recovery() {
             assert_eq!(batch.has_update_candidates(), page < 3);
             let node = &sim.members[0].node;
             let (commit, log) = node.voter.persisted_log();
-            let data = &log[commit - 1].data;
-            let Command::Update(_, _, _, Some(id), homes) = decode(data).unwrap() else {
-                panic!()
-            };
-            assert_eq!(homes, [(0, page - 1)]);
-            assert_eq!(node.core.first_open(), Some(id));
-            assert!(data.len() < crate::core::SIZE + 128);
-            bytes += data.len();
+            let id = node.core.first_open().unwrap();
+            for slot in (if page == 1 { 0 } else { 1 })..page {
+                let data = &log[commit - page + slot].data;
+                let Command::Update(_, _, _, Some(owner), homes) = decode(data).unwrap() else {
+                    panic!()
+                };
+                assert_eq!(homes, [(0, slot)]);
+                assert_eq!(owner, id);
+                assert!(data.len() < crate::core::SIZE + 128);
+                bytes += data.len();
+            }
             if page == 1 {
                 sim.sql(
                     0,
@@ -138,15 +152,12 @@ fn batched_recovery() {
                 );
             }
             sim.tick();
-            if page == 2 {
+            if page == end {
                 sim.crash(1);
                 sim.cut = None;
             }
             assert_eq!(sim.members[1].node.core.first_open(), Some(id));
             visible(&mut sim, 1, Session::replica(), false);
-            if page == 2 && matches!(cut, Cut::Provisional) {
-                break;
-            }
         }
         eprintln!("provisional redo bytes {bytes}");
         if !matches!(cut, Cut::Provisional) {
@@ -227,24 +238,29 @@ fn shared_page_abort_pressure() {
     );
     sim.traffic = Some(Traffic::default());
     let mut latencies = Vec::new();
-    for page in 1..=100 {
+    let mut done = 0;
+    for page in (1..100).step_by(2).chain([100]) {
         batch = sim
             .execute(0, &mut writer, query.clone().update_batch(batch))
             .unwrap();
         assert_eq!(batch.tag, format!("UPDATE {page}"));
         assert_eq!(batch.has_update_candidates(), page < 100);
-        let sql = Query::from(&format!("update t set v='{page}' where k=100"));
-        let start = Instant::now();
-        let reply = sim.execute(0, &mut short, sql).unwrap();
-        latencies.push(start.elapsed());
-        assert_eq!(reply.tag, "UPDATE 1");
+        for short_id in done + 1..=page {
+            let sql = Query::from(&format!("update t set v='{short_id}' where k=100"));
+            let start = Instant::now();
+            let reply = sim.execute(0, &mut short, sql).unwrap();
+            latencies.push(start.elapsed());
+            assert_eq!(reply.tag, "UPDATE 1");
+        }
+        done = page;
     }
     while !sim.messages.is_empty() {
         assert!(sim.deliver().is_none());
     }
     let traffic = sim.traffic.as_ref().unwrap();
     assert!(traffic.provisional >= 200 * crate::core::SIZE);
-    assert!(traffic.peak <= 2 * (crate::core::SIZE + 128));
+    assert!(traffic.peak > 2 * (crate::core::SIZE + 128));
+    assert!(traffic.peak <= 4 * (crate::core::SIZE + 128));
     assert_eq!(traffic.abort, 0);
 
     let start = Instant::now();

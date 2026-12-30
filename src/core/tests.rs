@@ -1427,6 +1427,10 @@ fn batched_update_replays_relocations_under_one_outcome() {
         for page in 1..=3 {
             let index = core.applied + 1;
             let decision = core.decide(&writer, query.clone().update_batch(batch), index);
+            // Only page two has both an applied writer and a remaining
+            // locked home. Do not speculatively rebind pages one or three.
+            let continuation = decision.update_continuation(query.clone(), index);
+            assert_eq!(continuation.is_some(), page == 2);
             batch = decision.reply.unwrap();
             let redo = decision.proposal.unwrap();
             assert!(redo.len() < SIZE + 128);

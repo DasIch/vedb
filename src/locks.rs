@@ -264,7 +264,7 @@ impl Locks {
                     return Err(error);
                 }
             }
-            // Re-enter the proposal gate for each page so unrelated writers
+            // Re-enter the proposal gate between bounded batches so unrelated writers
             // can progress. Never carry a private page across the gate.
             let autocommit = state.status() == b'I';
             let mut previous = set;
