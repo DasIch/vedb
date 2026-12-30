@@ -3368,8 +3368,9 @@ fn nested_loop_preserves_outer_order_and_limits_matches() {
         }
     }
     let from = "from a join b on a.k=b.k join c on a.k=c.k join d on a.k=d.k";
+    let greedy = cfg!(feature = "join-bench") && option_env!("VEDB_JOIN_BENCH") == Some("greedy");
     for (suffix, pushed) in [
-        ("order by c.v desc, c.k limit 9", true),
+        ("order by c.v desc, c.k limit 9", !greedy),
         ("order by c.v desc, a.v limit 9", false),
         ("where c.k=0 order by c.v desc limit 9", false),
     ] {
