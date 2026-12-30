@@ -870,8 +870,10 @@ async fn savepoint_preserves_parent_lock_after_error() {
         assert_eq!(a.query(parent).await, "INSERT 0 1");
         assert_eq!(a.query("savepoint s").await, "SAVEPOINT");
         assert_eq!(a.query(child).await, "INSERT 0 1");
+        b.start(child).await;
+        observer.wait_for(b.pid, &a.pid.to_string()).await;
         assert_eq!(a.query("rollback to s").await, "ROLLBACK");
-        assert_eq!(b.query("insert into t values(2)").await, "INSERT 0 1");
+        assert_eq!(b.finish().await, "INSERT 0 1");
         assert_eq!(b.query("delete from t where k=2").await, "DELETE 1");
         assert_eq!(a.query(child).await, "INSERT 0 1");
         assert_eq!(a.query(child).await, "23505");
