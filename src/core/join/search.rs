@@ -1,6 +1,6 @@
 //! Connected left-deep enumeration. The caller supplies cardinalities and scan costs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) struct Graph {
     pub adjacent: Vec<u64>,
@@ -30,13 +30,17 @@ impl Graph {
         if prefix.mask & bit != 0 || (prefix.mask != 0 && self.adjacent[input] & prefix.mask == 0) {
             return None;
         }
-        let mut plan = prefix.clone();
-        plan.order.push(input);
-        plan.mask |= bit;
+        let mut order = Vec::with_capacity(prefix.order.len() + 1);
+        order.extend_from_slice(&prefix.order);
+        order.push(input);
         let scans = self.rows[prefix.mask as usize];
-        plan.cost = plan
-            .cost
-            .saturating_add(scans.saturating_mul(self.scan_cost[input]));
+        let mut plan = Plan {
+            order,
+            mask: prefix.mask | bit,
+            cost: prefix
+                .cost
+                .saturating_add(scans.saturating_mul(self.scan_cost[input])),
+        };
         if plan.order.len() == self.adjacent.len()
             && self.ordered.is_some()
             && self.ordered != plan.order.first().copied()
@@ -85,11 +89,14 @@ impl Graph {
                     expanded += 1;
                     if let Some(candidate) = self.extend(&plan, input) {
                         let ordered = is_ordered(&candidate);
-                        let entry = next
-                            .entry((candidate.mask, ordered))
-                            .or_insert_with(|| candidate.clone());
-                        if candidate < *entry {
-                            *entry = candidate;
+                        match next.entry((candidate.mask, ordered)) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(candidate);
+                            }
+                            Entry::Occupied(mut slot) if candidate < *slot.get() => {
+                                slot.insert(candidate);
+                            }
+                            Entry::Occupied(_) => {}
                         }
                     }
                 }

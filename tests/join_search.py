@@ -51,7 +51,7 @@ def cost(order, sizes):
                for depth, source in enumerate(order))
 
 
-def probe(sizes, budget, order, expanded):
+def probe(sizes, budget, *ordering):
     n = len(sizes)
     rows = [estimated_rows([i for i in range(n) if mask & (1 << i)], sizes)
             for mask in range(1 << n)]
@@ -59,15 +59,17 @@ def probe(sizes, budget, order, expanded):
 
     def sample(binary):
         output = subprocess.check_output(
-            [binary, str(budget), ",".join(map(str, scans)), ",".join(map(str, rows))],
+            [binary, str(budget), ",".join(map(str, scans)), ",".join(map(str, rows)),
+             *map(str, ordering)],
             text=True, timeout=10)
         value, attempts, chosen = output.split(maxsplit=2)
-        assert tuple(json.loads(chosen)) == order and int(attempts) == expanded, output
-        return int(value)
+        return int(value), tuple(json.loads(chosen)), int(attempts)
 
-    peak = sample("target/search-heap")
-    assert peak > 0
-    return peak, sample("target/search-time")
+    peak, order, attempts = sample("target/search-heap")
+    ns, timed_order, timed_attempts = sample("target/search-time")
+    assert peak > 0 and 0 < attempts <= budget
+    assert (order, attempts) == (timed_order, timed_attempts)
+    return peak, ns, order, attempts
 
 
 def actual_prefix_rows(order, sizes, depth):
@@ -165,7 +167,8 @@ def compare(binary, strategy, sizes):
             assert expanded == attempts, lines
         if budget >= exact:
             assert (selected, order) == best
-        peak, search_ns = probe(sizes, budget, order, expanded)
+        peak, search_ns, chosen, attempts = probe(sizes, budget)
+        assert (chosen, attempts) == (order, expanded)
         bind, execute = zip(*(elapsed(db, query, reference.ntuples) for _ in range(9)))
         print(strategy, n, order, f"budget={budget} expanded={expanded}",
               f"search_excess={selected-best[0]} estimation_excess={estimation_excess}",
@@ -175,12 +178,36 @@ def compare(binary, strategy, sizes):
         return selected - best[0], actual_cost(order, sizes)
 
 
+def ordered_prefix(sizes):
+    # Model an ordered scan on the largest leaf. The server's heap does
+    # not provide one. Price the sort just above the break-even point.
+    n = len(sizes)
+    first = sizes.index(max(sizes))
+    costs = {p: cost(p, sizes) for p in permutations(range(n)) if 0 in p[:2]}
+    ordered = min((value, p) for p, value in costs.items() if p[0] == first)
+    sort_cost = ordered[0] - min(costs.values()) + 1
+    # Every proper non-singleton subset containing the ordered input
+    # may have a second state in the dense graph.
+    exact = n * (2 ** n - 1 + 2 ** (n - 1) - 2)
+    for strategy, budget in [("greedy", n * n), ("beam", n + 2 * n * (n - 1)),
+                             ("default", 512), ("exact", exact)]:
+        peak, ns, plan, attempts = probe(sizes, budget, first, sort_cost)
+        selected = costs[plan] + (sort_cost if plan[0] != first else 0)
+        if strategy == "greedy":
+            assert plan[0] != first and selected > ordered[0]
+        else:
+            assert (selected, plan) == ordered, (strategy, plan, selected, ordered)
+        print("ordered", strategy, n, plan, f"sort_cost={sort_cost} expanded={attempts}",
+              f"search_excess={selected-ordered[0]} search_peak_bytes={peak} search_ns={ns}")
+
+
 def calibrate(binaries):
     # The repeated 34s fill narrow beams before the 37-row leaf. Taking
     # that leaf third instead lowers the estimated size of the next scan.
     for n in (4, 6, 7, 8):
         sizes = [10, 37, 23, 34, 34, 34, 34, 34][:n]
         print("skew", sizes)
+        ordered_prefix(sizes)
         results = {name: compare(binary, name, sizes) for name, binary in binaries.items()}
         expected = {"greedy": 131 if n == 4 else 128, "beam": 0 if n == 4 else 128,
                     "exact": 0, "default": 0}
