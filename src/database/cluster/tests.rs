@@ -94,13 +94,21 @@ impl<W: Wal> Sim<W> {
         session: &mut Session,
         sql: &str,
     ) -> Result<Vec<i32>, Diagnostic> {
-        if let Some(reply) = self.members[i]
-            .start(std::mem::take(session), sql.into())
-            .unwrap()
-        {
+        self.execute(i, session, sql.into())
+            .map(ResultSet::collect_rows)
+    }
+
+    fn execute(
+        &mut self,
+        i: usize,
+        session: &mut Session,
+        sql: Query,
+    ) -> Result<ResultSet, Diagnostic> {
+        let statement = sql.sql.clone();
+        if let Some(reply) = self.members[i].start(std::mem::take(session), sql).unwrap() {
             let decision = reply?;
             *session = decision.session;
-            return decision.reply.map(ResultSet::collect_rows);
+            return decision.reply;
         }
         assert!(self.drive(i).is_none());
         // Stop immediately on local apply, before sending commit notifications.
@@ -113,10 +121,10 @@ impl<W: Wal> Sim<W> {
             if let Some(result) = reply {
                 let decision = result?;
                 *session = decision.session;
-                return decision.reply.map(ResultSet::collect_rows);
+                return decision.reply;
             }
         }
-        panic!("query stalled: {sql}");
+        panic!("query stalled on member {i}: {statement}");
     }
 }
 
@@ -1887,6 +1895,7 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
     );
 }
 
+mod batched_recovery;
 mod pinned_replay;
 mod replacement;
 mod sequences;
