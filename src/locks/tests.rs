@@ -785,6 +785,22 @@ async fn unique_key_waits_follow_transaction_outcome() {
         assert_eq!(a.query("commit").await, "COMMIT");
         assert_eq!(b.finish().await, "INSERT 0 1");
         assert_eq!(b.query("insert into t values(3)").await, "23505");
+        let insert = "insert into t values(4)";
+        assert_eq!(b.query("begin").await, "BEGIN");
+        assert_eq!(b.query(insert).await, "INSERT 0 1");
+        a.start(insert).await;
+        observer.wait_for(a.pid, &b.pid.to_string()).await;
+        assert_eq!(b.query(insert).await, "23505");
+        assert_eq!(a.finish().await, "INSERT 0 1");
+        assert_eq!(b.query("select 1").await, "25P02");
+        assert_eq!(b.query("commit").await, "ROLLBACK");
+        assert_eq!(b.query("begin").await, "BEGIN");
+        let insert = "insert into t values(5)";
+        assert_eq!(b.query(insert).await, "INSERT 0 1");
+        a.start(insert).await;
+        observer.wait_for(a.pid, &b.pid.to_string()).await;
+        drop(b);
+        assert_eq!(a.finish().await, "INSERT 0 1");
         task.abort();
     })
     .await

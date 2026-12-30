@@ -49,6 +49,7 @@ pub struct Query {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
+    AbortFailed,
     Simple,
     Describe,
     Execute(Option<i32>),

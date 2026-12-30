@@ -247,6 +247,9 @@ impl Extended {
             db.execute_in(state, finish).await?;
             self.implicit = false;
         }
+        if state.status() == b'E' {
+            self.locks.release_failed(db, state).await?;
+        }
         self.cleanup(state);
         Ok(())
     }

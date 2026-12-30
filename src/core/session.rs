@@ -96,6 +96,15 @@ impl Session {
         }
     }
 
+    /// Resolve provisional writes before releasing listener grants. The
+    /// failed SQL block survives until the client ends it explicitly.
+    pub fn failed_rollback(&self) -> Option<sql::Query> {
+        matches!(self.state, State::Failed(Some(_))).then(|| sql::Query {
+            phase: sql::Phase::AbortFailed,
+            ..sql::Query::from("ROLLBACK")
+        })
+    }
+
     pub fn fail(&mut self) {
         self.last_commit = None;
         self.snapshot = None;

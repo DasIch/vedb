@@ -260,8 +260,9 @@ SELECT * FROM numbers;
 
 Plain `BEGIN` and `BEGIN ISOLATION LEVEL READ UNCOMMITTED` use the same isolation level. Each statement sees earlier
 inserts, updates and deletes in its transaction and other sessions' commits as of statement
-start. Use `COMMIT` to keep changes. After an error, use `ROLLBACK` before
-continuing. Disconnecting rolls back open work. VEDB retains aborted rows
+start. Use `COMMIT` to keep changes. When a statement fails, the listener
+aborts provisional writes before releasing locks. The transaction block
+remains failed until you end it. Use `ROLLBACK` before continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
 [check the outcome before retrying](cluster.md#failover).
 

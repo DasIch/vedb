@@ -153,7 +153,12 @@ impl Heap {
                 let commit = !failed && matches!(statement, Bound::Commit);
                 let proposal = session.writer().map(|id| outcome(id, commit));
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
-                let mut end = success(State::Idle, result, proposal);
+                let state = if failed && matches!(request.phase, sql::Phase::AbortFailed) {
+                    State::Failed(None)
+                } else {
+                    State::Idle
+                };
+                let mut end = success(state, result, proposal);
                 if commit && let Some(ms) = current.pending_timeout {
                     end.session.timeout = ms;
                 }

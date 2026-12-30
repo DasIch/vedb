@@ -62,3 +62,32 @@ def test_unique_nulls(targets):
     assert expected[1:4:2] == [b"23502"] * 2
     assert expected[5:9] == [b"INSERT 0 1"] * 4
     assert expected[9:11] == [b"23505"] * 2
+
+
+def failed_owner(target, pg, extended, waiting):
+    with session(target) as a, session(target) as b, session(target) as observer:
+        assert run(a, "CREATE TABLE t(k int PRIMARY KEY)") == b"CREATE TABLE"
+        assert run(a, "BEGIN", extended) == b"BEGIN"
+        insert = "INSERT INTO t VALUES (1)"
+        assert run(a, insert, extended) == b"INSERT 0 1"
+        if waiting:
+            send(b, insert, extended)
+            wait_for(observer, b, a, pg)
+        assert run(a, insert, extended) == b"23505"
+        if not waiting:
+            send(b, insert, extended)
+        result = finish(b)
+        failed = run(a, "SELECT 1", extended)
+        end = run(a, "COMMIT", extended)
+        rows = observer.exec_(b"SELECT k FROM t WHERE k=1")
+        assert rows.ntuples == 1, rows.error_message
+        return result, failed, end, rows.get_value(0, 0)
+
+
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("waiting", [False, True])
+def test_unique_failed_owner(targets, extended, waiting):
+    pg, vedb = targets
+    expected = failed_owner(pg, True, extended, waiting)
+    assert expected == (b"INSERT 0 1", b"25P02", b"ROLLBACK", b"1")
+    assert failed_owner(vedb, False, extended, waiting) == expected
