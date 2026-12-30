@@ -521,3 +521,55 @@ fn unique_constraint_decodes_only_at_field_boundaries() {
         assert_eq!(restored.identity, seq.identity);
     }
 }
+
+#[test]
+fn secondary_duplicate_clears_previous_statement_context() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table t(k int primary key)",
+        "insert into t values(1)",
+        "begin isolation level repeatable read",
+        "select k from t",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    assert!(session.repeatable && session.snapshot.is_some());
+    session.term = 7;
+    session.last_commit = Some((
+        ArchiveSource {
+            cluster: 2,
+            history: 3,
+        },
+        2,
+    ));
+    let err = step(&mut core, &mut session, "insert into t values(1)")
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "23505");
+    assert_eq!(session.status(), b'E');
+    assert!(!session.repeatable);
+    assert!(session.snapshot.is_none());
+    assert!(session.last_commit.is_none());
+    assert_eq!(session.term, 0);
+}
+
+#[test]
+fn unique_grant_round_trip_requests_only_the_bound_key() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let ddl = step(&mut core, &mut session, "create table t(k int unique)").unwrap();
+    assert!(ddl.unique_keys().is_empty());
+    let insert = sql::Query::from("insert into t values (41)").with_lock_grant();
+    let pending = core.decide(&session, insert.clone(), core.applied + 1);
+    assert!(pending.proposal.is_none());
+    let request = pending.reply.unwrap();
+    assert_eq!(request.unique_keys(), &[(0, 41)]);
+    let granted = core.decide(
+        &session,
+        insert.with_unique_grants(request),
+        core.applied + 1,
+    );
+    assert!(granted.proposal.is_some());
+    assert!(granted.reply.unwrap().unique_keys().is_empty());
+}
