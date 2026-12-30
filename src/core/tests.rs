@@ -3,6 +3,11 @@ mod secondary;
 use super::*;
 use hegel::{TestCase, generators as gs};
 
+// A yield is valid, but even the largest fixture must eventually reach EOF.
+fn query_steps() -> impl Iterator<Item = usize> {
+    (0..).inspect(|&step| assert!(step < 10_000, "query failed to reach EOF"))
+}
+
 fn step(core: &mut Core, session: &mut Session, sql: &str) -> Result<ResultSet, Diagnostic> {
     let index = core.applied + 1;
     let decision = core.decide(session, sql, index);
@@ -800,7 +805,7 @@ fn typed_base_preserves_boundaries_nulls_and_snapshot_across_page_growth() {
         )
         .unwrap();
         let mut got = vec![];
-        loop {
+        for _ in query_steps() {
             match set.pull_rows(&mut batch).unwrap() {
                 Some(0) => break,
                 None => continue,
@@ -2074,7 +2079,7 @@ fn join_restarts_only_the_inner_cursor_and_preserves_bind_bounds() {
     let mut explain = step(&mut core, &mut user, &format!("explain analyze {sql}")).unwrap();
     let mut rows = vec![];
     let mut buf = [vec![]];
-    loop {
+    for _ in query_steps() {
         match explain.pull_rows(&mut buf).unwrap() {
             None => continue,
             Some(0) => break,
@@ -2396,7 +2401,7 @@ fn join_diagnostics_mark_the_reference_or_invalid_alias() {
 fn grouped(mut set: ResultSet) -> Result<Vec<sql::Row>, Diagnostic> {
     let mut rows = vec![];
     let mut buf = [vec![]];
-    loop {
+    for _ in query_steps() {
         match set.pull_rows(&mut buf)? {
             Some(0) => break,
             Some(1) => rows.push(buf[0].clone()),
@@ -2446,7 +2451,7 @@ fn dense_page_scans_bound_evaluations_across_filters_and_group_buffers() {
             );
             previous = next;
         };
-        loop {
+        for _ in query_steps() {
             match result.pull_rows(&mut buffer).unwrap() {
                 None => {
                     let Rows::Scan(scan) = &result.rows else {
@@ -2500,7 +2505,7 @@ fn filtered_projection_compacts_in_order_across_buffer_refills() {
         assert_eq!(scan.plan.as_ref().unwrap().can_batch(), batch, "{sql}");
         let mut buffer = vec![vec![]; width];
         let mut rows = vec![];
-        loop {
+        for _ in query_steps() {
             match result.pull_rows(&mut buffer).unwrap() {
                 Some(0) => break,
                 Some(n) => rows.extend_from_slice(&buffer[..n]),
@@ -2717,7 +2722,7 @@ fn aggregate_join_keeps_duplicate_pairs_and_skips_null_keys() {
         assert_eq!(result.ordering[0].slot, 0);
         let mut row = [vec![]];
         let mut actual = vec![];
-        loop {
+        for _ in query_steps() {
             match result.pull_rows(&mut row).unwrap() {
                 None => continue,
                 Some(0) => break,

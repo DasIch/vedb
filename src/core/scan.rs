@@ -29,11 +29,6 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    #[cfg(test)]
-    pub(crate) fn position(&self) -> (usize, usize) {
-        (self.page, self.slot)
-    }
-
     pub(crate) fn pull_page(
         &mut self,
         buffer: &mut [sql::Row],
