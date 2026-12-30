@@ -56,6 +56,17 @@ impl Scan {
             let tail = (self.page + 1 == self.pages).then_some(self.last_count);
             if self.slot == 0 {
                 self.candidates = self.plan.as_ref().and_then(|plan| {
+                    if let Some(hits) = &plan.text_hits {
+                        let mut slots = Vec::new();
+                        for &(_, slot) in hits[hits.partition_point(|&(page, _)| page < id)..]
+                            .iter()
+                            .take_while(|&&(page, _)| page == id)
+                        {
+                            slots.resize(slot + 1, false);
+                            slots[slot] = true;
+                        }
+                        return Some(slots);
+                    }
                     let range = plan.integer_range(secondary::column(&self.fields)?)?;
                     heap.secondary.candidates(id, tail, range)
                 });

@@ -249,6 +249,7 @@ fn read(file: &mut File, scratch: &mut Vec<u8>) -> Result<Row, Diagnostic> {
 #[test]
 fn cancel_during_spill_returns_disk_credits() {
     let keys = [SortKey {
+        fold_ascii: false,
         slot: 0,
         descending: false,
         nulls_first: false,

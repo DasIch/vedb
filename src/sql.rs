@@ -109,6 +109,14 @@ impl View {
 pub(crate) enum Constraint {
     Primary,
     Unique,
+    Ascii,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CollationEdit {
+    Upgrade,
+    Validate,
+    Revert,
 }
 
 pub(crate) enum Statement {
@@ -134,6 +142,7 @@ pub(crate) enum Statement {
     Create(Span, Vec<Field>, Option<Sequence>, Option<Constraint>),
     Sequence(String, bool),
     Rename(Span, Span),
+    Collation(Span, CollationEdit),
     Drop(Span),
     Update(Span, typed::Update),
     Insert(Span, Vec<Span>, Vec<typed::Expr>),
@@ -283,6 +292,20 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         | ["delete", ..]
         | ["create", "table" | "sequence", ..]
         | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
+        [
+            "alter",
+            "table",
+            t,
+            op @ ("upgrade" | "validate" | "revert"),
+            "collation",
+        ] if name(t) => Statement::Collation(
+            at(2),
+            match *op {
+                "upgrade" => CollationEdit::Upgrade,
+                "validate" => CollationEdit::Validate,
+                _ => CollationEdit::Revert,
+            },
+        ),
         ["alter", "table", t, "rename", "to", new] if name(t) && name(new) => {
             Statement::Rename(at(2), at(5))
         }

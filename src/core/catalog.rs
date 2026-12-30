@@ -88,7 +88,10 @@ impl Change {
             return Err(invalid);
         }
         let valid_edit = match row.edit {
-            None => row.before != row.after,
+            None => {
+                row.before != row.after
+                    || (!row.before.is_empty() && row.descriptor.starts_with("!C"))
+            }
             Some(Edit::Owner(_)) if row.before.is_empty() => !row.after.is_empty(),
             Some(_) => !row.before.is_empty() && row.before == row.after,
         };
@@ -149,6 +152,19 @@ impl Heap {
             .find(|v| self.visible_version(v.writer, owner))?
             .row
             .as_ref()
+    }
+
+    pub(super) fn pending_catalog(&self, db: DatabaseId, name: &str) -> bool {
+        self.catalog
+            .names
+            .get(&(db, name.to_owned()))
+            .is_some_and(|versions| {
+                versions
+                    .iter()
+                    .rev()
+                    .take_while(|v| !self.visible_version(v.writer, None))
+                    .any(|v| v.writer.is_some_and(|w| self.open.contains(&w)))
+            })
     }
 
     pub(super) fn validate_new_page(
@@ -250,7 +266,12 @@ impl Heap {
             && self.lookup(db, &change.before, writer).is_none_or(|b| {
                 b.relation != relation
                     || b.version != change.expected_version
-                    || b.descriptor != change.descriptor
+                    || if change.before == change.after && change.edit.is_none() {
+                        writer.is_some()
+                            || !collation::transition(&b.descriptor, &change.descriptor)
+                    } else {
+                        b.descriptor != change.descriptor
+                    }
             })
         {
             return Err("stale catalog change");
@@ -265,6 +286,9 @@ impl Heap {
             return Err("duplicate catalog name");
         }
         if change.before.is_empty() {
+            if change.descriptor.starts_with("!C") && !change.descriptor.starts_with("!C11") {
+                return Err("invalid initial collation");
+            }
             if restoring {
                 if !self.tables.contains_key(&relation) {
                     return Err("missing catalog root");

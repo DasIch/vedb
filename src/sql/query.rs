@@ -128,6 +128,7 @@ impl Query {
             Statement::Schema(_)
             | Statement::Access(..)
             | Statement::Create(..)
+            | Statement::Collation(..)
             | Statement::Rename(..)
             | Statement::Drop(..) => (Kind::Ddl, None),
         };
@@ -197,6 +198,7 @@ impl Query {
                     | Statement::Access(..)
                     | Statement::Lock(..)
                     | Statement::Drop(..)
+                    | Statement::Collation(..)
                     | Statement::Rename(..)
             )
         })
@@ -226,6 +228,7 @@ impl Query {
             parse(&self.sql).ok()?.statement,
             Statement::Lock(..)
                 | Statement::Drop(..)
+                | Statement::Collation(..)
                 | Statement::Rename(..)
                 | Statement::Access(..)
         )

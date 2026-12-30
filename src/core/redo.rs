@@ -40,6 +40,9 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn collation(&self) -> bool {
+        matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!C"))
+    }
     pub(crate) fn unique(&self) -> bool {
         matches!(self, Self::Catalog(c,_) if super::unique::constraint(&c.descriptor).is_some())
     }

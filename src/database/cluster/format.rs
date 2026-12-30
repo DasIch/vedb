@@ -10,6 +10,7 @@ const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
+const COLLATION: u32 = 1016;
 const UNIQUE: u32 = 1014;
 const INDEX: u32 = 1013;
 const DELETE: u32 = 1012;
@@ -33,6 +34,7 @@ pub(super) struct Rollout {
     numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
+    collation_readers: [Option<(u64, u64)>; 3],
     unique_readers: [Option<(u64, u64)>; 3],
     delete_readers: [Option<(u64, u64)>; 3],
     schema_readers: [Option<(u64, u64)>; 3],
@@ -101,7 +103,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, UNIQUE) == Some(PROTECTED) {
+    if catalog_support(msg, COLLATION) == Some(PROTECTED) {
+        b"VEDK"
+    } else if catalog_support(msg, UNIQUE) == Some(PROTECTED) {
         b"VEDI"
     } else if capability(msg, INDEX) == Some(PROTECTED) {
         b"VEDH"
@@ -162,6 +166,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.collation()
+            && !core.collation_active
+            && !self.readers_ready(term, &self.rollout.collation_readers)
+        {
+            return false;
         }
         if cmd.unique()
             && !core.unique_active
@@ -270,6 +280,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
 
+        let collation = self.node.core.collation_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.collation()));
+        msg.mut_unknown_fields().remove(COLLATION);
+        msg.mut_unknown_fields()
+            .add_varint(COLLATION, if collation { PROTECTED } else { READER });
         let unique = self.node.core.unique_active
             || msg
                 .entries
@@ -362,6 +380,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                COLLATION,
+                self.node.core.collation_active,
+                &mut self.rollout.collation_readers,
             ),
             (
                 UNIQUE,

@@ -2,6 +2,7 @@
 //! field order. An empty ordering key means no guaranteed output ordering.
 use super::{types::error, *};
 
+mod collation;
 mod order;
 use order::OrderBy;
 pub(crate) use order::Ordered;
@@ -110,6 +111,7 @@ impl Update {
             })
             .transpose()?;
         Ok(Plan {
+            text_hits: None,
             groups: None,
             zone: request.zone,
             projection_budget: 32 * 1024 + 2 * request.sql.len(),
@@ -180,6 +182,7 @@ enum Bound {
     Tick(Tick),
     Literal(Scalar),
     Slot(usize),
+    AsciiKey(Box<Self>),
     Negate(Box<Self>, Type),
     Abs(Box<Self>, Type),
     Cast(Box<Self>, Type, chrono_tz::Tz),
@@ -606,6 +609,7 @@ impl Bound {
             #[cfg(any(test, feature = "scan-bench"))]
             Self::Tick(_) => return Ok(false),
             Self::Slot(_) => return Ok(false),
+            Self::AsciiKey(child) => child.fold()?,
             Self::Abs(child, _)
             | Self::Negate(child, _)
             | Self::Cast(child, ..)
@@ -644,6 +648,13 @@ impl Bound {
                 Scalar::Integer(count.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
             }
             Self::Slot(i) => row[*i].clone(),
+            Self::AsciiKey(child) => {
+                let mut value = child.eval(row)?;
+                if let Scalar::Text(s) = &mut value {
+                    s.make_ascii_lowercase();
+                }
+                value
+            }
             Self::Abs(child, ty) => match child.eval(row)? {
                 Scalar::Numeric(n) => Scalar::Numeric(n.abs()),
                 Scalar::Integer(n) => Scalar::Integer(
@@ -744,6 +755,7 @@ fn charge_projection(remaining: &mut usize, value: &Scalar) -> Result<(), Diagno
 }
 
 pub(crate) struct Plan {
+    pub(crate) text_hits: Option<Vec<(usize, usize)>>,
     groups: Option<Box<group::Groups>>,
     zone: chrono_tz::Tz,
     projection_budget: usize,
@@ -838,6 +850,7 @@ impl Select {
             }
         }
         Ok(Plan {
+            text_hits: None,
             order,
             limit: self.limit,
             groups,
@@ -871,6 +884,7 @@ impl Plan {
 
     pub(crate) fn parameter(value: Scalar, cast: bool) -> Self {
         Self {
+            text_hits: None,
             groups: None,
             zone: Default::default(),
             projection_budget: 0,

@@ -357,3 +357,19 @@ The catalog and typed page header prefix the column descriptor with
 Both refer to the first integer column. The descriptor still fits in
 63 bytes. Each checkpoint restores the capability from catalog history,
 including aborted and dropped roots. Key locks are local to the leader.
+
+## Collated indexes
+
+Field 1016 advertises support for both immutable versions of
+`vedb_ascii`. Reader (1) and protected (3) follow the catalog protocol.
+VEDK protects the first append and subsequent traffic. The initial typed
+page descriptor starts with `!C11` followed by the ordinary text descriptor.
+Only the catalog prefix changes. Its digits identify the active and
+validated versions respectively. Same-name catalog changes without an ACL
+edit are reserved for the transitions from 11 to 21 and from 21 to 11 or
+22. Replay retains the original relation and field.
+
+Checkpoints retain these catalog records, including aborted and dropped
+definitions. Data and outcome records invalidate the derived tree.
+Each reader builds it locally from visible versions using the rules in
+[the upgrade procedure](../upgrades.md#collated-indexes).

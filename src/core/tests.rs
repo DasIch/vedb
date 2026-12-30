@@ -1,3 +1,4 @@
+mod collation;
 mod discovery;
 mod secondary;
 use super::*;
@@ -1539,6 +1540,7 @@ fn sort_limit_snapshot_and_budget() {
     assert_eq!(
         scan.ordering,
         [sql::SortKey {
+            fold_ascii: false,
             slot: 0,
             descending: false,
             nulls_first: false
