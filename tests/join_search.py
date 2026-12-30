@@ -1,0 +1,129 @@
+"""Calibrate private planner builds on skewed star joins. Run from the repository root."""
+from itertools import permutations
+from math import comb
+import os
+import socket
+from statistics import median
+import struct
+import subprocess
+from time import perf_counter_ns
+
+from psycopg import pq
+
+from comparison import observe
+from diff_joins import command
+from servers import servers
+from sessions import session
+from wire import packet
+
+
+def workload(conn, sizes):
+    for i, size in enumerate(sizes):
+        command(conn, f"create table t{i}(k int,v int)")
+        for v in range(size):
+            # Two matches per input. The cold keys belong to just one relation.
+            key = 0 if v < 2 else i * 100 + v
+            command(conn, f"insert into t{i} values({key},{v})")
+    columns = ",".join(f"t{i}.v" for i in range(len(sizes)))
+    joins = "".join(f" join t{i} on t0.k=t{i}.k" for i in range(1, len(sizes)))
+    return f"select {columns} from t0{joins} order by {columns}".encode()
+
+
+def cost(order, sizes):
+    # Every table fits one page. Connected prefixes of length >= 2
+    # contain the hub. Apply selectivity in logical relation order.
+    result = 0
+    for depth, source in enumerate(order):
+        rows = 1
+        for j, i in enumerate(sorted(order[:depth])):
+            rows *= sizes[i]
+            if j:
+                rows = (rows + 99) // 100
+        result += rows * (100 + sizes[source])
+    return result
+
+
+def estimate_work(n, width):
+    # All singleton sets, then every retained subtree can add any unused
+    # leaf. Count distinct candidate sets before truncation for a bound
+    # on the live plan payload, excluding allocator and container overhead.
+    retained = 1
+    attempts = peak = 0
+    for depth in range(n):
+        attempts += retained * n
+        candidates = n if depth == 0 else min(comb(n - 1, depth), retained * (n - depth))
+        peak = max(peak, retained * (40 + 8 * depth) + candidates * (40 + 8 * (depth + 1)))
+        retained = min(width, candidates)
+    return attempts, peak
+
+
+def elapsed(conn, query):
+    # The server opens a read plan at Bind. Split the two wire round trips
+    # at BindComplete, leaving Parse and Sync outside both measurements.
+    assert conn.prepare(b"", query).status == pq.ExecStatus.COMMAND_OK
+    with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10)
+        with sock.makefile("rb") as stream:
+            start = perf_counter_ns()
+            sock.sendall(packet(b"B", bytes(8)) + packet(b"H"))
+            assert stream.read(5) == packet(b"2")
+            bound = perf_counter_ns()
+            sock.sendall(packet(b"E", bytes(5)) + packet(b"H"))
+            while True:
+                tag = stream.read(1)
+                length, = struct.unpack("!I", stream.read(4))
+                body = stream.read(length - 4)
+                if tag == b"C":
+                    break
+                assert tag == b"D", body
+            done = perf_counter_ns()
+            sock.sendall(packet(b"S"))
+            assert stream.read(6) == packet(b"Z", b"I")
+    return (bound - start) / 1000, (done - bound) / 1000
+
+
+def compare(strategy, sizes):
+    n = len(sizes)
+    with servers() as targets, session(targets[0]) as pg, session(targets[1]) as db:
+        query = workload(pg, sizes)
+        assert workload(db, sizes) == query
+        reference = pg.exec_(query)
+        assert reference.ntuples == 2 ** n, reference.error_message
+        assert observe(reference) == observe(db.exec_(query))
+
+        def explain():
+            # EXPLAIN rejects ORDER BY. Heap scans supply no physical ordering,
+            # so the final sort does not participate in join enumeration.
+            report = db.exec_(b"explain analyze " + query.split(b" order by")[0])
+            assert report.ntuples == n + 1, report.error_message
+            return [report.get_value(i, 0).decode() for i in range(n + 1)]
+
+        lines = explain()
+        assert explain() == lines
+        order = tuple(int(line.split()[3][1:]) for line in lines[1:])
+        assert sorted(order) == list(range(n)) and 0 in order[:2]
+        best = min((cost(p, sizes), p) for p in permutations(range(n)) if 0 in p[:2])
+        selected = cost(order, sizes)
+        width = {"exact": 2 ** n, "greedy": 1, "beam": 2,
+                 "default": 2 ** n if n == 4 else (512 - n) // (n * (n - 1))}[strategy]
+        attempts, payload = estimate_work(n, width)
+        expanded = int(lines[0].split()[2].split("=")[1])
+        if strategy == "default":
+            assert 0 < expanded <= min(512, attempts), lines
+        else:
+            assert expanded == attempts, lines
+        if strategy == "exact" or (strategy == "default" and n == 4):
+            assert (selected, order) == best
+        bind, execute = zip(*(elapsed(db, query) for _ in range(9)))
+        print(strategy, n, order, f"search_excess={selected-best[0]}",
+              f"plan_payload_bound_64bit={payload} bind_us={median(bind)} execute_us={median(execute)}")
+        print(*lines, sep="\n")
+
+
+if __name__ == "__main__":
+    for strategy in ("greedy", "beam", "exact", "default"):
+        features = [] if strategy == "default" else ["--features", "join-bench"]
+        subprocess.run(["cargo", "build", "--locked", *features],
+                       env=dict(os.environ, VEDB_JOIN_BENCH=strategy), check=True)
+        compare(strategy, [10, 37, 23, 34])
+        compare(strategy, [21, 4, 17, 7, 3, 8, 2])

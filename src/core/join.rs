@@ -36,6 +36,36 @@ struct Physical {
     estimates: Vec<u64>,
 }
 
+// Keep strategy selection out of the SQL interface and executor.
+fn search_budget(strategy: Option<&str>, n: usize) -> usize {
+    match strategy {
+        Some("greedy") => n * n,
+        Some("beam") => n + 2 * n * (n - 1),
+        Some("exact") => n * ((1 << n) - 1),
+        _ => 512,
+    }
+}
+
+#[test]
+fn benchmark_budgets_cover_every_supported_join_size() {
+    // Root plus one or two prefixes per intermediate depth. Exact
+    // search reserves every proper subset in the dense graph.
+    for (n, greedy, beam, exact) in [
+        (2, 4, 6, 6),
+        (3, 9, 15, 21),
+        (4, 16, 28, 60),
+        (5, 25, 45, 155),
+        (6, 36, 66, 378),
+        (7, 49, 91, 889),
+        (8, 64, 120, 2040),
+    ] {
+        assert_eq!(search_budget(Some("greedy"), n), greedy);
+        assert_eq!(search_budget(Some("beam"), n), beam);
+        assert_eq!(search_budget(Some("exact"), n), exact);
+        assert_eq!(search_budget(None, n), 512);
+    }
+}
+
 fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
     let n = inputs.len();
     let mut adjacent = vec![0; n];
@@ -66,7 +96,11 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
         ordered: None,
         sort_cost: 0,
     };
-    let (plan, expansions) = graph.plan(512);
+    #[cfg(feature = "join-bench")]
+    let strategy = option_env!("VEDB_JOIN_BENCH");
+    #[cfg(not(feature = "join-bench"))]
+    let strategy = None;
+    let (plan, expansions) = graph.plan(search_budget(strategy, n));
     let order = plan.expect("connected join of at most eight inputs").order;
     let mut estimates = vec![0; n + 1];
     let mut mask = 0;
