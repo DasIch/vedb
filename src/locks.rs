@@ -33,6 +33,8 @@ impl Default for Manager {
 }
 
 pub struct Locks {
+    savepoints: Vec<graph::Grants>,
+    pub rewound_portals: bool,
     manager: Manager,
     owner: Owner,
     auth: Option<Arc<crate::auth::Auth>>,
@@ -44,6 +46,8 @@ pub struct Locks {
 impl Locks {
     pub fn new(manager: Manager, pid: u32) -> Self {
         Self {
+            savepoints: Vec::new(),
+            rewound_portals: false,
             manager,
             auth: None,
             owner: Owner(pid),
@@ -89,7 +93,23 @@ impl Locks {
         self.manager.graph.lock().unwrap().idle(self.owner, state);
     }
 
+    fn savepoint(&mut self, depth: usize, rollback: bool) {
+        self.savepoints.resize_with(depth, || {
+            self.manager.graph.lock().unwrap().grants(self.owner)
+        });
+        if rollback && let Some(grants) = self.savepoints.last() {
+            self.rewound_portals = true;
+            self.manager
+                .graph
+                .lock()
+                .unwrap()
+                .rewind(self.owner, grants.clone());
+            self.manager.changes.send_replace(());
+        }
+    }
+
     pub fn release(&mut self) {
+        self.savepoints.clear();
         if self.manager.graph.lock().unwrap().release(self.owner) {
             self.manager.changes.send_replace(());
         }
@@ -198,7 +218,11 @@ impl Locks {
             // Cancellation of the statement cannot cancel its cleanup.
             db.execute_in(state, abort).await?;
         }
-        self.release();
+        if state.savepoint_depth() == 0 {
+            self.release();
+        } else {
+            self.savepoint(state.savepoint_depth(), true);
+        }
         Ok(())
     }
 
@@ -364,6 +388,7 @@ impl Locks {
             self.release_failed(db, state).await?;
         }
         let mut set = result?;
+        self.savepoint(state.savepoint_depth(), set.tag == "ROLLBACK");
         if let Some(pid) = inspect {
             let blockers = self.manager.graph.lock().unwrap().blockers(scope, pid);
             set.text = Some(

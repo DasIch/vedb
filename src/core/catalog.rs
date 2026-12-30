@@ -131,8 +131,11 @@ impl Catalog {
 
 impl Heap {
     pub(super) fn visible_version(&self, writer: Option<u64>, viewer: Option<u64>) -> bool {
-        writer == viewer
-            || writer.is_none_or(|id| matches!(self.outcomes[&id], Outcome::Committed(_)))
+        writer.is_none_or(|segment| {
+            self.markers.owner(segment).is_some_and(|id| {
+                Some(id) == viewer || matches!(self.outcomes[&id], Outcome::Committed(_))
+            })
+        })
     }
 
     pub(super) fn lookup(
@@ -308,6 +311,7 @@ impl Heap {
         bytes.push(0);
         change.encode(bytes);
         bytes[offset] = (bytes.len() - offset - 1) as u8;
+        let writer = writer.map(|w| self.markers.segment(w));
         if !change.before.is_empty() && change.before != change.after {
             self.catalog
                 .names

@@ -59,6 +59,9 @@ impl Extended {
                     .await?;
                 self.implicit = true;
             }
+            if self.implicit && command.savepoint {
+                return Err(error("25P01", "savepoint requires an explicit transaction").into());
+            }
             // PostgreSQL permits LOCK TABLE inside a simple-query batch.
             let mut set = self
                 .locks

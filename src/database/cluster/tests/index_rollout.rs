@@ -318,3 +318,105 @@ fn unique_activation_discards_join_from_before_the_capability_change() {
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());
 }
+
+#[test]
+fn savepoint_fences_incompatible_peers_before_first_marker() {
+    let (mut sim, response) = ready();
+    let mut legacy = response.clone();
+    legacy.mut_unknown_fields().remove(1015);
+    let primary = &mut sim.members[0];
+    let index = primary.node.voter.next_index();
+    let tx = primary
+        .node
+        .core
+        .decide(&Session::default(), "begin", index)
+        .session;
+    let redo = primary
+        .node
+        .core
+        .decide(&tx, "savepoint s", index)
+        .proposal
+        .unwrap();
+    assert!(primary.compatible(&legacy));
+    assert!(!primary.catalog_ready(response.term, &redo));
+    assert!(primary.compatible(&response));
+    assert!(primary.catalog_ready(response.term, &redo));
+    let mut msg = Message::default();
+    msg.mut_entries().push(raft::eraftpb::Entry {
+        data: redo.into(),
+        ..Default::default()
+    });
+    let append = primary.advertise(msg);
+    assert_eq!(format::magic(&append), b"VEDJ");
+    let mut bytes = vec![];
+    write_frame(&mut bytes, &append, 19).unwrap();
+    assert!(read_frame(&bytes[..], 19).is_ok());
+    let mut session = Session::default();
+    sim.sql(0, &mut session, "begin");
+    sim.sql(0, &mut session, "savepoint s");
+    assert!(!sim.members[0].compatible(&legacy));
+}
+
+#[test]
+fn savepoint_prefix_replays_on_followers_and_promotion() {
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut tx = Session::default();
+        for sql in [
+            "create table t(v int primary key)",
+            "insert into t values(1)",
+            "begin",
+            "insert into t values(2)",
+            "savepoint s",
+            "insert into t values(3)",
+            "savepoint s",
+            "delete from t where v=1",
+        ] {
+            sim.sql(leader, &mut tx, sql);
+        }
+        assert_eq!(
+            sim.try_sql(leader, &mut tx, "insert into t values(2)")
+                .unwrap_err()
+                .code,
+            "23505"
+        );
+        for sql in [
+            "rollback to s",
+            "release s",
+            "update t set v=4 where v=1",
+            "rollback to s",
+            "insert into t values(5)",
+            "release s",
+        ] {
+            sim.sql(leader, &mut tx, sql);
+        }
+        let query = "select v from t where v>=1 order by v";
+        assert_eq!(sim.sql(leader, &mut tx, query), [1, 2, 5]);
+        sim.tick();
+        assert_eq!(sim.sql(1, &mut Session::replica(), query), [1]);
+        if commit {
+            sim.sql(leader, &mut tx, "commit");
+            sim.tick();
+            assert_eq!(sim.sql(1, &mut Session::replica(), query), [1, 2, 5]);
+        }
+        sim.crash(leader);
+        let successor = sim.elect();
+        let expected = if commit { vec![1, 2, 5] } else { vec![1] };
+        assert_eq!(sim.sql(successor, &mut Session::default(), query), expected);
+        let core = &sim.members[successor].node.core;
+        assert!(core.unfinished().is_empty());
+        let image = core.checkpoint(u64::MAX).unwrap();
+        let restored = Core::restore(core.applied, &image).unwrap();
+        assert!(restored.savepoint_active);
+        assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
+        assert_eq!(
+            restored
+                .decide(&Session::default(), query, restored.applied + 1)
+                .reply
+                .unwrap()
+                .collect_rows(),
+            expected
+        );
+    }
+}

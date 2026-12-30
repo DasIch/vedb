@@ -346,6 +346,7 @@ impl<W: Wal> Node<W> {
                 | Command::Catalog(_, writer)
                 | Command::Update(_, _, _, writer, _),
             ) => writer,
+            Ok(Command::Mark(writer, _)) => Some(writer),
             Ok(Command::Database(_)) => None,
 
             Ok(Command::Reserve(..)) => None,

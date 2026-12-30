@@ -12,6 +12,7 @@ pub(super) enum Bound {
     AppliedIndex,
     LastCommit,
     Begin(bool),
+    Savepoint(sql::Savepoint),
     Commit,
     Rollback,
     Database(namespace::Change),
@@ -82,6 +83,28 @@ impl Heap {
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
             Statement::Rollback => Bound::Rollback,
+            Statement::Savepoint(action) => {
+                if !matches!(request.phase, sql::Phase::Describe) {
+                    if session.status() == b'I' {
+                        return Err(error("25P01", "savepoint requires a transaction block"));
+                    }
+                    if session.status() == b'E' && !matches!(action, sql::Savepoint::Rollback(_)) {
+                        return Err(error("25P02", "current transaction is aborted"));
+                    }
+                    match &action {
+                        sql::Savepoint::Create(_) if session.savepoint_depth() >= 16 => {
+                            return Err(error("54000", "too many savepoints"));
+                        }
+                        sql::Savepoint::Rollback(name) | sql::Savepoint::Release(name)
+                            if !session.savepoints.iter().any(|s| s.name == *name) =>
+                        {
+                            return Err(error("3B001", "savepoint does not exist"));
+                        }
+                        _ => (),
+                    }
+                }
+                Bound::Savepoint(action)
+            }
             Statement::Empty => Bound::Empty,
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));

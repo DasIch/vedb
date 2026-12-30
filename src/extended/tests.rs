@@ -556,3 +556,35 @@ fn discovery_text_parameter_validates_frame_and_encoding() {
         );
     }
 }
+
+#[tokio::test]
+async fn savepoint_rollback_closes_only_child_portals() {
+    within(Duration::from_secs(10), "savepoint portals", async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+            vedb::Database::open(dir.path()).unwrap(),
+        ))));
+        let (mut c, task) = connect(db, Arc::new(Semaphore::new(1 << 20))).await;
+        write(
+            &mut c,
+            &[
+                (b'Q', b"BEGIN\0"),
+                (b'P', b"q\0SELECT 1\0\0\0"),
+                (b'B', b"old\0q\0\0\0\0\0\0\0"),
+                (b'S', b""),
+                (b'Q', b"SAVEPOINT s\0"),
+                (b'B', b"new\0q\0\0\0\0\0\0\0"),
+                (b'S', b""),
+                (b'Q', b"ROLLBACK TO s\0"),
+                (b'E', b"old\0\0\0\0\0"),
+                (b'E', b"new\0\0\0\0\0"),
+                (b'S', b""),
+                (b'X', b""),
+            ],
+        )
+        .await;
+        assert_eq!(read(&mut c, b"CZ12ZCZ2ZCZDCEZ").await, b"E");
+        session_exit(task).await.unwrap();
+    })
+    .await;
+}

@@ -3434,3 +3434,143 @@ fn outer_sort_requires_safe_keys_and_positive_savings() {
     assert!(join.outer_sort.is_none());
     assert_eq!(result.collect_rows(), [1, 2]);
 }
+
+#[test]
+fn savepoint_checkpoint_preserves_catalog_and_visibility() {
+    let mut core = Core::default();
+    let mut tx = Session::default();
+    for sql in [
+        "begin",
+        "savepoint start_here",
+        "create table t(v int primary key)",
+        "insert into t values(1)",
+        "savepoint inner_s",
+        "alter table t rename to u",
+        "insert into u values(2)",
+        "update u set v=3 where v=1",
+    ] {
+        step(&mut core, &mut tx, sql).unwrap();
+    }
+    let image = core.checkpoint(u64::MAX).unwrap();
+    core = Core::restore(core.applied, &image).unwrap();
+    step(&mut core, &mut tx, "rollback to inner_s").unwrap();
+    assert_eq!(rows(&core, &tx), [1]);
+    step(&mut core, &mut tx, "insert into t values(3)").unwrap();
+    assert_eq!(rows(&core, &tx), [1, 3]);
+    step(&mut core, &mut tx, "rollback to start_here").unwrap();
+    assert_eq!(
+        step(&mut core, &mut tx, "select * from t")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+    for sql in [
+        "rollback to start_here",
+        "create table t(v int primary key)",
+        "insert into t values(4)",
+        "commit",
+    ] {
+        step(&mut core, &mut tx, sql).unwrap();
+    }
+    let image = core.checkpoint(u64::MAX).unwrap();
+    core = Core::restore(core.applied, &image).unwrap();
+    assert_eq!(rows(&core, &tx), [4]);
+}
+
+#[test]
+fn savepoint_validates_boundary_and_settings() {
+    let mut core = Core::default();
+    let mut tx = Session::default();
+    let mut other = Session::default();
+    for s in [&mut tx, &mut other] {
+        step(&mut core, s, "begin").unwrap();
+        step(&mut core, s, "savepoint s").unwrap();
+    }
+    for (writer, cut) in [(0, 0), (4, 0), (1, 2), (2, 1), (1, 3)] {
+        assert!(
+            core.apply_committed(3, &Command::Mark(writer, cut).encode())
+                .is_err()
+        );
+    }
+    assert!(redo::decode(&[1, 6]).is_err());
+    for sql in [
+        "set local lock_timeout='10ms'",
+        "savepoint t",
+        "set local lock_timeout='20ms'",
+    ] {
+        step(&mut core, &mut tx, sql).unwrap();
+    }
+    assert_eq!(tx.lock_timeout(), 20);
+    assert_eq!(
+        step(&mut core, &mut tx, "release missing")
+            .err()
+            .unwrap()
+            .code,
+        "3B001"
+    );
+    assert_eq!(
+        step(&mut core, &mut tx, "savepoint z").err().unwrap().code,
+        "25P02"
+    );
+    step(&mut core, &mut tx, "rollback work to savepoint t").unwrap();
+    assert_eq!(tx.lock_timeout(), 10);
+    for _ in 2..16 {
+        step(&mut core, &mut tx, "savepoint x").unwrap();
+    }
+    assert_eq!(
+        step(&mut core, &mut tx, "savepoint x").err().unwrap().code,
+        "54000"
+    );
+    step(&mut core, &mut tx, "rollback transaction to s").unwrap();
+    assert_eq!(tx.lock_timeout(), 0);
+    assert_eq!(tx.savepoint_depth(), 1);
+    step(&mut core, &mut tx, "commit").unwrap();
+    assert_eq!(tx.savepoint_depth(), 0);
+}
+
+#[hegel::test]
+fn savepoint_history(tc: TestCase) {
+    // Independent model copies visible values at each savepoint.
+    let mut core = Core::default();
+    let mut tx = Session::default();
+    let mut expected = Vec::new();
+    let mut saved = Vec::new();
+    step(&mut core, &mut tx, "create table t(v int primary key)").unwrap();
+    step(&mut core, &mut tx, "begin").unwrap();
+    let actions = tc.draw(gs::vecs(gs::integers::<u8>().max_value(5)).max_size(32));
+    for (i, action) in actions.into_iter().enumerate() {
+        let sql = match action {
+            0 if saved.len() < 16 => {
+                saved.push(expected.clone());
+                "savepoint s".to_owned()
+            }
+            1 if !saved.is_empty() => {
+                expected = saved.last().unwrap().clone();
+                "rollback to s".to_owned()
+            }
+            2 if !saved.is_empty() => {
+                saved.pop();
+                "release s".to_owned()
+            }
+            3 if !expected.is_empty() => {
+                let key = expected.pop().unwrap();
+                format!("delete from t where v={key}")
+            }
+            4 => {
+                let image = core.checkpoint(u64::MAX).unwrap();
+                core = Core::restore(core.applied, &image).unwrap();
+                "select 1".to_owned()
+            }
+            _ => {
+                expected.push(i as i32);
+                format!("insert into t values({i})")
+            }
+        };
+        step(&mut core, &mut tx, &sql).unwrap();
+        assert_eq!(rows(&core, &tx), expected);
+        assert!(rows(&core, &Session::default()).is_empty());
+    }
+    step(&mut core, &mut tx, "commit").unwrap();
+    assert_eq!(rows(&core, &Session::default()), expected);
+}

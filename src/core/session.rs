@@ -1,6 +1,8 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(super) rewound: bool,
+    pub(super) savepoints: Arc<Vec<savepoint::Savepoint>>,
     pub(super) search_path: Option<Arc<str>>,
     pub(super) pending_path: Option<Arc<str>>,
     pub(super) values: sequence::Values,
@@ -99,6 +101,12 @@ impl Session {
     /// Resolve provisional writes before releasing listener grants. The
     /// failed SQL block survives until the client ends it explicitly.
     pub fn failed_rollback(&self) -> Option<sql::Query> {
+        if let Some(target) = self.savepoints.last() {
+            return (self.status() == b'E' && !self.rewound).then(|| sql::Query {
+                phase: sql::Phase::AbortFailed,
+                ..sql::Query::from(format!("ROLLBACK TO {}", target.name).as_str())
+            });
+        }
         matches!(self.state, State::Failed(Some(_))).then(|| sql::Query {
             phase: sql::Phase::AbortFailed,
             ..sql::Query::from("ROLLBACK")
@@ -107,7 +115,10 @@ impl Session {
 
     pub fn fail(&mut self) {
         self.last_commit = None;
-        self.snapshot = None;
+        if self.savepoints.is_empty() {
+            self.repeatable = false;
+            self.snapshot = None;
+        }
         if let State::Active(writer) = self.state {
             self.state = State::Failed(writer);
         }

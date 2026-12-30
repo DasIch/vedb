@@ -260,7 +260,7 @@ SELECT * FROM numbers;
 
 Plain `BEGIN` and `BEGIN ISOLATION LEVEL READ UNCOMMITTED` use the same isolation level. Each statement sees earlier
 inserts, updates and deletes in its transaction and other sessions' commits as of statement
-start. Use `COMMIT` to keep changes. When a statement fails, the listener
+start. Use `COMMIT` to keep changes. Without a savepoint, when a statement fails, the listener
 aborts provisional writes before releasing locks. The transaction block
 remains failed until you end it. Use `ROLLBACK` before continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
@@ -272,6 +272,31 @@ end. The primary also sees its own writes. If another transaction updated or del
 an attempt to update or delete it fails with
 SQLSTATE `40001`. Roll back and retry the whole transaction. Two transactions
 can still read the same rows and change disjoint rows successfully.
+
+### Savepoints
+
+Check the [upgrade boundary](upgrades.md#savepoints) before first use.
+Use an explicit transaction and up to 16 nested savepoints. Each level
+holds a copy of the session's current lock grants. Use unquoted names.
+Both query protocols accept the following sequence.
+
+```sql
+BEGIN;
+INSERT INTO numbers VALUES (7);
+SAVEPOINT retry;
+INSERT INTO numbers VALUES (8);
+ROLLBACK TO retry;
+RELEASE SAVEPOINT retry;
+COMMIT;
+```
+
+The insert of 7 survives. The insert of 8 disappears. A statement error
+aborts work since the innermost savepoint before releasing that level's locks.
+Use `ROLLBACK TO` to resume work, or roll back the transaction. The target
+remains available for another retry. Reused names select the newest match.
+`RELEASE` keeps changes and locks and removes the target and its descendants.
+Sequence values already allocated remain consumed. VEDB rejects
+`PREPARE TRANSACTION` with SQLSTATE `0A000`.
 
 ## Transactional table definitions
 
