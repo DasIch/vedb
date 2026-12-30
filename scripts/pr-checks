@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Summarize CI on the current heads of one or more GitHub pull requests."""
+import argparse
+from collections import deque
+from functools import lru_cache
+import json
+import re
+import subprocess
+import time
+
+
+def gh(*args):
+    return subprocess.run(
+        ["gh", *args], check=True, capture_output=True, timeout=60,
+        text=True, errors="replace",
+    ).stdout
+
+
+def diagnostics(log):
+    seeds = set()
+    survivors, timeouts = [], []
+    errors, tail = deque(maxlen=6), deque(maxlen=4)
+    for line in log.splitlines():
+        # gh prefixes each line with the job, step and timestamp.
+        line = re.sub(r"^.*?\t.*?\t\d{4}-\S+ ", "", line).strip()
+        if not line:
+            continue
+        tail.append(line[:300])
+        seeds.update(re.findall(r"\bHEGEL_SEED[=:]\s*(\d+)", line))
+        if line.startswith("MISSED "):
+            survivors.append(line[7:].strip()[:300])
+        elif line.startswith("TIMEOUT "):
+            timeouts.append(line[8:].strip()[:300])
+        elif re.search(r"##\[error\]|\berror\b|failed|panicked|assertion", line, re.I):
+            errors.append(line[:300])
+
+    result = {"excerpt": list(errors or tail)}
+    if seeds:
+        result["seeds"] = sorted(seeds)
+    for key, entries in (("survivors", survivors), ("timeouts", timeouts)):
+        if entries:
+            result[key] = entries[:10]
+            if len(entries) > 10:
+                result[key + "_omitted"] = len(entries) - 10
+    return result
+
+
+@lru_cache(maxsize=128)
+def job_details(job):
+    log = gh("run", "view", "--job", job, "--log-failed")
+    if not log.strip():
+        # Logs may be unavailable while sibling jobs are still running.
+        raise ValueError("Empty job log")
+    return diagnostics(log)
+
+
+def classify(check):
+    if check["__typename"] == "StatusContext":
+        state = check["state"]
+    elif check["status"] != "COMPLETED":
+        return "pending"
+    else:
+        state = check["conclusion"]
+    if state in ("EXPECTED", "PENDING"):
+        return "pending"
+    if state in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+        return "passed"
+    return "failed"
+
+
+def failure(check):
+    url = check.get("detailsUrl") or check.get("targetUrl") or ""
+    result = {"name": check.get("name") or check.get("context"),
+              "state": check.get("conclusion") or check.get("state"), "url": url}
+    job = re.search(r"/actions/runs/\d+/job/(\d+)$", url)
+    if job and check["__typename"] == "CheckRun":
+        try:
+            result.update(job_details(job[1]))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            result["log_error"] = "Failed to fetch job log"
+    return result
+
+
+def snapshot(number):
+    data = json.loads(gh("pr", "view", str(number), "--json",
+                         "headRefOid,mergeable,statusCheckRollup"))
+    result = {"pr": number, "head": data["headRefOid"], "mergeable": data["mergeable"],
+              "pending": [], "passed": [], "failed": []}
+    checks = data["statusCheckRollup"]
+    for check in checks:
+        group = classify(check)
+        result[group].append(failure(check) if group == "failed"
+                             else check.get("name") or check["context"])
+    if not checks:
+        result["awaiting_checks"] = True
+    return result
+
+
+def monitor(numbers, watch):
+    previous = None
+    while True:
+        batch = []
+        for number in numbers:
+            try:
+                batch.append(snapshot(number))
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                message = getattr(error, "stderr", None) or str(error)
+                batch.append({"pr": number, "error": message.strip()[:300]})
+        if batch != previous:
+            print(json.dumps(batch, separators=(",", ":")), flush=True)
+            previous = batch
+        if any("error" in pr for pr in batch):
+            return 2
+        pending = any(pr["pending"] or pr.get("awaiting_checks") for pr in batch)
+        if not watch or not pending:
+            if any(pr["failed"] for pr in batch):
+                return 1
+            return 8 if pending else 0
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description=__doc__ + " Requires authenticated gh. Prints a JSON array per change.",
+        epilog="Exit codes: 0 passed (including neutral/skipped), 1 failed, "
+               "2 lookup or usage error, 8 pending or no checks yet.",
+    )
+    parser.add_argument("numbers", type=int, nargs="+", metavar="PR")
+    parser.add_argument("--watch", action="store_true",
+                        help="Poll every 30 seconds until each PR has checks and all finish")
+    args = parser.parse_args()
+    if min(args.numbers) < 1:
+        parser.error("Expected positive PR numbers")
+    raise SystemExit(monitor(list(dict.fromkeys(args.numbers)), args.watch))
