@@ -215,7 +215,7 @@ def test_required_job_identity(monkeypatch, capsys, impostor):
     assert json.loads(capsys.readouterr().out)[0]["missing"] == [name]
 
 
-def test_global_deadline_covers_fallback_and_other_prs(monkeypatch):
+def test_global_deadline_covers_fallback_and_other_prs(monkeypatch, capsys):
     checks.job_details.cache_clear()
     now = [0]
     calls = []
@@ -233,6 +233,10 @@ def test_global_deadline_covers_fallback_and_other_prs(monkeypatch):
     monkeypatch.setattr(checks.time, "monotonic", lambda: now[0])
     assert checks.monitor([3, 4], True, timeout=3) == 1
     assert calls == [("pr", 3), ("api", 2), ("run", 1)]
+    completed, stalled = json.loads(capsys.readouterr().out)
+    assert completed["failed"][0]["url"] == run()["detailsUrl"]
+    assert completed["failed"][0]["log_error"] == "Watch deadline reached"
+    assert stalled == {"pr": 4, "deadline_expired": True}
 
 
 def test_deadline_prevents_another_poll(monkeypatch):

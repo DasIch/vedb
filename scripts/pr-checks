@@ -216,13 +216,19 @@ def monitor(numbers, watch, required=(), directory=REPORTS, timeout=7200):
     deadline = time.monotonic() + timeout
     while True:
         batch = []
-        for number in numbers:
+        for index, number in enumerate(numbers):
             try:
                 if time.monotonic() >= deadline:
                     raise DeadlineExpired
                 batch.append(snapshot(number, required, directory, deadline))
             except DeadlineExpired:
-                return 1 if any(pr.get("failed") for pr in batch + (previous or [])) else 8
+                # Preserve finished diagnostics even when a later lookup stalls.
+                for remaining in numbers[index:]:
+                    batch.append({"pr": remaining, "deadline_expired": True})
+                print(json.dumps(batch, separators=(",", ":")), flush=True)
+                if any("error" in pr for pr in batch):
+                    return 2
+                return 1 if any(pr.get("failed") for pr in batch + (previous or [])[index:]) else 8
             except (OSError, subprocess.SubprocessError, ValueError) as error:
                 message = getattr(error, "stderr", None) or str(error)
                 batch.append({"pr": number, "error": message.strip()[:300]})
