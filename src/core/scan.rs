@@ -9,8 +9,35 @@ pub(crate) enum Rows {
     ),
     Single(sql::Row),
     Constant(Box<sql::typed::Plan>),
+    Point(Box<Point>),
     Scan(Box<Scan>),
     Join(Box<join::Join>),
+}
+
+pub(crate) struct Point {
+    pub(super) heap: Arc<Mutex<Heap>>,
+    pub(super) database: DatabaseId,
+    pub(super) target: Option<update::Home>,
+    pub(super) fields: Vec<sql::Field>,
+    pub(super) plan: sql::typed::Plan,
+}
+
+impl Point {
+    pub(crate) fn pull(&mut self) -> Result<Option<sql::Row>, Diagnostic> {
+        let Some((id, slot)) = self.target.take() else {
+            return Ok(None);
+        };
+        let row = {
+            let mut heap = self.heap.lock().unwrap();
+            let page = heap
+                .pages
+                .pin(self.database, id, false)
+                .map_err(storage_error)?;
+            tuple::read(&page, slot, &self.fields).map_err(storage_error)?
+        };
+        // An old key retained by the index may no longer match.
+        self.plan.project(&row)
+    }
 }
 
 pub(crate) struct Scan {

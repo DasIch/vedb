@@ -232,7 +232,13 @@ fn unique_wait_recheck_after_split_and_promotion() {
         let result = sim
             .execute(next, &mut fresh, "select v from t where k=96".into())
             .unwrap();
-        assert!(indexed(result, winner).collect_rows().is_empty());
+        if end == "commit" {
+            assert!(result.is_point());
+            assert_eq!(result.collect_rows(), [winner]);
+        } else {
+            // The aborted insert and its replacement have distinct homes.
+            assert!(indexed(result, winner).collect_rows().is_empty());
+        }
         assert_eq!(
             sim.sql(next, &mut fresh, "select v from t where k+0=96"),
             [winner]

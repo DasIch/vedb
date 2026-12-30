@@ -22,6 +22,12 @@ pub(super) enum Bound {
     Update(update::Write),
     Insert(usize, buffer::Pin, tuple::Encoded),
     Join(Box<join::Logical>),
+    Point(
+        Relation,
+        Option<update::Home>,
+        Vec<sql::Field>,
+        sql::typed::Plan,
+    ),
     Scan(
         Relation,
         usize,
@@ -59,8 +65,8 @@ impl Heap {
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
         let owner = session.state.writer();
-        let mut resolve = |table: sql::Span, usage: Usage| {
-            let binding = self
+        let lookup = |heap: &Self, table: sql::Span, usage: Usage| {
+            let binding = heap
                 .resolve_relation(session, &query[table.clone()])
                 .map(|(_, b)| b)
                 .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
@@ -68,9 +74,13 @@ impl Heap {
             if binding.descriptor.starts_with("!@0/") {
                 return Err(error("42809", "not a table"));
             }
-            if !self.permits(session, &binding, usage) {
+            if !heap.permits(session, &binding, usage) {
                 return Err(access::denied("permission denied for table"));
             }
+            Ok(binding)
+        };
+        let mut resolve = |table, usage: Usage| {
+            let binding = lookup(self, table, usage)?;
             let ids = &self.tables[&binding.relation];
             let id = *ids.last().unwrap();
             let last = self
@@ -207,7 +217,7 @@ impl Heap {
             )?),
             Statement::Scan(Some(t), select) => {
                 let name = sql::relation_parts(&query[t.clone()]).1;
-                let (_, pages, last, binding) = resolve(t, Usage::Read)?;
+                let binding = lookup(self, t, Usage::Read)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.
                 for field in &mut fields {
@@ -217,7 +227,20 @@ impl Heap {
                     sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &fields,
                 )?;
-                Bound::Scan(binding.relation, pages, last, fields, plan)
+                let ids = &self.tables[&binding.relation];
+                if unique::constraint(&binding.descriptor) == Some(sql::Constraint::Primary)
+                    && let Some(column) = secondary::column(&fields)
+                    && let Some(key) = plan.point_key(column)
+                    && let Some(home) = self.secondary.point(ids, key)
+                {
+                    Bound::Point(binding.relation, home, fields, plan)
+                } else {
+                    let last = self
+                        .pages
+                        .pin(database, *ids.last().unwrap(), ids.len() > 1)
+                        .map_err(storage_error)?;
+                    Bound::Scan(binding.relation, ids.len(), last, fields, plan)
+                }
             }
             Statement::Update(t, update) => {
                 let (_, _, last, binding) = resolve(t, Usage::Update)?;

@@ -120,6 +120,7 @@ pub struct Stream<const N: usize> {
     binary: Vec<bool>,
     limit: usize,
     sent: usize,
+    scalar: Row,
     batch: Vec<Row>,
     pending: std::ops::Range<usize>,
     done: bool,
@@ -131,7 +132,8 @@ impl<const N: usize> Stream<N> {
             binary,
             limit: if limit == 0 { usize::MAX } else { limit },
             sent: 0,
-            batch: vec![vec![]; N],
+            scalar: Row::new(),
+            batch: Vec::new(),
             pending: 0..0,
             done: false,
         }
@@ -145,8 +147,14 @@ impl<const N: usize> Stream<N> {
             self.done = true;
             return Some(Step::Send((b's', vec![])));
         }
+        let buffer = if set.is_point() {
+            std::slice::from_mut(&mut self.scalar)
+        } else {
+            self.batch.resize_with(N, Row::new);
+            &mut self.batch[..]
+        };
         if self.pending.is_empty() {
-            let count = (N / set.fields.len().max(1))
+            let count = (buffer.len() / set.fields.len().max(1))
                 .max(1)
                 .min(self.limit - self.sent)
                 .min(if set.fields.iter().any(|f| f.ty.size() < 0) {
@@ -154,7 +162,7 @@ impl<const N: usize> Stream<N> {
                 } else {
                     N
                 });
-            self.pending = match set.pull_rows(&mut self.batch[..count]) {
+            self.pending = match set.pull_rows(&mut buffer[..count]) {
                 Ok(Some(n)) => 0..n,
                 Ok(None) => return Some(Step::Yield),
                 Err(error) => {
@@ -169,11 +177,7 @@ impl<const N: usize> Stream<N> {
         }
         if let Some(i) = self.pending.next() {
             self.sent += 1;
-            return Some(Step::Send(data_row(
-                &set.fields,
-                &self.batch[i],
-                &self.binary,
-            )));
+            return Some(Step::Send(data_row(&set.fields, &buffer[i], &self.binary)));
         }
         self.done = true;
         Some(Step::Send(if set.tag.is_empty() {
@@ -225,6 +229,23 @@ mod tests {
             assert!(fields.contains(&format!("C{code}\0")));
             assert_eq!(fields.split('\0').find(|s| s.starts_with('P')), position);
         }
+    }
+
+    #[test]
+    fn primary_point_stream_does_not_allocate_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = vedb::Database::open(dir.path()).unwrap();
+        db.execute("create table t(k int primary key)").unwrap();
+        db.execute("insert into t values(7)").unwrap();
+        let mut result = db.execute("select k from t where k=7").unwrap();
+        assert!(result.is_point());
+        let mut stream = Stream::<128>::new(vec![], 0);
+        assert_eq!(message(stream.next(&mut result).unwrap()), row("7"));
+        assert_eq!(
+            message(stream.next(&mut result).unwrap()),
+            (b'C', b"SELECT 1\0".to_vec())
+        );
+        assert_eq!(stream.batch.capacity(), 0);
     }
 
     #[test]
