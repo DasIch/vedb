@@ -630,6 +630,9 @@ async fn batched_update_returns_one_tag_and_one_outcome() {
     for extended in [false, true] {
         let mut writer = Client::connect(addr, extended).await;
         let mut observer = Client::connect(addr, false).await;
+        // A false conflict on an adjacent slot must fail this test before
+        // the writer can roll back and release its row grants.
+        assert_eq!(observer.query("set lock_timeout='1s'").await, "SET");
         assert_eq!(writer.query("begin").await, "BEGIN");
         assert_eq!(
             writer.query("update t set v=42 where v>=0").await,
