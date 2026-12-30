@@ -54,18 +54,21 @@ fn search_budget(strategy: Option<&str>, n: usize, ordered: bool) -> usize {
 fn benchmark_budgets_cover_every_supported_join_size() {
     // Root plus one or two prefixes per intermediate depth. Exact
     // search reserves every proper subset in the dense graph.
-    for (n, greedy, beam, exact) in [
-        (2, 4, 6, 6),
-        (3, 9, 15, 21),
-        (4, 16, 28, 60),
-        (5, 25, 45, 155),
-        (6, 36, 66, 378),
-        (7, 49, 91, 889),
-        (8, 64, 120, 2040),
+    // Ordered search can keep two alternatives per proper subset
+    // containing the required input, except for its singleton.
+    for (n, greedy, beam, exact, ordered) in [
+        (2, 4, 6, 6, 6),
+        (3, 9, 15, 21, 27),
+        (4, 16, 28, 60, 84),
+        (5, 25, 45, 155, 225),
+        (6, 36, 66, 378, 558),
+        (7, 49, 91, 889, 1323),
+        (8, 64, 120, 2040, 3048),
     ] {
         assert_eq!(search_budget(Some("greedy"), n, false), greedy);
         assert_eq!(search_budget(Some("beam"), n, false), beam);
         assert_eq!(search_budget(Some("exact"), n, false), exact);
+        assert_eq!(search_budget(Some("exact"), n, true), ordered);
         assert_eq!(search_budget(None, n, false), 512);
     }
 }
@@ -117,7 +120,8 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge], outer: Option<&OuterOrder
     let strategy = option_env!("VEDB_JOIN_BENCH");
     #[cfg(not(feature = "join-bench"))]
     let strategy = None;
-    let (plan, expansions) = graph.plan(search_budget(strategy, n, saving > 0));
+    let ordered = graph.useful_order();
+    let (plan, expansions) = graph.plan(search_budget(strategy, n, ordered.is_some()));
     let order = plan.expect("connected join of at most eight inputs").order;
     let mut estimates = vec![0; n + 1];
     let mut mask = 0;
@@ -127,7 +131,7 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge], outer: Option<&OuterOrder
     }
     estimates[n] = graph.rows[mask];
     Physical {
-        sort_outer: saving > 0 && graph.ordered == Some(order[0]),
+        sort_outer: ordered == Some(order[0]),
         order,
         expansions,
         estimates,

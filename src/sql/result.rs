@@ -277,13 +277,17 @@ fn resumed_spills_watch_the_current_execute() {
             .unwrap();
     }
     db.execute("commit").unwrap();
-    for query in [
-        "select v from t order by v",
-        "select v,count(*) from t group by v",
-        "select x.v,count(*) from t x join t y on x.v=y.v group by x.v",
-        "select pid,count(*) from pg_locks group by pid",
+    for (query, kib) in [
+        ("select v from t order by v", 128),
+        ("select v,count(*) from t group by v", 320),
+        (
+            "select x.v,count(*) from t x join t y on x.v=y.v group by x.v",
+            320,
+        ),
+        ("select pid,count(*) from pg_locks group by pid", 320),
     ] {
         let mut result = db.execute(query).unwrap();
+        assert_eq!(result.workspace_bytes(), kib * 1024, "{query}");
         result
             .observe(|_| {
                 Ok((0..129)

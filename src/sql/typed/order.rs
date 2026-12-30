@@ -249,6 +249,16 @@ mod tests {
     use hegel::{TestCase, generators as gs};
 
     #[test]
+    fn fixed_sort_checks_row_and_payload_limits_independently() {
+        let slots = PAYLOAD / size_of::<Scalar>();
+        assert!(Ordered::fits_fixed(1, slots));
+        assert!(!Ordered::fits_fixed(1, slots + 1));
+        assert!(Ordered::fits_fixed(MAX_ROWS, 1));
+        assert!(!Ordered::fits_fixed(MAX_ROWS + 1, 1));
+        assert!(!Ordered::fits_fixed(2, usize::MAX));
+    }
+
+    #[test]
     fn matching_prefix_pulls_exactly_the_limit() {
         let key = SortKey {
             slot: 0,
