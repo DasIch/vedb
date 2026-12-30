@@ -391,6 +391,16 @@ scans with no guaranteed ordering. The Rust permutation tests cover synthetic
 ordering requirements. When a sort would cost extra, beams of width two
 or greater retain a slot for the cheapest ordered prefix if one exists.
 
+The `outer sort` case uses two hot rows per input. The query projects the
+third input's value in descending order with LIMIT 9. Every scan order
+has the same scan cost, so preserving the third input as the outer loop
+saves the difference between sorting an estimated joined row (2N fields)
+and two input rows (four fields). Compare each server's result with PG18
+and measure Bind and Execute. The order and expansions on these lines
+come from replaying the graph in the probes. The Rust test
+`nested_loop_preserves_outer_order_and_limits_matches` checks the actual
+sort placement and workspace charge in a four-input query.
+
 The standalone probes also replay the skew case with a hypothetical
 ordered scan on the largest leaf. Charge one cost unit more for the
 final sort than the difference between the cheapest ordered and

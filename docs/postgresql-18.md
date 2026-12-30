@@ -530,9 +530,17 @@ Estimates ignore visibility, NULL frequency, skew and WHERE selectivity.
 The planner considers connected loop orders, charging 100 units per page
 and one per scanned row. Ties use FROM order. It uses dynamic programming
 through six inputs and deterministic beam search for seven or eight, with
-at most 512 candidate attempts. The executor retains one row per outer
-input and restarts inner scans at the original snapshot. Work can grow with
-the product of the input sizes. No output order is guaranteed.
+at most 512 candidate attempts. The executor restarts inner scans at the
+original snapshot. Work can grow with the product of the input sizes.
+Without ORDER BY, no output order is guaranteed.
+
+When all ORDER BY keys belong to a single input, the planner can sort
+that input first and preserve its order through the nested loop. This
+requires a single page of integer (int4) columns that fits the sort budget,
+same-type join keys, and no WHERE or grouping. The planner charges one
+unit per estimated scalar copied into the sort and compares sorting that
+outer input with sorting the wider joined rows. LIMIT still counts joined
+rows. Other plans sort the result when ordering is required.
 
 ## SQL schemas and search paths
 

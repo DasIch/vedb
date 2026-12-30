@@ -3346,3 +3346,40 @@ fn delete_conflict_and_invalid_tombstone() {
         "25006"
     );
 }
+
+#[test]
+fn nested_loop_preserves_outer_order_and_limits_matches() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for table in ["a", "b", "c", "d"] {
+        step(
+            &mut core,
+            &mut session,
+            &format!("create table {table}(k int,v int)"),
+        )
+        .unwrap();
+        for v in [1, 2] {
+            step(
+                &mut core,
+                &mut session,
+                &format!("insert into {table} values (0,{v})"),
+            )
+            .unwrap();
+        }
+    }
+    let from = "from a join b on a.k=b.k join c on a.k=c.k join d on a.k=d.k";
+    for (suffix, pushed) in [
+        ("order by c.v desc, c.k limit 9", true),
+        ("order by c.v desc, a.v limit 9", false),
+        ("where c.k=0 order by c.v desc limit 9", false),
+    ] {
+        let sql = format!("select c.v {from} {suffix}");
+        let result = step(&mut core, &mut session, &sql).unwrap();
+        let Rows::Join(join) = &result.rows else {
+            panic!("expected join")
+        };
+        assert_eq!(join.outer_sort.is_some(), pushed);
+        assert_eq!(result.workspace_bytes(), 128 * 1024);
+        assert_eq!(result.collect_rows(), [2, 2, 2, 2, 2, 2, 2, 2, 1]);
+    }
+}

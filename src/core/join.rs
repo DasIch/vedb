@@ -31,17 +31,21 @@ impl Source {
 }
 
 struct Physical {
+    sort_outer: bool,
     expansions: usize,
     order: Vec<usize>,
     estimates: Vec<u64>,
 }
 
 // Keep strategy selection out of the SQL interface and executor.
-fn search_budget(strategy: Option<&str>, n: usize) -> usize {
+fn search_budget(strategy: Option<&str>, n: usize, ordered: bool) -> usize {
     match strategy {
         Some("greedy") => n * n,
         Some("beam") => n + 2 * n * (n - 1),
-        Some("exact") => n * ((1 << n) - 1),
+        Some("exact") => {
+            let extra = if ordered { (1 << (n - 1)) - 2 } else { 0 };
+            n * ((1 << n) - 1 + extra)
+        }
         _ => 512,
     }
 }
@@ -59,14 +63,21 @@ fn benchmark_budgets_cover_every_supported_join_size() {
         (7, 49, 91, 889),
         (8, 64, 120, 2040),
     ] {
-        assert_eq!(search_budget(Some("greedy"), n), greedy);
-        assert_eq!(search_budget(Some("beam"), n), beam);
-        assert_eq!(search_budget(Some("exact"), n), exact);
-        assert_eq!(search_budget(None, n), 512);
+        assert_eq!(search_budget(Some("greedy"), n, false), greedy);
+        assert_eq!(search_budget(Some("beam"), n, false), beam);
+        assert_eq!(search_budget(Some("exact"), n, false), exact);
+        assert_eq!(search_budget(None, n, false), 512);
     }
 }
 
-fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
+struct OuterOrder {
+    source: usize,
+    offset: usize,
+    width: u64,
+    joined_width: u64,
+}
+
+fn search(inputs: &[Stats], keys: &[sql::typed::Edge], outer: Option<&OuterOrder>) -> Physical {
     let n = inputs.len();
     let mut adjacent = vec![0; n];
     for (i, key) in keys.iter().enumerate() {
@@ -86,6 +97,12 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
             product
         };
     }
+    // Price one unit per scalar moved into a sort. Subtract the cost
+    // common to both placements. Never pay extra to sort the outer.
+    let saving = outer.map_or(0, |o| {
+        let final_cost = rows[rows.len() - 1].saturating_mul(o.joined_width);
+        final_cost.saturating_sub(inputs[o.source].rows.saturating_mul(o.width))
+    });
     let graph = search::Graph {
         adjacent,
         rows,
@@ -93,14 +110,14 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
             .iter()
             .map(|s| s.pages.saturating_mul(100).saturating_add(s.rows))
             .collect(),
-        ordered: None,
-        sort_cost: 0,
+        ordered: outer.map(|o| o.source),
+        sort_cost: saving,
     };
     #[cfg(feature = "join-bench")]
     let strategy = option_env!("VEDB_JOIN_BENCH");
     #[cfg(not(feature = "join-bench"))]
     let strategy = None;
-    let (plan, expansions) = graph.plan(search_budget(strategy, n));
+    let (plan, expansions) = graph.plan(search_budget(strategy, n, saving > 0));
     let order = plan.expect("connected join of at most eight inputs").order;
     let mut estimates = vec![0; n + 1];
     let mut mask = 0;
@@ -110,6 +127,7 @@ fn search(inputs: &[Stats], keys: &[sql::typed::Edge]) -> Physical {
     }
     estimates[n] = graph.rows[mask];
     Physical {
+        sort_outer: saving > 0 && graph.ordered == Some(order[0]),
         order,
         expansions,
         estimates,
@@ -124,6 +142,44 @@ pub(super) struct Logical {
 }
 
 impl Logical {
+    // A nested loop preserves all keys of its outer input. Only push
+    // through infallible equality and never through filters or grouping.
+    fn outer_order(&self) -> Option<OuterOrder> {
+        if !self.plan.can_order_input()
+            || self.keys.iter().enumerate().any(|(i, edge)| {
+                self.sources[edge.parent].fields[edge.left].ty
+                    != self.sources[i + 1].fields[edge.right].ty
+            })
+        {
+            return None;
+        }
+        let joined_width = self.sources.iter().map(|s| s.fields.len() as u64).sum();
+        let mut offset = 0;
+        for (source, input) in self.sources.iter().enumerate() {
+            let width = input.fields.len();
+            if self
+                .plan
+                .order
+                .iter()
+                .all(|key| (offset..offset + width).contains(&key.slot))
+            {
+                // A frozen one-page input bounds even unmatched rows.
+                // Keep the entire sort in the existing in-memory allowance.
+                return (input.pages == 1
+                    && input.fields.iter().all(|f| f.ty == sql::Type::Int4)
+                    && sql::typed::Ordered::fits_fixed(input.last_count, width))
+                .then_some(OuterOrder {
+                    source,
+                    offset,
+                    width: width as u64,
+                    joined_width,
+                });
+            }
+            offset += width;
+        }
+        None
+    }
+
     pub(super) fn open(
         self,
         core: &Core,
@@ -131,10 +187,25 @@ impl Logical {
         snapshot: Option<Arc<Snapshot>>,
     ) -> Join {
         let n = self.sources.len();
+        let outer = self.outer_order();
         let physical = search(
             &self.sources.iter().map(Source::stats).collect::<Vec<_>>(),
             &self.keys,
+            outer.as_ref(),
         );
+        let outer_sort = outer.filter(|_| physical.sort_outer).map(|o| {
+            let keys: Vec<_> = self
+                .plan
+                .order
+                .iter()
+                .map(|k| sql::typed::SortKey {
+                    slot: k.slot - o.offset,
+                    ..*k
+                })
+                .collect();
+            // LIMIT counts joined rows, including duplicate matches.
+            (sql::typed::Ordered::new(&keys, &[], usize::MAX), keys)
+        });
         let names = self.sources.iter().map(|s| s.name.clone()).collect();
         let scans = self
             .sources
@@ -155,6 +226,7 @@ impl Logical {
             })
             .collect();
         Join {
+            outer_sort,
             physical,
             names,
             scans,
@@ -170,6 +242,7 @@ impl Logical {
 }
 
 pub(crate) struct Join {
+    pub(crate) outer_sort: Option<(sql::typed::Ordered, Vec<sql::typed::SortKey>)>,
     physical: Physical,
     names: Vec<String>,
     scans: Vec<Scan>,
@@ -206,7 +279,14 @@ impl Join {
             return Ok(Some(1));
         }
         let next = order[self.depth];
-        let Some(n) = self.scans[next].pull_page(&mut buffer[..1])? else {
+        let scan = &mut self.scans[next];
+        let step = match &mut self.outer_sort {
+            Some((sort, keys)) if self.depth == 0 => {
+                sort.pull(keys, &mut buffer[..1], |dest| scan.pull_page(dest))
+            }
+            _ => scan.pull_page(&mut buffer[..1]),
+        }?;
+        let Some(n) = step else {
             return Ok(None);
         };
         if n == 0 {

@@ -916,6 +916,10 @@ impl Plan {
         })
     }
 
+    pub(crate) fn can_order_input(&self) -> bool {
+        !self.order.is_empty() && self.limit != 0 && self.groups.is_none() && self.filter.is_none()
+    }
+
     pub(crate) fn ordering(&self) -> Vec<SortKey> {
         if self.groups.is_some() {
             return self.order.clone();

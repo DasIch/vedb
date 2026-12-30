@@ -50,11 +50,11 @@ impl ResultSet {
         self.relations == current.relations
     }
 
-    pub(crate) fn set_order(&mut self, plan: &Plan) {
+    pub(crate) fn set_order(&mut self, plan: &Plan, provided: &[SortKey]) {
         self.ordering = plan.ordering();
         if !plan.order.is_empty() || plan.limit != usize::MAX {
             self.ordered = Some(Box::new((
-                Ordered::new(&plan.order, &[], plan.limit),
+                Ordered::new(&plan.order, provided, plan.limit),
                 plan.order.clone(),
             )));
         }
@@ -82,7 +82,13 @@ impl ResultSet {
         let groups = match &self.rows {
             Rows::Scan(scan) => scan.plan.as_ref().map_or(0, Plan::group_bytes),
             Rows::View(_, plan, _) => plan.group_bytes(),
-            Rows::Join(join) => join.plan.group_bytes(),
+            Rows::Join(join) => {
+                join.plan.group_bytes()
+                    + join
+                        .outer_sort
+                        .as_ref()
+                        .map_or(0, |(sort, _)| sort.sort_bytes())
+            }
             _ => 0,
         };
         groups + self.ordered.as_ref().map_or(0, |o| o.0.sort_bytes())
