@@ -39,6 +39,10 @@ fn secondary_activation_requires_matching_ack_and_wal_reservation() {
         assert!(!leader.activate().unwrap());
     }
     assert!(leader.compatible(&response));
+    // Remote acknowledgments cannot substitute for local opt-in.
+    leader.rollout.index_requested = false;
+    assert!(!leader.activate().unwrap());
+    leader.rollout.index_requested = true;
     let needed = OVERHEAD + crate::core::redo::ACTIVATE_INDEX.len() as u64;
     leader.node.journal.remaining = Some(needed - 1);
     assert!(!leader.activate().unwrap());

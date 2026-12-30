@@ -246,7 +246,14 @@ impl<W: Wal> Replica<W> {
                 continue;
             }
             let Some(mut request) = self.pending.take() else {
+                #[cfg(test)]
+                let before = self.node.voter.next_index();
                 if self.activate()? {
+                    #[cfg(test)]
+                    assert!(
+                        self.node.voter.next_index() > before,
+                        "activation made no progress"
+                    );
                     continue;
                 }
                 // A new leader appends a term barrier. Require the entire
