@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -z ${CI:-} ]]; then
+    if [[ -z ${VEDB_COMPUTE_SLOT:-} ]]; then
+        exec ./scripts/with-resources build ./scripts/with-sccache ./scripts/check "$@"
+    fi
     export PATH="$PWD/target/tools/bin:$PWD/.venv/bin:$PATH"
 fi
 export PYTHONDONTWRITEBYTECODE=1

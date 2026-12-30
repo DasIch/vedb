@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -75,6 +76,9 @@ def benchmark(args, revision, profile, link_arg):
 
 
 def main():
+    if not os.environ.get("CI") and os.environ.get("VEDB_COMPUTE_SLOT") != "timing":
+        os.execv(ROOT / "scripts/with-resources",
+                 ["with-resources", "timing", sys.executable, __file__, *sys.argv[1:]])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default="HEAD")
     parser.add_argument("--profile", choices=PROFILES, action="append",

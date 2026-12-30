@@ -150,3 +150,30 @@ def test_finish_actionable_criteria_alongside_a_blocker():
     data = tracked(criteria, completion_plan="Test restart while awaiting ADR")
     assert data["batches"] == [[1]]
     assert data["progress"][1]["acceptance_blockers"] == ["restore — ADR pending"]
+
+
+def test_shared_paths_schedule_owners_before_followers():
+    issues = [issue(78), issue(87), issue(107), issue(110), issue(111)]
+    areas = {"78": ["src/locks"], "87": ["src/core/bind.rs"],
+             "107": ["src/core/bind.rs"], "110": ["src/locks/graph.rs", "src/core/bind.rs"],
+             "111": ["src/locks.rs"]}
+    data = plan(issues, areas=areas)
+    assert data["batches"] == [[78, 87, 111], [107], [110]]
+    assert data["overlaps"][0] == dict(issues=[78, 110], paths=["src/locks/graph.rs"])
+    active = plan(issues, [pull(260, "Closes #78")], areas=areas, active=[107])
+    assert active["batches"] == [[111]]
+    assert active["progress"][110]["waiting_for"] == [78, 107]
+    assert active["progress"][87]["status"] == "queued"
+    assert active["unblocked"] == [78, 87, 107, 110, 111]
+
+
+def test_active_work_reserves_declared_relationships_too():
+    data = plan([issue(1, shared="#2."), issue(2, shared="#1.")], active=[2])
+    assert not data["batches"]
+    assert data["progress"][1]["waiting_for"] == [2]
+
+
+@pytest.mark.parametrize("areas", [[], {"1": "src"}, {"1": ["../src"]}, {"1": ["/src"]}])
+def test_bad_area_input(areas):
+    with pytest.raises(ValueError):
+        plan([issue(1)], areas=areas)

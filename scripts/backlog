@@ -2,6 +2,7 @@
 """Plan parallel VEDB work from GitHub issue relationships."""
 import argparse
 from graphlib import CycleError, TopologicalSorter
+from itertools import combinations
 import json
 from pathlib import Path
 import re
@@ -109,7 +110,31 @@ def progress(opened, pulls, evidence, main, warnings):
     return rows
 
 
-def plan(issues, pulls=(), evidence=None, main=None):
+def implementation_overlaps(areas, opened):
+    """Match repository paths by component, including directory ownership."""
+    if not isinstance(areas, dict):
+        raise ValueError("Implementation areas must be an object keyed by issue number")
+    scopes = {}
+    for number, paths in areas.items():
+        if not re.fullmatch(r"[1-9]\d*", str(number)) or not isinstance(paths, list):
+            raise ValueError(f"Invalid implementation areas for #{number}")
+        scope = set()
+        for name in paths:
+            if (not isinstance(name, str) or not name.strip() or Path(name).is_absolute()
+                    or not Path(name).parts or ".." in Path(name).parts):
+                raise ValueError(f"Invalid implementation area for #{number}")
+            scope.add(Path(name))
+        if int(number) in opened:
+            scopes[int(number)] = scope
+    for a, b in combinations(sorted(scopes), 2):
+        matches = {str(x if x.is_relative_to(y) else y)
+                   for x in scopes[a] for y in scopes[b]
+                   if x.is_relative_to(y) or y.is_relative_to(x)}
+        if matches:
+            yield dict(issues=[a, b], paths=sorted(matches))
+
+
+def plan(issues, pulls=(), evidence=None, main=None, areas=None, active=()):
     known = {i["number"]: i for i in issues}
     opened = {n: i for n, i in sorted(known.items()) if i["state"].lower() == "open"}
     warnings, invalid = [], set()
@@ -148,13 +173,20 @@ def plan(issues, pulls=(), evidence=None, main=None):
                 missing, peer = (b, a) if a not in edges[b] else (a, b)
                 warnings.append(f"#{missing} missing reciprocal {label} link to #{peer}")
 
+    overlaps = list(implementation_overlaps({} if areas is None else areas, opened))
+    for overlap in overlaps:
+        a, b = overlap["issues"]
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+
     batches = []
     ready = [n for n in opened if not blockers[n] and n not in invalid]
     rows = progress(opened, pulls, evidence or {}, main, warnings)
+    active = set(active) | {n for n, row in rows.items() if row["open_prs"]}
     for n, row in rows.items():
         if n not in ready:
             row["status"] = "unresolved" if n in invalid else "blocked"
-        elif row["open_prs"]:
+        elif n in active:
             row["status"] = "in progress"
         elif row["passed"] and not row["outstanding"]:
             row["status"] = "closure candidate"
@@ -172,6 +204,10 @@ def plan(issues, pulls=(), evidence=None, main=None):
             row["status"] = "ready"
         if row["status"] not in ("ready", "partially implemented"):
             continue
+        if busy := neighbors[n] & active:
+            row["status"] = "queued"
+            row["waiting_for"] = sorted(busy)
+            continue
         for batch in batches:
             if neighbors[n].isdisjoint(batch):
                 batch.append(n)
@@ -180,7 +216,7 @@ def plan(issues, pulls=(), evidence=None, main=None):
             batches.append([n])
     return dict(progress=rows, main=main, titles={n: i["title"] for n, i in opened.items()}, unblocked=ready,
                 blockers={n: sorted(refs) for n, refs in blockers.items() if refs},
-                unresolved=sorted(invalid), relationships=pairs, batches=batches, warnings=warnings)
+                overlaps=overlaps, unresolved=sorted(invalid), relationships=pairs, batches=batches, warnings=warnings)
 
 
 def report(data):
@@ -191,6 +227,8 @@ def report(data):
     print("Main", data["main"])
     for n, row in data["progress"].items():
         print(f"  #{n} {data['titles'][n]} [{row['status']}]")
+        if row.get("waiting_for"):
+            print("    Waiting for", numbers(row["waiting_for"]))
         for pr in row["open_prs"]:
             print(f"    Open #{pr['number']} {pr['scope']}")
         if row["merged_prs"]:
@@ -208,6 +246,8 @@ def report(data):
             print("    Outstanding", row["outstanding"])
         if row["passed"]:
             print("    Passed", row["passed"])
+    for overlap in data["overlaps"]:
+        print("Shared areas", numbers(overlap["issues"]), ", ".join(overlap["paths"]))
     for index, batch in enumerate(data["batches"], 1):
         print(f"Suggested batch {index}  {numbers(batch)}")
     for n, refs in data["blockers"].items():
@@ -223,11 +263,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit the plan as JSON")
     parser.add_argument("--evidence", type=Path, help="acceptance notes JSON (see parallel-work skill)")
+    parser.add_argument("--areas", type=Path, help="JSON map of issue numbers to shared paths")
+    parser.add_argument("--active", type=int, action="append", default=[],
+                        help="Reserve an in-flight issue before its PR opens. Repeat as needed.")
     args = parser.parse_args()
     notes = args.evidence
+    common = Path(subprocess.check_output(["git", "rev-parse", "--git-common-dir"], text=True).strip())
     if notes is None:
-        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], text=True).strip()
-        notes = Path(common) / "backlog-evidence.json"
+        notes = common / "backlog-evidence.json"
+    scopes = args.areas or common / "backlog-areas.json"
+    areas = json.loads(scopes.read_text()) if args.areas or scopes.exists() else {}
     evidence = json.loads(notes.read_text()) if args.evidence or notes.exists() else {}
     if not isinstance(evidence, dict):
         parser.error("evidence must be an object keyed by issue number")
@@ -235,7 +280,7 @@ if __name__ == "__main__":
                                     "--jq", ".sha"], text=True).strip()
     issues = fetch("issues", "select(.pull_request == null) | {number,title,state,body,updated_at}")
     pulls = fetch("pulls", 'select(.base.ref == "main") | {number,title,state,body,merged_at}')
-    data = plan(issues, pulls, evidence, main)
+    data = plan(issues, pulls, evidence, main, areas, args.active)
     if args.json:
         print(json.dumps(data))
     else:

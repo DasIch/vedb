@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Start a local check independently of its terminal and retrieve its result."""
+import argparse
+import hashlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+JOBS = ROOT / "target/verification"
+
+
+def write(path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def snapshot():
+    """Identify both committed and uncommitted inputs without publishing them."""
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    paths = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
+                                     "--exclude-standard"]).split(b"\0")
+    digest = hashlib.sha256()
+    for name in sorted(filter(None, paths)):
+        path = Path(os.fsdecode(name))
+        digest.update(name + b"\0")
+        if path.is_file():
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return dict(head=head, snapshot=digest.hexdigest())
+
+
+def start(args):
+    command = ["./scripts/check", args.check, *args.options]
+    key = args.check
+    if args.slot:
+        if args.check != "mutations" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", args.slot):
+            raise SystemExit("Use --slot NAME before mutations to isolate an experiment")
+        key += "-" + args.slot
+        command.extend(["--slot", args.slot])
+    if any(opt.startswith("--slot") for opt in args.options):
+        raise SystemExit("Put --slot before mutations")
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with (JOBS / (key + ".lock")).open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            raise SystemExit(f"Already running. Use ./scripts/verify wait {lock.read().strip()}")
+        job = JOBS / secrets.token_hex(8)
+        job.mkdir()
+        lock.truncate(0)
+        lock.write(job.name + "\n")
+        lock.flush()
+        env = os.environ.copy()
+        env.setdefault("HEGEL_SEED", "42" if args.check == "mutations" else str(secrets.randbits(32)))
+        write(job / "request.json", dict(command=command, **snapshot(), slot=key,
+                                         seed=env["HEGEL_SEED"], started=time.time()))
+        # The detached supervisor inherits the locked descriptor and owns the
+        # result. Losing a worker terminal or a waiting client cannot cancel it.
+        with (job / "output.log").open("w") as log:
+            subprocess.Popen([sys.executable, __file__, "_run", job.name],
+                             env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             pass_fds=(lock.fileno(),), start_new_session=True)
+        print(job.name)
+
+
+def inspect(args):
+    if not re.fullmatch("[0-9a-f]{16}", args.id):
+        raise SystemExit("Expected the run ID printed by start")
+    job = JOBS / args.id
+    if not (job / "request.json").exists():
+        raise SystemExit("No such verification run")
+    request = json.loads((job / "request.json").read_text())
+    deadline = time.monotonic() + args.timeout
+    result = job / "result.json"
+    with (JOBS / (request["slot"] + ".lock")).open() as lock:
+        while True:
+            busy = False
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.seek(0)
+                busy = lock.read().strip() == job.name
+            if result.exists():
+                outcome = json.loads(result.read_text())
+                break
+            if not busy:
+                outcome = dict(state="interrupted", exit=1)
+                break
+            if args.action == "status" or time.monotonic() >= deadline:
+                outcome = dict(state="running", exit=8)
+                break
+            time.sleep(0.25)
+    print(json.dumps(dict(**request, **outcome, log=str(job / "output.log"))))
+    return outcome["exit"]
+
+
+def main():
+    os.chdir(ROOT)
+    if sys.argv[1:2] == ["_run"]:
+        job = JOBS / sys.argv[2]
+        request = json.loads((job / "request.json").read_text())
+        code = subprocess.call(request["command"])
+        changed = any(request[k] != value for k, value in snapshot().items())
+        write(job / "result.json", dict(state="finished", changed=changed,
+                                        exit=code if code >= 0 else 128 - code, finished=time.time()))
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    launch = actions.add_parser("start")
+    launch.add_argument("--slot")
+    launch.add_argument("check", choices=["quality", "test", "visibility", "differential",
+                                         "coverage", "mutations", "pressure", "all"])
+    launch.add_argument("options", nargs=argparse.REMAINDER)
+    for name in ("wait", "status"):
+        watch = actions.add_parser(name)
+        watch.add_argument("id")
+        watch.add_argument("--timeout", type=int, default=7200)
+    args = parser.parse_args()
+    return start(args) if args.action == "start" else inspect(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

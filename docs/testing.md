@@ -125,7 +125,11 @@ Start with `./scripts/doctor --bootstrap --check mutations` in a new
 worktree. Run the first sample when the changed Rust code compiles. Keep
 implementing or reviewing while it runs. The runner takes a private
 snapshot of tracked and non-ignored untracked files. Rerun after edits.
-Only one mutation run uses a worktree's build cache at a time. Set
+For runs spanning agent handoffs, use the [verification supervisor](environment.md#keep-checks-running-across-handoffs).
+One campaign owns each build directory. Use `--slot NAME` for concurrent
+local experiments. Each slot under `target/mutations/slots/NAME/` has
+its own lock, build artifacts and report tree. Default paths stay unchanged.
+Set
 `--timeout SECONDS` to change the two-hour campaign deadline. Discovery
 and Git commands have separate two-minute deadlines.
 
@@ -152,15 +156,21 @@ the seed, counts, elapsed seconds and complete results. The adjacent
 
 ### Test order and fault controls
 
-The baseline runs library and binary tests and the startup integration
-test. For each mutant, [the Cargo adapter](../scripts/mutation-cargo)
-looks for the pinned tool's change marker. Known modules run matching
-component tests first. An assertion failure can end that trial. Passing,
-empty and unmapped selections go through the full baseline selection,
-including the WAL recycling simulation. The adapter leaves compile
-commands untouched. Use `--broad` for a control with the original order.
-The mutation job tests the adapter against a small Rust crate with a
-focused failure, a fallback failure and a surviving mutation.
+The baseline covers library and binary tests and startup integration.
+A local quick sample uses `recycling_smoke` for WAL recycling. This
+16-row version runs both commit and rollback through multiple rotations,
+reopens the surviving pair and checks visibility before and after election.
+The 100-row `recycled_batches` stress case remains in ordinary Rust tests,
+CI baselines, exhaustive campaigns, replay and `--broad` controls.
+
+For each mutation the [Cargo adapter](../scripts/mutation-cargo) runs
+matching component tests first. An assertion failure can end that trial.
+If the selection passes, is empty or has no mapping, the adapter runs
+the broader suite with the short simulation. Every surviving mutant then
+runs the long simulation as well. The same filter excludes and selects
+the long test. Historical sources without the short simulation use the
+original fallback. Compile commands are unchanged. Use `--broad` to
+compare against the original test order.
 
 Keep fast algorithm and encoding tests close to the module. Exercise
 protocol transitions with deterministic simulations, then run the

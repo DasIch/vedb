@@ -164,7 +164,9 @@ def run(args, work, temp):
     print(f"HEGEL_SEED={seed} HEGEL_TEST_CASES={cases}", flush=True)
     env.update(HEGEL_SEED=seed, HEGEL_TEST_CASES=cases)
     if not ci:
-        env["CARGO_TARGET_DIR"] = str(OUT.parent / "mutation-build")
+        build = OUT.parent / "mutation-build" if not args.slot else OUT / "build"
+        env.update(CARGO_TARGET_DIR=str(build), CARGO_BUILD_BUILD_DIR=str(build))
+    env["VEDB_QUICK_BASELINE"] = "1" if args.mode == "quick" and not args.all else "0"
     if not args.broad:
         env.update(CARGO=str(ROOT / "scripts/mutation-cargo"), VEDB_REAL_CARGO=shutil.which("cargo"))
     # --in-place is confined to disposable jobs and private local snapshots.
@@ -231,7 +233,11 @@ def run(args, work, temp):
 
 
 def main():
+    global OUT
     os.chdir(ROOT)
+    if not os.environ.get("CI") and not os.environ.get("VEDB_COMPUTE_SLOT"):
+        os.execv("./scripts/with-resources", ["with-resources", "build",
+                 "./scripts/with-sccache", "./scripts/mutations", *sys.argv[1:]])
     if not os.environ.get("CI"):
         os.environ["PATH"] = f"{ROOT}/target/tools/bin:{ROOT}/.venv/bin:" + os.environ["PATH"]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -244,7 +250,12 @@ def main():
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--timeout", type=int, default=7200, help="Mutation campaign deadline in seconds")
     parser.add_argument("--broad", action="store_true", help="Use the original test order")
+    parser.add_argument("--slot", help="Isolate local build, lock and results under a named slot")
     args = parser.parse_args()
+    if args.slot is not None:
+        if os.environ.get("CI") or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", args.slot):
+            parser.error("Use a local alphanumeric slot name with optional - or _")
+        OUT = OUT / "slots" / args.slot
     if args.timeout < 1 or args.limit < 1 or (args.mode == "replay") != bool(args.report):
         parser.error("Use positive limits and supply --report only for replay")
     if not shutil.which("cargo-mutants"):

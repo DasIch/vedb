@@ -56,7 +56,7 @@ def bootstrap(groups):
             packages.append("protoc-wheel-0==21.11")
         subprocess.run([python, "-m", "pip", "install", *packages], check=True)
     if "mutations" in groups and not mutant_installed():
-        subprocess.run(["cargo", "install", "--locked", "--root", "target/tools",
+        subprocess.run(["./scripts/with-sccache", "cargo", "install", "--locked", "--root", "target/tools",
                         "--version", mutant_version(), "cargo-mutants"], check=True)
     if "visibility" in groups:
         subprocess.run(["./scripts/with-sccache", "cargo", "build", "--locked"], check=True)
@@ -116,6 +116,9 @@ def main():
     os.environ["PATH"] = os.pathsep.join([str(ROOT / "target/tools/bin"),
                                           str(ROOT / ".venv/bin"), os.environ["PATH"]])
     if args.bootstrap:
+        if not os.environ.get("CI") and not os.environ.get("VEDB_COMPUTE_SLOT"):
+            os.execv("./scripts/with-resources", ["with-resources", "build", sys.executable,
+                                                 str(ROOT / "scripts/doctor"), *sys.argv[1:]])
         bootstrap(groups)
     failed = False
     for name, result, remedy in checks(groups):
