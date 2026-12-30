@@ -791,18 +791,20 @@ impl Plan {
         let Bound::Binary(op, left, right) = self.filter.as_ref()? else {
             return None;
         };
-        let (Bound::Slot(i), Bound::Literal(Scalar::Integer(n))) = (&**left, &**right) else {
-            return None;
+        let (i, n, literal_first) = match (&**left, &**right) {
+            (Bound::Slot(i), Bound::Literal(Scalar::Integer(n))) => (i, *n, false),
+            (Bound::Literal(Scalar::Integer(n)), Bound::Slot(i)) => (i, *n, true),
+            _ => return None,
         };
         if *i != column {
             return None;
         }
-        Some(match op {
-            Op::Eq => *n..=*n,
-            Op::Ge => *n..=i64::MAX,
-            Op::Gt => n.checked_add(1)?..=i64::MAX,
-            Op::Le => i64::MIN..=*n,
-            Op::Lt => i64::MIN..=n.checked_sub(1)?,
+        Some(match (op, literal_first) {
+            (Op::Eq, _) => n..=n,
+            (Op::Ge, false) | (Op::Le, true) => n..=i64::MAX,
+            (Op::Gt, false) | (Op::Lt, true) => n.checked_add(1)?..=i64::MAX,
+            (Op::Le, false) | (Op::Ge, true) => i64::MIN..=n,
+            (Op::Lt, false) | (Op::Gt, true) => i64::MIN..=n.checked_sub(1)?,
             _ => return None,
         })
     }

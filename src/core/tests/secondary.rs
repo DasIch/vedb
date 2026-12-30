@@ -39,7 +39,11 @@ fn check_key_change(full: bool) {
         if full {
             core.heap.lock().unwrap().secondary.fill_budget(100);
         }
-        let query = "select id from t where k>=46";
+        let query = if full {
+            "select id from t where 46<=k"
+        } else {
+            "select id from t where k>=46"
+        };
         let heap = "select id from t where k+0>=46";
         let old = indexed(step(&mut core, &mut a, query).unwrap(), 92);
         let old_heap = step(&mut core, &mut a, heap).unwrap();
@@ -223,5 +227,42 @@ fn secondary_saturated_range_tracks_unread_deletion_through_recovery() {
                 .collect_rows()
                 .is_empty()
         );
+    }
+}
+
+#[hegel::test]
+fn secondary_literal_first_comparisons(tc: TestCase) {
+    let n = tc.draw(gs::integers::<i32>().min_value(1).max_value(i32::MAX - 1));
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table t(k int,id int)").unwrap();
+    // A leading NULL makes even a lower-tail range skip at least one slot.
+    step(&mut core, &mut session, "insert into t values(null,0)").unwrap();
+    for (i, k) in [n - 1, n, n, n + 1].into_iter().enumerate() {
+        step(
+            &mut core,
+            &mut session,
+            &format!("insert into t values({k},{})", i + 1),
+        )
+        .unwrap();
+    }
+    for (op, expected) in [
+        ("=", &[2, 3][..]),
+        ("<", &[4]),
+        ("<=", &[2, 3, 4]),
+        (">", &[1]),
+        (">=", &[1, 2, 3]),
+    ] {
+        let sql = format!("select id from t where {n}{op}k");
+        let set = indexed(step(&mut core, &mut session, &sql).unwrap(), expected[0]);
+        let Rows::Scan(scan) = &set.rows else {
+            unreachable!()
+        };
+        let candidates = scan.candidates.as_ref().unwrap();
+        assert_eq!(
+            candidates.iter().filter(|&&slot| slot).count(),
+            expected.len()
+        );
+        assert_eq!(set.collect_rows(), expected[1..]);
     }
 }
