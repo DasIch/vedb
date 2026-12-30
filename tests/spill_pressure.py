@@ -40,11 +40,21 @@ def populate(conn):
 
 
 def result(conn, query, grouped):
-    response = conn.exec_(query)
+    # Keep the wide wire result for backpressure, but avoid materializing
+    # both servers' 24 copies of each key in the constrained client.
+    conn.send_query(query)
+    conn.set_single_row_mode()
+    rows = []
+    for _ in range(256 if grouped else 512):
+        row = conn.get_result()
+        assert row.status == pq.ExecStatus.SINGLE_TUPLE, row.error_message
+        key = row.get_value(0, 0)
+        assert all(row.get_value(0, i) == key for i in range(1, 24))
+        rows.append((key, *(row.get_value(0, i) for i in range(24, row.nfields))))
+    response = conn.get_result()
     assert response.status == pq.ExecStatus.TUPLES_OK, response.error_message
-    *metadata, rows = observe(response)
-    assert len(rows) == (256 if grouped else 512)
-    return metadata, Counter(map(tuple, rows)) if grouped else rows
+    assert response.ntuples == 0 and conn.get_result() is None
+    return observe(response), Counter(rows) if grouped else rows
 
 
 def pressure(process, reader, writer, blocker, waiter, query):

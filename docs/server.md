@@ -171,6 +171,10 @@ behind. Heartbeats and retries continue.
   process-wide 64 MiB pool before opening anonymous files in the system
   temporary directory. Exhaustion returns `53100`. Reaching EOF or
   dropping the portal releases the files and credits.
+  If a sort or group directory, spill buffer or merge row fails a checked
+  allocation, the statement returns `53200`. An unfinished run releases
+  its disk credits immediately. These checks cover selected workspace
+  allocations. The process can still run out of memory elsewhere.
   Allow separate space for filesystem overhead and recovery. These credits
   do not measure free space or reserve blocks on the underlying volume.
 - The engine estimates four times projected journal bytes plus 512 bytes

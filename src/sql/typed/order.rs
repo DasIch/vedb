@@ -110,6 +110,10 @@ pub(super) use spill::Runs;
 // Leave space for the row directory, run metadata and one codec buffer.
 const PAYLOAD: usize = 80 * 1024;
 
+pub(super) fn allocation_error(_: std::collections::TryReserveError) -> Diagnostic {
+    error("53200", "could not allocate query workspace")
+}
+
 fn row_bytes(row: &Row) -> usize {
     row.capacity() * size_of::<Scalar>()
         + row
@@ -205,7 +209,7 @@ impl Ordered {
                         }
                         *free -= bytes;
                         if rows.is_empty() {
-                            rows.reserve_exact(MAX_ROWS);
+                            rows.try_reserve_exact(MAX_ROWS).map_err(allocation_error)?;
                         }
                         rows.push(std::mem::take(row));
                     }

@@ -68,12 +68,12 @@ impl Runs {
     ) -> Result<(), Diagnostic> {
         rows.sort_unstable_by(|a, b| compare(keys, a, b));
         rows.truncate(limit);
-        self.write_sorted(rows.drain(..))
+        self.write_sorted(rows.drain(..).map(Ok))
     }
 
     pub(in super::super) fn write_sorted(
         &mut self,
-        rows: impl ExactSizeIterator<Item = Row>,
+        rows: impl ExactSizeIterator<Item = Result<Row, Diagnostic>>,
     ) -> Result<(), Diagnostic> {
         self.check_cancel()?;
         if self.runs.len() == MAX_RUNS {
@@ -84,16 +84,20 @@ impl Runs {
             .clone()
             .try_acquire_many_owned(MAX_BYTES as u32)
             .map_err(|_| error("53100", "query temporary disk credits exhausted"))?;
+        self.runs.try_reserve(1).map_err(allocation_error)?;
+        self.scratch.clear();
+        self.scratch
+            .try_reserve_exact(MAX_RECORD)
+            .map_err(allocation_error)?;
         let mut file = tempfile::tempfile().map_err(io_error)?;
         let mut remaining = MAX_BYTES;
-        self.scratch.clear();
-        self.scratch.reserve_exact(MAX_RECORD);
         let count = rows.len();
         // Keep one head per run. Reserve for the widest row of each
         // run, even when it is not the first one.
         let mut widest = 0;
         for row in rows {
             self.check_cancel()?;
+            let row = row?;
             let record = &mut self.scratch;
             widest = widest.max(row_bytes(&row));
             if self.head_bytes + widest > PAYLOAD {
@@ -105,8 +109,8 @@ impl Runs {
                 .ok_or_else(|| error("54000", "spill exceeds run size"))?;
             file.write_all(record).map_err(io_error)?;
         }
-        self.head_bytes += widest;
         file.rewind().map_err(io_error)?;
+        self.head_bytes += widest;
         self.runs.push(Run {
             file,
             _credit: credit,
@@ -195,7 +199,8 @@ fn read(file: &mut File, scratch: &mut Vec<u8>) -> Result<Row, Diagnostic> {
         return Err(invalid());
     }
     let mut data = mut_data;
-    let mut row = Vec::with_capacity(count);
+    let mut row = Vec::new();
+    row.try_reserve_exact(count).map_err(allocation_error)?;
     for _ in 0..count {
         let [tag, lo, hi, rest @ ..] = data else {
             return Err(invalid());
@@ -211,8 +216,18 @@ fn read(file: &mut File, scratch: &mut Vec<u8>) -> Result<Row, Diagnostic> {
             3 => Scalar::decode_numeric(field).ok_or_else(invalid)?,
             4 => Scalar::decode_timestamp(Type::Timestamp, field).ok_or_else(invalid)?,
             5 => Scalar::decode_timestamp(Type::Timestamptz, field).ok_or_else(invalid)?,
-            6 => Scalar::Text(String::from_utf8(field.to_vec()).map_err(|_| invalid())?),
-            7 => Scalar::Bytea(field.to_vec()),
+            6 | 7 => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(field.len())
+                    .map_err(allocation_error)?;
+                bytes.extend_from_slice(field);
+                if *tag == 6 {
+                    Scalar::Text(String::from_utf8(bytes).map_err(|_| invalid())?)
+                } else {
+                    Scalar::Bytea(bytes)
+                }
+            }
             _ => return Err(invalid()),
         });
     }
@@ -286,7 +301,7 @@ fn cancel_after_first_record_discards_only_unfinished_run() {
         cancel: Some(signal),
         ..Runs::default()
     };
-    runs.write_sorted([vec![Scalar::Integer(1)]].into_iter())
+    runs.write_sorted([Ok(vec![Scalar::Integer(1)])].into_iter())
         .unwrap();
     let rows = (0..3).map(|i| {
         assert_eq!(pool.available_permits(), 0);
@@ -294,7 +309,7 @@ fn cancel_after_first_record_discards_only_unfinished_run() {
             sender.send_replace(true);
         }
         assert!(i < 2, "read past the cancellation boundary");
-        vec![Scalar::Integer(i.into())]
+        Ok(vec![Scalar::Integer(i.into())])
     });
     assert_eq!(runs.write_sorted(rows).unwrap_err().code, "57014");
     assert_eq!(runs.runs.len(), 1);
@@ -312,7 +327,7 @@ fn disk_pressure_rejects_before_consuming_rows_and_recovers() {
         pool: pool.clone(),
         ..Runs::default()
     };
-    let row = || [vec![Scalar::Integer(1)]].into_iter();
+    let row = || [Ok(vec![Scalar::Integer(1)])].into_iter();
     holder.write_sorted(row()).unwrap();
     let blocked = row().inspect(|_| panic!("consumed input without disk credits"));
     assert_eq!(contender.write_sorted(blocked).unwrap_err().code, "53100");
@@ -322,4 +337,26 @@ fn disk_pressure_rejects_before_consuming_rows_and_recovers() {
     assert_eq!(pool.available_permits(), 0);
     drop(contender);
     assert_eq!(pool.available_permits(), MAX_BYTES);
+}
+
+#[test]
+fn spill_accounts_for_widest_row_of_every_run() {
+    let mut runs = Runs::default();
+    let disk = runs.isolate_disk(6);
+    // Five 15 KiB heads fit the 80 KiB payload. Each first row is
+    // small, so charging only the initial merge heads would admit six.
+    let rows = || {
+        [
+            Ok(vec![Scalar::Text("a".into())]),
+            Ok(vec![Scalar::Text("z".repeat(15 * 1024))]),
+        ]
+        .into_iter()
+    };
+    for _ in 0..5 {
+        runs.write_sorted(rows()).unwrap();
+    }
+    assert_eq!(runs.write_sorted(rows()).unwrap_err().code, "54000");
+    assert_eq!(disk.available_permits(), MAX_BYTES);
+    drop(runs);
+    assert_eq!(disk.available_permits(), 6 * MAX_BYTES);
 }
