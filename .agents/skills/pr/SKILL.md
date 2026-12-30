@@ -51,13 +51,13 @@ Report the highest supported stage and any remaining checks.
 - **Implementation complete** means the proposed changes are committed and acceptance evidence is recorded.
 - **Verification incomplete** means required local evidence or a review outcome is missing. Identify the gap before publishing.
 - **Ready for publication** requires both review passes to be Ready on the committed head. After publication name pending or failed CI checks.
-- **CI verified** requires every required job to pass on that published head. Issue closure and merging still require authorization.
+- **CI verified** requires every required job to pass on that published head. Merging requires authorization.
 
 ## Body format
 
 ### Summary
 
-For each implementing issue, start a separate line with `Closes #N` when targeting the default branch with all criteria verified and closure authorized. Otherwise use `For #N`. State any pending closure authorization or verification. For partial work, list remaining criteria, why they require separate delivery, and the next step that will finish them. Recheck linkage on updates.
+For each implementing issue, start a separate line with `Closes #N` when the PR targets the default branch and every acceptance criterion is verified on the proposed head. This closes the issue on merge without separate approval. Otherwise use `For #N` and explain what remains. For partial work, list remaining criteria, why they require separate delivery, and the next step that will finish them. Recheck linkage on updates. If the issue remains open after merge, [verify and close it on main](../parallel-work/SKILL.md#close-verified-issues).
 
 Explain the problem and resulting behavior. Include a Mermaid diagram when the change affects component relationships, state transitions or the order of interactions. Use a UML class diagram for relationships, a UML state diagram for transitions or a sequence diagram for interactions. Limit the diagram to the changed behavior and the context needed to read it.
 
