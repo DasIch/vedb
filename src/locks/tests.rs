@@ -895,3 +895,20 @@ async fn key_share_survives_non_key_update_and_blocks_delete() {
     .await
     .unwrap();
 }
+
+#[test]
+fn non_key_upgrade_preserves_neighbors_and_allows_key_share() {
+    use Mode::{Exclusive, RowShare, ShareUpdateExclusive};
+    use Outcome::{Granted, Waiting};
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let row = |slot| Key::row(scope, 0, slot);
+    let mut graph = Graph::default();
+    let a = Owner(1);
+    let b = Owner(2);
+    assert_eq!(graph.acquire(a, &row(1), RowShare), Granted);
+    assert_eq!(graph.acquire(a, &row(2), RowShare), Granted);
+    assert_eq!(graph.acquire(a, &row(2), ShareUpdateExclusive), Granted);
+    assert_eq!(graph.acquire(b, &row(2), RowShare), Granted);
+    assert_eq!(graph.acquire(b, &row(3), Exclusive), Granted);
+    assert_eq!(graph.acquire(b, &row(1), Exclusive), Waiting);
+}
