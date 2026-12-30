@@ -573,3 +573,148 @@ fn unique_grant_round_trip_requests_only_the_bound_key() {
     assert!(granted.proposal.is_some());
     assert!(granted.reply.unwrap().unique_keys().is_empty());
 }
+
+#[test]
+fn primary_point_counts_heap_visits_including_bind() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(
+        &mut core,
+        &mut session,
+        "create table t(k int primary key, v text)",
+    )
+    .unwrap();
+    for k in 0..80 {
+        step(
+            &mut core,
+            &mut session,
+            &format!("insert into t values({k},'{}')", "a".repeat(300)),
+        )
+        .unwrap();
+    }
+    let accesses = || core.heap.lock().unwrap().pages.accesses();
+    for (key, expected) in [(0, Some(0)), (79, Some(79)), (80, None)] {
+        let before = accesses();
+        let mut set = core
+            .decide(
+                &session,
+                format!("select k from t where {key}=k").as_str(),
+                core.applied + 1,
+            )
+            .reply
+            .unwrap();
+        assert!(set.is_point() && set.is_scan());
+        let mut rows = [vec![]];
+        let n = usize::from(expected.is_some());
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(n));
+        if let Some(k) = expected {
+            assert_eq!(rows[0], [sql::Scalar::Integer(k)]);
+        }
+        assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(0));
+        assert_eq!(set.tag, format!("SELECT {n}"));
+        assert_eq!(accesses() - before, n as u64);
+        let before = accesses();
+        let scan = core
+            .decide(
+                &session,
+                format!("select k from t where k+0={key}").as_str(),
+                core.applied + 1,
+            )
+            .reply
+            .unwrap();
+        assert!(!scan.is_point());
+        assert_eq!(scan.collect_rows(), expected.map(|k| k as i32).as_slice());
+        assert!(accesses() - before > 5);
+    }
+}
+
+#[test]
+fn primary_point_freezes_visible_versions_and_rechecks_keys() {
+    let mut core = Core::default();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    let query = "select v from t where k=1";
+    for sql in [
+        "create table t(k int primary key,v int)",
+        "insert into t values(1,2)",
+        "begin isolation level repeatable read",
+    ] {
+        step(&mut core, &mut a, sql).unwrap();
+    }
+    let old = step(&mut core, &mut a, query).unwrap();
+    assert!(old.is_point());
+    step(&mut core, &mut b, "update t set k=3,v=4").unwrap();
+    assert_eq!(old.collect_rows(), [2]);
+    assert_eq!(step(&mut core, &mut a, query).unwrap().collect_rows(), [2]);
+    let changed = step(&mut core, &mut b, query).unwrap();
+    assert!(changed.is_point() && changed.collect_rows().is_empty());
+    step(&mut core, &mut b, "insert into t values(1,5)").unwrap();
+    let reused = step(&mut core, &mut b, query).unwrap();
+    assert!(!reused.is_point());
+    assert_eq!(reused.collect_rows(), [5]);
+    assert_eq!(step(&mut core, &mut a, query).unwrap().collect_rows(), [2]);
+    step(&mut core, &mut a, "commit").unwrap();
+    for sql in [
+        "select v from t where k>1",
+        "select v from t where k=3 limit 0",
+        "select v from t where k=3 order by v",
+        "select k,count(*) from t where k=3 group by k",
+    ] {
+        assert!(!step(&mut core, &mut a, sql).unwrap().is_point(), "{sql}");
+    }
+}
+
+#[test]
+fn primary_point_overflow_falls_back_to_recheck() {
+    let mut index = super::super::secondary::Secondary::default();
+    index.append(1, 0, vec![Some(1)]);
+    index.fill_budget(10);
+    index.record((1, 0), Some(2));
+    index.record((1, 0), Some(4));
+    assert_eq!(index.point(&[1], 1), Some(Some((1, 0))));
+    for key in [2, 3, 4] {
+        assert_eq!(index.point(&[1], key), None);
+    }
+    assert_eq!(index.point(&[1], 5), Some(None));
+    assert_eq!(index.point(&[1, 2], 1), None);
+}
+
+#[test]
+fn primary_point_distinguishes_uncommitted_inserts_and_deletes() {
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    let mut reader = Session::default();
+    let query = "select k from t where k=1";
+    for sql in [
+        "create table t(k int primary key)",
+        "begin",
+        "insert into t values(1)",
+    ] {
+        step(&mut core, &mut writer, sql).unwrap();
+    }
+    let hidden = step(&mut core, &mut reader, query).unwrap();
+    assert!(hidden.is_point());
+    assert_eq!(
+        step(&mut core, &mut writer, query).unwrap().collect_rows(),
+        [1]
+    );
+    step(&mut core, &mut writer, "commit").unwrap();
+    assert!(hidden.collect_rows().is_empty());
+    step(&mut core, &mut writer, "begin").unwrap();
+    step(&mut core, &mut writer, "delete from t").unwrap();
+    assert_eq!(
+        step(&mut core, &mut reader, query).unwrap().collect_rows(),
+        [1]
+    );
+    assert!(
+        step(&mut core, &mut writer, query)
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    step(&mut core, &mut writer, "rollback").unwrap();
+    assert_eq!(
+        step(&mut core, &mut reader, query).unwrap().collect_rows(),
+        [1]
+    );
+}

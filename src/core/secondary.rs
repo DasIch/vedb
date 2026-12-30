@@ -99,6 +99,29 @@ impl Secondary {
         }
     }
 
+    // A definitive miss and a single candidate need no bitmap or tail pin.
+    // Reused keys can have several historical homes. Leave those, incomplete
+    // partitions and overlapping overflow masks to the regular range path.
+    pub(super) fn point(&self, ids: &[usize], key: i64) -> Option<Option<update::Home>> {
+        let mut home = None;
+        for &id in ids {
+            let partition = self.pages.get(&id)?;
+            if partition
+                .overflow
+                .as_ref()
+                .is_some_and(|o| (o.low..=o.high).contains(&key))
+            {
+                return None;
+            }
+            for &(_, slot) in partition.keys.range((key, 0)..=(key, usize::MAX)) {
+                if home.replace((id, slot)).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(home)
+    }
+
     pub(super) fn candidates(
         &self,
         id: usize,

@@ -198,6 +198,13 @@ homes. Duplicate keys can identify multiple homes. Updates retain older
 keys, including across rollback. A change to another field leaves the
 index entry in place.
 
+Simple primary-key equality reads probe each indexed partition at bind.
+With complete coverage and at most one candidate home, a miss visits no
+heap pages and a visible hit reads one version directly into a scalar
+result. The projection still checks the key against the visible version.
+Ambiguous historical homes, incomplete coverage, grouping, ordering and
+explicit limits retain the general scan path.
+
 One server indexes up to 1,024 home pages, 2,048 entries per page and
 65,536 entries overall. At capacity, queries recheck affected slots for
 overlapping ranges or scan unindexed pages. To persist the index in redo

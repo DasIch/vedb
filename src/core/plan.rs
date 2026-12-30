@@ -23,6 +23,7 @@ impl Heap {
                 statement,
                 Bound::Scalar(..)
                     | Bound::Single(..)
+                    | Bound::Point(..)
                     | Bound::Scan(..)
                     | Bound::Join(..)
                     | Bound::View(..)
@@ -87,10 +88,13 @@ impl Heap {
                     join.plan.output.clone()
                 };
             }
-            Bound::Scan(_, _, _, _, plan) | Bound::View(_, plan) | Bound::Single(plan) => {
+            Bound::Point(_, _, _, plan)
+            | Bound::Scan(_, _, _, _, plan)
+            | Bound::View(_, plan)
+            | Bound::Single(plan) => {
                 result.set_order(plan, &[]);
                 result.fields = plan.output.clone();
-                if let Bound::Scan(table, ..) = &statement {
+                if let Bound::Scan(table, ..) | Bound::Point(table, ..) = &statement {
                     result.relations.push(*table);
                 }
             }
@@ -299,6 +303,25 @@ impl Heap {
                 };
                 result.set_order(&join.plan, provided);
                 result.rows = Rows::Join(Box::new(join));
+                return success(session, result, None);
+            }
+            Bound::Point(_, home, fields, plan) => {
+                // Freeze the visible physical version under the same guard as
+                // the index probe. Later inserts cannot change this result.
+                let pin = snapshot.as_deref();
+                let frontier = pin.map_or(core.applied, |s| s.frontier);
+                let writer = session.writer();
+                let target = home
+                    .filter(|&h| self.visible_insert(database, h, writer, frontier, pin))
+                    .and_then(|h| self.version(h, writer, frontier, core.applied));
+                result.rows = Rows::Point(Box::new(scan::Point {
+                    heap: core.heap.clone(),
+                    database,
+                    target,
+                    fields,
+                    plan,
+                }));
+                result.tag = "SELECT".into();
                 return success(session, result, None);
             }
             Bound::Scan(table, pages, last, fields, plan) => {
