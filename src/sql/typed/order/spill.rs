@@ -43,6 +43,12 @@ impl Default for Runs {
 }
 
 impl Runs {
+    #[cfg(test)]
+    pub(in super::super) fn isolate_disk(&mut self, runs: usize) -> Arc<Semaphore> {
+        self.pool = Arc::new(Semaphore::new(runs * MAX_BYTES));
+        self.pool.clone()
+    }
+
     fn check_cancel(&self) -> Result<(), Diagnostic> {
         if self.cancel.as_ref().is_some_and(|signal| *signal.borrow()) {
             return Err(error("57014", "canceling statement due to user request"));

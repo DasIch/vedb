@@ -172,6 +172,7 @@ struct Portal {
     value: Option<i32>,
     binary: Vec<bool>,
     result: Option<ResultSet>,
+    workspace: Option<OwnedSemaphorePermit>,
     _credit: OwnedSemaphorePermit,
 }
 
@@ -333,7 +334,7 @@ impl Extended {
                     binary.resize(statement.fields.len(), binary[0]);
                 }
                 frame.finish()?;
-                let mut credit = retain(
+                let credit = retain(
                     pool,
                     name.len() + statement.sql_bytes,
                     statement.query.retains_snapshot(),
@@ -356,11 +357,10 @@ impl Extended {
                 {
                     return Err(error("0A000", "cached plan must not change result type").into());
                 }
-                if let Some(set) = &result
-                    && let Some(workspace) = workspace_credit(pool, set)?
-                {
-                    credit.merge(workspace);
-                }
+                let workspace = match &result {
+                    Some(set) => workspace_credit(pool, set)?,
+                    None => None,
+                };
                 self.portals.insert(
                     name.into(),
                     Portal {
@@ -368,6 +368,7 @@ impl Extended {
                         value,
                         binary,
                         result,
+                        workspace,
                         _credit: credit,
                     },
                 );
@@ -479,6 +480,11 @@ impl Extended {
                 let completed = crate::stream_steps(conn, scan, steps, signal)
                     .await??
                     .ok_or_else(|| state.cancel_statement())?;
+                // EOF drops the operators. A suspended portal still owns
+                // them, even if its LIMIT was reached on the last row.
+                if !completed.set.is_scan() {
+                    portal.workspace = None;
+                }
                 portal.result = Some(completed.set);
                 if kind == Kind::End {
                     self.locks.release();

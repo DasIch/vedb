@@ -239,3 +239,28 @@ impl Groups {
         Ok(n)
     }
 }
+
+#[test]
+fn canceled_group_merge_releases_all_runs() {
+    let mut groups = Groups::new(0);
+    groups.output.push(Output::Count(None));
+    let disk = groups.runs.isolate_disk(2);
+    let capacity = disk.available_permits();
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    groups.runs.cancel = Some(signal);
+    for key in 0..=LIMIT {
+        groups.add(&[Scalar::Integer(key as i64)]).unwrap();
+    }
+    groups.flush().unwrap();
+    assert_eq!(disk.available_permits(), capacity / 2);
+    // Duplicate the first key across runs and suspend after its merged count.
+    groups.add(&[Scalar::Integer(0)]).unwrap();
+    let first = groups.next_group().unwrap().unwrap();
+    assert_eq!(first.key, Scalar::Integer(0));
+    assert_eq!(first.counts[0], 2);
+    assert_eq!(disk.available_permits(), 0);
+    cancel.send_replace(true);
+    assert_eq!(groups.next_group().err().unwrap().code, "57014");
+    drop(groups);
+    assert_eq!(disk.available_permits(), capacity);
+}
