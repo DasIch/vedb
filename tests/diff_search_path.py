@@ -14,6 +14,27 @@ def observe(conn, sql):
              for r in range(result.ntuples)])
 
 
+def quoted_overloads(conn, value):
+    for prefix in ("", "pg_catalog.", '"pg_catalog".'):
+        for ty, oid in (("int2", 21), ("int4", 23), ("int8", 20), ("numeric", 1700)):
+            sql = (f'select {prefix}"abs"(v::{prefix}"{ty}"), '
+                   f'cast({prefix}"abs"(cast(v as {prefix}"{ty}")) as "int8") from t')
+            result = conn.exec_(sql.encode())
+            assert (result.nfields, result.ntuples) == (2, 1), (sql, result.error_message)
+            for col, expected in enumerate((oid, 20)):
+                assert (result.fname(col), result.ftype(col), result.get_value(0, col)) == (
+                    b"abs", expected, str(value).encode()), sql
+        for expr, code in (('"generate_series"(null,null)', b"42725"),
+                           ('"ABS"(1)', b"42883"), ('"abs"()', b"42883")):
+            sql = f"select {prefix}{expr}"
+            assert observe(conn, sql) == (code, b"8"), sql
+        for ty in ("INT2", "integer"):
+            sql = f'select 1::{prefix}"{ty}"'
+            assert observe(conn, sql) == (b"42704", b"11"), sql
+    assert observe(conn, 'select "abs"(1)') == ((23,), [(b"1",)])
+    assert observe(conn, 'select "round"(1.25, 1)') == ((1700,), [(b"1.3",)])
+
+
 def run(target):
     with session(target) as conn:
         for i, schema in enumerate(("east", "west")):
@@ -23,6 +44,7 @@ def run(target):
         for i, path in enumerate(("east, west", "missing, west, east")):
             assert observe(conn, f"set search_path = {path}") == ((), [])
             assert observe(conn, "select v from t") == ((23,), [(str(i).encode(),)])
+            quoted_overloads(conn, i)
             assert observe(conn, "select v from east.t") == ((23,), [(b"0",)])
             result = conn.exec_(b"select cast(pg_catalog.ABS(v::smallint) as bigint), "
                                 b"round(v::numeric,1)::numeric::integer from t")

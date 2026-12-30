@@ -264,18 +264,26 @@ impl Term {
     }
 }
 
+fn call_name(token: &str) -> String {
+    if token.starts_with('"') {
+        token[1..token.len() - 1].to_owned()
+    } else {
+        token.to_ascii_lowercase()
+    }
+}
+
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
-            Self::Call(s, _, _) => sql[s.clone()].to_ascii_lowercase(),
+            Self::Call(s, _, _) => call_name(&sql[s.clone()]),
             Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Cast(child, ty) => {
                 let mut expr = child.as_ref();
                 while let Self::Cast(inner, _) = expr {
                     expr = inner;
                 }
-                if let Self::Column(_, s) | Self::Call(s, _, _) = expr {
-                    sql[s.clone()].to_ascii_lowercase()
+                if matches!(expr, Self::Column(_, _) | Self::Call(_, _, _)) {
+                    expr.name(sql)
                 } else {
                     ty.name().into()
                 }
@@ -288,7 +296,7 @@ impl Expr {
         let boolean = Some(Type::Bool);
         Ok(match self {
             Self::Call(name, start, args) => {
-                let function = request.sql[name.clone()].to_ascii_lowercase();
+                let function = call_name(&request.sql[name.clone()]);
                 let mut args = args
                     .into_iter()
                     .map(|arg| arg.bind(request, fields))

@@ -118,19 +118,35 @@ impl Parser<'_> {
         }
         Ok(ty)
     }
+    fn catalog_prefix(&self) -> bool {
+        self.words.get(self.at + 1) == Some(&".")
+            && (self.peek() == "pg_catalog" || &self.sql[self.span()] == r#""pg_catalog""#)
+    }
     fn cast_type(&mut self) -> Result<Type, Diagnostic> {
-        if self.words.get(self.at..self.at + 2) != Some(&["pg_catalog", "."]) {
+        let start = self.span().start;
+        if self.catalog_prefix() {
+            self.at += 2;
+        } else if !self.peek().starts_with('"') {
             return self.ty();
         }
-        let start = self.span().start;
-        self.at += 2;
-        let name = self.ident()?;
-        let word = self.words[self.at - 1];
+        let name = self.span();
+        let word = if self.peek().starts_with('"') {
+            self.at += 1;
+            &self.sql[name.start + 1..name.end - 1]
+        } else {
+            self.ident()?;
+            self.words[self.at - 1]
+        };
         // SQL aliases such as integer are grammar shortcuts. Qualified
-        // names must match the actual catalog entry (int4).
+        // or quoted names must match the actual catalog entry (int4).
         Type::parse(word)
             .filter(|ty| ty.name() == word)
             .ok_or_else(|| diagnostic(self.sql, &(start..name.end), "42704", "unknown type"))
+    }
+    fn function_call(&self, at: usize) -> bool {
+        self.words.get(at + 1) == Some(&"(")
+            && (matches!(self.words[at], "abs" | "round" | "generate_series")
+                || self.words[at].starts_with('"'))
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr, Diagnostic> {
         if depth >= 32 {
@@ -139,10 +155,7 @@ impl Parser<'_> {
         let span = self.span();
         // Preserve the qualifier for error positions, but use the function
         // token alone for overload lookup and the default column label.
-        if matches!(
-            self.words.get(self.at..self.at + 4),
-            Some(["pg_catalog", ".", "abs" | "round" | "generate_series", "("])
-        ) {
+        if self.catalog_prefix() && self.function_call(self.at + 2) {
             self.at += 2;
         }
         let mut lhs = if self.take("(") {
@@ -156,9 +169,7 @@ impl Parser<'_> {
             let ty = self.cast_type()?;
             self.require(")")?;
             Expr::Cast(Box::new(inner), ty)
-        } else if matches!(self.peek(), "abs" | "round" | "generate_series")
-            && self.words.get(self.at + 1) == Some(&"(")
-        {
+        } else if self.function_call(self.at) {
             let name = self.span();
             self.at += 2;
             let args = if self.peek() == ")" {
