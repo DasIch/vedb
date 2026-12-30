@@ -81,7 +81,7 @@ pub enum Kind {
     Update,
     Insert,
     Ddl,
-    Database,
+    AutocommitDdl,
     Begin,
     End,
     Empty,
@@ -124,11 +124,10 @@ impl Query {
             Statement::Empty => (Kind::Empty, None),
             Statement::Update(..) => (Kind::Update, None),
             Statement::Insert(..) => (Kind::Insert, None),
-            Statement::Database(..) => (Kind::Database, None),
+            Statement::Database(..) | Statement::Collation(..) => (Kind::AutocommitDdl, None),
             Statement::Schema(_)
             | Statement::Access(..)
             | Statement::Create(..)
-            | Statement::Collation(..)
             | Statement::Rename(..)
             | Statement::Drop(..) => (Kind::Ddl, None),
         };

@@ -8,13 +8,14 @@ const REVERT: &str = "alter table t revert collation";
 fn values(mut result: ResultSet) -> Vec<String> {
     let mut out = Vec::new();
     let mut row = [vec![]];
-    loop {
+    for _ in query_steps() {
         match result.pull_rows(&mut row).unwrap() {
             Some(0) => return out,
             None => continue,
             Some(_) => out.push(row[0][0].text()),
         }
     }
+    unreachable!("query steps require EOF")
 }
 
 fn range(
