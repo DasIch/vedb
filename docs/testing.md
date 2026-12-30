@@ -399,6 +399,8 @@ CONTROL
 
 ## Cluster tests
 
+- [Compare three local voters with Patroni](../deploy/comparison/README.md)
+  using matched updates, replica reads and failover checks.
 - `cargo build --locked && python3 tests/election.py` exercises replica lag,
   failover, partitions, lost commit replies, volume loss, replacement
   and leadership transfer under load.

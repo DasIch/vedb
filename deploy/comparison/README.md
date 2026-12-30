@@ -1,0 +1,147 @@
+# Local single-leader comparison
+
+Run the same libpq workload on three loopback VEDB voters, PostgreSQL 18
+under asynchronous Patroni and PostgreSQL 18 under strict quorum Patroni.
+This exercise checks the workload, outage measurement and recovery audit
+on a single machine. It cannot characterize three independent failure
+domains, Kubernetes routing, production storage or sustained saturation.
+
+Use a dedicated local test account with PostgreSQL 18 tools, OpenSSL,
+Python 3.13 and the [worktree prerequisites](../../docs/environment.md).
+The driver creates temporary credentials and databases, listens on loopback,
+signals its own test processes and deletes the temporary cluster on exit.
+Run on a trusted host. Local VEDB SQL and the Patroni API have no access
+controls. Keep other benchmarks idle, including the volume comparison.
+
+```sh
+./scripts/doctor --bootstrap --check visibility
+python3.13 -m venv .venv/patroni
+export PATH="$PWD/.venv/patroni/bin:$PATH"
+python -m pip install 'patroni[raft,psycopg3]==5.0.0' 'psycopg[binary]>=3.2,<4'
+bash deploy/comparison/matrix.sh > comparison.jsonl
+```
+
+The embedded Raft DCS needs Python mmap resize support. For each Patroni
+cell the driver checks both streaming standbys' sync states before admitting
+traffic. Both modes use fsync and synchronous_commit on. Strict mode uses
+[synchronous_mode quorum](https://patroni.readthedocs.io/en/latest/replication_modes.html),
+strict mode enabled and one synchronous replica. VEDB uses debug builds
+with persisted secondary index activation on all three voters. Check that
+each member logs the applied secondary index format.
+
+The matrix tests 1, 2 and 4 writers, first without replica reads and then
+with one reader. Each three-second baseline starts with new tables in the
+same cluster for that mode. Each fault gets a fresh cluster. To repeat a
+longer cell, run e.g.
+
+```sh
+python deploy/comparison/local.py quorum --writers 2 --readers 1 --fault leader --seconds 60
+```
+
+A writer repeatedly updates its own account and inserts a unique receipt
+in the same transaction. The first integer field is indexed in both
+tables. A reader looks up accounts on a replica. The driver never retries
+an uncertain ticket. It records errors from lost connections separately
+and fails on unexpected SQL errors. After draining workers, it compares
+a full scan with an indexed range predicate for both tables, checks every
+acknowledged ticket and requires exactly one account per writer with its
+last surviving ticket. Lost acknowledgments fail VEDB and strict quorum
+runs. Async runs list lost tickets explicitly. Surviving unacknowledged
+tickets are reported separately. Range equality checks observable lookup
+results. It does not instrument physical execution plans.
+
+## Faults and observations
+
+* **slow** stops one follower for two seconds. **quorum** stops both for
+  two seconds. The target is a VEDB process or PostgreSQL WAL receiver.
+  Patroni's DCS remains available. Compare acknowledgments inside each
+  interval. In-flight replies can cross the stop boundary.
+* **leader** kills the primary voter, or kills its Patroni supervisor and
+  immediately stops PostgreSQL. Reconnect to the surviving promoted
+  member and verify the original data without copying or conversion.
+  The client rediscovers the primary by probing the remaining members.
+* **archive** stalls the dedicated AWS Emulator on loopback for three
+  seconds with ordinary WAL headroom. Sample the primary's applied index
+  after the pause and before resume. Archive progress cannot exceed the
+  first sample during the pause. Require SQL acknowledgments, an advancing
+  applied index and a verified archive position covering the second sample
+  after resume. This is a separate VEDB durability check under ADR 005.
+
+```sh
+export CONTAINER_ENGINE=podman
+./scripts/doctor --check archive
+bash tests/archive.sh python deploy/comparison/local.py vedb --writers 2 --readers 1 --seconds 12 --fault archive
+```
+
+Each JSON line gives completions per wall second and nearest-rank p50 and
+p99 milliseconds from sending COMMIT to receiving its acknowledgment.
+Throughput includes outages, connection setup and retries. The latency
+sample excludes failed calls. In-flight operations finishing after the
+window count only in the audit. Missing seconds in commits_per_second
+mean zero. For leader loss, fault_to_ack_s begins at confirmed stop and
+ack_gap_s spans the last acknowledgment before that stop and the first
+afterward. Both include client rediscovery. For the other faults these
+values describe the onset of the stall. Inspect the full interval and
+acks_during_injection to distinguish a stall from continued operation.
+
+## Smoke measurements
+
+One run on an Apple M1 Pro running macOS arm64 with Python 3.13,
+PostgreSQL 18.7 and VEDB debug at f62999b. The driver used loopback SQL,
+shared CPU and storage and competed with other worktree builds. These
+short samples exercise the matrix. Differences in builds, concurrent
+work, local fsync behavior and very small VEDB samples make them unsuitable
+for ranking engines or setting capacity targets. The latency columns are
+milliseconds. W/R gives writer and replica reader counts. Gap gives
+seconds between acknowledgments across fault onset.
+
+| Mode | Fault | W/R | Writes/s | Reads/s | p50 | p99 | Gap | Acks during fault | Audited acks |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| vedb | baseline | 1/0 | 2.33 | 0.00 | 84.076 | 109.986 | — | — | 8 |
+| vedb | baseline | 2/0 | 2.33 | 0.00 | 198.458 | 221.310 | — | — | 9 |
+| vedb | baseline | 4/0 | 2.67 | 0.00 | 317.343 | 327.154 | — | — | 12 |
+| vedb | baseline | 1/1 | 3.67 | 1697.67 | 66.726 | 106.719 | — | — | 12 |
+| vedb | baseline | 2/1 | 3.33 | 1324.33 | 133.123 | 149.647 | — | — | 12 |
+| vedb | baseline | 4/1 | 2.67 | 1266.00 | 282.261 | 313.021 | — | — | 12 |
+| vedb | slow | 2/1 | 2.78 | 1253.22 | 168.698 | 432.701 | 0.34093 | 6 | 27 |
+| vedb | quorum | 2/1 | 1.33 | 328.00 | 177.728 | 364.066 | 4.24627 | 0 | 14 |
+| vedb | leader | 2/1 | 2.38 | 1188.67 | 181.122 | 376.149 | 2.82604 | 0 | 116 |
+| async | baseline | 1/0 | 2169.00 | 0.00 | 0.084 | 1.109 | — | — | 6508 |
+| async | baseline | 2/0 | 3012.67 | 0.00 | 0.129 | 1.858 | — | — | 9040 |
+| async | baseline | 4/0 | 3398.67 | 0.00 | 0.226 | 3.005 | — | — | 10200 |
+| async | baseline | 1/1 | 1881.67 | 6965.67 | 0.108 | 1.111 | — | — | 5646 |
+| async | baseline | 2/1 | 2828.00 | 6275.67 | 0.148 | 1.232 | — | — | 8486 |
+| async | baseline | 4/1 | 3785.00 | 3865.00 | 0.233 | 1.515 | — | — | 11359 |
+| async | slow | 2/1 | 3658.67 | 8375.44 | 0.143 | 0.630 | 0.00023 | 8271 | 32930 |
+| async | quorum | 2/1 | 3354.33 | 7876.78 | 0.136 | 1.126 | 0.00026 | 9244 | 30191 |
+| async | leader | 2/1 | 2383.48 | 13973.00 | 0.128 | 0.687 | 18.98751 | 0 | 114409 |
+| quorum | baseline | 1/0 | 3353.67 | 0.00 | 0.164 | 0.373 | — | — | 10062 |
+| quorum | baseline | 2/0 | 4802.67 | 0.00 | 0.222 | 0.515 | — | — | 14410 |
+| quorum | baseline | 4/0 | 4842.67 | 0.00 | 0.354 | 0.992 | — | — | 14532 |
+| quorum | baseline | 1/1 | 1751.33 | 9850.67 | 0.247 | 1.388 | — | — | 5255 |
+| quorum | baseline | 2/1 | 2468.33 | 4645.67 | 0.288 | 2.901 | — | — | 7407 |
+| quorum | baseline | 4/1 | 3059.33 | 2605.00 | 0.410 | 3.112 | — | — | 9182 |
+| quorum | slow | 2/1 | 1993.11 | 3419.22 | 0.314 | 3.135 | 0.00014 | 4195 | 17940 |
+| quorum | quorum | 2/1 | 2244.44 | 11711.22 | 0.287 | 1.247 | 0.00047 | 2 | 20202 |
+| quorum | leader | 2/1 | 1874.98 | 15586.15 | 0.244 | 1.270 | 20.34899 | 0 | 90001 |
+| vedb | archive | 2/1 | 3.00 | 1095.67 | 155.933 | 242.491 | 0.60269 | 10 | 38 |
+
+Across the 27 matrix cells the audit found all 417,982 acknowledged
+receipts and one unacknowledged receipt (strict quorum ticket 47236,
+during leader loss). All three promoted replicas agreed with their heap
+scans. First acknowledgments after confirmed stop took 2.42 seconds for
+VEDB, 18.82 seconds for async and 20.20 seconds for strict quorum. The
+local VEDB writer sweep barely changed throughput without replica reads
+while p99 tripled. With replica reads, four writers completed fewer
+writes per second than one. This suggests contention within this sample.
+Repetitions on independently placed voters are required to locate a
+sustained saturation point.
+
+With both followers paused, VEDB acknowledged no writes. Strict Patroni
+returned two replies near the stop boundary, then zero during the entire
+fourth-to-fifth second. Async Patroni continued to acknowledge writes.
+Async mode can lose acknowledged writes even though this run lost none.
+
+In the separate AWS Emulator cell the applied index advanced from 127 to
+206 and ten writes were acknowledged during the pause. The verified
+archive position reached 321 after resume. All 38 receipts survived.
