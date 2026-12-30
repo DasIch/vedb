@@ -17,12 +17,19 @@ Collect the originating request, linked issue, acceptance criteria and relevant 
 
 ## Independent reviews
 
-Run two read-only reviews in parallel with fresh-context agents when supported. Otherwise perform separate passes yourself. Give each reviewer the scope, diff commands, commit list, project rules, findings criteria and only their own assignment. Trace changed behavior through callers, tests and failure paths.
+Run two read-only reviews in parallel with fresh-context agents when supported. If all supported slots are busy, queue the reviews until slots free up. When independent agents are unavailable, perform separate passes and disclose that limitation. Give each reviewer the scope, diff commands, commit list, project rules, findings criteria and only their own assignment. Trace changed behavior through callers, tests and failure paths.
 
 - **Standards.** Follow the [standards review](references/standards-review.md) through verification. Return coverage gaps and findings with applicable standard IDs and ADRs.
 - **Spec.** Give this reviewer the original requirements. Account for every acceptance criterion as satisfied, partial, missing or unverifiable. Cite implementation and verification evidence or identify what is missing. Flag incorrect results and unrequested scope. Cite the requirement for each finding. If no requirements are available, report Spec unavailable and explain the uncertainty.
 
 ## Fault injection
+
+Start with the [changed invariant checks](references/testing-standards.md#verify-each-changed-invariant).
+For changed Rust production code inspect the [local mutation report](../../../docs/testing.md#mutation-testing)
+for the reviewed snapshot. Confirm the selected and total counts, seed,
+omitted areas and any prior CI failures. Run missing targeted checks before
+a Ready verdict. Treat an empty inventory on changed behavior as a reason
+to inspect scope and supply a manual control.
 
 For important correctness properties, consider which domain faults could
 escape the tests. Use the mutation report and existing evidence to decide

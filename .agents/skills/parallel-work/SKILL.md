@@ -45,6 +45,12 @@ Recheck stale evidence against the latest issue and main. For repeated merges, e
 
 During authorized implementation or reconciliation, check each closure candidate against the live issue, merged changes and current main. Confirm all criteria pass and no associated PR remains open. When closure is authorized, comment once with the implementing PRs, tested SHA and acceptance results, then close as completed and verify the state. Skip already closed issues and reuse existing evidence comments. Otherwise report candidates together for authorization. Planning alone makes no GitHub changes.
 
+## Schedule verification
+
+- With four slots, start with a coordinator, two independent implementers and one available review slot. As work finishes, free a second slot for the two fresh-context [review passes](../code-review/SKILL.md). Keep the author available for fixes. Queue overlapping edits behind their contract owner.
+- Run the [worktree checks](../../../docs/environment.md) for each worker’s test groups before starting builds. Allow parallel local compilation with separate targets. Schedule CPU-heavy simulations away from timed workloads. The archive and pressure launchers serialize container use across checkouts. Wrap other competing container commands with `./scripts/with-resources container`.
+- Start focused mutation checks on each implementation as soon as the changed code builds. Track the tested head, test selection and seed. Collect failures while other workers continue. Reuse combined verification only for the same base, ordered heads and workload settings.
+
 ## Implement and integrate
 
 1. Before each launch, fetch origin, verify the issue is still open and ready, and start an isolated worktree at the latest origin/main. Give each requested worker its issue, base SHA, ownership boundaries, integration case and publication scope. Assign the entire remaining acceptance test. Continue through implementation and focused verification until every criterion passes on the proposed head or a named blocker prevents further progress. Finish independent work before stopping. Keep related commits together for one publication review. Track queued, active and merged issues separately.

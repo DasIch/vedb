@@ -15,6 +15,12 @@ verify that both the glossary and UML diagram reflect the change.
 
 For issue work, compare the proposed head with the full goal and acceptance test. Complete all independently achievable requirements before publication. Keep related commits in one PR. A partial PR requires a concrete reason for separate delivery, such as a prerequisite rollout or an explicitly requested split.
 
+For Rust production changes, start [focused mutations](../../../docs/testing.md#mutation-testing)
+with `./scripts/check mutations` as soon as the feature compiles. Run again
+on the proposed head against the intended target. Include uncovered risk
+areas using `--group` or `--all`. Give the reviewers the report and links to
+any failed jobs on earlier revisions.
+
 ## 2. Review
 
 Run the [code review](../code-review/SKILL.md) on the intended target and committed head, including for drafts. Resolve findings within scope and repeat the review after changes. If the review cannot reach **Ready**, report the remaining issues and stop before publication.
@@ -33,7 +39,19 @@ Push and create or update a PR only when authorized. A push to an existing PR pu
 
 At any check, if the proposed head or merge base changed, stop publication, repeat the review and refresh the body. Resolve remote discrepancies before proceeding.
 
-Verify the published target, head SHA, draft status and body. Return the PR link.
+Verify the published target, head SHA, draft status and body. Share the PR link.
+Use [the watcher](../../../docs/pr-checks.md) on published heads while other
+work continues. Investigate completed failures as they arrive. Collect
+remaining diagnostics before replacing a head when a push would cancel
+them. Recheck the head after updates. Respect explicit requests to stop
+at publication.
+
+Report the highest supported stage and any remaining checks.
+
+- **Implementation complete** means the proposed changes are committed and acceptance evidence is recorded.
+- **Verification incomplete** means required local evidence or a review outcome is missing. Identify the gap before publishing.
+- **Ready for publication** requires both review passes to be Ready on the committed head. After publication name pending or failed CI checks.
+- **CI verified** requires every required job to pass on that published head. Issue closure and merging still require authorization.
 
 ## Body format
 

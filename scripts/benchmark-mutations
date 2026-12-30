@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Check the #252 candidate sets and optionally replay both sides of the fix."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import bounded
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target/mutations/benchmark"
+
+
+def inventory(revision, bases):
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        folder = Path(directory)
+        env = dict(os.environ, GIT_INDEX_FILE=str(folder / "index"))
+        bounded.run(["git", "read-tree", revision], env=env)
+        bounded.run(["git", "checkout-index", "-a", "--prefix", directory + "/"],
+                    env=env)
+        for base in bases:
+            patch = folder / "scope.diff"
+            patch.write_bytes(bounded.output(
+                ["git", "diff", "--no-ext-diff", "--no-color", base, revision, "--", "src/*.rs"]))
+            yield set(bounded.output(
+                ["cargo-mutants", "mutants", "--list", "--in-diff", patch],
+                cwd=folder, text=True).splitlines())
+
+
+def replay(label, revision, fixture, names, expected, broad):
+    path = OUT / (label + ".json")
+    path.write_text(json.dumps(dict(fixture, merge=revision, survivors=names, timeouts=[])))
+    command = ["./scripts/mutations", "replay", "--report", path]
+    if broad:
+        command.append("--broad")
+    report = OUT.parent / "replay/report.json"
+    previous = report.stat().st_mtime_ns if report.exists() else None
+    status = bounded.run(command, timeout=7500, check=False).returncode
+    if not report.exists() or report.stat().st_mtime_ns == previous:
+        sys.exit(f"{label} did not produce fresh results")
+    results = json.loads(report.read_text())
+    (OUT / f"{label}-results.json").write_text(json.dumps(results, indent=2))
+    if (results["merge"] != revision or status != results["exit"] or results["timeout"]
+            or set(results[expected]) != set(names) or (status == 0) != (expected == "caught")):
+        sys.exit(f"Unexpected {label} outcome, see {OUT}")
+    print(f"{label}: {len(names)} {expected} in {results['seconds']} seconds", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", choices=["pair", "all"], help="Replay two or all 50 survivors")
+    parser.add_argument("--broad", action="store_true", help="Control run without focused tests")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    os.environ["PATH"] = f"{ROOT}/target/tools/bin:" + os.environ["PATH"]
+    OUT.mkdir(parents=True, exist_ok=True)
+    data = json.loads(Path("tests/mutations-252.json").read_text())
+    # The squash commit has the identical tree to the successful tested merge.
+    fixed = "cc94f50ef102b719dccc19cc774954389e8fdc1f"
+    before, = inventory(data["head"], [data["base"]])
+    after, stale = inventory(fixed, [data["fixed_parent"], data["base"]])
+    faults = set(data["survivors"] + data["timeouts"])
+    removed = {"src/core/secondary/pages.rs:160:30: replace != with == in Secondary::write"}
+    counts = dict(original=len(before), corrected=len(after), stale=len(stale),
+                  unrelated=len(stale - after), original_failures=len(faults))
+    print(json.dumps(counts), flush=True)
+    if (not faults <= before or faults - after != removed or not after <= stale
+            or (len(before), len(after), len(stale), len(faults)) != (278, 285, 388, 53)):
+        sys.exit("Unexpected candidate selection, check the tool version and fixture")
+    if args.run:
+        names = [name for name in data["survivors"] if args.run == "all"
+                 or "|| with && in Secondary::validated" in name]
+        replay("before", data["head"], data, names, "missed", args.broad)
+        replay("after", fixed, data, names, "caught", args.broad)
+
+
+if __name__ == "__main__":
+    main()

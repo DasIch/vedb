@@ -1,55 +1,105 @@
 #!/usr/bin/env python3
-"""Summarize CI on the current heads of one or more GitHub pull requests."""
+"""Summarize checks for current PR heads and save mutation evidence locally."""
 import argparse
-from collections import deque
+from collections import Counter, deque
 from functools import lru_cache
 import json
+from pathlib import Path
 import re
+import shlex
 import subprocess
+import tempfile
 import time
 
+ROOT = Path(__file__).resolve().parents[1]
+REPORTS = Path("target/pr-checks")
+SHA = r"[0-9a-f]{40}"
+LOCATION = re.compile(r"(src/[\w./-]+\.rs):(\d+):(?:\d+:)? (.+)")
 
-def gh(*args):
+
+class DeadlineExpired(Exception):
+    pass
+
+
+def gh(*args, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineExpired
+    try:
+        return invoke(args, min(60, remaining))
+    except subprocess.TimeoutExpired as exc:
+        if remaining <= 60:
+            raise DeadlineExpired from exc
+        raise
+
+
+def invoke(args, timeout):
     return subprocess.run(
-        ["gh", *args], check=True, capture_output=True, timeout=60,
+        ["gh", *args], check=True, capture_output=True, timeout=timeout,
         text=True, errors="replace",
     ).stdout
 
 
+def required_jobs():
+    workflow = (ROOT / ".github/workflows/mutations.yml").read_text()
+    matrix = re.search(r"^\s*shard: \[([\d, ]+)\]", workflow, re.M)
+    if not matrix:
+        raise ValueError("Check mutation matrix or supply --require")
+    return {"quality", "test", "coverage", "visibility"} | {
+        f"mutations ({int(i)})" for i in matrix[1].split(",")
+    }
+
+
 def diagnostics(log):
-    seeds = set()
-    survivors, timeouts = [], []
+    """Parse both REST job logs and gh's tab-prefixed fallback."""
+    result = dict(merge=None, base=None, seed=None, cases=None, shard=None,
+                  survivors=[], timeouts=[], first_failure_at=None, outcomes={})
     errors, tail = deque(maxlen=6), deque(maxlen=4)
     for line in log.splitlines():
-        # gh prefixes each line with the job, step and timestamp.
-        line = re.sub(r"^.*?\t.*?\t\d{4}-\S+ ", "", line).strip()
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line).lstrip("\ufeff")
+        stamp = re.match(r"^(?:[^\t]*\t[^\t]*\t)?(\d{4}-[\dT:.\-]+Z) ", line)
+        line = (line[stamp.end():] if stamp else line).strip()
         if not line:
             continue
         tail.append(line[:300])
-        seeds.update(re.findall(r"\bHEGEL_SEED[=:]\s*(\d+)", line))
-        if line.startswith("MISSED "):
-            survivors.append(line[7:].strip()[:300])
-        elif line.startswith("TIMEOUT "):
-            timeouts.append(line[8:].strip()[:300])
+        for key, value in re.findall(
+            r"\b(HEGEL_SEED|HEGEL_TEST_CASES|VEDB_MUTATION_(?:BASE|MERGE|SHARD))[=:]\s*([\w/]+)", line
+        ):
+            if key == "HEGEL_SEED" and value.isdecimal():
+                result["seed"] = value
+            elif key == "HEGEL_TEST_CASES" and value.isdecimal():
+                result["cases"] = int(value)
+            elif key == "VEDB_MUTATION_SHARD" and re.fullmatch(r"\d+/\d+", value):
+                result["shard"] = value
+            elif key in ("VEDB_MUTATION_BASE", "VEDB_MUTATION_MERGE") and re.fullmatch(SHA, value):
+                result[key.split("_")[-1].lower()] = value
+        # Older checkout steps printed git log -1 --format=%H.
+        if not result["merge"] and re.fullmatch(SHA, line):
+            result["merge"] = line
+        if re.match(r"\d+ mutants? tested", line):
+            result["outcomes"] = {name: int(n) for n, name in re.findall(
+                r"(\d+) (missed|caught|unviable|timeouts)", line)}
+        if line.startswith(("MISSED ", "TIMEOUT ")):
+            name = re.sub(r" in [\d.]+s (build|test).*", "", line[7:].strip())
+            if LOCATION.fullmatch(name):
+                result["survivors" if line.startswith("MISSED") else "timeouts"].append(name)
+                if stamp and not result["first_failure_at"]:
+                    result["first_failure_at"] = stamp[1]
         elif re.search(r"##\[error\]|\berror\b|failed|panicked|assertion", line, re.I):
             errors.append(line[:300])
-
-    result = {"excerpt": list(errors or tail)}
-    if seeds:
-        result["seeds"] = sorted(seeds)
-    for key, entries in (("survivors", survivors), ("timeouts", timeouts)):
-        if entries:
-            result[key] = entries[:10]
-            if len(entries) > 10:
-                result[key + "_omitted"] = len(entries) - 10
+    # Only display excerpts for non-mutation failures. Never persist raw logs.
+    result["excerpt"] = list(errors or tail)
     return result
 
 
 @lru_cache(maxsize=128)
-def job_details(job):
-    log = gh("run", "view", "--job", job, "--log-failed")
+def job_details(job, deadline):
+    try:
+        # The complete run log may still be unavailable while sibling shards run.
+        log = gh("api", "--allow-escape-sequences", f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs", deadline=deadline)
+    except subprocess.CalledProcessError:
+        log = gh("run", "view", "--job", job, "--log", deadline=deadline)
     if not log.strip():
-        # Logs may be unavailable while sibling jobs are still running.
         raise ValueError("Empty job log")
     return diagnostics(log)
 
@@ -68,41 +118,117 @@ def classify(check):
     return "failed"
 
 
-def failure(check):
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        json.dump(data, tmp, indent=2)
+        tmp.write("\n")
+    Path(tmp.name).replace(path)
+
+
+def mutation_summary(report, path):
+    groups = {}
+    for name in report["survivors"] + report["timeouts"]:
+        file, line, change = LOCATION.fullmatch(name).groups()
+        function = re.match(r"replace (.+?) -> ", change)
+        if function:
+            symbol = function[1]
+        elif " in " in change:
+            symbol = change.rpartition(" in ")[2]
+        else:
+            symbol = "constant"
+        counts = groups.setdefault(f"{file} {symbol}", Counter())
+        counts[line] += 1
+    summary = dict(report=str(path), outcomes=report["outcomes"], groups=groups,
+                   first_failure_at=report["first_failure_at"])
+    if groups and report["merge"] and report["seed"]:
+        summary["replay"] = shlex.join(["./scripts/mutations", "replay", "--report", str(path)])
+    return summary
+
+
+def details(check, name, number, head, directory, deadline):
     url = check.get("detailsUrl") or check.get("targetUrl") or ""
-    result = {"name": check.get("name") or check.get("context"),
-              "state": check.get("conclusion") or check.get("state"), "url": url}
-    job = re.search(r"/actions/runs/\d+/job/(\d+)$", url)
+    result = {"name": name, "state": check.get("conclusion") or check.get("state"), "url": url}
+    job = re.search(r"/actions/runs/(\d+)/job/(\d+)$", url)
     if job and check["__typename"] == "CheckRun":
         try:
-            result.update(job_details(job[1]))
+            report = job_details(job[2], deadline).copy()
+        except DeadlineExpired:
+            return dict(result, log_error="Watch deadline reached")
         except (OSError, subprocess.SubprocessError, ValueError):
-            result["log_error"] = "Failed to fetch job log"
+            return dict(result, log_error="Failed to fetch job log")
+        excerpt = report.pop("excerpt")
+        if name.startswith("mutations ("):
+            path = directory / f"{job[2]}.json"
+            report.update(version=1, pr=number, head=head, run=int(job[1]), job=int(job[2]),
+                          state=result["state"], started_at=check.get("startedAt"),
+                          completed_at=check.get("completedAt"))
+            if not path.exists():
+                save(path, report)
+            result.update(mutation_summary(report, path))
+        else:
+            result["excerpt"] = excerpt
+        if report["seed"]:
+            result["seeds"] = [report["seed"]]
     return result
 
 
-def snapshot(number):
+def snapshot(number, required, directory, deadline):
     data = json.loads(gh("pr", "view", str(number), "--json",
-                         "headRefOid,mergeable,statusCheckRollup"))
+                         "headRefOid,mergeable,statusCheckRollup,url", deadline=deadline))
+    repo = data["url"].rsplit("/pull/", 1)[0]
     result = {"pr": number, "head": data["headRefOid"], "mergeable": data["mergeable"],
               "pending": [], "passed": [], "failed": []}
     checks = data["statusCheckRollup"]
+    missing = set(required)
     for check in checks:
+        name = check.get("name") or check["context"]
+        workflow = "Mutation testing" if name.startswith("mutations (") else "CI"
+        trusted = (check["__typename"] == "CheckRun"
+                   and check.get("workflowName") == workflow
+                   and re.fullmatch(re.escape(repo) + r"/actions/runs/\d+/job/\d+",
+                                    check.get("detailsUrl") or ""))
+        if trusted:
+            missing.discard(name)
         group = classify(check)
-        result[group].append(failure(check) if group == "failed"
-                             else check.get("name") or check["context"])
+        if trusted and name in required and check.get("conclusion") in ("NEUTRAL", "SKIPPED"):
+            group = "failed"
+        if group == "failed":
+            if trusted:
+                result[group].append(details(check, name, number, result["head"], directory, deadline))
+            else:
+                result[group].append(dict(name=name, state=check.get("conclusion") or check.get("state"),
+                                          url=check.get("detailsUrl") or check.get("targetUrl")))
+        else:
+            result[group].append(name)
+            if trusted and group == "passed" and name.startswith("mutations ("):
+                result.setdefault("mutations", []).append(
+                    details(check, name, number, result["head"], directory, deadline))
+    if missing:
+        result["missing"] = sorted(missing)
     if not checks:
         result["awaiting_checks"] = True
     return result
 
 
-def monitor(numbers, watch):
+def monitor(numbers, watch, required=(), directory=REPORTS, timeout=7200):
     previous = None
+    deadline = time.monotonic() + timeout
     while True:
         batch = []
-        for number in numbers:
+        for index, number in enumerate(numbers):
             try:
-                batch.append(snapshot(number))
+                if time.monotonic() >= deadline:
+                    raise DeadlineExpired
+                batch.append(snapshot(number, required, directory, deadline))
+            except DeadlineExpired:
+                # Preserve finished diagnostics even when a later lookup stalls.
+                for remaining in numbers[index:]:
+                    batch.append({"pr": remaining, "deadline_expired": True})
+                print(json.dumps(batch, separators=(",", ":")), flush=True)
+                if any("error" in pr for pr in batch):
+                    return 2
+                return 1 if any(pr.get("failed") for pr in batch + (previous or [])[index:]) else 8
             except (OSError, subprocess.SubprocessError, ValueError) as error:
                 message = getattr(error, "stderr", None) or str(error)
                 batch.append({"pr": number, "error": message.strip()[:300]})
@@ -111,24 +237,65 @@ def monitor(numbers, watch):
             previous = batch
         if any("error" in pr for pr in batch):
             return 2
-        pending = any(pr["pending"] or pr.get("awaiting_checks") for pr in batch)
-        if not watch or not pending:
+        pending = any(pr["pending"] or pr.get("missing") or pr.get("awaiting_checks") for pr in batch)
+        remaining = deadline - time.monotonic()
+        if not watch or not pending or remaining <= 0:
             if any(pr["failed"] for pr in batch):
                 return 1
             return 8 if pending else 0
-        time.sleep(30)
+        time.sleep(min(30, remaining))
+
+
+def history(directory):
+    reports = (p for p in directory.glob("*.json") if p.stem.isdecimal())
+    for path in sorted(reports, key=lambda p: int(p.stem)):
+        report = json.loads(path.read_text())
+        labels = report.get("classifications", {})
+        counts = Counter(labels[name]["kind"] if name in labels else "unclassified"
+                         for name in report["survivors"] + report["timeouts"])
+        for key in ("survivors", "timeouts", "classifications"):
+            report.pop(key, None)
+        print(json.dumps(dict(report, classifications=counts), separators=(",", ":")))
+
+
+def annotate(directory, job, index, kind, reason):
+    path = directory / f"{int(job)}.json"
+    report = json.loads(path.read_text())
+    findings = report["survivors"] + report["timeouts"]
+    if not 1 <= int(index) <= len(findings) or kind not in ("equivalent", "test-gap", "defect"):
+        raise ValueError("Use a one-based finding number and equivalent, test-gap or defect")
+    if not reason or not reason.strip():
+        raise ValueError("Supply --reason with review evidence")
+    report.setdefault("classifications", {})[findings[int(index) - 1]] = dict(kind=kind, reason=reason)
+    save(path, report)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description=__doc__ + " Requires authenticated gh. Prints a JSON array per change.",
-        epilog="Exit codes: 0 passed (including neutral/skipped), 1 failed, "
-               "2 lookup or usage error, 8 pending or no checks yet.",
+        description=__doc__ + " Requires authenticated gh for PRs. Prints JSON on change.",
+        epilog="Exit codes: 0 passed, 1 failed, 2 lookup or usage error, 8 pending or missing checks.",
     )
-    parser.add_argument("numbers", type=int, nargs="+", metavar="PR")
-    parser.add_argument("--watch", action="store_true",
-                        help="Poll every 30 seconds until each PR has checks and all finish")
+    parser.add_argument("numbers", type=int, nargs="*", metavar="PR")
+    parser.add_argument("--watch", action="store_true", help="Poll every 30 seconds")
+    parser.add_argument("--timeout", type=int, default=7200, help="Watch deadline in seconds")
+    parser.add_argument("--require", action="append", metavar="NAME",
+                        help="Override current required job names, repeat once per job")
+    parser.add_argument("--reports", default=REPORTS, type=Path)
+    parser.add_argument("--history", action="store_true", help="Print saved shard metrics offline")
+    parser.add_argument("--classify", nargs=3, metavar=("JOB", "FINDING", "KIND"))
+    parser.add_argument("--reason")
     args = parser.parse_args()
-    if min(args.numbers) < 1:
-        parser.error("Expected positive PR numbers")
-    raise SystemExit(monitor(list(dict.fromkeys(args.numbers)), args.watch))
+    try:
+        if sum(map(bool, (args.numbers, args.history, args.classify))) != 1:
+            parser.error("Choose PR numbers, --history, or --classify")
+        if args.history:
+            history(args.reports)
+        elif args.classify:
+            annotate(args.reports, *args.classify, args.reason)
+        else:
+            if min(args.numbers) < 1 or args.timeout < 1:
+                parser.error("Expected positive PR numbers and timeout")
+            raise SystemExit(monitor(list(dict.fromkeys(args.numbers)), args.watch,
+                                     args.require or required_jobs(), args.reports, args.timeout))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))

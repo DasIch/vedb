@@ -13,6 +13,29 @@ Numbers in parentheses identify records in the [ADR index](../../../../docs/adr/
 - **T9** Exploration bounds (004). Report schedules, fault classes, election paths, isolation workloads and input bounds exercised. Distinguish fixed regressions and bounded exhaustive CI runs from longer randomized campaigns.
 - **T10** Bounded model checking (004, 005, 007, 028). Separate assumptions from checked properties. Derive observations from transitions so violations remain detectable. Verify scenario reachability, including each permitted ambiguous outcome. Check that the default configuration exhausts its documented bounds and negative controls fail for the intended properties.
 
+## Verify each changed invariant
+
+For each applicable row, identify the forbidden behavior, the smallest
+counterexample and the assertion that would fail. Combine equivalent cases.
+A test exercising the line provides a starting point for this check.
+
+| Behavior | Evidence to look for |
+| --- | --- |
+| Validation or authorization | Falsify each necessary condition while its neighbors hold. Check the valid case too. |
+| Reservations and capacity | Derive the bound independently, for example from serialized bytes. Check exact fit, one short, the last permitted entry and the first rejected one. |
+| Encoding and recovery | Reject truncated, malformed and cross-record inconsistencies. Check restored contents against an independent history, including plausible incorrect states. |
+| Distributed transitions | Withhold one prerequisite at a time, including stale acknowledgements. Restore it and require bounded progress. |
+| Retries and waits | Force a non-progressing peer or child. Require a deadline, useful diagnostics and cleanup. |
+| Optimizations | Observe the intended path and compare results with an independent reference. |
+
+Prefer an independent oracle, then an observable invariant, then a targeted
+boundary example. Check internal details directly when the mechanism itself
+is required. For each survivor distinguish a product defect, missing test,
+or equivalent behavior. For equivalence explain why all reachable inputs
+give the same observable result and seek independent review. Simplify the
+code where possible. Any narrow exclusion needs its own reviewed rationale.
+Classification alone never waives CI.
+
 ## Select evidence by change
 
 | Change | Expected evidence |

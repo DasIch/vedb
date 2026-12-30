@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ -z ${CI:-} ]]; then
+    export PATH="$PWD/target/tools/bin:$PWD/.venv/bin:$PATH"
+fi
 export PYTHONDONTWRITEBYTECODE=1
+# Mutation runs have their own smaller, repeatable Hegel campaign.
+if [[ ${1:-} == mutations ]]; then
+    shift
+    exec ./scripts/mutations quick "$@"
+fi
+mutation_cases=${HEGEL_TEST_CASES:-100}
 export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-1000}
 export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
 echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
 
 quality() {
-    python3 -m pytest tests/test_backlog.py tests/test_pr_checks.py
+    python3 -m pytest tests/test_backlog.py tests/test_pr_checks.py tests/test_mutations.py tests/test_environment.py
     cargo fmt --all -- --check
     cargo clippy --locked --all-targets --all-features -- -D warnings
 }
@@ -66,6 +75,6 @@ case "${1:-default}" in
     differential) differential ;;
     visibility) visibility ;;
     coverage) coverage ;;
-    all) quality; tests; visibility; coverage ;;
-    *) echo "Usage: $0 [quality|test|differential|visibility|coverage|pressure|all]" >&2; exit 2 ;;
+    all) quality; tests; visibility; coverage; HEGEL_TEST_CASES="$mutation_cases" ./scripts/mutations quick --all --refresh ;;
+    *) echo "Usage: $0 [quality|test|differential|visibility|coverage|mutations|pressure|all]" >&2; exit 2 ;;
 esac

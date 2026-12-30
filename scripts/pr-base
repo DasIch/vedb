@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Resolve the base of a PR merge checkout. Fail closed on a different head."""
+import re
+import subprocess
+import sys
+
+parents = subprocess.check_output(["git", "show", "-s", "--format=%P", "HEAD"], text=True).split()
+if (len(parents) != 2 or len(sys.argv) != 2 or not re.fullmatch("[0-9a-f]{40}", sys.argv[1])
+        or parents[1] != sys.argv[1]):
+    sys.exit(f"Expected merge of PR head {sys.argv[1:]}, found parents {parents}")
+print(parents[0])

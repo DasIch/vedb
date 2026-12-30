@@ -2,7 +2,8 @@
 
 Install rustfmt, Clippy, Python 3, OpenSSL and `psql` in addition to the
 [build prerequisites](../README.md#quick-start). From the repository root,
-set up the Python test environment and run the default checks.
+set up the Python test environment and run the default checks. For an
+isolated checkout use the [worktree diagnostics and bootstrap](environment.md).
 
 ```sh
 python3 -m venv .venv
@@ -13,13 +14,14 @@ python -m pip install -r tests/requirements.txt
 
 | Command | What it runs |
 | --- | --- |
-| `./scripts/check quality` | Offline backlog tests, formatting and Clippy |
+| `./scripts/check quality` | Offline tooling tests, formatting and Clippy |
 | `./scripts/check test` | Build and psql smoke test, then Rust and election tests in parallel |
 | `./scripts/check visibility` | Client cancellation, transaction histories and PostgreSQL comparisons |
 | `./scripts/check differential` | Only the independent Python comparisons, after `cargo build --locked` |
 | `./scripts/check coverage` | Rust coverage including the archive emulator |
 | `./scripts/check pressure` | Containerized resource pressure profiles |
-| `./scripts/check all` | Default checks, visibility and coverage |
+| `./scripts/check mutations` | Focused mutation sample including working changes |
+| `./scripts/check all` | Default checks, visibility, coverage and exhaustive changed-code mutations |
 
 For just the Rust suite, run `cargo test --locked`. For a quick end-to-end
 check, run `cargo build --locked && bash tests/psql.sh`. The script
@@ -108,33 +110,101 @@ with `@example` or the local Hypothesis example database.
 
 ## Mutation testing
 
-The Mutation testing workflow runs four shards on the proposed merge.
-It changes one expression or function at a time on lines added or modified
-relative to the PR base. Each shard runs the library and binary unit tests
-and the server startup integration test. The baseline and each mutant use
-100 Hegel cases with the same run seed.
-A surviving mutant, timeout or baseline failure fails the check. Mutants
-that do not compile are reported separately. An empty shard succeeds.
-
-Nightly runs rotate through the sequence, snapshot and scan modules.
-Use **Run workflow** to check a specific Rust file. The job summary lists
-counts and up to 50 misses and timeouts per category. Download the shard's
-artifact for the complete diffs and logs.
-
-Install the CI version with `cargo install cargo-mutants --version 27.1.0 --locked`.
-To reproduce a shard, check out the tested revision and copy the seed,
-base SHA and zero-based shard from the job log. For a file run substitute
-`VEDB_MUTATION_FILE` for `VEDB_MUTATION_BASE`.
+Start with `./scripts/doctor --bootstrap --check mutations` in a new
+worktree. Run the first sample when the changed Rust code compiles. Keep
+implementing or reviewing while it runs. The runner takes a private
+snapshot of tracked and non-ignored untracked files. Rerun after edits.
+Only one mutation run uses a worktree's build cache at a time. Set
+`--timeout SECONDS` to change the two-hour campaign deadline. Discovery
+and Git commands have separate two-minute deadlines.
 
 ```sh
-HEGEL_SEED=42 VEDB_MUTATION_BASE="$base_sha" VEDB_MUTATION_SHARD=0/4 ./scripts/mutations
+./scripts/check mutations --list
+./scripts/check mutations
+./scripts/check mutations --group src/core/secondary --limit 10
+./scripts/check mutations --all
+```
+
+The sample selects up to six candidates across files, prioritizing
+conditions. Inspect the selected and total counts. Use a source path
+prefix to investigate an uncovered component. A sample can miss faults.
+The exhaustive PR gate always selects all candidates across its shards.
+
+By default, the local comparison uses the merge base with `origin/main`.
+Set `VEDB_MUTATION_BASE` for another target. Set `VEDB_MUTATION_FILE` for
+a file campaign. Local mutation defaults are seed 42 and 100 Hegel cases.
+The last successful quick report can be reused for the same snapshot,
+selection, revision, toolchain and settings. Use `--refresh` after changes
+to external dependencies. Check `target/mutations/quick/report.json` for
+the seed, counts, elapsed seconds and complete results. The adjacent
+`mutants.out` directory contains the logs and diffs from the run.
+
+### Test order and fault controls
+
+The baseline runs library and binary tests and the startup integration
+test. For each mutant, [the Cargo adapter](../scripts/mutation-cargo)
+looks for the pinned tool's change marker. Known modules run matching
+component tests first. An assertion failure can end that trial. Passing,
+empty and unmapped selections go through the full baseline selection,
+including the WAL recycling simulation. The adapter leaves compile
+commands untouched. Use `--broad` for a control with the original order.
+The mutation job tests the adapter against a small Rust crate with a
+focused failure, a fallback failure and a surviving mutation.
+
+Keep fast algorithm and encoding tests close to the module. Exercise
+protocol transitions with deterministic simulations, then run the
+full cluster simulations and real process tests separately. The mandatory
+quality, test, visibility and coverage jobs retain their existing suites.
+PostgreSQL differential tests and the AWS Emulator are outside the
+per-mutant loop. See the [build and simulation measurements](environment.md)
+before changing profiles or filters.
+
+### CI and replay
+
+On PRs, mutation and coverage checks compare the tested merge with its
+first parent and verify that the second parent is the PR head. A checkout
+mismatch fails the job. Pushes to main keep the overall coverage floor.
+The [mutation workflow](../.github/workflows/mutations.yml) runs eight
+independently reported shards. Each uses the run ID as seed and 100 Hegel
+cases. Survivors, timeouts and baseline failures fail the gate. Unviable
+mutations are reported separately. Empty shards succeed. Nightly runs
+rotate across sequence, snapshot and scan. Manual runs accept a Rust file.
+
+Use [PR diagnostics](pr-checks.md) to watch completed jobs, preserve
+reports, classify faults and compare historical runs. Replay only trusted
+revisions. Replay materializes the recorded merge from local Git objects
+and verifies the requested mutation names against that tree. It never
+fetches code from the report. To reproduce a complete shard, use a clean
+checkout of the tested merge and the base, seed and shard from its log.
+
+```sh
+HEGEL_SEED=42 VEDB_MUTATION_BASE="$base_sha" VEDB_MUTATION_SHARD=0/8 ./scripts/mutations
 HEGEL_SEED=42 VEDB_MUTATION_FILE=src/core/sequence.rs ./scripts/mutations
 ```
 
-Omit the shard to run all candidates. By default the script compares
-committed HEAD with its merge base with origin/main. Local runs test a
-copy of the working tree, so start with a clean checkout. Results go to
-`mutants.out/`.
+### Regression benchmark
+
+[The fixture](../tests/mutations-252.json) preserves 50 surviving mutations
+and three timeouts from [PR #252](https://github.com/DasIch/vedb/pull/252).
+The failing head and its tested merge had identical trees. The successful
+merge and the squash on main also had identical trees. Make the historical
+head available in a trusted clone with `git fetch origin 2e52b5af4d1316401cbaf3edc8ab05dfee7f2af2`
+if it is missing. Fetch full main history for the other revisions.
+
+```sh
+./scripts/benchmark-mutations
+./scripts/benchmark-mutations --run pair
+./scripts/benchmark-mutations --run pair --broad
+./scripts/benchmark-mutations --run all
+```
+
+The inventory checks 278 original candidates, 285 after the fix and 388
+with the stale base. It requires the obsolete unbounded loop condition
+to be the only original failure absent after the fix. The timed pair
+checks two independent checkpoint guards. The longer run replays all
+50 original survivors. The three historical timeouts are inventory
+controls only. Compare elapsed times under the same load and seed using
+`target/mutations/benchmark/*-results.json`. Save each run before repeating.
 
 For a survivor, check the contract and the diff. Integration tests and
 PostgreSQL comparisons run separately and may already catch it. Add a
