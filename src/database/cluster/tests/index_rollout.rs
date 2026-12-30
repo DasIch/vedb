@@ -308,20 +308,35 @@ fn unique_ddl_rejects_missing_reader_and_fences_old_members() {
 
 #[test]
 fn unique_activation_discards_join_from_before_the_capability_change() {
+    activation_join("create table t(k int unique)", 1014, b"VEDI");
+}
+
+#[test]
+fn collation_activation_discards_legacy_join() {
+    activation_join(
+        "create table t(k text collate vedb_ascii unique)",
+        1016,
+        b"VEDK",
+    );
+}
+
+fn activation_join(ddl: &str, field: u32, magic: &[u8; 4]) {
     let mut sim = Sim::new();
     assert_eq!(sim.elect(), 0);
     let mut session = Session::default();
-    // Activate typed catalog records first so only the unique capability changes.
+    // Activate typed catalog records first so only the indexed constraint capability changes.
     sim.sql(0, &mut session, "create table old(v text)");
     sim.tick();
     let core = &sim.members[0].node.core;
-    assert!(core.catalog_active && core.typed_active && !core.unique_active);
-    sim.begin_query(0, &mut session, "create table t(k int unique)");
+    assert!(
+        core.catalog_active && core.typed_active && !core.unique_active && !core.collation_active
+    );
+    sim.begin_query(0, &mut session, ddl);
     for _ in 0..200 {
         if sim
             .messages
             .iter()
-            .any(|m| !m.entries.is_empty() && format::magic(m) == b"VEDI")
+            .any(|m| !m.entries.is_empty() && format::magic(m) == magic)
         {
             break;
         }
@@ -330,7 +345,7 @@ fn unique_activation_discards_join_from_before_the_capability_change() {
     assert!(
         sim.messages
             .iter()
-            .any(|m| !m.entries.is_empty() && format::magic(m) == b"VEDI")
+            .any(|m| !m.entries.is_empty() && format::magic(m) == magic)
     );
     let mut join = Message {
         from: 6,
@@ -339,12 +354,13 @@ fn unique_activation_discards_join_from_before_the_capability_change() {
     };
     join.set_msg_type(MessageType::MsgPropose);
     let mut legacy = sim.members[2].advertise(join);
-    legacy.mut_unknown_fields().remove(1014);
+    legacy.mut_unknown_fields().remove(field);
     sim.members[0].receive(legacy.clone()).unwrap();
     assert_eq!(sim.members[0].join, Some(6));
     sim.tick().unwrap().unwrap().reply.unwrap();
     let leader = &mut sim.members[0];
-    assert!(leader.node.core.unique_active);
+    assert_eq!(leader.node.core.unique_active, field == 1014);
+    assert_eq!(leader.node.core.collation_active, field == 1016);
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());

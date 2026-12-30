@@ -278,3 +278,45 @@ impl Heap {
         }))
     }
 }
+
+#[test]
+fn collation_counts_physical_homes_and_reports_unexpected_collisions() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table t(k text collate vedb_ascii unique)",
+        "insert into t values('a')",
+        "insert into t values('A')",
+        "insert into t values(null)",
+        "insert into t values('b')",
+        "delete from t where k='b'",
+    ] {
+        let next = core.applied + 1;
+        let decision = core.decide(&session, sql, next);
+        decision.reply.unwrap();
+        core.apply_committed(next, &decision.proposal.unwrap())
+            .unwrap();
+        session = decision.session;
+    }
+    let result = core
+        .decide(&session, "select * from t where k='a'", core.applied + 1)
+        .reply
+        .unwrap();
+    let Rows::Scan(mut scan) = result.rows else {
+        panic!()
+    };
+    let mut heap = core.heap.lock().unwrap();
+    let index = heap.text_index.as_ref().unwrap();
+    assert_eq!(index.entries.len(), 2);
+    assert_eq!(index.homes, 4);
+    // Simulate incorrect validated metadata. A collision is corruption of
+    // the uniqueness invariant and must never trigger the heap fallback.
+    let mut binding = heap.lookup(session.database, "t", None).unwrap().clone();
+    binding.descriptor = binding.descriptor.replace("!C11", "!C22");
+    let plan = scan.plan.as_mut().unwrap();
+    plan.text_hits = None;
+    assert_eq!(
+        heap.text_scan(&binding, &session, plan).unwrap_err().code,
+        "23505"
+    );
+}

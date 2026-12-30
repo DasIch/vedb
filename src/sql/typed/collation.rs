@@ -70,3 +70,27 @@ impl Plan {
         })
     }
 }
+
+#[test]
+fn collation_tracks_field_dependencies_under_negation() {
+    let literal = |s: &str| Bound::Literal(Scalar::Text(s.into()));
+    let compare = |a, b| Bound::Binary(Op::Eq, Box::new(a), Box::new(b));
+    let row = [Scalar::Text("A".into())];
+    let mut negated = Bound::Not(Box::new(compare(Bound::Slot(0), literal("a"))));
+    assert!(negated.collate());
+    assert_eq!(negated.eval(&row).unwrap(), Scalar::Bool(false));
+
+    let mut constant = compare(literal("A"), literal("a"));
+    assert!(!constant.collate());
+    assert_eq!(constant.eval(&row).unwrap(), Scalar::Bool(false));
+
+    // Both sides depend on the same field in a self-comparison.
+    let mut repeated = compare(Bound::Slot(0), Bound::Slot(0));
+    assert!(repeated.collate());
+    let Bound::Binary(_, left, right) = repeated else {
+        panic!()
+    };
+    for side in [left, right] {
+        assert_eq!(side.eval(&row).unwrap(), Scalar::Text("a".into()));
+    }
+}

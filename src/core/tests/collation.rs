@@ -165,12 +165,25 @@ fn collation_grants_and_admin_guards() {
             .proposal
             .is_some()
     );
+    step(&mut c, &mut s, "insert into t values('a')").unwrap();
+    let Some(sql::Action::Update(_, probe)) =
+        sql::Query::from("update t set k='b'").lock_action(false)
+    else {
+        panic!()
+    };
+    let selected = c.decide(&s, probe, c.applied + 1);
+    assert!(selected.proposal.is_none());
+    assert_eq!(selected.reply.unwrap().update_homes(), &[(0, 0)]);
     let upgrade = sql::Query::from(UPGRADE);
     assert!(matches!(
         upgrade.lock_action(false),
         Some(sql::Action::Acquire(_, sql::Mode::AccessExclusive, false))
     ));
     assert!(upgrade.references_relation());
+    assert!(!sql::Query::from("select 1").references_relation());
+    assert!(
+        matches!(sql::Query::from("grant select on t to public").lock_action(false), Some(sql::Action::Acquire(t,sql::Mode::ShareUpdateExclusive,false)) if t=="t")
+    );
     let describe = c.decide(&s, upgrade.before_wait().unwrap(), c.applied + 1);
     assert!(describe.proposal.is_none() && describe.reply.is_ok());
     let mut other = Session::default();
@@ -205,11 +218,23 @@ fn collation_rejects_bad_descriptors_and_overflow() {
     for i in 0..64 {
         step(&mut c, &mut s, &q(i)).unwrap();
     }
+    step(&mut c, &mut s, "insert into t values('small')").unwrap();
+    let mut keys = (0..64)
+        .map(|i| format!("{i}{}", "s".repeat(2200)))
+        .collect::<Vec<_>>();
+    keys.sort();
+    range(
+        &mut c,
+        &mut s,
+        "k<'a'",
+        true,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     assert_eq!(step(&mut c, &mut s, &q(64)).err().unwrap().code, "54000");
     step(&mut c, &mut s, UPGRADE).unwrap();
     step(&mut c, &mut s, VALIDATE).unwrap();
     let expected = format!("9{}", "s".repeat(2200));
-    range(&mut c, &mut s, "k>='9s'", true, &[&expected]);
+    range(&mut c, &mut s, "k>='9s'", true, &[&expected, "small"]);
 }
 
 #[test]
@@ -227,4 +252,38 @@ fn collation_tree_survives_validation_and_read_barriers() {
     step(&mut c, &mut s, "insert into t values('B')").unwrap();
     assert!(c.heap.lock().unwrap().text_index.is_none());
     range(&mut c, &mut s, "k='b'", true, &["B"]);
+}
+
+#[test]
+fn collation_rejects_malformed_maintenance_and_catalog_redo() {
+    assert!(
+        sql::Query::from("alter table 42 upgrade collation")
+            .lock_action(false)
+            .is_none()
+    );
+    let mut c = Core::default();
+    step(&mut c, &mut Session::default(), CREATE).unwrap();
+    let mut heap = c.heap.lock().unwrap();
+    let binding = heap.lookup(Session::default().database, "t", None).unwrap();
+    let change = |descriptor: &str| Change {
+        relation: binding.relation,
+        expected_version: binding.version,
+        before: "t".into(),
+        after: "t".into(),
+        edit: None,
+        descriptor: descriptor.into(),
+    };
+    let mut bytes = Vec::new();
+    change("!tk").encode(&mut bytes);
+    assert!(Change::decode(&bytes).is_err());
+    let skip_validation = change("!C22!tk");
+    assert!(
+        heap.apply_catalog(
+            c.applied + 1,
+            skip_validation,
+            None,
+            catalog::Apply::Validate
+        )
+        .is_err()
+    );
 }
