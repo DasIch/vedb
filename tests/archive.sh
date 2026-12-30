@@ -16,6 +16,7 @@ trap cleanup EXIT
 container=$("$engine" run -d -p 127.0.0.1::9297 "$(cat "$tmp/image")" -a off)
 binding=$("$engine" port "$container" 9297/tcp)
 [[ "$binding" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "Unexpected emulator binding: $binding" >&2; exit 1; }
+export VEDB_TEST_EMULATOR_CONTAINER="$container"
 export VEDB_TEST_EMULATOR_PORT=${binding##*:}
 export AWS_CA_BUNDLE="$tmp/ca.pem"
 for _ in {1..60}; do
