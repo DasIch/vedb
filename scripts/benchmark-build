@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Compare test builds and mutation test tiers in temporary, clean checkouts."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILES = {
+    "ci": ("line-tables-only", "1"),
+    "full": ("2", "1"),
+    "lean": ("0", "1"),
+    "no-incremental": ("line-tables-only", "0"),
+}
+TARGETS = ["cargo", "test", "--locked", "--lib", "--bins", "--test=startup"]
+TIERS = {"secondary": ["secondary"], "without_recycling": ["--skip", "recycled_batches"],
+         "full": []}
+
+
+def measure(command, checkout, env, tests=False):
+    started = time.monotonic()
+    run = subprocess.run(command, cwd=checkout, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, timeout=1800)
+    seconds = time.monotonic() - started
+    if run.returncode:
+        raise SystemExit(run.stdout[-4000:])
+    result = {"seconds": round(seconds, 3)}
+    if tests:
+        # Child test harnesses also print summaries. Count top-level suites only.
+        suites = re.split(r"^\s*Running (?:unittests |tests/)", run.stdout, flags=re.M)
+        counts = [re.findall(r"^test result: ok\. (\d+) passed", suite, re.M)
+                  for suite in suites[1:]]
+        if len(counts) != 3 or not all(counts) or not any(int(c[-1]) for c in counts):
+            raise SystemExit("Missing test results\n" + run.stdout[-1200:])
+        result["passed"] = sum(int(c[-1]) for c in counts)
+    return result
+
+
+def benchmark(args, revision, profile, link_arg):
+    debug, incremental = PROFILES[profile]
+    with tempfile.TemporaryDirectory(prefix="vedb-build-") as directory:
+        checkout = Path(directory)
+        subprocess.run(["git", "clone", "--quiet", "--local", "--no-checkout", ROOT,
+                        checkout], check=True)
+        subprocess.run(["git", "checkout", "--quiet", "--detach", revision],
+                       cwd=checkout, check=True)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(checkout / "target"),
+                   CARGO_BUILD_BUILD_DIR=str(checkout / "target"),
+                   CARGO_PROFILE_DEV_DEBUG=debug, CARGO_PROFILE_TEST_DEBUG=debug,
+                   CARGO_INCREMENTAL=incremental, HEGEL_TEST_CASES="100",
+                   HEGEL_SEED=str(args.seed), CARGO_TERM_COLOR="never")
+        if link_arg:
+            if "CARGO_ENCODED_RUSTFLAGS" in env:
+                raise SystemExit("Unset CARGO_ENCODED_RUSTFLAGS before linker comparison")
+            env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C link-arg=" + link_arg).strip()
+        meta = dict(commit=revision, profile=profile, link_arg=link_arg, seed=args.seed,
+                    rustc=subprocess.check_output(["rustc", "-V"], cwd=checkout, text=True).strip())
+        build = [*TARGETS, "--no-run"]
+        print(json.dumps({**meta, "cold": measure(build, checkout, env)}), flush=True)
+        lib = checkout / "src/lib.rs"
+        source = lib.read_text()
+        for trial in range(1, args.repeat + 1):
+            # A different probe forces recompilation and linking for each warm trial.
+            lib.write_text(source + '\n#[cfg(test)] #[test] fn benchmark_probe() {'
+                           + f'assert_eq!(std::hint::black_box({trial}), {trial});' + '}\n')
+            row = {**meta, "trial": trial, "edit": measure(build, checkout, env)}
+            if not args.build_only:
+                for label, filters in TIERS.items():
+                    row[label] = measure([*TARGETS, "--", *filters], checkout, env, True)
+            print(json.dumps(row), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", default="HEAD")
+    parser.add_argument("--profile", choices=PROFILES, action="append",
+                        help="Repeat to compare profiles. Defaults to ci.")
+    parser.add_argument("--link-arg", help="Repeat comparison with one extra linker argument")
+    parser.add_argument("--seed", type=int, default=52785727126)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--build-only", action="store_true")
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", args.revision + "^{commit}"],
+        cwd=ROOT, text=True).strip()
+    for profile in args.profile or ["ci"]:
+        benchmark(args, revision, profile, None)
+        if args.link_arg:
+            benchmark(args, revision, profile, args.link_arg)
+
+
+if __name__ == "__main__":
+    main()

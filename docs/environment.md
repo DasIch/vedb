@@ -1,0 +1,103 @@
+# Prepare a verification worktree
+
+From the repository root, run `./scripts/doctor` to check the default build and
+quality prerequisites. Add `--check` for the suites the worktree will run.
+Each invocation checks the Rust compiler, Cargo and any required external
+`protoc`. An explicit `PROTOC` overrides the bundled fallback and must point
+to a compatible 3.x executable.
+
+```sh
+./scripts/doctor --check quality --check mutations
+./scripts/doctor --bootstrap --check quality --check visibility --check mutations
+CONTAINER_ENGINE=podman ./scripts/doctor --check archive --check pressure
+```
+
+| Group | Additional checks and bootstrap actions |
+| --- | --- |
+| `build` | Compiler and Cargo checks alone with any required external protoc |
+| `quality` (default) | rustfmt, Clippy, OpenSSL, psql and the Python test packages |
+| `visibility` | PostgreSQL 18 tools, Python test packages and a runnable `target/debug/vedb`. Bootstrap builds it with [the optional sccache launcher](worktree-cache.md). |
+| `archive` | Running `CONTAINER_ENGINE` (default Docker) |
+| `coverage` | Archive prerequisites, Python test packages and cargo-llvm-cov |
+| `pressure` | Running `VEDB_CONTAINER_ENGINE` (prefers Podman, falls back to Docker) |
+| `mutations` | The cargo-mutants version pinned in the CI workflow |
+| `all` | All groups |
+
+Without `--bootstrap` the command only checks prerequisites. Bootstrap can
+download packages. It prepares the selected Python requirements in `.venv`,
+including a protoc 3.21.11 wheel on hosts such as Apple Silicon if needed.
+When selected, a missing or mismatched cargo-mutants is installed under
+`target/tools`. System tools and container engines remain user-managed.
+The local check scripts add those directories to PATH. For direct calls
+to Cargo, pytest or the benchmark, use the same environment.
+
+```sh
+export PATH="$PWD/target/tools/bin:$PWD/.venv/bin:$PATH"
+```
+
+A successful check means the executables are present. Rebuild the server
+after changing sources. The [pressure workload](testing.md#resource-pressure)
+checks cgroups, I/O accounting and available capacity in the actual container.
+
+## Schedule shared resources
+
+Keep a separate Cargo target per checkout. Lightweight checks and ordinary
+builds can run concurrently. Run latency and throughput measurements without
+competing CPU or disk workloads. Schedule heavy simulations around them.
+
+The archive and pressure launchers acquire the same local advisory lock
+throughout container builds, workload execution and cleanup. To include a
+manual container command in that schedule, use the same wrapper.
+
+```sh
+./scripts/with-resources container podman build -t vedb-pressure:local -f tests/pressure.Dockerfile .
+```
+
+Checkouts sharing a home directory coordinate through
+`~/.cache/vedb/locks/container`. A waiting command reports that path and
+exits after 1,800 seconds by default. Set `VEDB_RESOURCE_TIMEOUT` in seconds,
+or use `--timeout 0` before `container` for immediate failure on contention.
+The OS releases the lock on exit. Nested launchers inherit the slot. Leave
+the internal `VEDB_RESOURCES` marker unset in the calling shell.
+
+## Compare build and test costs
+
+`./scripts/benchmark-build` creates a clean local clone at a committed
+revision for each configuration. It keeps the Cargo target inside that
+temporary checkout. A cold trial builds the mutation targets. Each warm
+trial changes a test-only probe, rebuilds those targets and times three
+test selections at the same seed and 100 Hegel cases. The temporary clone
+is removed afterwards. The original source and Cargo outputs stay intact.
+
+```sh
+./scripts/benchmark-build --revision cc94f50 --profile ci --repeat 3
+./scripts/benchmark-build --profile full --profile lean --profile no-incremental --build-only
+./scripts/benchmark-build --profile ci --link-arg=-fuse-ld=lld --build-only
+```
+
+Use a linker argument supported by the host compiler. For Apple Silicon
+with the matching Rust toolchain installed, one option is
+`--link-arg="-fuse-ld=$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld64.lld"`.
+Each linker comparison includes the default linker as a control.
+For a cache experiment, repeat with `./scripts/with-sccache` and record
+cache state between runs. Keep other environment settings fixed.
+
+Each JSON line records elapsed seconds and identifies the commit, seed,
+toolchain, linker argument and profile. `ci` uses line tables, `full` includes
+full debug information and `lean` omits debug information. `no-incremental`
+uses line tables with incremental compilation disabled. Compare the
+`secondary` filter, the suite `without_recycling` and the `full` suite to
+estimate the cost of the WAL recycling simulation. Tests can overlap,
+so subtracting elapsed times only estimates the critical path. These
+filters apply to the benchmark alone. Keep the full suite in CI.
+
+### Observed local costs
+
+A single trial on Apple Silicon at `cc94f50` with Rust 1.101.0, seed
+52785727126 and the CI profile took 129.46 seconds for the cold target
+and 4.60 seconds for an edit. After the edit, the secondary filter ran
+25 tests in 0.57 seconds. Omitting `recycled_batches` ran 312 tests in
+22.29 seconds and the full selection ran 313 tests in 78.44 seconds.
+The last two counts include the probe. Other builds and simulations
+were active on this host. These observations motivate running focused
+tests first. Repeat under controlled load before changing CI limits.

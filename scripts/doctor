@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Check VEDB worktree prerequisites and optionally prepare local tools."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+GROUPS = ("build", "quality", "visibility", "archive", "coverage", "pressure", "mutations")
+
+
+def version(*argv):
+    try:
+        process = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return process.stdout.strip() if process.returncode == 0 else ""
+
+
+def protoc_required():
+    # protobuf-build bundles a fallback on these hosts unless PROTOC overrides it.
+    bundled = {("Linux", "x86_64"), ("Linux", "aarch64"), ("Darwin", "x86_64")}
+    return "PROTOC" in os.environ or (platform.system(), platform.machine()) not in bundled
+
+
+def compatible_protoc():
+    output = version(os.environ.get("PROTOC", "protoc"), "--version")
+    return re.match(r"libprotoc 3\.[1-9]\d*\.", output)
+
+
+def mutant_version():
+    workflow = (ROOT / ".github/workflows/mutations.yml").read_text()
+    pin = re.search(r"cargo-mutants@(\d+\.\d+\.\d+)", workflow)
+    if not pin:
+        raise SystemExit("Cannot find cargo-mutants version in mutations.yml")
+    return pin[1]
+
+
+def mutant_installed():
+    return version("cargo", "mutants", "--version") == f"cargo-mutants {mutant_version()}"
+
+
+def bootstrap(groups):
+    needs_python = groups & {"quality", "visibility", "coverage"}
+    needs_protoc = protoc_required() and "PROTOC" not in os.environ and not compatible_protoc()
+    if needs_python or needs_protoc:
+        python = ROOT / ".venv/bin/python"
+        if not python.is_file():
+            subprocess.run([sys.executable, "-m", "venv", ".venv"], check=True)
+        packages = ["-r", "tests/requirements.txt"] if needs_python else []
+        if needs_protoc:
+            packages.append("protoc-wheel-0==21.11")
+        subprocess.run([python, "-m", "pip", "install", *packages], check=True)
+    if "mutations" in groups and not mutant_installed():
+        subprocess.run(["cargo", "install", "--locked", "--root", "target/tools",
+                        "--version", mutant_version(), "cargo-mutants"], check=True)
+    if "visibility" in groups:
+        subprocess.run(["./scripts/with-sccache", "cargo", "build", "--locked"], check=True)
+
+
+def checks(groups):
+    yield "Rust compiler", version("rustc", "--version"), "install stable Rust"
+    yield "Cargo", version("cargo", "--version"), "install Cargo"
+    if protoc_required():
+        yield "protoc 3.x", compatible_protoc(), "use --bootstrap or set PROTOC to protoc 3.21.x"
+    if "quality" in groups:
+        for tool in ("rustfmt", "clippy"):
+            yield tool, version("cargo", "fmt" if tool == "rustfmt" else tool, "--version"), \
+                f"rustup component add {tool}"
+        for tool in ("psql", "openssl"):
+            yield tool, shutil.which(tool), f"install {tool}"
+    interpreters = set()
+    if groups & {"quality", "coverage"}:
+        interpreters.add("python3")
+    if "visibility" in groups:
+        interpreters.add(os.environ.get("VEDB_CANCEL_PYTHON") or "python3")
+    for python in sorted(interpreters):
+        imports = version(python, "-c", "import pytest, hypothesis, psycopg; print(1)")
+        yield f"{python} test packages", imports, "activate .venv and install tests/requirements.txt"
+    if "visibility" in groups:
+        for tool in ("initdb", "pg_ctl", "psql"):
+            yield tool + " 18", re.search(r"\b18\.", version(tool, "--version")), \
+                "place PostgreSQL 18 bin first on PATH"
+        server = Path("target/debug/vedb")
+        yield "server executable", server.is_file() and os.access(server, os.X_OK), "cargo build --locked"
+    if "mutations" in groups:
+        yield f"cargo-mutants {mutant_version()}", mutant_installed(), "run --bootstrap --check mutations"
+    if "coverage" in groups:
+        yield "cargo llvm-cov", version("cargo", "llvm-cov", "--version"), \
+            "install cargo-llvm-cov and rustup component add llvm-tools-preview"
+    engines = set()
+    if groups & {"archive", "coverage"}:
+        engines.add(os.environ.get("CONTAINER_ENGINE") or "docker")
+    if "pressure" in groups:
+        engines.add(os.environ.get("VEDB_CONTAINER_ENGINE") or
+                    ("podman" if shutil.which("podman") else "docker"))
+    for engine in sorted(engines):
+        yield engine, version(engine, "info"), "start the selected container engine"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="append", choices=(*GROUPS, "all"),
+                        help="Repeat to select groups. Defaults to quality. Always checks the build.")
+    parser.add_argument("--bootstrap", action="store_true",
+                        help="Prepare selected groups in .venv and target/ before checking")
+    args = parser.parse_args()
+    groups = set(args.check or ["quality"])
+    if "all" in groups:
+        groups = set(GROUPS)
+    os.chdir(ROOT)
+    os.environ["PATH"] = os.pathsep.join([str(ROOT / "target/tools/bin"),
+                                          str(ROOT / ".venv/bin"), os.environ["PATH"]])
+    if args.bootstrap:
+        bootstrap(groups)
+    failed = False
+    for name, result, remedy in checks(groups):
+        if result:
+            print(f"OK    {name}")
+        else:
+            print(f"FAIL  {name} — {remedy}")
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
