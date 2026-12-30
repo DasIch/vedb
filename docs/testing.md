@@ -450,7 +450,7 @@ Install cargo-llvm-cov and the Rust llvm-tools-preview component, then
 run `./scripts/check coverage` with the archive prerequisites above.
 Fetch `origin/main` first or set `VEDB_COVERAGE_BASE` to a specific commit.
 
-CI requires 85% line coverage of production Rust and 90% of executable
+CI requires 95% line coverage of production Rust and 92% of executable
 production lines changed since the merge base on pull requests. Only
 the overall check applies when no such lines changed. The report in
 `target/coverage.info` feeds the [coverage script](../.github/coverage.py),

@@ -67,7 +67,7 @@ if __name__ == "__main__":
         lines = production_lines(report)
     if not lines:
         sys.exit("Missing production coverage")
-    passed = check("Production", lines, 85)
+    passed = check("Production", lines, 95)
     if len(sys.argv) > 2 and sys.argv[2]:
         changed = {(p, n) for p in {p for p, _ in lines} for n in added_lines(sys.argv[2], p)}
         # git diff omits new files until they enter the index.
@@ -76,7 +76,7 @@ if __name__ == "__main__":
         )
         untracked = {Path(p).resolve() for p in new_files.split("\0") if p}
         patch = {key: hits for key, hits in lines.items() if key in changed or key[0] in untracked}
-        passed &= check("Changed", patch, 90)
+        passed &= check("Changed", patch, 92)
         for (path, number), hits in sorted(patch.items()):
             if not hits:
                 print(f"Uncovered {path.relative_to(Path.cwd())}:{number}")
