@@ -148,6 +148,7 @@ async fn main() -> io::Result<()> {
     if !args.is_empty() {
         return offline::dispatch(&args).await;
     }
+    vedb::configure_spill()?;
     let port: u16 = setting("VEDB_PORT", std::env::var_os("VEDB_PORT"))?.unwrap_or(55432);
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
     let db = Arc::new(Server::open(std::path::Path::new(&path))?);

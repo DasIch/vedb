@@ -1,4 +1,27 @@
 use std::io;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+const DEFAULT_SPILL: usize = 64 << 20;
+static SPILL: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Install the shared temporary file budget before opening either listener.
+pub fn configure_spill() -> io::Result<()> {
+    let bytes = byte_setting("VEDB_SPILL_BYTES", DEFAULT_SPILL as u64)?;
+    if bytes > Semaphore::MAX_PERMITS as u64 {
+        return Err(io::Error::other("VEDB_SPILL_BYTES too large"));
+    }
+    SPILL
+        .set(Arc::new(Semaphore::new(bytes as usize)))
+        .map_err(|_| io::Error::other("spill pool already initialized"))
+}
+
+pub(crate) fn spill_pool() -> Arc<Semaphore> {
+    // Simulations and library callers can execute SQL without server startup.
+    SPILL
+        .get_or_init(|| Arc::new(Semaphore::new(DEFAULT_SPILL)))
+        .clone()
+}
 
 pub(crate) const DEFAULT_ENGINE: u64 = 512 << 20;
 pub(crate) const DEFAULT_CHECKPOINT: u64 = 64 << 20;
@@ -91,6 +114,13 @@ fn parse_bytes(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_cannot_replace_live_spill_credits() {
+        let active = spill_pool();
+        assert!(configure_spill().is_err());
+        assert!(Arc::ptr_eq(&active, &spill_pool()));
+    }
 
     #[test]
     fn node_budget_protects_progress_and_caps_both_listeners() {
