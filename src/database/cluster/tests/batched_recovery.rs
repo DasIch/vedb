@@ -214,7 +214,7 @@ impl Traffic {
     }
 }
 
-fn drain(sim: &mut Sim) {
+fn drain(sim: &mut Sim<impl Wal>) {
     for _ in 0..200 {
         if sim.messages.is_empty() {
             return;
@@ -241,51 +241,7 @@ fn pressure(cut: Cut) {
     for member in &mut sim.members {
         member.node.core = Core::with_simulated_heap(2, 1);
     }
-    assert_eq!(sim.elect(), 0);
-    let mut writer = Session::default();
-    sim.members[0].node.clock = || 10;
-    let mut short = Session::default();
-    sim.sql(0, &mut writer, "create table t(k int,v text)");
-    for k in 0..=100 {
-        sim.sql(0, &mut writer, &format!("insert into t values({k},'old')"));
-    }
-    let query = Query::from(&format!(
-        "update t set v='{}' where k<100",
-        "x".repeat(3000)
-    ));
-    let Some(Action::Update(_, probe)) = query.lock_action(false) else {
-        panic!()
-    };
-    let mut batch = sim.execute(0, &mut writer, probe).unwrap();
-    assert_eq!(batch.update_homes().len(), 100);
-    assert_eq!(batch.update_homes()[99], (0, 99));
-    let short_query = Query::from("update t set v='1' where k=100");
-    let Some(Action::Update(_, probe)) = short_query.lock_action(false) else {
-        panic!()
-    };
-    assert_eq!(
-        sim.execute(0, &mut short, probe).unwrap().update_homes(),
-        [(0, 100)]
-    );
-    sim.traffic = Some(Traffic::default());
-    let mut latencies = Vec::new();
-    let mut done = 0;
-    for page in (1..100).step_by(2).chain([100]) {
-        batch = sim
-            .execute(0, &mut writer, query.clone().update_batch(batch))
-            .unwrap();
-        assert_eq!(batch.tag, format!("UPDATE {page}"));
-        assert_eq!(batch.has_update_candidates(), page < 100);
-        for short_id in done + 1..=page {
-            let sql = Query::from(&format!("update t set v='{short_id}' where k=100"));
-            let start = Instant::now();
-            let reply = sim.execute(0, &mut short, sql).unwrap();
-            latencies.push(start.elapsed());
-            assert_eq!(reply.tag, "UPDATE 1");
-        }
-        done = page;
-    }
-    drain(&mut sim);
+    let (mut writer, mut latencies) = interleave(&mut sim, |_| {});
     // The writer must reload its own provisional versions. Replica reads
     // must still skip those versions even when they are resident.
     let before = sim.members[0].node.core.cache_reads_at_capacity();
@@ -350,4 +306,160 @@ fn pressure(cut: Cut) {
         "simulated transport peak={} provisional={} abort={} bytes, short p99={:?}, promotion through first read={promotion:?}",
         traffic.peak, traffic.provisional, traffic.abort, latencies[98]
     );
+}
+
+fn interleave<W: Wal>(
+    sim: &mut Sim<W>,
+    mut observe: impl FnMut(&mut Sim<W>),
+) -> (Session, Vec<std::time::Duration>) {
+    use std::time::Instant;
+
+    assert_eq!(sim.elect(), 0);
+    let mut writer = Session::default();
+    sim.members[0].node.clock = || 10;
+    let mut short = Session::default();
+    sim.sql(0, &mut writer, "create table t(k int,v text)");
+    for k in 0..=100 {
+        if k % 5 == 0 {
+            drain(sim);
+            sim.tick();
+        }
+        sim.sql(0, &mut writer, &format!("insert into t values({k},'old')"));
+    }
+    let query = Query::from(&format!(
+        "update t set v='{}' where k<100",
+        "x".repeat(3000)
+    ));
+    let Some(Action::Update(_, probe)) = query.lock_action(false) else {
+        panic!()
+    };
+    let mut batch = sim.execute(0, &mut writer, probe).unwrap();
+    assert_eq!(batch.update_homes().len(), 100);
+    assert_eq!(batch.update_homes()[99], (0, 99));
+    let short_query = Query::from("update t set v='1' where k=100");
+    let Some(Action::Update(_, probe)) = short_query.lock_action(false) else {
+        panic!()
+    };
+    assert_eq!(
+        sim.execute(0, &mut short, probe).unwrap().update_homes(),
+        [(0, 100)]
+    );
+    sim.traffic = Some(Traffic::default());
+    let mut latencies = Vec::new();
+    let mut done = 0;
+    for page in (1..100).step_by(2).chain([100]) {
+        batch = sim
+            .execute(0, &mut writer, query.clone().update_batch(batch))
+            .unwrap();
+        assert_eq!(batch.tag, format!("UPDATE {page}"));
+        assert_eq!(batch.has_update_candidates(), page < 100);
+        for short_id in done + 1..=page {
+            let sql = Query::from(&format!("update t set v='{short_id}' where k=100"));
+            let start = Instant::now();
+            let reply = sim.execute(0, &mut short, sql).unwrap();
+            latencies.push(start.elapsed());
+            assert_eq!(reply.tag, "UPDATE 1");
+        }
+        observe(sim);
+        done = page;
+    }
+    drain(sim);
+    (writer, latencies)
+}
+
+#[test]
+fn recycled_batches() {
+    use raft::Storage;
+
+    // Isolate production journal and heap settings from parallel tests.
+    if std::env::var_os("VEDB_TEST_RECYCLE_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("VEDB_TEST_RECYCLE_CHILD", "1")
+            .env("VEDB_HEAP_BYTES", "8KiB")
+            .env("VEDB_DIRTY_BYTES", "4KiB")
+            .env("VEDB_ENGINE_BYTES", "384KiB")
+            .env("VEDB_WAL_BYTES", "80KiB")
+            .env("VEDB_RECYCLE_BYTES", "32KiB")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for commit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = |offline| durable_quorum::boot(dir.path(), &Default::default(), offline);
+        let mut sim = boot(None);
+        let mut previous = [0; 3];
+        let mut rotations = [0; 3];
+        let mut peak = [0; 3];
+        let mut wal_peak = [0; 3];
+        let (mut writer, mut latencies) = interleave(&mut sim, |sim| {
+            // Complete replication and advertise the covered prefix to followers.
+            drain(sim);
+            sim.tick();
+            for (i, member) in sim.members.iter().enumerate() {
+                let node = &member.node;
+                let store = node.voter.storage();
+                let first = store.first_index().unwrap();
+                assert_eq!(first, node.journal.recycle.index + 1);
+                if previous[i] != 0 && first > previous[i] {
+                    rotations[i] += 1;
+                }
+                previous[i] = first;
+                let end = store.last_index().unwrap() + 1;
+                let bytes: usize = if first == end {
+                    0
+                } else {
+                    store
+                        .entries(first, end, None, raft::GetEntriesContext::empty(false))
+                        .unwrap()
+                        .iter()
+                        .map(|e| e.data.len())
+                        .sum()
+                };
+                peak[i] = peak[i].max(bytes);
+                let wal: u64 = std::fs::read_dir(node.journal.path())
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .filter(|f| f.path().extension().is_some_and(|s| s == "wal"))
+                    .map(|f| f.metadata().unwrap().len())
+                    .sum();
+                assert!(bytes as u64 <= wal);
+                wal_peak[i] = wal_peak[i].max(wal);
+            }
+        });
+        latencies.sort_unstable();
+        eprintln!(
+            "commit={commit} rotations={rotations:?} sampled WAL peak={wal_peak:?} Raft payload peak={peak:?} short p99={:?}",
+            latencies[98]
+        );
+        assert!(rotations.iter().all(|&n| n >= 2));
+        assert!(wal_peak.iter().all(|&n| n <= 80 * 1024));
+        assert!(peak.iter().all(|&n| n > 0));
+        for member in &sim.members {
+            member.node.core.cache_reads_at_capacity();
+            assert_eq!(member.node.core.open_count(), 1);
+        }
+        if commit {
+            sim.sql(0, &mut writer, "commit");
+            drain(&mut sim);
+        }
+        drop(sim);
+        // Reopen the surviving pair from the rotated checkpoint and suffix.
+        let mut sim = boot(Some(0));
+        for member in &sim.members[1..] {
+            assert_eq!(member.node.core.open_count(), u64::from(!commit));
+        }
+        let mut replica = Session::replica();
+        check(|sql| sim.sql(1, &mut replica, sql), commit, 100, "100");
+        let leader = sim.elect();
+        let mut reader = Session::default();
+        check(|sql| sim.sql(leader, &mut reader, sql), commit, 100, "100");
+        assert_eq!(sim.members[leader].node.core.open_count(), 0);
+    }
 }

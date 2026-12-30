@@ -12,7 +12,7 @@ const FIRST: &str = "0000000000000000.wal";
 const NEXT: &str = "0000000000000001.wal";
 const CHECKPOINT: &str = "checkpoint.v1";
 
-fn boot(root: &Path, images: &[Image; 3], offline: Option<usize>) -> Sim<Journal> {
+pub(super) fn boot(root: &Path, images: &[Image; 3], offline: Option<usize>) -> Sim<Journal> {
     let members = std::array::from_fn(|i| {
         let id = VOTERS[i];
         let path = root.join(id.to_string());
