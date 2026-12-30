@@ -42,8 +42,8 @@ def progress(opened, pulls, evidence, main, warnings):
         if not pr["merged_at"] and pr["state"] != "open":
             continue
         # Explicit issue links only. Incidental references can describe other work.
-        refs = re.findall(r"\b(?:for|refs?|closes|fixes|resolves) (#[0-9]+(?:,? (?:and )?#[0-9]+)*)",
-                          pr["title"] + "\n" + (pr["body"] or ""), re.I)
+        refs = re.findall(r"(?:^for|\b(?:refs?|closes|fixes|resolves)) (#[0-9]+(?:,? (?:and )?#[0-9]+)*)",
+                          pr["title"] + "\n" + (pr["body"] or ""), re.I | re.M)
         for n in set(map(int, re.findall(r"#([0-9]+)", " ".join(refs)))) & rows.keys():
             if pr["merged_at"]:
                 rows[n]["merged_prs"].append(pr["number"])

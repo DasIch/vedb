@@ -58,7 +58,8 @@ def pull(number, body, state="open", merged=False):
 
 def test_progress_distinguishes_scope_from_incidental_mentions():
     pulls = [pull(10, "Refs #1 and #2. Compare with #3.", "closed", True),
-             pull(11, "For #2, add scans"), pull(12, "Fixes #3", "closed")]
+             pull(11, "### Summary\n\nFor #2, add scans"), pull(12, "Fixes #3", "closed"),
+             pull(13, "Found five merged PRs for #3.")]
     data = plan([issue(1), issue(2), issue(3), issue(4, "#1")], pulls)
     assert data["unblocked"] == [1, 2, 3]
     assert data["batches"] == [[1, 3]]
