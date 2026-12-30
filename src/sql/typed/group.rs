@@ -16,6 +16,17 @@ struct Group {
     counts: [i64; MAX_OUTPUT],
 }
 
+impl Group {
+    fn spill_row(self, width: usize) -> Result<Row, Diagnostic> {
+        let mut row = Vec::new();
+        row.try_reserve_exact(1 + width)
+            .map_err(order::allocation_error)?;
+        row.push(self.key);
+        row.extend(self.counts.into_iter().take(width).map(Scalar::Integer));
+        Ok(row)
+    }
+}
+
 pub(super) struct Groups {
     key: usize,
     output: Vec<Output>,
@@ -127,6 +138,9 @@ impl Groups {
                 } else {
                     i
                 };
+                self.entries
+                    .try_reserve(1)
+                    .map_err(order::allocation_error)?;
                 self.remaining -= charge;
                 self.entries.insert(
                     i,
@@ -158,14 +172,9 @@ impl Groups {
         let width = self.output.len();
         // Move each sorted entry directly to the file, avoiding a second
         // materialized directory. Each key occurs at most once in a run.
+        let groups = std::mem::take(&mut self.sealed);
         self.runs
-            .write_sorted(std::mem::take(&mut self.sealed).into_iter().map(|g| {
-                let mut row = Vec::with_capacity(1 + width);
-                row.push(g.key);
-                row.extend(g.counts.into_iter().take(width).map(Scalar::Integer));
-                row
-            }))?;
-        Ok(())
+            .write_sorted(groups.into_iter().map(|g| g.spill_row(width)))
     }
 
     fn next_group(&mut self) -> Result<Option<Group>, Diagnostic> {
@@ -261,6 +270,48 @@ fn canceled_group_merge_releases_all_runs() {
     assert_eq!(disk.available_permits(), 0);
     cancel.send_replace(true);
     assert_eq!(groups.next_group().err().unwrap().code, "57014");
+    drop(groups);
+    assert_eq!(disk.available_permits(), capacity);
+}
+
+#[test]
+fn failed_group_spill_allocation_discards_the_partial_run() {
+    let mut groups = Groups::new(0);
+    groups.output.push(Output::Count(None));
+    let disk = groups.runs.isolate_disk(2);
+    let capacity = disk.available_permits();
+    for key in 0..=LIMIT {
+        groups.add(&[Scalar::Integer(key as i64)]).unwrap();
+    }
+    groups.flush().unwrap();
+    assert_eq!(disk.available_permits(), capacity / 2);
+
+    // Force TryReserveError after writing one record, without exhausting
+    // process memory or affecting allocations on other test threads.
+    let rows = (0..3).map(|key| {
+        assert_eq!(disk.available_permits(), 0);
+        let width = match key {
+            0 => 1,
+            1 => usize::MAX - 1,
+            _ => panic!("read past failed allocation"),
+        };
+        Group {
+            key: Scalar::Integer(key.into()),
+            counts: [1; MAX_OUTPUT],
+        }
+        .spill_row(width)
+    });
+    assert_eq!(groups.runs.write_sorted(rows).unwrap_err().code, "53200");
+    assert_eq!(disk.available_permits(), capacity / 2);
+
+    // Reuse the released permit for the final directory. The incomplete
+    // run must neither contribute a duplicate key nor corrupt the merge.
+    for key in 0..=LIMIT {
+        let group = groups.next_group().unwrap().unwrap();
+        assert_eq!(group.key, Scalar::Integer(key as i64));
+        assert_eq!(group.counts[0], 1);
+    }
+    assert!(groups.next_group().unwrap().is_none());
     drop(groups);
     assert_eq!(disk.available_permits(), capacity);
 }
