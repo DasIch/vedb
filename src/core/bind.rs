@@ -261,7 +261,18 @@ impl Heap {
                 )?;
                 if generate && !matches!(request.phase, sql::Phase::Describe) {
                     let seq = seq.unwrap();
-                    let Some(value) = values_state.next(binding.relation, seq)? else {
+                    // A key grant resumes this same INSERT. The session
+                    // cannot evaluate another statement during its wait.
+                    let issued = if request
+                        .unique_keys
+                        .first()
+                        .is_some_and(|(id, _)| *id == binding.relation.1)
+                    {
+                        Some(values_state.current(binding.relation)?)
+                    } else {
+                        values_state.next(binding.relation, seq)?
+                    };
+                    let Some(value) = issued else {
                         let (first, last) = seq.reservation().unwrap();
                         return Ok(Bound::Reserve(binding.relation, first, last));
                     };

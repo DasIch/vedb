@@ -455,37 +455,32 @@ impl Heap {
         let result = sql::parse(&request.sql)
             .and_then(|syntax| self.bind(current, &request, syntax, &mut values))
             .map(|statement| self.plan(core, current, statement, &request, index));
-        result
-            .map(|mut d| {
-                // A key request will rebind after admission. Consume a
-                // generated identity only on the actual write.
-                if !d.reply.as_ref().is_ok_and(|r| !r.unique_keys.is_empty()) {
-                    d.session.values = values;
-                }
-                d
-            })
-            .unwrap_or_else(|error| {
-                let state = match current.state {
-                    State::Active(writer) => State::Failed(writer),
-                    state => state,
-                };
-                Decision {
-                    session: Session {
-                        snapshot: None,
-                        repeatable: false,
-                        last_commit: None,
-                        state,
-                        term: 0,
-                        lease: current.lease.clone(),
-                        search_path: current.search_path.clone(),
-                        pending_path: current.pending_path.clone(),
-                        values: current.values.clone(),
-                        ..*current
-                    },
-                    reply: Err(error),
-                    proposal: None,
-                }
-            })
+        let mut decision = result.unwrap_or_else(|error| {
+            let state = match current.state {
+                State::Active(writer) => State::Failed(writer),
+                state => state,
+            };
+            Decision {
+                session: Session {
+                    snapshot: None,
+                    repeatable: false,
+                    last_commit: None,
+                    state,
+                    term: 0,
+                    lease: current.lease.clone(),
+                    search_path: current.search_path.clone(),
+                    pending_path: current.pending_path.clone(),
+                    values: current.values.clone(),
+                    ..*current
+                },
+                reply: Err(error),
+                proposal: None,
+            }
+        });
+        // nextval is nontransactional even when checking the generated
+        // value against an existing key rejects the statement.
+        decision.session.values = values;
+        decision
     }
 }
 #[cfg(test)]
