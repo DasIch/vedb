@@ -129,8 +129,8 @@ It does not preallocate memory, guarantee recovery or enforce an RSS limit.
 
 Sorts and grouped counts check cancellation between temporary records and
 during merging. A pending filesystem operation may delay cancellation.
-An unfinished run releases its disk credits on error. Closing the portal
-releases earlier runs and its workspace.
+An unfinished run releases its disk credits on error. Finishing the query,
+canceling it or closing the portal releases earlier runs and the workspace.
 
 ## When the server runs out of space
 
@@ -154,13 +154,14 @@ behind. Heartbeats and retries continue.
   size. A portal adds 16 KiB plus eight times its name and SQL lengths.
   It keeps the statement allocation even after Close.
   A heap sort reserves another 128 KiB and grouped counts reserve 320 KiB
-  for the statement or bound portal, including suspension. A grouped
-  query with a heap sort holds both reservations. If that reservation fails the statement returns
-  `53300`. Close unused portals to release their reservations.
+  until the query reaches EOF or the portal is dropped. A suspended portal
+  keeps its workspace. A grouped query with a heap sort holds both
+  reservations. If the reservation fails the statement returns `53300`.
+  Close unused portals to release their reservations.
   Sorts and grouped counts that spill reserve 128 KiB per run from a
   process-wide 64 MiB pool before opening anonymous files in the system
-  temporary directory. Exhaustion returns `53100`. Closing the portal
-  releases the files and credits.
+  temporary directory. Exhaustion returns `53100`. Reaching EOF or
+  dropping the portal releases the files and credits.
   Allow separate space for filesystem overhead and recovery. These credits
   do not measure free space or reserve blocks on the underlying volume.
 - The engine estimates four times projected journal bytes plus 512 bytes

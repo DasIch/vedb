@@ -451,13 +451,20 @@ async fn revoked_access_rechecks_statement_portal_and_suspended_scan() {
 }
 
 #[tokio::test]
-async fn suspended_sort_reserves_memory_until_close() {
-    check_workspace("SELECT * FROM t ORDER BY v", 128).await;
-    check_workspace("SELECT v,count(*) FROM t GROUP BY v", 320).await;
-    check_workspace("SELECT v,count(*) FROM t GROUP BY v ORDER BY v", 448).await;
+async fn suspended_operators_hold_workspace_until_eof_or_close() {
+    for finish in [false, true] {
+        check_workspace("SELECT * FROM t ORDER BY v", 128, finish).await;
+        check_workspace("SELECT v,count(*) FROM t GROUP BY v", 320, finish).await;
+        check_workspace(
+            "SELECT v,count(*) FROM t GROUP BY v ORDER BY v",
+            448,
+            finish,
+        )
+        .await;
+    }
 }
 
-async fn check_workspace(query: &str, kib: usize) {
+async fn check_workspace(query: &str, kib: usize, finish: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut local = vedb::Database::open(dir.path()).unwrap();
     local.execute("CREATE TABLE t(v int)").unwrap();
@@ -491,6 +498,15 @@ async fn check_workspace(query: &str, kib: usize) {
     assert_eq!(read(&mut c, b"CZ12DsZ").await, b"T");
     let held = pool.available_permits();
     assert!(held <= budget - kib * 1024);
+    if finish {
+        // A suspension at the SQL LIMIT still holds the operators until EOF.
+        write(&mut c, &[(b'E', b"p\0\0\0\0\x01"), (b'S', b"")]).await;
+        assert_eq!(read(&mut c, b"DsZ").await, b"T");
+        assert_eq!(pool.available_permits(), held);
+        write(&mut c, &[(b'E', b"p\0\0\0\0\0"), (b'S', b"")]).await;
+        assert_eq!(read(&mut c, b"CZ").await, b"T");
+        assert_eq!(pool.available_permits(), held + kib * 1024);
+    }
     write(&mut c, &[(b'C', b"Pp\0"), (b'S', b"")]).await;
     assert_eq!(read(&mut c, b"3Z").await, b"T");
     assert!(pool.available_permits() >= held + kib * 1024);
