@@ -399,3 +399,36 @@ fn savepoint_cleanup_keeps_one_final_outcome_reserved() {
         );
     }
 }
+
+#[test]
+fn savepoint_failed_cleanup_can_still_target_an_older_boundary() {
+    let mut node = boot(vec![]);
+    let mut tx = Session::default();
+    for sql in [
+        "create table t(v int primary key)",
+        "begin",
+        "insert into t values(1)",
+        "savepoint outer_s",
+        "insert into t values(2)",
+        "savepoint inner_s",
+        "insert into t values(3)",
+    ] {
+        run(&mut node, &mut tx, sql);
+    }
+    assert!(tx.failed_rollback().is_none());
+    assert_eq!(
+        node.execute(&mut tx, "insert into t values(3)")
+            .err()
+            .unwrap()
+            .code,
+        "23505"
+    );
+    let cleanup = tx.failed_rollback().unwrap();
+    node.execute(&mut tx, cleanup).unwrap();
+    assert_eq!(tx.status(), b'E');
+    assert!(tx.failed_rollback().is_none());
+    run(&mut node, &mut tx, "rollback to outer_s");
+    assert_eq!(tx.savepoint_depth(), 1);
+    run(&mut node, &mut tx, "commit");
+    assert_eq!(run(&mut node, &mut tx, "select * from t"), [1]);
+}
