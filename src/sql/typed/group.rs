@@ -7,7 +7,7 @@ const LIMIT: usize = 128;
 // One-based indices into entries. At most half the buckets are occupied,
 // so even adversarial collisions terminate after at most LIMIT + 1 probes.
 const BUCKETS: usize = LIMIT * 2;
-const _: () = assert!(LIMIT <= u8::MAX as usize);
+const _: () = assert!(LIMIT <= u8::MAX as usize && LIMIT <= BUCKETS / 2);
 
 fn bucket(key: &Scalar) -> usize {
     let mut hash = DefaultHasher::new();
@@ -137,14 +137,18 @@ impl Groups {
     pub(super) fn add(&mut self, row: &[Scalar]) -> Result<(), Diagnostic> {
         let key = &row[self.key];
         let start = bucket(key);
-        let mut slot = start;
-        while self.buckets[slot] != 0 {
-            let index = usize::from(self.buckets[slot]) - 1;
+        let mut slots = (start..BUCKETS).chain(0..start);
+        let mut slot = loop {
+            let slot = slots.next().expect("at most half the buckets are occupied");
+            let entry = self.buckets[slot];
+            if entry == 0 {
+                break slot;
+            }
+            let index = usize::from(entry) - 1;
             if self.entries[index].key == *key {
                 return self.increment(index, row);
             }
-            slot = (slot + 1) % BUCKETS;
-        }
+        };
         let charge = bytes(key);
         if charge > KEY_BYTES {
             return Err(error("54000", "group key exceeds memory limit"));
@@ -344,6 +348,50 @@ mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn numeric_buckets_ignore_scale_but_distribute_distinct_values() {
+        let decimal = |text: &str| Scalar::Numeric(numeric::Numeric::parse(text).unwrap());
+        let mut starts = std::collections::BTreeSet::new();
+        for n in 0..LIMIT {
+            let start = bucket(&decimal(&n.to_string()));
+            assert_eq!(bucket(&decimal(&format!("{n}.00000"))), start);
+            starts.insert(start);
+        }
+        // Allow collisions without tying the test to a specific hash algorithm.
+        assert!(starts.len() >= LIMIT / 2);
+    }
+
+    #[test]
+    fn key_budget_accepts_exact_fits_and_seals_only_on_overflow() {
+        let mut groups = Groups::new(0);
+        groups.output.push(Output::Count(None));
+        let oversized = Scalar::Bytea(vec![0; KEY_BYTES + 1]);
+        assert_eq!(groups.add(&[oversized]).unwrap_err().code, "54000");
+        assert!(groups.entries.is_empty());
+        assert!(groups.sealed.is_empty());
+
+        let full = [Scalar::Bytea(vec![0; KEY_BYTES])];
+        groups.add(&full).unwrap();
+        groups.add(&full).unwrap();
+        assert_eq!(groups.remaining, 0);
+        assert!(groups.sealed.is_empty());
+        assert_eq!(groups.entries[0].counts[0], 2);
+
+        groups.add(&[Scalar::Text("x".into())]).unwrap();
+        assert_eq!(groups.sealed.len(), 1);
+        assert_eq!(groups.remaining, KEY_BYTES - 1);
+        groups
+            .add(&[Scalar::Text("y".repeat(KEY_BYTES - 1))])
+            .unwrap();
+        assert_eq!(groups.remaining, 0);
+        assert_eq!(groups.entries.len(), 2);
+        // No second directory may be sealed before the next yield.
+        assert_eq!(
+            groups.add(&[Scalar::Text("z".into())]).unwrap_err().code,
+            "54000"
+        );
+    }
 
     #[hegel::test]
     fn hash_counts_match_ordered_counts_across_seals(tc: TestCase) {
