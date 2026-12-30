@@ -132,6 +132,15 @@ during merging. A pending filesystem operation may delay cancellation.
 An unfinished run releases its disk credits on error. Finishing the query,
 canceling it or closing the portal releases earlier runs and the workspace.
 
+To measure the effect on short writes, build with `cargo build --locked`
+and run `python tests/spill_pressure.py` in the PostgreSQL 18 test environment
+with `psutil` installed. It exercises a slow reader, a lock waiter and 100
+updates under a 960 KiB SQL cap for each operator. It measures sampled server
+RSS, update p99 and the time from the cancellation request through draining
+the response. The extra file descriptor count includes anonymous spill files
+and may include other server activity. The script compares complete results
+with PostgreSQL before cancellation and after retry.
+
 ## When the server runs out of space
 
 | Symptom | Action |
