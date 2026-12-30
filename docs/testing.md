@@ -341,7 +341,9 @@ then repeats the cases with the default build. After an interrupted run,
 `cargo build --locked` restores the default binary. Strategy selection happens
 at compile time under the `join-bench` feature and creates no SQL setting.
 
-Each build runs the same four- and seven-input star joins. Each table fits
+Each build runs the same four-, six-, seven- and eight-input star joins.
+Six and seven straddle the default 512-expansion cutoff for exact search.
+Eight is the largest supported join. Each table fits
 one page and contributes two rows with the same hot key. Compare the ordered
 rows and descriptors with PostgreSQL 18. The plan report omits the final sort
 because EXPLAIN ANALYZE only supports unordered joins. The search uses heap
@@ -356,12 +358,19 @@ or greater retain a slot for the cheapest ordered prefix if one exists.
   cardinalities and the same scan costs. The fixture checks the chosen
   plan's scan counts against EXPLAIN ANALYZE. Both excess metrics use
   model cost units and are independent of timing.
+- `search_ns` is the median of 101 optimized calls to the Rust search on
+  a prebuilt graph, including disposal of the plan. A separate single-threaded
+  build measures `search_peak_bytes` as the peak live bytes requested from
+  Rust's global allocator above the prebuilt graph. The meter implements
+  reallocation by allocating and copying before freeing, so both buffers can
+  count at once. These measurements exclude graph construction, SQL binding,
+  stack and allocator overhead. Both probes must reproduce the server's
+  order and expansion count on the same estimates.
 - `plan_payload_bound_64bit` estimates the maximum bytes of logical plans in
   the current and next frontiers on a 64-bit target. Each plan contributes
   two 64-bit fields, a three-word vector header and one word per input.
   It excludes spare capacity, temporary clones, map overhead, statistics
-  and allocator overhead. Process RSS and peak allocated bytes require
-  separate profiling.
+  and allocator overhead. Process RSS requires separate profiling.
 - `bind_us` and `execute_us` are medians of nine local wire round trips after
   Parse. Bind includes planning, locking and snapshot setup. Execute includes
   sorting, row delivery and client reads. Use these as workload diagnostics
