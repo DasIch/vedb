@@ -387,3 +387,101 @@ fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
         [10, 11, 12]
     );
 }
+
+#[test]
+fn unique_descriptor_limits_survive_restart() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    let name = "a".repeat(61);
+    let ddl = |name: &str| format!("create table t({name} int primary key)");
+    for (q, state) in [
+        (ddl(&format!("{name}a")), "54000"),
+        ("create table t(k text unique)".into(), "0A000"),
+        ("create table t(v int,k int unique)".into(), "0A000"),
+        (
+            "create table t(v int primary key,k int unique)".into(),
+            "0A000",
+        ),
+    ] {
+        assert_eq!(step(&mut core, &mut s, &q).err().unwrap().code, state);
+    }
+    step(&mut core, &mut s, &ddl(&name)).unwrap();
+    step(&mut core, &mut s, "insert into t values(1)").unwrap();
+    let mut fresh = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(fresh.unique_active);
+    for (q, state) in [
+        ("insert into t values(null)", "23502"),
+        ("insert into t values(1)", "23505"),
+    ] {
+        assert_eq!(step(&mut fresh, &mut s, q).err().unwrap().code, state);
+    }
+}
+
+#[test]
+fn unique_rechecks_updates_deletions_and_overflow() {
+    for full in [false, true] {
+        let mut core = Core::default();
+        let mut a = Session::default();
+        let mut b = Session::default();
+        step(&mut core, &mut a, "create table t(k int unique)").unwrap();
+        if full {
+            core.heap.lock().unwrap().secondary.fill_budget(100);
+        }
+        for q in [
+            "insert into t values(1)",
+            "insert into t values(2)",
+            "insert into t values(null)",
+            "insert into t values(null)",
+            "begin",
+            "update t set k=3 where k=1",
+        ] {
+            step(&mut core, &mut a, q).unwrap();
+        }
+        assert_eq!(
+            step(&mut core, &mut b, "insert into t values(3)")
+                .err()
+                .unwrap()
+                .code,
+            "55P03"
+        );
+        for q in [
+            "rollback",
+            "insert into t values(3)",
+            "delete from t where k=2",
+            "insert into t values(2)",
+            "update t set k=k where k=1",
+        ] {
+            step(&mut core, &mut a, q).unwrap();
+        }
+        for q in [
+            "update t set k=3 where k=1",
+            "update t set k=4",
+            "insert into t values(2)",
+        ] {
+            assert_eq!(step(&mut core, &mut b, q).err().unwrap().code, "23505");
+        }
+    }
+}
+
+#[test]
+fn unique_immediate_checks_follow_home_order() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for q in [
+        "create table t(k int primary key)",
+        "insert into t values(1)",
+        "insert into t values(2)",
+        "update t set k=k-1",
+    ] {
+        step(&mut core, &mut s, q).unwrap();
+    }
+    assert_eq!(rows(&core, &s), [0, 1]);
+    assert_eq!(
+        step(&mut core, &mut s, "update t set k=k+1")
+            .err()
+            .unwrap()
+            .code,
+        "23505"
+    );
+    assert_eq!(rows(&core, &s), [0, 1]);
+}

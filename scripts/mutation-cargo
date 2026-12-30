@@ -8,6 +8,7 @@ import sys
 # These are libtest substring filters. Unknown modules, baseline runs and
 # survivors always get the original invocation, including the expensive DSTs.
 FOCUS = {
+    "src/core/unique.rs": ("unique",),
     "src/core/secondary": ("secondary",),
     "src/core/checkpoint.rs": ("checkpoint", "secondary"),
     "src/core/redo.rs": ("redo", "secondary"),

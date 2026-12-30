@@ -34,6 +34,7 @@ impl Candidates {
 /// Parameters travel as typed values, never as interpolated SQL.
 #[derive(Clone)]
 pub struct Query {
+    pub(crate) unique_keys: Arc<[(usize, i64)]>,
     pub(crate) text_value: Option<Arc<str>>,
     pub(crate) probe: bool,
     pub(crate) update_count: Option<usize>,
@@ -58,6 +59,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
         Self {
             sql: sql.as_ref().into(),
             zone: Default::default(),
+            unique_keys: Default::default(),
             granted: false,
             text_value: None,
             probe: false,
@@ -149,6 +151,7 @@ impl Query {
         Ok((
             Self {
                 sql: sql.into(),
+                unique_keys: Default::default(),
                 zone: Default::default(),
                 granted: false,
                 text_value: None,
@@ -198,6 +201,11 @@ impl Query {
         })
     }
 
+    pub fn with_unique_grants(mut self, result: ResultSet) -> Self {
+        self.unique_keys = result.unique_keys.into();
+        self
+    }
+
     /// Resume under the same row locks and transaction. If a batch opens
     /// an implicit transaction the caller must finish it before replying.
     pub fn update_batch(mut self, previous: ResultSet) -> Self {
@@ -243,6 +251,7 @@ impl Query {
     pub fn bind(&self, value: Option<i32>) -> Self {
         Self {
             sql: self.sql.clone(),
+            unique_keys: Default::default(),
             zone: Default::default(),
             granted: false,
             text_value: None,

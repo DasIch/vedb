@@ -155,3 +155,122 @@ fn secondary_standalone_reserves_activation_once() {
         );
     }
 }
+
+#[test]
+fn unique_wait_recheck_after_split_and_promotion() {
+    use crate::core::secondary_fixture::indexed;
+    for end in ["commit", "rollback"] {
+        let mut sim = Sim::new();
+        for member in &mut sim.members {
+            member.rollout.index_requested = true;
+        }
+        let primary = sim.elect();
+        let mut writer = Session::default();
+        let mut waiter = Session::default();
+        sim.sql(primary, &mut writer, "select 1");
+        sim.tick();
+        sim.sql(
+            primary,
+            &mut writer,
+            "create table t(k int primary key,v int)",
+        );
+        for k in 0..96 {
+            sim.sql(
+                primary,
+                &mut writer,
+                &format!("insert into t values({k},0)"),
+            );
+        }
+        sim.tick();
+        assert!(
+            sim.members
+                .iter()
+                .all(|m| m.node.core.index_active && m.node.core.unique_active)
+        );
+        for member in &sim.members {
+            assert_eq!(
+                format::magic(&member.advertise(Message::default())),
+                b"VEDI"
+            );
+            let core = &member.node.core;
+            let checkpoint = core.checkpoint(core.checkpoint_size()).unwrap();
+            let recovered = Core::restore(core.applied, &checkpoint).unwrap();
+            assert!(recovered.unique_active);
+            assert_eq!(
+                recovered
+                    .decide(&waiter, "insert into t values(94,2)", recovered.applied + 1)
+                    .reply
+                    .err()
+                    .unwrap()
+                    .code,
+                "23505"
+            );
+        }
+        sim.sql(primary, &mut writer, "begin");
+        sim.sql(primary, &mut writer, "insert into t values(96,1)");
+        let insert = "insert into t values(96,2)";
+        // Embedded sessions have no listener to suspend their task.
+        assert_eq!(
+            sim.try_sql(primary, &mut waiter, insert).unwrap_err().code,
+            "55P03"
+        );
+        sim.sql(primary, &mut writer, end);
+        let winner = if end == "commit" {
+            assert_eq!(
+                sim.try_sql(primary, &mut waiter, insert).unwrap_err().code,
+                "23505"
+            );
+            1
+        } else {
+            sim.sql(primary, &mut waiter, insert);
+            2
+        };
+        sim.tick();
+        sim.crash(primary);
+        let next = sim.elect();
+        let mut fresh = Session::default();
+        let result = sim
+            .execute(next, &mut fresh, "select v from t where k=96".into())
+            .unwrap();
+        assert!(indexed(result, winner).collect_rows().is_empty());
+        assert_eq!(
+            sim.sql(next, &mut fresh, "select v from t where k+0=96"),
+            [winner]
+        );
+        assert_eq!(
+            sim.try_sql(next, &mut fresh, insert).unwrap_err().code,
+            "23505"
+        );
+    }
+}
+
+#[test]
+fn unique_ddl_rejects_missing_reader_and_fences_old_members() {
+    let (mut sim, response) = ready();
+    let mut legacy = response.clone();
+    legacy.mut_unknown_fields().remove(1014);
+    let primary = &mut sim.members[0];
+    let create = "create table t(k int unique)";
+    let redo = primary
+        .node
+        .core
+        .decide(&Session::default(), create, primary.node.voter.next_index())
+        .proposal
+        .unwrap();
+    assert!(primary.compatible(&legacy));
+    assert!(!primary.catalog_ready(response.term, &redo));
+    assert!(primary.compatible(&response));
+    assert!(primary.catalog_ready(response.term, &redo));
+    let mut msg = Message::default();
+    msg.mut_entries().push(raft::eraftpb::Entry {
+        data: redo.into(),
+        ..Default::default()
+    });
+    let append = primary.advertise(msg);
+    assert_eq!(format::magic(&append), b"VEDI");
+    let mut bytes = vec![];
+    write_frame(&mut bytes, &append, 19).unwrap();
+    assert!(read_frame(&bytes[..], 19).is_ok());
+    sim.sql(0, &mut Session::default(), create);
+    assert!(!sim.members[0].compatible(&legacy));
+}

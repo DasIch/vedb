@@ -50,6 +50,15 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
 }
 
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if !descriptor.starts_with("!@") && unique::constraint(descriptor).is_some() {
+        let base = &descriptor[2..];
+        if unique::constraint(base).is_some() || base.starts_with("!@") {
+            return Err("invalid constrained descriptor");
+        }
+        let fields = fields(base)?;
+        secondary::column(&fields).ok_or("missing integer index")?;
+        return Ok(fields);
+    }
     if descriptor.starts_with("!@") {
         return sequence::decode(descriptor).map(|d| d.0);
     }

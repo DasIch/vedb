@@ -173,6 +173,10 @@ impl Heap {
                 end.session.pending_timeout = None;
                 return end;
             }
+            Bound::Keys(keys) => {
+                result.unique_keys = keys;
+                return success(session, result, None);
+            }
             Bound::Reserve(id, first, last) => {
                 return success(
                     session,
@@ -356,6 +360,7 @@ impl Heap {
                 return success(session, result, Some(redo));
             }
             Bound::Update(update::Write {
+                keys: _,
                 delete,
                 homes,
                 mut page,

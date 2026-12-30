@@ -742,3 +742,51 @@ async fn batched_update_interruptions_preserve_one_outcome() {
     assert_eq!(rows.pull(&mut values).unwrap(), 66);
     assert_eq!(values, [100; 66]);
 }
+
+#[tokio::test]
+async fn unique_key_waits_follow_transaction_outcome() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
+        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listen.local_addr().unwrap();
+        let task = tokio::spawn(listener::listen(
+            listen,
+            db,
+            false,
+            Arc::new(Semaphore::new(2 << 20)),
+            None,
+        ));
+        let mut a = Client::connect(addr, false).await;
+        let mut b = Client::connect(addr, true).await;
+        let mut observer = Client::connect(addr, false).await;
+        assert_eq!(
+            a.query("create table t(k int unique)").await,
+            "CREATE TABLE"
+        );
+        for (key, end, expected) in [(1, "rollback", "INSERT 0 1"), (2, "commit", "23505")] {
+            assert_eq!(a.query("begin").await, "BEGIN");
+            let insert = format!("insert into t values({key})");
+            assert_eq!(a.query(&insert).await, "INSERT 0 1");
+            b.start(&insert).await;
+            observer.wait_for(b.pid, &a.pid.to_string()).await;
+            assert_eq!(
+                observer.query("insert into t values(null)").await,
+                "INSERT 0 1"
+            );
+            assert_eq!(a.query(end).await, end.to_ascii_uppercase());
+            assert_eq!(b.finish().await, expected);
+        }
+        assert_eq!(a.query("begin").await, "BEGIN");
+        assert_eq!(a.query("update t set k=3 where k=1").await, "UPDATE 1");
+        b.start("insert into t values(1)").await;
+        observer.wait_for(b.pid, &a.pid.to_string()).await;
+        assert_eq!(a.query("commit").await, "COMMIT");
+        assert_eq!(b.finish().await, "INSERT 0 1");
+        assert_eq!(b.query("insert into t values(3)").await, "23505");
+        task.abort();
+    })
+    .await
+    .unwrap();
+}

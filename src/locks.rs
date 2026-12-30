@@ -151,6 +151,44 @@ impl Locks {
         }
     }
 
+    // The core derives exact keys from bound values after row locks.
+    // Wait outside the proposal gate and rebind against the latest heap.
+    async fn execute_with_keys(
+        &mut self,
+        conn: &mut (impl AsyncRead + Unpin),
+        db: &crate::Server,
+        state: &mut Session,
+        mut query: Query,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<ResultSet, Diagnostic> {
+        loop {
+            let set = db
+                .execute_cancellable(state, query.clone(), cancel.clone())
+                .await?;
+            if set.unique_keys().is_empty() {
+                return Ok(set);
+            }
+            let (database, epoch) = state.lock_scope();
+            for &(id, value) in set.unique_keys() {
+                if let Err(e) = self
+                    .acquire(
+                        conn,
+                        Key::unique(Scope(database, epoch), id, value),
+                        Mode::Exclusive,
+                        false,
+                        state.lock_timeout(),
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    state.fail();
+                    return Err(e);
+                }
+            }
+            query = query.with_unique_grants(set);
+        }
+    }
+
     pub async fn execute(
         &mut self,
         conn: &mut (impl AsyncRead + Unpin),
@@ -270,7 +308,9 @@ impl Locks {
             let mut previous = set;
             let result = loop {
                 let batch = query.clone().update_batch(previous);
-                let result = db.execute_cancellable(state, batch, cancel.clone()).await;
+                let result = self
+                    .execute_with_keys(conn, db, state, batch, cancel.clone())
+                    .await;
                 #[cfg(test)]
                 if let Ok(page) = &result
                     && let Some(hook) = &mut self.after_update_page
@@ -303,8 +343,8 @@ impl Locks {
             }
             return result;
         }
-        let result = db
-            .execute_cancellable(state, self.resolve(query).await, cancel)
+        let result = self
+            .execute_with_keys(conn, db, state, self.resolve(query).await, cancel)
             .await;
         if result.is_err() {
             self.release();

@@ -40,6 +40,9 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn unique(&self) -> bool {
+        matches!(self, Self::Catalog(c,_) if super::unique::constraint(&c.descriptor).is_some())
+    }
     pub(crate) fn delete(&self) -> bool {
         matches!(self, Self::Update(_,_,page,..) if super::count(page) == 0)
     }
@@ -69,6 +72,11 @@ impl Command<'_> {
         let descriptor = descriptor
             .split_once(';')
             .map_or(descriptor, |(_, fields)| fields);
+        let descriptor = if super::unique::constraint(descriptor).is_some() {
+            &descriptor[2..]
+        } else {
+            descriptor
+        };
         descriptor
             .strip_prefix('!')
             .is_some_and(|fields| fields.split(',').any(|field| field.starts_with(codes)))

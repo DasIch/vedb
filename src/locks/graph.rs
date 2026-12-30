@@ -14,12 +14,17 @@ pub struct Key(Scope, Resource);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Resource {
+    Unique(usize, i64),
     Relation(String),
     Reservation(String),
     Row(usize, usize),
 }
 
 impl Key {
+    pub fn unique(scope: Scope, id: usize, value: i64) -> Self {
+        Self(scope, Resource::Unique(id, value))
+    }
+
     pub fn relation(scope: Scope, name: String) -> Self {
         Self(scope, Resource::Relation(name))
     }

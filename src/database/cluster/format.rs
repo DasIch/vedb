@@ -10,6 +10,7 @@ const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
+const UNIQUE: u32 = 1014;
 const INDEX: u32 = 1013;
 const DELETE: u32 = 1012;
 const SEQUENCE: u32 = 1008;
@@ -32,6 +33,7 @@ pub(super) struct Rollout {
     numeric_readers: [Option<(u64, u64)>; 3],
     namespace_readers: [Option<(u64, u64)>; 3],
 
+    unique_readers: [Option<(u64, u64)>; 3],
     delete_readers: [Option<(u64, u64)>; 3],
     schema_readers: [Option<(u64, u64)>; 3],
     sequence_readers: [Option<(u64, u64)>; 3],
@@ -99,7 +101,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if capability(msg, INDEX) == Some(PROTECTED) {
+    if catalog_support(msg, UNIQUE) == Some(PROTECTED) {
+        b"VEDI"
+    } else if capability(msg, INDEX) == Some(PROTECTED) {
         b"VEDH"
     } else if catalog_support(msg, DELETE) == Some(PROTECTED) {
         b"VEDG"
@@ -158,6 +162,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Database(..)) {
             return core.namespace_active
                 || self.readers_ready(term, &self.rollout.namespace_readers);
+        }
+        if cmd.unique()
+            && !core.unique_active
+            && !self.readers_ready(term, &self.rollout.unique_readers)
+        {
+            return false;
         }
         if cmd.delete()
             && !core.delete_active
@@ -260,6 +270,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields()
             .add_varint(NAMESPACE, if namespace { PROTECTED } else { READER });
 
+        let unique = self.node.core.unique_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.unique()));
+        msg.mut_unknown_fields().remove(UNIQUE);
+        msg.mut_unknown_fields()
+            .add_varint(UNIQUE, if unique { PROTECTED } else { READER });
         let delete = self.node.core.delete_active
             || msg
                 .entries
@@ -344,6 +362,11 @@ impl<W: Wal> Replica<W> {
                 NAMESPACE,
                 self.node.core.namespace_active,
                 &mut self.rollout.namespace_readers,
+            ),
+            (
+                UNIQUE,
+                self.node.core.unique_active,
+                &mut self.rollout.unique_readers,
             ),
             (
                 DELETE,

@@ -19,6 +19,7 @@ pub(super) struct Versions {
 }
 
 pub(super) struct Write {
+    pub keys: Vec<unique::Change>,
     pub delete: bool,
     pub homes: Vec<Home>,
     pub page: Box<Page>,
@@ -128,6 +129,8 @@ impl Heap {
             &self.pages.pin(db, table.1, true).map_err(storage_error)?[10..HEADER],
         );
         page[9] = 0x80;
+        let mut changes = Vec::new();
+        let constrained = unique::constraint(name(&page, 74).map_err(storage_error)?).is_some();
         let mut homes = Vec::new();
         let mut leaf = secondary::Leaf::default();
         let column = secondary::column(&plan.output);
@@ -183,6 +186,9 @@ impl Heap {
                     if homes.len() == MAX_ROWS {
                         return Ok(false);
                     }
+                    if constrained {
+                        changes.push((Some(home), previous, None));
+                    }
                     homes.push(home);
                     return Ok(true);
                 }
@@ -201,6 +207,9 @@ impl Heap {
                 let encoded = tuple::Encoded::new(&page, &plan.output, row)?;
                 if homes.len() == MAX_ROWS || !encoded.fits(&page) {
                     return Ok(false);
+                }
+                if constrained {
+                    changes.push((Some(home), previous, Some(encoded.key)));
                 }
                 if let Some(key) = encoded.key
                     && encoded.key != previous
@@ -251,6 +260,7 @@ impl Heap {
             }
         }
         Ok(Write {
+            keys: changes,
             delete,
             homes,
             page,
@@ -328,5 +338,36 @@ impl Heap {
         self.updates.slots += batch.homes.len();
         self.updates.batches.insert(id, batch);
         Ok(())
+    }
+}
+
+impl Heap {
+    pub(super) fn pending_key(
+        &mut self,
+        db: DatabaseId,
+        home: Home,
+        owner: Option<u64>,
+        fields: &[sql::Field],
+        col: usize,
+        key: i64,
+    ) -> Result<bool, Diagnostic> {
+        let writer = self
+            .writers
+            .get(&(db, home.0, home.1))
+            .copied()
+            .filter(|w| self.open.contains(w))
+            .or_else(|| {
+                self.updates
+                    .targets
+                    .get(&home)?
+                    .iter()
+                    .rev()
+                    .filter_map(|(id, _)| self.updates.batches[id].writer)
+                    .find(|w| self.open.contains(w))
+            });
+        if writer.is_some() && writer != owner {
+            return self.matches_key(db, home, writer, fields, col, key);
+        }
+        Ok(false)
     }
 }

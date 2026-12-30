@@ -13,6 +13,7 @@ mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
 mod tuple;
+mod unique;
 mod update;
 pub(crate) use catalog::Relation;
 use catalog::{Binding, Catalog, Change};
@@ -109,6 +110,7 @@ pub(crate) struct Core {
     pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
     pub(crate) delete_active: bool,
+    pub(crate) unique_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
@@ -233,6 +235,7 @@ impl Core {
         let sequence = command.sequence();
         let numeric = command.numeric();
         let deleted = command.delete();
+        let constrained = command.unique();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
         let typed = command.typed();
@@ -258,6 +261,7 @@ impl Core {
         self.numeric_active |= numeric;
         self.update_active |= updated;
         self.delete_active |= deleted;
+        self.unique_active |= constrained;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
         self.access_active |= access;
@@ -453,7 +457,11 @@ impl Heap {
             .map(|statement| self.plan(core, current, statement, &request, index));
         result
             .map(|mut d| {
-                d.session.values = values;
+                // A key request will rebind after admission. Consume a
+                // generated identity only on the actual write.
+                if !d.reply.as_ref().is_ok_and(|r| !r.unique_keys.is_empty()) {
+                    d.session.values = values;
+                }
                 d
             })
             .unwrap_or_else(|error| {
