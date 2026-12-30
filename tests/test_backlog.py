@@ -92,3 +92,61 @@ def test_closure_requires_explicit_account_of_remaining_criteria():
     note = dict(main="abc", updated_at="today", passed="first scenario passed")
     with pytest.raises(ValueError, match="Invalid evidence for #1"):
         plan([dict(issue(1), updated_at="today")], evidence={"1": note}, main="abc")
+
+
+def tracked(criteria, **fields):
+    note = dict(main="abc", updated_at="today", criteria=criteria,
+                change="Restart now passes", **fields)
+    pulls = [pull(n, "For #1\nRefs #1", "closed", True) for n in range(10, 13)]
+    return plan([dict(issue(1), updated_at="today")], pulls, {"1": note}, "abc")
+
+
+def test_repeated_merges_need_a_current_plan_until_complete():
+    criteria = {"restart": dict(status="passed", evidence="recovered", prs=[10]),
+                "load": dict(status="pending", evidence="unmeasured", prs=[])}
+    data = tracked(criteria)
+    row = data["progress"][1]
+    assert row["merged_count"] == 3
+    assert row["status"] == "needs completion plan"
+    assert row["passed"] == "restart"
+    assert row["outstanding"] == "load"
+    assert row["change"] == "Restart now passes"
+    assert data["warnings"] and not data["batches"]
+    assert tracked(criteria, completion_plan="Measure p99")["batches"] == [[1]]
+    criteria["load"].update(status="blocked", blocker="waiting for hardware")
+    blocked = tracked(criteria, completion_plan="Measure p99")
+    assert not blocked["batches"]
+    assert blocked["progress"][1]["acceptance_blockers"] == ["load — waiting for hardware"]
+    criteria["load"] = dict(status="passed", evidence="p99 25ms", prs=[11, 12])
+    assert tracked(criteria)["progress"][1]["status"] == "closure candidate"
+
+
+@pytest.mark.parametrize("field", ["main", "updated_at"])
+def test_stale_results_cannot_close_or_resume_repeated_work(field):
+    note = dict(main="abc", updated_at="today", change="verified",
+                criteria={"restart": dict(status="passed", evidence="ok", prs=[10])},
+                completion_plan="old plan")
+    note[field] = "old"
+    pulls = [pull(n, "Closes #1", "closed", True) for n in range(10, 13)]
+    data = plan([dict(issue(1), updated_at="today")], pulls, {"1": note}, "abc")
+    row = data["progress"][1]
+    assert not data["batches"]
+    assert not row["passed"] and not row["completion_plan"]
+    assert row["outstanding"] == "restart"
+
+
+@pytest.mark.parametrize("changes", [dict(status="unknown"), dict(status="blocked"),
+                                     dict(blocker="waiting"), dict(evidence=" "), dict(prs=["10"])])
+def test_invalid_criterion_cannot_close(changes):
+    item = dict(status="passed", evidence="verified", prs=[10])
+    with pytest.raises(ValueError, match="Invalid evidence for #1"):
+        tracked({"restart": {**item, **changes}})
+
+
+def test_finish_actionable_criteria_alongside_a_blocker():
+    criteria = {"restore": dict(status="blocked", evidence="needs format decision",
+                                blocker="ADR pending", prs=[]),
+                "restart": dict(status="pending", evidence="missing test", prs=[11])}
+    data = tracked(criteria, completion_plan="Test restart while awaiting ADR")
+    assert data["batches"] == [[1]]
+    assert data["progress"][1]["acceptance_blockers"] == ["restore — ADR pending"]

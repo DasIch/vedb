@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
+REVIEW_AFTER = 3
 BLOCK = "Blocked by"
 PAIRS = ("Conflicts with", "Shares interface with")
 
@@ -35,6 +36,38 @@ def links(body, label):
     return targets
 
 
+def reconcile(n, row, note, current):
+    invalid = ValueError(f"Invalid evidence for #{n}")
+    criteria = note["criteria"]
+    if (not isinstance(criteria, dict) or not criteria
+            or not isinstance(note.get("change"), str) or not note["change"].strip()
+            or not isinstance(note.get("completion_plan", ""), str)):
+        raise invalid
+    passed, remaining, blockers = [], [], []
+    for name, item in criteria.items():
+        if not name.strip() or not isinstance(item, dict):
+            raise invalid
+        status = item.get("status")
+        prs = item.get("prs")
+        evidence = item.get("evidence")
+        blocker = item.get("blocker", "")
+        if (status not in ("passed", "pending", "blocked")
+                or not isinstance(prs, list) or any(type(p) is not int or p <= 0 for p in prs)
+                or not isinstance(evidence, str) or not evidence.strip()
+                or not isinstance(blocker, str)
+                or (status == "blocked") != bool(blocker.strip())):
+            raise invalid
+        if status == "passed" and current:
+            passed.append(name)
+        else:
+            remaining.append(name)
+        if status == "blocked":
+            blockers.append(f"{name} — {blocker}")
+    row.update(criteria=criteria, change=note["change"], acceptance_blockers=blockers,
+               passed="; ".join(passed), outstanding="; ".join(remaining),
+               completion_plan=note.get("completion_plan", "").strip() if current else "")
+
+
 def progress(opened, pulls, evidence, main, warnings):
     rows = {n: dict(open_prs=[], merged_prs=[], outstanding="", passed="",
                     updated_at=i.get("updated_at")) for n, i in opened.items()}
@@ -51,19 +84,28 @@ def progress(opened, pulls, evidence, main, warnings):
                 rows[n]["open_prs"].append(dict(number=pr["number"], scope=pr["title"]))
 
     for n, row in rows.items():
+        row["merged_count"] = len(row["merged_prs"])
         note = evidence.get(str(n))
         if note is None:
             continue
         if not isinstance(note, dict) or not all(
-            isinstance(note.get(k), str) for k in ("outstanding", "passed", "main", "updated_at")
+            isinstance(note.get(k), str) for k in ("main", "updated_at")
         ):
             raise ValueError(f"Invalid evidence for #{n}")
-        row["outstanding"] = note["outstanding"].strip()
-        if (main and note.get("main") == main and row["updated_at"]
-                and row["updated_at"] == note.get("updated_at")):
-            row["passed"] = note["passed"].strip()
-        else:
+        current = bool(main and note["main"] == main and row["updated_at"]
+                       and row["updated_at"] == note["updated_at"])
+        row["evidence_current"] = current
+        if not current:
             warnings.append(f"#{n} recheck acceptance against current main and issue")
+        if "criteria" in note:
+            reconcile(n, row, note, current)
+        else:
+            # Read existing notes until the next reconciliation.
+            if not all(isinstance(note.get(k), str) for k in ("outstanding", "passed")):
+                raise ValueError(f"Invalid evidence for #{n}")
+            row["outstanding"] = note["outstanding"].strip()
+            if current:
+                row["passed"] = note["passed"].strip()
     return rows
 
 
@@ -116,6 +158,12 @@ def plan(issues, pulls=(), evidence=None, main=None):
             row["status"] = "in progress"
         elif row["passed"] and not row["outstanding"]:
             row["status"] = "closure candidate"
+        elif (row.get("acceptance_blockers") and row["evidence_current"]
+              and all(c["status"] != "pending" for c in row["criteria"].values())):
+            row["status"] = "acceptance blocked"
+        elif row["merged_count"] >= REVIEW_AFTER and not row.get("completion_plan"):
+            row["status"] = "needs completion plan"
+            warnings.append(f"#{n} has {row['merged_count']} merges. Reconcile criteria and record a completion plan")
         elif row["merged_prs"] or row["outstanding"]:
             row["status"] = "partially implemented"
             if not row["outstanding"]:
@@ -146,7 +194,16 @@ def report(data):
         for pr in row["open_prs"]:
             print(f"    Open #{pr['number']} {pr['scope']}")
         if row["merged_prs"]:
-            print("    Merged", numbers(row["merged_prs"]))
+            print(f"    Merged ({row['merged_count']})", numbers(row["merged_prs"]))
+        if "criteria" in row:
+            print("    Last session", row["change"])
+            for name, item in row["criteria"].items():
+                status = item["status"] if row["evidence_current"] else "recheck"
+                print(f"    [{status}] {name} ({numbers(item['prs'])}) — {item['evidence']}")
+            for blocker in row["acceptance_blockers"]:
+                print("    Recorded blocker", blocker)
+            if row["completion_plan"]:
+                print("    Completion plan", row["completion_plan"])
         if row["outstanding"]:
             print("    Outstanding", row["outstanding"])
         if row["passed"]:
