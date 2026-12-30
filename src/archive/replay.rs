@@ -429,3 +429,72 @@ fn restore_update_from_before_or_during_relocation() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires tests/archive.sh"]
+fn secondary_relocation_from_base_or_redo() {
+    use crate::core::{
+        redo,
+        secondary_fixture::{check, relocate, setup},
+    };
+    let archive = Archive::for_test(77);
+    let mut core = Core::default();
+    let mut session = Session::default();
+    setup(|sql| {
+        let index = core.applied + 1;
+        let decision = core.decide(&session, sql, index);
+        decision.reply.unwrap();
+        session = decision.session;
+        let data = redo::stamp(decision.proposal.unwrap(), core.commit_floor(), 10, false);
+        core.apply_committed(index, &data).unwrap();
+    });
+    let base = core.applied;
+    base::publish_base(&archive, base, &core.checkpoint(16384).unwrap()).unwrap();
+    // Publish the second base with the writer still open. The change commits
+    // at time 30 and the short commit at 40 establishes coverage beyond it.
+    for sql in [
+        "begin",
+        &relocate(),
+        "commit",
+        "update t set v='b' where id=0",
+    ] {
+        let index = core.applied + 1;
+        let decision = core.decide(&session, sql, index);
+        decision.reply.unwrap();
+        session = decision.session;
+        let Some(record) = decision.proposal else {
+            continue;
+        };
+        let data = redo::stamp(record, core.commit_floor(), 10 + (index - base) * 10, false);
+        core.apply_committed(index, &data).unwrap();
+        let bytes = archive
+            .seal(&Entry {
+                index,
+                term: 1,
+                data: data.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        archive.request(index, Some(&bytes)).unwrap();
+        if index == base + 1 {
+            base::publish_base(&archive, index, &core.checkpoint(16384).unwrap()).unwrap();
+        }
+    }
+    for start in [base, base + 1] {
+        for target in [29, 30] {
+            let (mut restored, position) =
+                replay_to(&archive, archive.load(start).unwrap(), Cut::Time(target)).unwrap();
+            assert_eq!(position, base + if target == 30 { 2 } else { 1 });
+            restored.abort_open();
+            check(
+                |sql| {
+                    restored
+                        .decide(&Session::default(), sql, position + 1)
+                        .reply
+                        .unwrap()
+                },
+                target == 30,
+            );
+        }
+    }
+}

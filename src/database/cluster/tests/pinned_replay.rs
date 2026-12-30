@@ -113,3 +113,34 @@ fn pinned_replay_across_promotion() {
     .settings(Settings::default().seed(Some(seed)).test_cases(3))
     .run();
 }
+
+#[test]
+fn secondary_cursor_across_promotion() {
+    use crate::core::secondary_fixture::{RANGE, check, indexed, relocate, setup};
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), PRIMARY);
+        let mut writer = Session::default();
+        setup(|sql| {
+            sim.sql(PRIMARY, &mut writer, sql);
+        });
+        sim.tick();
+        let mut reader = Session::replica();
+        let scan = sim.execute(READER, &mut reader, RANGE.into()).unwrap();
+        let old = indexed(scan, 92);
+        sim.sql(PRIMARY, &mut writer, "begin");
+        sim.sql(PRIMARY, &mut writer, &relocate());
+        if commit {
+            sim.sql(PRIMARY, &mut writer, "commit");
+        }
+        sim.tick();
+        sim.crash(PRIMARY);
+        assert_eq!(sim.elect(), READER);
+        let mut fresh = Session::default();
+        check(
+            |sql| sim.execute(READER, &mut fresh, sql.into()).unwrap(),
+            commit,
+        );
+        assert_eq!(old.collect_rows(), [93, 94, 95]);
+    }
+}

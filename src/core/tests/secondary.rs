@@ -1,16 +1,5 @@
+use super::secondary_fixture::{self, indexed};
 use super::*;
-
-fn indexed(mut set: ResultSet, first: i32) -> ResultSet {
-    let mut one = [0];
-    assert_eq!(set.pull(&mut one).unwrap(), 1);
-    assert_eq!(one, [first]);
-    let Rows::Scan(scan) = &set.rows else {
-        panic!()
-    };
-    let candidates = scan.candidates.as_ref().unwrap();
-    assert!(candidates.contains(&false));
-    set
-}
 
 #[test]
 fn secondary_rechecks_old_and_new_versions_after_splits() {
@@ -27,22 +16,16 @@ fn check_key_change(full: bool) {
         let mut core = Core::default();
         let mut a = Session::default();
         let mut b = Session::default();
-        step(&mut core, &mut a, "create table t(k int,id int,v text)").unwrap();
-        for n in 0..96 {
-            step(
-                &mut core,
-                &mut a,
-                &format!("insert into t values({},{n},'a')", n / 2),
-            )
-            .unwrap();
-        }
+        secondary_fixture::setup(|sql| {
+            step(&mut core, &mut a, sql).unwrap();
+        });
         if full {
             core.heap.lock().unwrap().secondary.fill_budget(100);
         }
         let query = if full {
             "select id from t where 46<=k"
         } else {
-            "select id from t where k>=46"
+            secondary_fixture::RANGE
         };
         let heap = "select id from t where k+0>=46";
         let old = indexed(step(&mut core, &mut a, query).unwrap(), 92);
@@ -50,7 +33,7 @@ fn check_key_change(full: bool) {
         let base = core.checkpoint(core.checkpoint_size()).unwrap();
         let mut replayed = Core::restore(core.applied, &base).unwrap();
         step(&mut core, &mut b, "begin").unwrap();
-        let change = format!("update t set k=9,v='{}' where id=94", "x".repeat(3000));
+        let change = secondary_fixture::relocate();
         let lsn = core.applied + 1;
         let update = core.decide(&b, &change, lsn);
         assert_eq!(update.reply.unwrap().tag, "UPDATE 1");
