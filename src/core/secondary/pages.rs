@@ -157,7 +157,7 @@ impl Secondary {
             bytes.extend((id as u64).to_le_bytes());
             bytes.extend((p.keys.len() as u16).to_le_bytes());
             let mut keys = p.keys.iter().copied();
-            while keys.len() != 0 {
+            for _ in 0..p.keys.len().div_ceil(LIMIT) {
                 Leaf(keys.by_ref().take(LIMIT).collect()).write(bytes);
             }
             if let Some(o) = &p.overflow {
@@ -275,9 +275,8 @@ mod tests {
     fn secondary_checkpoint_checks_home_slot_bounds() {
         let mut index = Secondary::default();
         index.append(3, 0, vec![None]);
-        let validate = |index: &Secondary, n| {
-            index.validated(Source::Checkpoint, vec![None; n], None, 3)
-        };
+        let validate =
+            |index: &Secondary, n| index.validated(Source::Checkpoint, vec![None; n], None, 3);
         // A NULL key still has a home. A page with no homes cannot own a partition.
         assert!(validate(&index, 1).is_ok());
         assert!(validate(&index, 0).is_err());
@@ -317,6 +316,49 @@ mod tests {
         index.write(&mut after);
         assert_eq!(after.len(), index.size());
         assert_eq!((after.len() - before.len()) as u64, Core::MAX_INDEX_GROWTH);
+    }
+
+    #[test]
+    fn secondary_checkpoint_rejects_split_short_leaf() {
+        let mut bytes = vec![];
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        // Both postings belong in a single leaf, even though each
+        // individual leaf is valid and the keys are in order.
+        Leaf(vec![(1, 0)]).write(&mut bytes);
+        Leaf(vec![(2, 1)]).write(&mut bytes);
+        bytes.extend(0u16.to_le_bytes());
+        assert!(Secondary::read(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn secondary_checkpoint_requires_partitions_until_capacity() {
+        let mut index = Secondary::default();
+        let omitted = |index: &Secondary| {
+            index.validated(Source::Checkpoint, vec![Some(7)], None, PAGE_LIMIT)
+        };
+        assert!(index.validated(Source::Checkpoint, vec![], None, 0).is_ok());
+        assert!(omitted(&index).is_err());
+        for id in 0..PAGE_LIMIT {
+            index.append(id, 0, vec![None]);
+        }
+        assert!(omitted(&index).is_ok());
+        index.pages.remove(&(PAGE_LIMIT - 1));
+        assert!(omitted(&index).is_err());
+        for key in 0..ENTRY_LIMIT {
+            index.record((key / PARTITION_LIMIT, 0), Some(key as i64));
+        }
+        assert!(omitted(&index).is_ok());
+    }
+
+    #[test]
+    fn secondary_checkpoint_rejects_home_past_heap_end() {
+        let mut index = Secondary::default();
+        let heap = Heap::default();
+        assert!(index.valid_homes(&heap));
+        index.append(0, 0, vec![None]);
+        assert!(!index.valid_homes(&heap));
     }
 
     #[test]
