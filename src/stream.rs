@@ -138,8 +138,8 @@ async fn disconnect_while_writing_a_scan() {
     let (backend, _) = cancel::Backend::register().unwrap();
     let mut locks = locks::Locks::new(locks::Manager::default(), backend.pid());
     let pool = Arc::new(tokio::sync::Semaphore::new(0));
-    let (result, ()) = tokio::join!(
-        query(
+    let write = async {
+        let result = query(
             &mut writer,
             "select * from t",
             db.clone(),
@@ -147,9 +147,12 @@ async fn disconnect_while_writing_a_scan() {
             &backend,
             &mut locks,
             &pool,
-        ),
-        read
-    );
+        )
+        .await;
+        drop(writer);
+        result
+    };
+    let (result, ()) = tokio::join!(write, read);
     assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
     db.execute_in(&mut session, "insert into t values (4)")
         .await
@@ -193,6 +196,7 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
         )
         .await
         .unwrap();
+        drop(writer);
     };
     let read = async {
         for (i, tag) in b"TDETDC".iter().enumerate() {
