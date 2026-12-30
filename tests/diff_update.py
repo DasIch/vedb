@@ -1,11 +1,8 @@
 """Synchronize READ COMMITTED row waits and suspended portals with PG18."""
 import random
-import socket
-import struct
 import pytest
 
-from sessions import finish, run, send, session, wait_for
-from wire import packet
+from sessions import finish, run, send, session, suspended_column, wait_for
 
 
 def schedule(target, pg, extended, isolation, outcome):
@@ -54,28 +51,11 @@ def portal(target):
         assert run(a, "CREATE TABLE t(k int, v text)") == b"CREATE TABLE"
         for k in (1, 2):
             assert run(a, f"INSERT INTO t VALUES ({k},'old')") == b"INSERT 0 1"
-        assert run(a, "BEGIN") == b"BEGIN"
-        assert a.prepare(b"scan", b"SELECT v FROM t").command_status is not None
-        with socket.fromfd(a.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(4)
-            with sock.makefile("rb") as stream:
-                sock.sendall(packet(b"B", b"p\0scan\0" + bytes(6)))
-                for expected in [b"s", b"C"]:
-                    sock.sendall(packet(b"E", b"p\0" + struct.pack("!i", int(expected == b"s")))
-                                 + packet(b"H"))
-                    values = []
-                    while True:
-                        tag = stream.read(1)
-                        data = stream.read(struct.unpack("!I", stream.read(4))[0] - 4)
-                        assert tag != b"E", data
-                        if tag == b"D":
-                            values.append(data[6:])
-                        if tag == expected:
-                            break
-                    assert values == [b"old"], values
-                    if expected == b"s":
-                        for k in (1, 2):
-                            assert run(b, f"UPDATE t SET v='{'x' * 3000}' WHERE k={k}") == b"UPDATE 1"
+        with suspended_column(a, b"SELECT v FROM t") as values:
+            assert values == [b"old"]
+            for k in (1, 2):
+                assert run(b, f"UPDATE t SET v='{'x' * 3000}' WHERE k={k}") == b"UPDATE 1"
+        assert values == [b"old", b"old"]
 
 
 def repeatable_batches(target):
