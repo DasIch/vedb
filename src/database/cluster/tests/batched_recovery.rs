@@ -7,7 +7,12 @@ use crate::{
 };
 
 const OLD: &str = "select k from t where v='old'";
-const SHORT: &str = "select k from t where v='short'";
+const CUTS: [Cut; 4] = [
+    Cut::Provisional,
+    Cut::LocalCommit,
+    Cut::QuorumCommit,
+    Cut::LostReply,
+];
 
 #[derive(Clone, Copy, Debug)]
 enum Cut {
@@ -17,25 +22,31 @@ enum Cut {
     LostReply,
 }
 
-fn check(mut read: impl FnMut(&str) -> Vec<i32>, committed: bool) {
+fn check(mut read: impl FnMut(&str) -> Vec<i32>, committed: bool, count: i32, short: &str) {
     let new = format!("select k from t where v='{}'", "x".repeat(3000));
-    let keys = &[0, 1, 2][..];
+    let keys = (0..count).collect::<Vec<_>>();
+    let keys = keys.as_slice();
     assert_eq!(read(OLD), if committed { &[][..] } else { keys });
     assert_eq!(read(&new), if committed { keys } else { &[][..] });
-    assert_eq!(read(SHORT), [3]);
-    assert_eq!(read("select k from t"), [0, 1, 2, 3]);
+    assert_eq!(read(&format!("select k from t where v='{short}'")), [count]);
+    assert_eq!(read("select k from t"), (0..=count).collect::<Vec<_>>());
 }
 
 fn visible(sim: &mut Sim, member: usize, mut session: Session, committed: bool) {
-    check(|sql| sim.sql(member, &mut session, sql), committed);
+    check(
+        |sql| sim.sql(member, &mut session, sql),
+        committed,
+        3,
+        "short",
+    );
 }
 
 // Replay only the successor's authoritative prefix. The short commit is at
 // time 10. Only the large writer can publish at time 100.
-fn restore(node: &Node<Disk>, committed: bool) {
+fn restore(node: &Node<Disk>, committed: bool, count: i32, short: &str) {
     let (end, log) = node.voter.persisted_log();
     for cutoff in [99, 100] {
-        let mut core = Core::default();
+        let mut core = Core::with_simulated_heap(2, 1);
         for entry in &log[..end] {
             if !core
                 .apply_through(entry.index, &entry.data, Some(cutoff))
@@ -53,6 +64,8 @@ fn restore(node: &Node<Disk>, committed: bool) {
                     .collect_rows()
             },
             committed && cutoff == 100,
+            count,
+            short,
         );
     }
 }
@@ -92,12 +105,7 @@ fn interrupt(sim: &mut Sim, writer: &mut Session, cut: Cut) {
 
 #[test]
 fn batched_recovery() {
-    for cut in [
-        Cut::Provisional,
-        Cut::LocalCommit,
-        Cut::QuorumCommit,
-        Cut::LostReply,
-    ] {
+    for cut in CUTS {
         eprintln!("crash at {cut:?}");
         let mut sim = Sim::new();
         assert_eq!(sim.elect(), 0);
@@ -169,7 +177,7 @@ fn batched_recovery() {
         let committed = matches!(cut, Cut::QuorumCommit | Cut::LostReply);
         visible(&mut sim, successor, Session::default(), committed);
         assert_eq!(sim.members[successor].node.core.open_count(), 0);
-        restore(&sim.members[successor].node, committed);
+        restore(&sim.members[successor].node, committed, 3, "short");
         sim.cut = None;
         for _ in 0..10 {
             sim.tick();
@@ -206,8 +214,25 @@ impl Traffic {
     }
 }
 
+fn drain(sim: &mut Sim) {
+    for _ in 0..200 {
+        if sim.messages.is_empty() {
+            return;
+        }
+        assert!(sim.deliver().is_none());
+    }
+    assert!(sim.messages.is_empty(), "transport failed to drain");
+}
+
 #[test]
-fn shared_page_abort_pressure() {
+fn shared_page_pressure() {
+    for cut in CUTS {
+        eprintln!("crash at {cut:?}");
+        pressure(cut);
+    }
+}
+
+fn pressure(cut: Cut) {
     use std::time::Instant;
 
     let mut sim = Sim::new();
@@ -218,6 +243,7 @@ fn shared_page_abort_pressure() {
     }
     assert_eq!(sim.elect(), 0);
     let mut writer = Session::default();
+    sim.members[0].node.clock = || 10;
     let mut short = Session::default();
     sim.sql(0, &mut writer, "create table t(k int,v text)");
     for k in 0..=100 {
@@ -259,9 +285,7 @@ fn shared_page_abort_pressure() {
         }
         done = page;
     }
-    while !sim.messages.is_empty() {
-        assert!(sim.deliver().is_none());
-    }
+    drain(&mut sim);
     // The writer must reload its own provisional versions. Replica reads
     // must still skip those versions even when they are resident.
     let before = sim.members[0].node.core.cache_reads_at_capacity();
@@ -270,16 +294,16 @@ fn shared_page_abort_pressure() {
     // At most two of the hundred version pages could already be resident.
     assert!(sim.members[0].node.core.cache_reads_at_capacity() >= before + 98);
     sim.tick();
+    // Restart the preferred successor from its durable journal while
+    // the owner is still live. Keep the same cache limits during replay.
+    let owner = sim.members[0].node.core.first_open().unwrap();
+    let disk = std::mem::take(&mut sim.members[1].node.journal);
+    sim.members[1] = reopen_with_core(VOTERS[1], disk, Core::with_simulated_heap(2, 1));
     for i in 0..sim.members.len() {
+        assert_eq!(sim.members[i].node.core.first_open(), Some(owner));
         let mut reader = Session::replica();
-        assert_eq!(sim.sql(i, &mut reader, OLD), (0..100).collect::<Vec<_>>());
-        assert_eq!(
-            sim.sql(i, &mut reader, "select k from t where v='100'"),
-            [100]
-        );
-        if i != 0 {
-            sim.members[i].node.core.cache_reads_at_capacity();
-        }
+        check(|sql| sim.sql(i, &mut reader, sql), false, 100, "100");
+        sim.members[i].node.core.cache_reads_at_capacity();
     }
     let traffic = sim.traffic.as_ref().unwrap();
     assert!(traffic.provisional >= 200 * crate::core::SIZE);
@@ -287,25 +311,43 @@ fn shared_page_abort_pressure() {
     assert!(traffic.peak <= 4 * (crate::core::SIZE + 128));
     assert_eq!(traffic.abort, 0);
 
+    if !matches!(cut, Cut::Provisional) {
+        interrupt(&mut sim, &mut writer, cut);
+    }
+    sim.messages.clear();
+    let committed = matches!(cut, Cut::QuorumCommit | Cut::LostReply);
+    let before = sim.members[1].node.core.cache_reads_at_capacity();
     let start = Instant::now();
     sim.crash(0);
     let leader = sim.elect();
+    assert_eq!(leader, 1);
     let mut reader = Session::default();
-    let rows = sim.sql(leader, &mut reader, OLD);
+    let rows = sim.sql(leader, &mut reader, if committed { &new } else { OLD });
     let promotion = start.elapsed();
     assert_eq!(rows, (0..100).collect::<Vec<_>>());
-    assert_eq!(
-        sim.sql(leader, &mut reader, "select k from t where v='100'"),
-        [100]
-    );
-    while !sim.messages.is_empty() {
-        assert!(sim.deliver().is_none());
+    // Only the winning writer requires fetching the evicted versions.
+    // After an abort the original values are still on the home page.
+    if committed {
+        assert!(sim.members[leader].node.core.cache_reads_at_capacity() >= before + 98);
     }
+    assert_eq!(sim.members[leader].node.core.open_count(), 0);
+    check(
+        |sql| sim.sql(leader, &mut reader, sql),
+        committed,
+        100,
+        "100",
+    );
+    restore(&sim.members[leader].node, committed, 100, "100");
+    drain(&mut sim);
     let traffic = sim.traffic.unwrap();
-    assert!(traffic.abort > 0 && traffic.abort < crate::core::SIZE);
+    if committed {
+        assert_eq!(traffic.abort, 0);
+    } else {
+        assert!(traffic.abort > 0 && traffic.abort < crate::core::SIZE);
+    }
     latencies.sort_unstable();
     eprintln!(
-        "simulated transport peak={} wasted={} abort={} bytes, short p99={:?}, promotion through first read={promotion:?}",
+        "simulated transport peak={} provisional={} abort={} bytes, short p99={:?}, promotion through first read={promotion:?}",
         traffic.peak, traffic.provisional, traffic.abort, latencies[98]
     );
 }

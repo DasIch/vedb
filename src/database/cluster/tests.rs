@@ -373,9 +373,14 @@ fn replica_hides_provisional_rows_and_stays_read_only_after_promotion() {
 }
 
 fn reopen(id: u64, disk: Disk) -> Replica<Disk> {
+    reopen_with_core(id, disk, Core::default())
+}
+
+fn reopen_with_core(id: u64, disk: Disk, core: Core) -> Replica<Disk> {
     let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
     replay_segment(&disk.durable, true, &store).unwrap();
     let mut r = Replica::recover(id, store, disk).unwrap();
+    r.node.core = core;
     r.drive(|_| {}).unwrap();
     r
 }
