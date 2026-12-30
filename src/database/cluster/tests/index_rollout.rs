@@ -117,7 +117,9 @@ fn secondary_standalone_reserves_activation_once() {
     let exact = used + OVERHEAD + crate::core::redo::ACTIVATE_INDEX.len() as u64;
     let exe = std::env::current_exe().unwrap();
     for (case, limit) in [("short", exact - 1), ("exact", exact)] {
-        let output = std::process::Command::new(&exe)
+        use std::time::{Duration, Instant};
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let mut child = std::process::Command::new(&exe)
             .args([
                 "--nocapture",
                 "--exact",
@@ -126,10 +128,25 @@ fn secondary_standalone_reserves_activation_once() {
             .env("VEDB_TEST_INDEX_BUDGET", case)
             .env("VEDB_ACTIVATE_INDEX_READER", &exe)
             .env("VEDB_WAL_BYTES", limit.to_string())
-            .output()
+            .stderr(stderr.reopen().unwrap())
+            .stdout(std::process::Stdio::null())
+            .spawn()
             .unwrap();
-        let log = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{case}: {log}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                let log = std::fs::read_to_string(stderr.path()).unwrap();
+                panic!("{case} activation timed out: {log}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let log = std::fs::read_to_string(stderr.path()).unwrap();
+        assert!(status.success(), "{case}: {log}");
         assert_eq!(
             log.matches("applied secondary index format at index 2")
                 .count(),
