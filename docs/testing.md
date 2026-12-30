@@ -346,11 +346,16 @@ one page and contributes two rows with the same hot key. Compare the ordered
 rows and descriptors with PostgreSQL 18. The plan report omits the final sort
 because EXPLAIN ANALYZE only supports unordered joins. The search uses heap
 scans with no guaranteed ordering. The Rust permutation tests cover synthetic
-ordering requirements.
+ordering requirements. When a sort would cost extra, beams of width two
+or greater retain a slot for the cheapest ordered prefix if one exists.
 
 - `search_excess` compares the chosen order with exhaustive enumeration under
-  identical estimates. Compare estimated and actual rows separately on each
-  EXPLAIN line to see errors from the selectivity model.
+  identical estimates.
+- `estimation_excess` compares the exhaustive winner under estimates with
+  the exhaustive winner under true cardinalities, scoring both with true
+  cardinalities and the same scan costs. The fixture checks the chosen
+  plan's scan counts against EXPLAIN ANALYZE. Both excess metrics use
+  model cost units and are independent of timing.
 - `plan_payload_bound_64bit` estimates the maximum bytes of logical plans in
   the current and next frontiers on a 64-bit target. Each plan contributes
   two 64-bit fields, a three-word vector header and one word per input.
