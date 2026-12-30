@@ -6,7 +6,7 @@ description: Identify unblocked VEDB issues, schedule parallel implementation, o
 ## Plan
 
 1. Run `./scripts/backlog --json` from the repository root. Check warnings affecting the requested scope. Verify closed prerequisites against main. Check open PRs for omitted links. The planner matches a line starting with `For #75` or explicit links like `Refs #75` in main-targeting PR titles and bodies. Resolve unknown relationships before scheduling those issues.
-2. Reconcile [acceptance evidence](#acceptance-evidence) for selected issues. Recheck closure candidates before assigning work. Resolve each “needs completion plan” warning before dispatch. Schedule from refreshed batches, prioritizing issues that can finish. Locate shared implementation areas with targeted searches such as `rg -n -C 3 'symbol' src tests`. Read the relevant function or ADR section around each hit. Expand only where a caller, invariant or failure path needs tracing. Share paths and line ranges with workers so they can open the same evidence.
+2. Reconcile [acceptance evidence](#acceptance-evidence) for selected issues. During implementation or reconciliation, [close verified issues](#close-verified-issues) before assigning work. For planning alone, report candidates without changing GitHub. Resolve each “needs completion plan” warning before dispatch. Schedule from refreshed batches, prioritizing issues that can finish. Locate shared implementation areas with targeted searches such as `rg -n -C 3 'symbol' src tests`. Read the relevant function or ADR section around each hit. Expand only where a caller, invariant or failure path needs tracing. Share paths and line ranges with workers so they can open the same evidence.
 3. Refine the suggested batches. Group changes touching the same parser rules, persisted formats, transaction paths or fixtures. Assign each shared contract an owner, a landing order and a combined regression case. Queue overlapping edits behind the owning change. Allow independent preparation up to the stopping point in the [issue relationships](../issue-writing/SKILL.md).
 4. Report issue numbers, implementation areas, outstanding blockers, landing order and evidence for exceptions. For planning requests, finish here.
 
@@ -43,7 +43,9 @@ Recheck stale evidence against the latest issue and main. For repeated merges, e
 
 ## Close verified issues
 
-During authorized implementation or reconciliation, check each closure candidate against the live issue, merged changes and current main. Confirm all criteria pass and no associated PR remains open. When closure is authorized, comment once with the implementing PRs, tested SHA and acceptance results, then close as completed and verify the state. Skip already closed issues and reuse existing evidence comments. Otherwise report candidates together for authorization. Planning alone makes no GitHub changes.
+Check each candidate against the live issue, merged changes and current main. Skip closed issues. When every acceptance criterion passes on main and no associated PR remains open, close the issue as completed without asking for confirmation. Comment once with the implementing PRs, tested SHA and acceptance results, reusing existing evidence comments. Verify the closed state and refresh the backlog before scheduling newly unblocked work.
+
+For work awaiting merge, use the [PR linkage rules](../pr/SKILL.md#summary).
 
 ## Schedule verification
 
