@@ -274,7 +274,7 @@ impl Expr {
                 while let Self::Cast(inner, _) = expr {
                     expr = inner;
                 }
-                if let Self::Column(_, s) = expr {
+                if let Self::Column(_, s) | Self::Call(s, _, _) = expr {
                     sql[s.clone()].to_ascii_lowercase()
                 } else {
                     ty.name().into()

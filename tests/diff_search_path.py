@@ -24,6 +24,18 @@ def run(target):
             assert observe(conn, f"set search_path = {path}") == ((), [])
             assert observe(conn, "select v from t") == ((23,), [(str(i).encode(),)])
             assert observe(conn, "select v from east.t") == ((23,), [(b"0",)])
+            result = conn.exec_(b"select cast(pg_catalog.ABS(v::smallint) as bigint), "
+                                b"round(v::numeric,1)::numeric::integer from t")
+            assert (result.nfields, result.ntuples) == (2, 1), result.error_message
+            for col, name, oid in ((0, b"abs", 20), (1, b"round", 23)):
+                assert (result.fname(col), result.ftype(col), result.get_value(0, col)) == (
+                    name, oid, str(i).encode())
+            for prefix in ("", "pg_catalog."):
+                for function in ("abs", "round", "generate_series"):
+                    call = f"select {prefix}{function}"
+                    assert observe(conn, call + "()") == (b"42883", b"8"), call
+                    assert observe(conn, call + "(1,)") == (
+                        b"42601", str(len(call) + 4).encode()), call
             assert observe(conn, "select abs(-1::integer), abs(-1::numeric)") == (
                 (23, 1700), [(b"1", b"1")])
             assert observe(conn, "select abs(cast(-7 as smallint)), abs(-9::bigint)") == (

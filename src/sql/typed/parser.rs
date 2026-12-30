@@ -147,7 +147,11 @@ impl Parser<'_> {
         {
             let name = self.span();
             self.at += 2;
-            let args = self.list(|p| p.expr(0, depth + 1))?;
+            let args = if self.peek() == ")" {
+                Vec::new()
+            } else {
+                self.list(|p| p.expr(0, depth + 1))?
+            };
             self.require(")")?;
             Expr::Call(name, span.start, args)
         } else if matches!(self.peek(), "timestamp" | "timestamptz")
