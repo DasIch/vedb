@@ -46,6 +46,11 @@ def run(target):
             assert observe(conn, f"set search_path = {path}") == ((), [])
             assert observe(conn, "select v from t") == ((23,), [(str(i).encode(),)])
             quoted_overloads(conn, i)
+            qualified_names(conn, "public", True)
+            qualified_names(conn, "missing", False)
+            assert observe(conn, 'select "PG_CATALOG".abs(1)') == (b"3F000", b"8")
+            assert observe(conn, 'select 1::"PG_CATALOG".int2') == (b"3F000", b"11")
+            assert observe(conn, "select 1::public.") == (b"42601", b"18")
             assert observe(conn, "select v from east.t") == ((23,), [(b"0",)])
             result = conn.exec_(b"select cast(pg_catalog.ABS(v::smallint) as bigint), "
                                 b"round(v::numeric,1)::numeric::integer from t")
@@ -87,17 +92,36 @@ def run(target):
             assert observe(conn, "select generate_series(null, null)") == (b"42725", b"8")
 
 
+def qualified_names(conn, schema, visible):
+    # A qualified reference cannot fall back to the pg_catalog overload.
+    for prefix in (schema.upper(), f'"{schema}"'):
+        for call in ("abs(1)", '"round"(1.2,1)', "generate_series(null,null)"):
+            sql = f"select 'π', {prefix} . {call}"
+            assert observe(conn, sql) == (b"42883" if visible else b"3F000", b"13"), sql
+        for sql, pos in ((f"select 1::{prefix}.int2", b"11"),
+                         (f'select cast(1 as {prefix}."int4")', b"18")):
+            assert observe(conn, sql) == (b"42704" if visible else b"3F000", pos), sql
+
+
 def transactional(target):
     with session(target) as writer, session(target) as reader:
         for conn in (writer, reader):
             assert observe(conn, "set search_path = fresh, west") == ((), [])
+        # A diagnostic aborts the writer transaction. Keep this probe
+        # separate from both ordinary DDL outcomes below.
+        for sql in ("begin", "create schema fresh"):
+            assert observe(writer, sql) == ((), [])
+        assert observe(writer, "select fresh.abs(1)") == (b"42883", b"8")
+        assert observe(writer, "rollback") == ((), [])
         for outcome in ("rollback", "commit"):
             for sql in ("begin", "create schema fresh", "create table t(v int)",
                         "insert into t values(42)"):
                 assert observe(writer, sql) == ((), []), sql
             assert observe(writer, "select v from t") == ((23,), [(b"42",)])
             assert observe(reader, "select v from t") == ((23,), [(b"1",)])
+            qualified_names(reader, "fresh", False)
             assert observe(writer, outcome) == ((), [])
+            qualified_names(reader, "fresh", outcome == "commit")
             expected = b"42" if outcome == "commit" else b"1"
             assert observe(reader, "select v from t") == ((23,), [(expected,)])
         for sql in ("begin", "set search_path to east"):

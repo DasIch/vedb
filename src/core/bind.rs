@@ -34,6 +34,19 @@ pub(super) enum Bound {
 }
 
 impl Heap {
+    fn schema_lookup<'a>(&'a self, session: &'a Session) -> impl Fn(&str) -> bool + 'a {
+        move |name| {
+            matches!(name, "public" | "information_schema")
+                || self
+                    .lookup(
+                        session.database,
+                        &format!(".{name}"),
+                        session.state.writer(),
+                    )
+                    .is_some()
+        }
+    }
+
     pub(super) fn bind(
         &mut self,
         session: &Session,
@@ -148,9 +161,13 @@ impl Heap {
                 let rows = self.metadata(session, request, &plan)?;
                 Bound::Metadata(plan.fields, rows)
             }
-            Statement::View(view, select) => {
-                Bound::View(view, select.bind(request, &view.fields())?)
-            }
+            Statement::View(view, select) => Bound::View(
+                view,
+                select.bind(
+                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    &view.fields(),
+                )?,
+            ),
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
                     let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;
@@ -170,7 +187,7 @@ impl Heap {
                     .collect::<Result<Vec<_>, _>>()?;
                 let analyze = join.analyze;
                 let (keys, plan) = join.bind(
-                    request,
+                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &sources
                         .iter()
                         .map(|s| s.fields.as_slice())
@@ -183,7 +200,10 @@ impl Heap {
                     analyze,
                 }))
             }
-            Statement::Scan(None, select) => Bound::Single(select.bind(request, &[])?),
+            Statement::Scan(None, select) => Bound::Single(select.bind(
+                sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                &[],
+            )?),
             Statement::Scan(Some(t), select) => {
                 let name = sql::relation_parts(&query[t.clone()]).1;
                 let (_, pages, last, binding) = resolve(t, Usage::Read)?;
@@ -192,7 +212,10 @@ impl Heap {
                 for field in &mut fields {
                     field.name = format!("{name}.{}", field.name);
                 }
-                let plan = select.bind(request, &fields)?;
+                let plan = select.bind(
+                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    &fields,
+                )?;
                 Bound::Scan(binding.relation, pages, last, fields, plan)
             }
             Statement::Update(t, update) => {
@@ -204,7 +227,11 @@ impl Heap {
                     .get(&binding.relation)
                     .and_then(|s| s.definition.identity);
                 let delete = update.delete;
-                let plan = update.bind(request, &fields, identity)?;
+                let plan = update.bind(
+                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    &fields,
+                    identity,
+                )?;
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
@@ -216,8 +243,13 @@ impl Heap {
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let seq = self.sequences.get(&binding.relation);
                 let identity = seq.and_then(|s| s.definition.identity);
-                let (mut row, generate) =
-                    sql::typed::insert(request, &fields, cols, values, identity)?;
+                let (mut row, generate) = sql::typed::insert(
+                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    &fields,
+                    cols,
+                    values,
+                    identity,
+                )?;
                 if generate && !matches!(request.phase, sql::Phase::Describe) {
                     let seq = seq.unwrap();
                     let Some(value) = values_state.next(binding.relation, seq)? else {

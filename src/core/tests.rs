@@ -3153,6 +3153,26 @@ fn quoted_catalog_calls_preserve_case_and_labels() {
 }
 
 #[test]
+fn explicit_schema_never_falls_back_to_builtin_names() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create schema east").unwrap();
+    for (sql, code) in [
+        ("select east.abs(-1)", "42883"),
+        (r#"select "east".generate_series(null,null)"#, "42883"),
+        (r#"select "EAST".abs(-1)"#, "3F000"),
+        ("select cast(1 as east.int4)", "42704"),
+        (r#"select 1::"east"."int4""#, "42704"),
+        ("select 1::missing.int4", "3F000"),
+        ("select 1::east.", "42601"),
+        ("select missing.abs(1,)", "42601"),
+    ] {
+        let diagnostic = step(&mut core, &mut session, sql).err().unwrap();
+        assert_eq!(diagnostic.code, code, "{sql}");
+    }
+}
+
+#[test]
 fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
     let mut core = Core::default();
     let mut session = Session::default();

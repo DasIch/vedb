@@ -38,7 +38,8 @@ pub(crate) enum Expr {
     Parameter(Span),
     Boolean(Box<Self>),
     Sign(Box<Self>, bool),
-    Call(Span, usize, Vec<Self>),
+    Call(Span, Option<Span>, Vec<Self>),
+    NonCatalogCast(Box<Self>, Span),
     Literal(Scalar, Option<Type>),
     Cast(Box<Self>, Type),
     Is(Box<Self>, Scalar, bool),
@@ -52,13 +53,39 @@ pub(crate) struct Update {
     filter: Option<Expr>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BindContext<'a> {
+    request: &'a Query,
+    schema_exists: &'a dyn Fn(&str) -> bool,
+}
+
+impl<'a> BindContext<'a> {
+    pub(crate) fn new(request: &'a Query, schema_exists: &'a dyn Fn(&str) -> bool) -> Self {
+        Self {
+            request,
+            schema_exists,
+        }
+    }
+
+    fn check_schema(self, span: &Span) -> Result<(), Diagnostic> {
+        let sql = &self.request.sql;
+        let name = catalog_name(&sql[span.clone()]);
+        if (self.schema_exists)(&name) {
+            Ok(())
+        } else {
+            Err(diagnostic(sql, span, "3F000", "unknown schema"))
+        }
+    }
+}
+
 impl Update {
     pub(crate) fn bind(
         self,
-        request: &Query,
+        context: BindContext<'_>,
         fields: &[Field],
         identity: Option<(usize, bool)>,
     ) -> Result<Plan, Diagnostic> {
+        let request = context.request;
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
         let mut seen = vec![false; fields.len()];
         for (span, expr) in self.assignments {
@@ -72,13 +99,13 @@ impl Update {
             seen[i] = true;
             let ty = fields[i].ty;
             projection[i] =
-                expr.bind(request, fields)?
+                expr.bind(context, fields)?
                     .coerce(ty, ty == Type::Text, request.zone)?;
         }
         let filter = self
             .filter
             .map(|e| {
-                e.bind(request, fields)?
+                e.bind(context, fields)?
                     .coerce(Type::Bool, false, request.zone)
             })
             .transpose()?;
@@ -174,9 +201,10 @@ pub(crate) struct Edge {
 impl Join {
     pub(crate) fn bind(
         self,
-        request: &Query,
+        context: BindContext<'_>,
         inputs: &[&[Field]],
     ) -> Result<(Vec<Edge>, Plan), Diagnostic> {
+        let request = context.request;
         let mut fields = Vec::new();
         let mut offsets = Vec::new();
         let mut edges = Vec::new();
@@ -224,7 +252,7 @@ impl Join {
                 right: right - split,
             });
         }
-        Ok((edges, self.select.bind(request, &fields)?))
+        Ok((edges, self.select.bind(context, &fields)?))
     }
 }
 
@@ -264,7 +292,7 @@ impl Term {
     }
 }
 
-fn call_name(token: &str) -> String {
+fn catalog_name(token: &str) -> String {
     if token.starts_with('"') {
         token[1..token.len() - 1].to_owned()
     } else {
@@ -275,7 +303,7 @@ fn call_name(token: &str) -> String {
 impl Expr {
     fn name(&self, sql: &str) -> String {
         match self {
-            Self::Call(s, _, _) => call_name(&sql[s.clone()]),
+            Self::Call(s, _, _) => catalog_name(&sql[s.clone()]),
             Self::Column(_, s) => sql[s.clone()].to_ascii_lowercase(),
             Self::Cast(child, ty) => {
                 let mut expr = child.as_ref();
@@ -292,15 +320,33 @@ impl Expr {
         }
     }
 
-    fn bind(self, request: &Query, fields: &[Field]) -> Result<Term, Diagnostic> {
+    fn bind(self, context: BindContext<'_>, fields: &[Field]) -> Result<Term, Diagnostic> {
+        let request = context.request;
         let boolean = Some(Type::Bool);
         Ok(match self {
-            Self::Call(name, start, args) => {
-                let function = call_name(&request.sql[name.clone()]);
+            Self::NonCatalogCast(child, schema) => {
+                child.bind(context, fields)?;
+                context.check_schema(&schema)?;
+                return Err(diagnostic(&request.sql, &schema, "42704", "unknown type"));
+            }
+            Self::Call(name, schema, args) => {
+                let function = catalog_name(&request.sql[name.clone()]);
                 let mut args = args
                     .into_iter()
-                    .map(|arg| arg.bind(request, fields))
+                    .map(|arg| arg.bind(context, fields))
                     .collect::<Result<Vec<_>, _>>()?;
+                let start = schema.as_ref().map_or(name.start, |s| s.start);
+                if let Some(schema) = schema
+                    && catalog_name(&request.sql[schema.clone()]) != "pg_catalog"
+                {
+                    context.check_schema(&schema)?;
+                    return Err(diagnostic(
+                        &request.sql,
+                        &schema,
+                        "42883",
+                        "function does not exist",
+                    ));
+                }
                 let failure = |code, msg| diagnostic(&request.sql, &(start..name.end), code, msg);
                 if function == "round" {
                     // The two-argument overload accepts only an implicit
@@ -379,7 +425,7 @@ impl Expr {
                 )
             }
             Self::Sign(child, negative) => {
-                let term = child.bind(request, fields)?;
+                let term = child.bind(context, fields)?;
                 let Some(ty) = term.1.filter(|ty| ty.numeric()) else {
                     return Err(error("42883", "operator does not exist"));
                 };
@@ -391,7 +437,7 @@ impl Expr {
             }
             Self::Boolean(child) => Term(
                 child
-                    .bind(request, fields)?
+                    .bind(context, fields)?
                     .coerce(Type::Bool, false, request.zone)?,
                 boolean,
             ),
@@ -429,11 +475,11 @@ impl Expr {
             }
             Self::Literal(v, ty) => Term(Bound::Literal(v), ty),
             Self::Cast(expr, ty) => Term(
-                expr.bind(request, fields)?.coerce(ty, true, request.zone)?,
+                expr.bind(context, fields)?.coerce(ty, true, request.zone)?,
                 Some(ty),
             ),
             Self::Not(expr) => Term(
-                Bound::Not(Box::new(expr.bind(request, fields)?.coerce(
+                Bound::Not(Box::new(expr.bind(context, fields)?.coerce(
                     Type::Bool,
                     false,
                     request.zone,
@@ -441,7 +487,7 @@ impl Expr {
                 boolean,
             ),
             Self::Is(expr, v, not) => {
-                let child = expr.bind(request, fields)?;
+                let child = expr.bind(context, fields)?;
                 let inner = if v == Scalar::Null {
                     child.0
                 } else {
@@ -450,8 +496,8 @@ impl Expr {
                 Term(Bound::Is(Box::new(inner), v, not), boolean)
             }
             Self::Binary(op, l, r) => {
-                let a = l.bind(request, fields)?;
-                let b = r.bind(request, fields)?;
+                let a = l.bind(context, fields)?;
+                let b = r.bind(context, fields)?;
                 let ty = if matches!(op, Op::And | Op::Or) {
                     Type::Bool
                 } else if let (Some(x), Some(y)) = (a.1, b.1)
@@ -660,7 +706,12 @@ pub(crate) struct Plan {
 }
 
 impl Select {
-    pub(crate) fn bind(self, request: &Query, fields: &[Field]) -> Result<Plan, Diagnostic> {
+    pub(crate) fn bind(
+        self,
+        context: BindContext<'_>,
+        fields: &[Field],
+    ) -> Result<Plan, Diagnostic> {
+        let request = context.request;
         let mut projection = vec![];
         let mut output = vec![];
         let mut groups = self
@@ -693,7 +744,7 @@ impl Select {
                     projection.push(Bound::Slot(0));
                 } else {
                     let name = alias.unwrap_or_else(|| expr.name(&request.sql));
-                    let term = expr.bind(request, fields)?;
+                    let term = expr.bind(context, fields)?;
                     let ty = term.1.unwrap_or(Type::Text);
                     output.push(Field { name, ty });
                     projection.push(term.coerce(ty, false, request.zone)?);
@@ -715,7 +766,7 @@ impl Select {
         let mut filter = self
             .filter
             .map(|e| {
-                e.bind(request, fields)?
+                e.bind(context, fields)?
                     .coerce(Type::Bool, false, request.zone)
             })
             .transpose()?;
@@ -936,12 +987,13 @@ impl Plan {
 }
 
 pub(crate) fn insert(
-    request: &Query,
+    context: BindContext<'_>,
     fields: &[Field],
     cols: Vec<Span>,
     exprs: Vec<Expr>,
     identity: Option<(usize, bool)>,
 ) -> Result<(Row, bool), Diagnostic> {
+    let request = context.request;
     if exprs.len() > fields.len() || !cols.is_empty() && cols.len() != exprs.len() {
         return Err(error("42601", "INSERT column count mismatch"));
     }
@@ -979,7 +1031,7 @@ pub(crate) fn insert(
             row[i] = request.parameter(s)?;
             continue;
         }
-        let term = expr.bind(request, &[])?;
+        let term = expr.bind(context, &[])?;
         row[i] = term.coerce(ty, ty == Type::Text, request.zone)?.eval(&[])?;
     }
     if let Some((col, _)) = identity
