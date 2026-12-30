@@ -101,3 +101,11 @@ and 4.60 seconds for an edit. After the edit, the secondary filter ran
 The last two counts include the probe. Other builds and simulations
 were active on this host. These observations motivate running focused
 tests first. Repeat under controlled load before changing CI limits.
+
+Separate build-only trials with the same compiler and seed took
+62.00 seconds cold and 4.20 seconds after an edit with the CI profile
+and Rust's `ld64.lld` at `cc94f50`. The lean profile with the default
+linker at `ef5159f` (identical Rust sources and dependencies) took
+51.86 and 2.76 seconds. Background load varied between trials. Keep
+the current defaults until repeated comparisons isolate the effect of
+each change.
