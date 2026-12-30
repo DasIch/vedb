@@ -3106,6 +3106,26 @@ fn function_arguments_count_toward_expression_depth() {
 }
 
 #[test]
+fn qualified_cast_names_select_catalog_overloads() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let result = step(
+        &mut core,
+        &mut session,
+        "select abs(2::pg_catalog.int2), abs(cast(null as pg_catalog.int8))",
+    )
+    .unwrap();
+    assert_eq!(result.fields[0].ty, sql::Type::Int2);
+    assert_eq!(result.fields[1].ty, sql::Type::Int8);
+    for (sql, code) in [
+        ("select abs(2::pg_catalog.integer)", "42704"),
+        ("select 1::pg_catalog.", "42601"),
+    ] {
+        assert_eq!(step(&mut core, &mut session, sql).err().unwrap().code, code);
+    }
+}
+
+#[test]
 fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
     let mut core = Core::default();
     let mut session = Session::default();

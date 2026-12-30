@@ -30,6 +30,17 @@ def run(target):
             for col, name, oid in ((0, b"abs", 20), (1, b"round", 23)):
                 assert (result.fname(col), result.ftype(col), result.get_value(0, col)) == (
                     name, oid, str(i).encode())
+            for ty, oid in (("int2", 21), ("int4", 23), ("int8", 20), ("numeric", 1700)):
+                sql = (f"select abs(v::pg_catalog.{ty}), "
+                       f"pg_catalog.abs(cast(v as PG_CATALOG . {ty})) from t")
+                assert observe(conn, sql) == ((oid, oid), [(str(i).encode(),) * 2]), sql
+            for ty, oid in (("text", 25), ("bytea", 17), ("bool", 16),
+                            ("timestamp", 1114), ("timestamptz", 1184)):
+                assert observe(conn, f"select null::pg_catalog.{ty}") == ((oid,), [(None,)])
+            for alias in ("smallint", "int", "integer", "bigint", "decimal", "boolean", "missing"):
+                sql = f"select abs(v::pg_catalog.{alias}) from t"
+                assert observe(conn, sql) == (b"42704", b"15"), sql
+            assert observe(conn, "select 1::pg_catalog.") == (b"42601", b"22")
             for prefix in ("", "pg_catalog."):
                 for function in ("abs", "round", "generate_series"):
                     call = f"select {prefix}{function}"
