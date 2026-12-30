@@ -1,9 +1,12 @@
 """libpq sessions and synchronization for concurrent SQL tests."""
 from contextlib import contextmanager
 import select
+import socket
+import struct
 import time
 
 from psycopg import pq
+from wire import packet
 
 
 @contextmanager
@@ -57,3 +60,38 @@ def wait_for(observer, waiter, blocker, pg):
             return
         assert time.monotonic() < deadline, (actual, waiter.backend_pid, blocker.backend_pid)
         time.sleep(0.005)
+
+
+@contextmanager
+def suspended_column(conn, query):
+    """Fetch one non-null text field, then append remaining rows on exit."""
+    assert run(conn, "BEGIN") == b"BEGIN"
+    assert conn.prepare(b"scan", query).status == pq.ExecStatus.COMMAND_OK
+    # libpq has no Execute(maxRows). Keep the transaction open after Sync
+    # for a fresh READ COMMITTED statement on the same connection.
+    with socket.fromfd(conn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(4)
+        with sock.makefile("rb") as stream:
+            def receive(tag):
+                actual = stream.read(1)
+                size, = struct.unpack("!I", stream.read(4))
+                data = stream.read(size - 4)
+                assert actual == tag, (actual, tag, data)
+                return data
+
+            def value():
+                data = receive(b"D")
+                assert struct.unpack_from("!Hi", data) == (1, len(data) - 6)
+                return data[6:]
+
+            sock.sendall(packet(b"B", b"p\0scan\0" + bytes(6))
+                         + packet(b"E", b"p\0" + struct.pack("!i", 1)) + packet(b"H"))
+            receive(b"2")
+            values = [value()]
+            receive(b"s")
+            yield values
+            sock.sendall(packet(b"E", b"p\0" + bytes(4)) + packet(b"S"))
+            while stream.peek(1)[:1] == b"D":
+                values.append(value())
+            receive(b"C")
+            assert receive(b"Z") == b"T"
