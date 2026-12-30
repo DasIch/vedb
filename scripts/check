@@ -7,7 +7,7 @@ export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
 echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
 
 quality() {
-    python3 -m pytest tests/test_backlog.py
+    python3 -m pytest tests/test_backlog.py tests/test_pr_checks.py
     cargo fmt --all -- --check
     cargo clippy --locked --all-targets --all-features -- -D warnings
 }
