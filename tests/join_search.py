@@ -1,12 +1,16 @@
 """Calibrate private planner builds on skewed star joins. Run from the repository root."""
+import argparse
 from itertools import permutations
 import json
 from math import comb
 import os
+from pathlib import Path
+import shutil
 import socket
 from statistics import median
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
 from psycopg import pq
@@ -56,7 +60,7 @@ def probe(sizes, budget, order, expanded):
     def sample(binary):
         output = subprocess.check_output(
             [binary, str(budget), ",".join(map(str, scans)), ",".join(map(str, rows))],
-            text=True)
+            text=True, timeout=10)
         value, attempts, chosen = output.split(maxsplit=2)
         assert tuple(json.loads(chosen)) == order and int(attempts) == expanded, output
         return int(value)
@@ -91,7 +95,7 @@ def estimate_work(n, width):
     return attempts, peak
 
 
-def elapsed(conn, query):
+def elapsed(conn, query, expected):
     # The server opens a read plan at Bind. Split the two wire round trips
     # at BindComplete, leaving Parse and Sync outside both measurements.
     assert conn.prepare(b"", query).status == pq.ExecStatus.COMMAND_OK
@@ -103,22 +107,28 @@ def elapsed(conn, query):
             assert stream.read(5) == packet(b"2")
             bound = perf_counter_ns()
             sock.sendall(packet(b"E", bytes(5)) + packet(b"H"))
-            while True:
+            for i in range(expected + 1):
                 tag = stream.read(1)
                 length, = struct.unpack("!I", stream.read(4))
+                assert 4 <= length <= 1024, length
                 body = stream.read(length - 4)
+                assert len(body) == length - 4
                 if tag == b"C":
+                    assert i == expected, i
                     break
                 assert tag == b"D", body
+            else:
+                raise AssertionError(f"more than {expected} rows")
             done = perf_counter_ns()
             sock.sendall(packet(b"S"))
             assert stream.read(6) == packet(b"Z", b"I")
     return (bound - start) / 1000, (done - bound) / 1000
 
 
-def compare(strategy, sizes):
+def compare(binary, strategy, sizes):
     n = len(sizes)
-    with servers() as targets, session(targets[0]) as pg, session(targets[1]) as db:
+    with servers(binary) as targets, session(targets[0]) as pg, session(targets[1]) as db:
+        assert pg.server_version // 10000 == 18, pg.server_version
         query = workload(pg, sizes)
         assert workload(db, sizes) == query
         reference = pg.exec_(query)
@@ -156,23 +166,53 @@ def compare(strategy, sizes):
         if budget >= exact:
             assert (selected, order) == best
         peak, search_ns = probe(sizes, budget, order, expanded)
-        bind, execute = zip(*(elapsed(db, query) for _ in range(9)))
-        print(strategy, n, order, f"search_excess={selected-best[0]}",
-              f"estimation_excess={estimation_excess}",
+        bind, execute = zip(*(elapsed(db, query, reference.ntuples) for _ in range(9)))
+        print(strategy, n, order, f"budget={budget} expanded={expanded}",
+              f"search_excess={selected-best[0]} estimation_excess={estimation_excess}",
               f"search_peak_bytes={peak} search_ns={search_ns}",
               f"plan_payload_bound_64bit={payload} bind_us={median(bind)} execute_us={median(execute)}")
         print(*lines, sep="\n")
+        return selected - best[0], actual_cost(order, sizes)
+
+
+def calibrate(binaries):
+    # The repeated 34s fill narrow beams before the 37-row leaf. Taking
+    # that leaf third instead lowers the estimated size of the next scan.
+    for n in (4, 6, 7, 8):
+        sizes = [10, 37, 23, 34, 34, 34, 34, 34][:n]
+        print("skew", sizes)
+        results = {name: compare(binary, name, sizes) for name, binary in binaries.items()}
+        expected = {"greedy": 131 if n == 4 else 128, "beam": 0 if n == 4 else 128,
+                    "exact": 0, "default": 0}
+        assert {k: v[0] for k, v in results.items()} == expected, results
+        for name, (excess, actual) in results.items():
+            print(name, n, f"estimated_saving_vs_greedy={results['greedy'][0] - excess}",
+                  f"actual_saving_vs_greedy={results['greedy'][1] - actual}")
+        if n > 4:
+            control = [21, 4, 17, 7, 3, 8, 2, 5][:n]
+            print("control", control)
+            for name, binary in binaries.items():
+                excess, _ = compare(binary, name, control)
+                assert excess == 0, (name, control, excess)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="compare optimized servers")
+    release = parser.parse_args().release
     os.makedirs("target", exist_ok=True)
     for name, flags in [("time", []), ("heap", ["--cfg", "heap"])]:
         subprocess.run(["rustc", "--edition=2024", "-O", *flags,
                         "tests/join_search/probe.rs", "-o", f"target/search-{name}"], check=True)
-    for strategy in ("greedy", "beam", "exact", "default"):
-        features = [] if strategy == "default" else ["--features", "join-bench"]
-        subprocess.run(["cargo", "build", "--locked", *features],
-                       env=dict(os.environ, VEDB_JOIN_BENCH=strategy), check=True)
-        compare(strategy, [10, 37, 23, 34])
-        for n in (6, 7, 8):
-            compare(strategy, [21, 4, 17, 7, 3, 8, 2, 5][:n])
+    profile = "release" if release else "debug"
+    print("server profile", profile)
+    # Complete compilation before measuring any strategy.
+    with TemporaryDirectory(dir="target") as tmp:
+        binaries = {}
+        flags = ["--release"] if release else []
+        for strategy in ("greedy", "beam", "exact", "default"):
+            features = [] if strategy == "default" else ["--features", "join-bench"]
+            subprocess.run(["cargo", "build", "--locked", *flags, *features],
+                           env=dict(os.environ, VEDB_JOIN_BENCH=strategy), check=True)
+            binaries[strategy] = shutil.copy("target/" + profile + "/vedb", Path(tmp) / strategy)
+        calibrate(binaries)

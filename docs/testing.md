@@ -374,8 +374,10 @@ With the PostgreSQL 18 test environment active, run
 `python tests/join_search.py` from the repository root. Leave Cargo's target
 directory at its default and avoid concurrent builds in this checkout. The
 script rebuilds the debug server with greedy, width-two beam and exact search,
-then repeats the cases with the default build. After an interrupted run,
-`cargo build --locked` restores the default binary. Strategy selection happens
+and the default policy, saving a temporary copy of each binary before
+measurements begin. Use `python tests/join_search.py --release` for optimized
+servers. After an interrupted run, `cargo build --locked` restores the default
+debug binary. Add `--release` to restore the release binary. Strategy selection happens
 at compile time under the `join-bench` feature and creates no SQL setting.
 
 Each build runs the same four-, six-, seven- and eight-input star joins.
@@ -388,6 +390,29 @@ scans with no guaranteed ordering. The Rust permutation tests cover synthetic
 ordering requirements. When a sort would cost extra, beams of width two
 or greater retain a slot for the cheapest ordered prefix if one exists.
 
+The skew case uses the first N sizes from `[10, 37, 23, 34, 34, 34, 34, 34]`.
+After scanning 10 and 23 rows, choosing 37 next gives a smaller estimated
+prefix than choosing 34 because the estimator rounds in FROM order.
+The repeated 34s fill both slots of the width-two beam for N ≥ 6.
+The control case uses `[21, 4, 17, 7, 3, 8, 2, 5]` for N ≥ 6. All strategies
+should tie on estimated cost there. Both cases check every result against
+PostgreSQL and every estimated cost against exhaustive enumeration.
+
+| Inputs | Greedy excess | Width-two excess | Default excess | Default attempts | Exact attempts |
+|---|---|---|---|---|---|
+| 4 | 131 | 0 | 0 | 44 | 44 |
+| 6 | 128 | 128 | 0 | 222 | 222 |
+| 7 | 128 | 128 | 0 | 392 | 490 |
+| 8 | 128 | 128 | 0 | 456 | 1080 |
+
+These skew results support retaining 512 attempts for this workload.
+The default beam reaches the exact estimated cost at seven and eight
+inputs while expanding fewer candidates. This does not establish a
+minimum budget or guarantee optimality on other graphs.
+
+- `estimated_saving_vs_greedy` and `actual_saving_vs_greedy` subtract the
+  chosen plan's modeled cost from greedy's using estimated and true prefix
+  cardinalities respectively. Positive values mean less modeled work.
 - `search_excess` compares the chosen order with exhaustive enumeration under
   identical estimates.
 - `estimation_excess` compares the exhaustive winner under estimates with
