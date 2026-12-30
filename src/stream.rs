@@ -227,3 +227,6 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
     )
     .await;
 }
+
+#[cfg(test)]
+mod pressure;

@@ -105,8 +105,8 @@ def mixed(reader, writer, groups):
     return sorted(writes)[98], reports_done
 
 
-def benchmark(mode, spill):
-    with servers() as targets, session(targets[0]) as pg, session(targets[1]) as db:
+def benchmark(mode, spill, binary="target/debug/vedb"):
+    with servers(binary) as targets, session(targets[0]) as pg, session(targets[1]) as db:
         process, = [p for p in psutil.Process().children() if p.name() == "vedb"]
         assert pg.server_version // 10000 == 18
         populate(pg, spill)

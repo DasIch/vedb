@@ -60,11 +60,12 @@ coverage() {
 
 case "${1:-default}" in
     default) quality; tests ;;
+    pressure) shift; exec ./scripts/pressure "$@" ;;
     quality) quality ;;
     test) tests ;;
     differential) differential ;;
     visibility) visibility ;;
     coverage) coverage ;;
     all) quality; tests; visibility; coverage ;;
-    *) echo "Usage: $0 [quality|test|differential|visibility|coverage|all]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [quality|test|differential|visibility|coverage|pressure|all]" >&2; exit 2 ;;
 esac
