@@ -3661,3 +3661,12 @@ fn savepoint_checkpoint_rejects_foreign_or_future_writer() {
     heap.mark(3, 2, 0, true).unwrap();
     assert_eq!(heap.markers.owner(3), Some(2));
 }
+
+#[test]
+fn savepoint_names_require_identifiers() {
+    for command in ["savepoint", "release", "rollback to"] {
+        for name in ["42", "'literal'"] {
+            assert!(sql::parse(&format!("{command} {name}")).is_err());
+        }
+    }
+}
