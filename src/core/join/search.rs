@@ -89,6 +89,17 @@ impl Graph {
             frontier = next.into_values().collect();
             frontier.sort();
             if let Some(limit) = width {
+                // Only complete plans pay for sorting. Keep the cheapest
+                // ordered prefix alive until then, without widening the
+                // beam or changing the width-one greedy baseline.
+                if limit > 1
+                    && self.sort_cost > 0
+                    && let Some(first) = self.ordered
+                    && let Some(index) = frontier.iter().position(|p| p.order[0] == first)
+                    && index >= limit
+                {
+                    frontier.swap(limit - 1, index);
+                }
                 frontier.truncate(limit);
             }
         }
@@ -198,12 +209,20 @@ fn every_four_source_graph_matches_permutation_oracle() {
                     }
                 }
             }
-            for width in [None, Some(1), Some(3)] {
+            for width in [None, Some(1), Some(2), Some(3)] {
                 let (plan, n) = graph.search(width, 512);
                 assert!(n <= 512);
                 assert_eq!(plan.is_none(), legal.is_empty());
                 if let Some(plan) = plan {
                     assert_eq!(legal.get(&plan.order), Some(&plan.cost));
+                    // Even the largest unsorted scan cost here is below
+                    // the final sort charge. Any connected graph can start
+                    // at the required input, regardless of its scan cost.
+                    if width != Some(1)
+                        && let Some(first) = required
+                    {
+                        assert_eq!(plan.order[0], first);
+                    }
                     if width.is_none() {
                         assert_eq!(Some(&plan.cost), legal.values().min());
                     }
@@ -233,4 +252,40 @@ fn budget_selects_exact_beam_and_greedy_search() {
         assert!(plan.is_some() && attempts <= budget);
         assert_eq!(graph.plan(budget), (plan, attempts));
     }
+}
+
+#[test]
+fn beam_compares_retained_ordering_with_sorting_at_completion() {
+    let mut graph = Graph {
+        adjacent: vec![6, 5, 3],
+        scan_cost: vec![1, 2, 10],
+        rows: vec![1, 1, 1, 1, 2, 1, 1, 1],
+        ordered: Some(2),
+        sort_cost: 2,
+    };
+    // Starting at 2 costs 14. Starting at 0 costs 13 plus a sort.
+    let (plan, attempts) = graph.plan(15);
+    assert_eq!(attempts, 15);
+    assert_eq!(plan.unwrap().order, [2, 0, 1]);
+    assert_eq!(graph.plan(9).0.unwrap().order, [0, 1, 2]);
+
+    // At equal cost the ordinary lexicographic tiebreaker still wins.
+    graph.sort_cost = 1;
+    assert_eq!(graph.plan(15).0.unwrap().order, [0, 1, 2]);
+}
+
+#[test]
+fn free_sort_does_not_displace_a_cheaper_beam_prefix() {
+    let graph = Graph {
+        adjacent: vec![6, 5, 3],
+        scan_cost: vec![1, 2, 10],
+        rows: vec![1, 2, 1, 10, 2, 1, 1, 1],
+        ordered: Some(2),
+        sort_cost: 0,
+    };
+    // [1, 2] needs the second beam slot. Starting at 2 costs more
+    // and saves nothing when the final sort is free.
+    let (plan, attempts) = graph.plan(15);
+    assert_eq!(attempts, 15);
+    assert_eq!(plan.unwrap().order, [1, 2, 0]);
 }

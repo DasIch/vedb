@@ -43,6 +43,17 @@ def cost(order, sizes):
     return result
 
 
+def actual_prefix_rows(order, sizes, depth):
+    # The first scan reads every row. Each connected join eliminates
+    # every cold key, leaving two choices per table for the hot key.
+    return sizes[order[0]] if depth == 1 else 2 ** depth
+
+
+def actual_cost(order, sizes):
+    return sum(actual_prefix_rows(order, sizes, depth) * (100 + sizes[source])
+               for depth, source in enumerate(order))
+
+
 def estimate_work(n, width):
     # All singleton sets, then every retained subtree can add any unused
     # leaf. Count distinct candidate sets before truncation for a bound
@@ -102,7 +113,12 @@ def compare(strategy, sizes):
         assert explain() == lines
         order = tuple(int(line.split()[3][1:]) for line in lines[1:])
         assert sorted(order) == list(range(n)) and 0 in order[:2]
-        best = min((cost(p, sizes), p) for p in permutations(range(n)) if 0 in p[:2])
+        for depth, source in enumerate(order):
+            actual = actual_prefix_rows(order, sizes, depth) * sizes[source]
+            assert lines[depth + 1].endswith(f"actual rows={actual}"), lines
+        legal = [p for p in permutations(range(n)) if 0 in p[:2]]
+        best = min((cost(p, sizes), p) for p in legal)
+        estimation_excess = actual_cost(best[1], sizes) - min(actual_cost(p, sizes) for p in legal)
         selected = cost(order, sizes)
         width = {"exact": 2 ** n, "greedy": 1, "beam": 2,
                  "default": 2 ** n if n == 4 else (512 - n) // (n * (n - 1))}[strategy]
@@ -116,6 +132,7 @@ def compare(strategy, sizes):
             assert (selected, order) == best
         bind, execute = zip(*(elapsed(db, query) for _ in range(9)))
         print(strategy, n, order, f"search_excess={selected-best[0]}",
+              f"estimation_excess={estimation_excess}",
               f"plan_payload_bound_64bit={payload} bind_us={median(bind)} execute_us={median(execute)}")
         print(*lines, sep="\n")
 
