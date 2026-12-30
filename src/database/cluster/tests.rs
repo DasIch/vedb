@@ -61,7 +61,13 @@ impl<W: Wal> Sim<W> {
             self.members[i].tick(|m| self.messages.push_back(m));
             reply = self.drive(i).or(reply);
         }
+        let mut delivered = 0;
         while !self.messages.is_empty() {
+            delivered += 1;
+            assert!(
+                delivered <= 10_000,
+                "message queue did not drain in one tick"
+            );
             reply = self.deliver().or(reply);
         }
         reply
@@ -1906,6 +1912,7 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
 }
 
 mod batched_recovery;
+mod index_rollout;
 mod pinned_replay;
 mod replacement;
 mod sequences;
