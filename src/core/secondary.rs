@@ -55,17 +55,18 @@ impl Secondary {
         let (Some(partition), Some(key)) = (self.pages.get_mut(&id), key) else {
             return;
         };
-        if partition.keys.contains(&(key, slot)) {
-            return;
-        }
-        // A new key at either limit only makes this home uncertain.
-        // Keep all earlier keys available to readers with older snapshots.
+        let entry = (key, slot);
         if self.entries == ENTRY_LIMIT || partition.keys.len() == PARTITION_LIMIT {
-            mark(&mut partition.recheck, slot);
-            return;
+            // At capacity even a temporary insertion could split the tree.
+            // Recheck only homes with a previously unseen key.
+            if !partition.keys.contains(&entry) {
+                mark(&mut partition.recheck, slot);
+            }
+        } else if partition.keys.insert(entry) {
+            // Build from redo in one traversal per key. A repeated key for
+            // the same home consumes no additional entry or budget.
+            self.entries += 1;
         }
-        partition.keys.insert((key, slot));
-        self.entries += 1;
     }
 
     pub(super) fn candidates(
@@ -96,6 +97,8 @@ impl Secondary {
 fn secondary_saturation_rechecks_only_overflowing_homes() {
     let mut index = Secondary::default();
     index.append(3, 0, vec![Some(1), None, Some(1)]);
+    index.record((3, 0), Some(1));
+    assert_eq!(index.entries, 2);
     for n in 1..PARTITION_LIMIT as i64 {
         index.record((3, 0), Some(n));
     }

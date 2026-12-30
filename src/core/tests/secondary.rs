@@ -43,13 +43,17 @@ fn check_key_change(full: bool) {
         let heap = "select id from t where k+0>=46";
         let old = indexed(step(&mut core, &mut a, query).unwrap(), 92);
         let old_heap = step(&mut core, &mut a, heap).unwrap();
+        let base = core.checkpoint(core.checkpoint_size()).unwrap();
+        let mut replayed = Core::restore(core.applied, &base).unwrap();
         step(&mut core, &mut b, "begin").unwrap();
-        step(
-            &mut core,
-            &mut b,
-            &format!("update t set k=9,v='{}' where id=94", "x".repeat(3000)),
-        )
-        .unwrap();
+        let change = format!("update t set k=9,v='{}' where id=94", "x".repeat(3000));
+        let lsn = core.applied + 1;
+        let update = core.decide(&b, &change, lsn);
+        assert_eq!(update.reply.unwrap().tag, "UPDATE 1");
+        b = update.session;
+        let image = update.proposal.unwrap();
+        core.apply_committed(lsn, &image).unwrap();
+        replayed.apply_committed(lsn, &image).unwrap();
         let exact = "select id from t where k=9";
         assert_eq!(
             indexed(step(&mut core, &mut b, exact).unwrap(), 18).collect_rows(),
@@ -77,11 +81,12 @@ fn check_key_change(full: bool) {
             );
         }
         assert!(core.apply_through(index, &record, Some(100)).unwrap());
+        assert!(replayed.apply_through(index, &record, Some(100)).unwrap());
         assert_eq!(old.collect_rows(), [93, 94, 95]);
         assert_eq!(old_heap.collect_rows(), [92, 93, 94, 95]);
         let mut restored =
             Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
-        for core in [&mut core, &mut restored] {
+        for core in [&mut core, &mut replayed, &mut restored] {
             let expected = if outcome == "commit" {
                 vec![92, 93, 95]
             } else {
