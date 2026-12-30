@@ -108,7 +108,7 @@ def test_watch_retries_missing_logs(monkeypatch, capsys):
 def test_incremental_reports_preserve_all_faults_and_metadata(monkeypatch, capsys, tmp_path):
     checks.job_details.cache_clear()
     # Shard 1 still running when shard 0's log becomes available.
-    first = run(conclusion="FAILURE") | dict(name="mutations (0)", startedAt="2026-12-30T15:00:00Z")
+    first = run(conclusion="FAILURE") | dict(name="mutations (0)", workflowName="Mutation testing", startedAt="2026-12-30T15:00:00Z")
     second = run("IN_PROGRESS", "") | dict(name="mutations (1)")
     jobs = iter([pr("a" * 40, first, second), pr("a" * 40, first, run())])
     calls = []
