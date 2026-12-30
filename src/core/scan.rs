@@ -25,6 +25,7 @@ pub(crate) struct Scan {
     pub(super) writer: Option<u64>,
     pub(super) page: usize,
     pub(super) slot: usize,
+    pub(super) locked: Option<sql::Candidates>,
     pub(super) candidates: Option<Vec<bool>>,
 }
 
@@ -76,6 +77,15 @@ impl Scan {
             while self.slot < end && evaluated < 128 {
                 let i = self.slot;
                 self.slot += 1;
+                // Home IDs and slots increase in probe order. Recheck
+                // only the frozen selection, even after an insert during a wait.
+                if self
+                    .locked
+                    .as_ref()
+                    .is_some_and(|homes| homes.as_slice().binary_search(&(id, i)).is_err())
+                {
+                    continue;
+                }
                 if self.candidates.as_ref().is_some_and(|slots| !slots[i]) {
                     continue;
                 }

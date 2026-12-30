@@ -222,8 +222,12 @@ impl Locks {
                     .into_iter()
                     .map(|name| Some((Key::relation(scope, name), Mode::AccessShare, false)))
                     .collect::<Vec<_>>(),
+                Some(Action::KeyShare(table, probe)) => {
+                    update = Some((probe, true));
+                    vec![Some((Key::relation(scope, table), Mode::RowShare, false))]
+                }
                 Some(Action::Update(table, probe)) => {
-                    update = Some(probe);
+                    update = Some((probe, false));
                     vec![Some((
                         Key::relation(scope, table),
                         Mode::RowExclusive,
@@ -281,7 +285,7 @@ impl Locks {
         }
         // Freeze the statement's matching homes before waiting. A second
         // barrier rechecks just these rows, excluding concurrent inserts.
-        if let Some(probe) = update {
+        if let Some((probe, key_share)) = update {
             let set = match db.execute_cancellable(state, probe, cancel.clone()).await {
                 Ok(set) => set,
                 Err(error) => {
@@ -304,7 +308,7 @@ impl Locks {
                     .acquire(
                         conn,
                         Key::row(scope, page, slot),
-                        Mode::Exclusive,
+                        set.row_mode(),
                         false,
                         state.lock_timeout(),
                         cancel.clone(),
@@ -315,6 +319,15 @@ impl Locks {
                     self.release_failed(db, state).await?;
                     return Err(error);
                 }
+            }
+            if key_share {
+                let result = db
+                    .execute_cancellable(state, query.recheck(set), cancel)
+                    .await;
+                if result.is_err() {
+                    self.release_failed(db, state).await?;
+                }
+                return result;
             }
             // Re-enter the proposal gate between bounded batches so unrelated writers
             // can progress. Never carry a private page across the gate.

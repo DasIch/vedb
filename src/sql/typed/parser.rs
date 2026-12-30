@@ -652,7 +652,10 @@ impl Parser<'_> {
             None
         };
         if let Some(left) = table.as_ref()
-            && !matches!(self.peek(), "" | "where" | "group" | "order" | "limit")
+            && !matches!(
+                self.peek(),
+                "" | "where" | "group" | "order" | "limit" | "for"
+            )
         {
             let a = self.alias()?.unwrap_or_else(|| {
                 crate::sql::relation_parts(&self.sql[left.clone()])
@@ -713,6 +716,7 @@ impl Parser<'_> {
                 aliases,
                 keys,
                 select: Select {
+                    key_share: false,
                     order,
                     limit,
                     projection,
@@ -732,7 +736,19 @@ impl Parser<'_> {
         };
         let group = self.group_by()?;
         let (order, limit) = self.order_limit()?;
+        let key_share = self.take("for");
+        if key_share {
+            self.require("key")?;
+            self.require("share")?;
+            if table.is_none() || view.is_some() || group.is_some() || limit != usize::MAX {
+                return Err(error(
+                    "0A000",
+                    "KEY SHARE requires an unlimited ungrouped table scan",
+                ));
+            }
+        }
         let select = Select {
+            key_share,
             projection,
             filter,
             order,

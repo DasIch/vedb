@@ -183,8 +183,12 @@ impl Query {
         }
     }
     pub fn retains_snapshot(&self) -> bool {
-        parse(&self.sql)
-            .is_ok_and(|s| matches!(s.statement, Statement::Metadata(..) | Statement::View(..)))
+        // A locking portal also retains up to 4096 frozen home handles.
+        parse(&self.sql).is_ok_and(|s| match s.statement {
+            Statement::Metadata(..) | Statement::View(..) => true,
+            Statement::Scan(_, select) => select.key_share,
+            _ => false,
+        })
     }
     pub fn references_relation(&self) -> bool {
         parse(&self.sql).is_ok_and(|s| {

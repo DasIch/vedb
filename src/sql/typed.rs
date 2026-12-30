@@ -84,7 +84,7 @@ impl Update {
         context: BindContext<'_>,
         fields: &[Field],
         identity: Option<(usize, bool)>,
-    ) -> Result<Plan, Diagnostic> {
+    ) -> Result<(Plan, bool), Diagnostic> {
         let request = context.request;
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
         let mut seen = vec![false; fields.len()];
@@ -109,16 +109,19 @@ impl Update {
                     .coerce(Type::Bool, false, request.zone)
             })
             .transpose()?;
-        Ok(Plan {
-            groups: None,
-            zone: request.zone,
-            projection_budget: 32 * 1024 + 2 * request.sql.len(),
-            output: fields.to_vec(),
-            order: vec![],
-            limit: usize::MAX,
-            projection,
-            filter,
-        })
+        Ok((
+            Plan {
+                groups: None,
+                zone: request.zone,
+                projection_budget: 32 * 1024 + 2 * request.sql.len(),
+                output: fields.to_vec(),
+                order: vec![],
+                limit: usize::MAX,
+                projection,
+                filter,
+            },
+            seen[0],
+        ))
     }
 }
 
@@ -130,6 +133,7 @@ enum Target {
 }
 
 pub(crate) struct Select {
+    pub(crate) key_share: bool,
     group: Option<Column>,
     projection: Vec<Option<(Target, Option<String>)>>,
     filter: Option<Expr>,

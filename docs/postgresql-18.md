@@ -147,13 +147,25 @@ continues to see its original versions. See the [PostgreSQL 18 comparison](../te
 UPDATE scans at most 64 home pages and 4,096 slots, including aborted
 inserts. Exceeding either bound returns `54000` before writing. The SQL
 listener can update all matching rows in that scan. It records exact row
-locks in one bitmap per home page. A transaction can hold up to 128
-entries across these bitmaps, relation locks, key locks and name reservations.
+locks in two bits per slot, charged once per home page. A transaction can hold up to 128
+entries across these pages, relation locks, key locks and name reservations.
 
 Each redo batch holds up to 64 rows on a new 4 KiB page. A multi-page
 update has one transaction outcome and one command tag. Synchronous
 embedded updates must still fit a single batch or return `54000`.
 VEDB retains older versions, including those from aborted writers.
+
+## Row locks
+
+On a primary SQL listener, use
+`SELECT id FROM sample WHERE id = 42 FOR KEY SHARE` inside a transaction
+to block DELETE and assignments to the first constrained column until
+transaction end. Other KEY SHARE readers and non-key updates can proceed.
+The lock follows the row through physical relocation. A waiting statement
+rechecks only the homes selected before the wait. KEY SHARE uses the
+same scan limits and privileges as UPDATE. It supports a single table
+without grouping or a finite LIMIT. The embedded API lacks the listener's
+wait graph and rejects this clause. See the [PostgreSQL 18 comparison](../tests/diff_key_share.py).
 
 ## Row deletion
 

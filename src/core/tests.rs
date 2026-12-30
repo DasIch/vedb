@@ -3434,3 +3434,84 @@ fn outer_sort_requires_safe_keys_and_positive_savings() {
     assert!(join.outer_sort.is_none());
     assert_eq!(result.collect_rows(), [1, 2]);
 }
+
+#[test]
+fn key_share_rechecks_only_locked_homes_and_rejects_stale_snapshots() {
+    for repeatable in [false, true] {
+        let mut core = Core::default();
+        let mut reader = Session::default();
+        let mut writer = Session::default();
+        step(
+            &mut core,
+            &mut writer,
+            "create table t(k int primary key,v int)",
+        )
+        .unwrap();
+        step(&mut core, &mut writer, "insert into t values(1,7)").unwrap();
+        step(&mut core, &mut writer, "insert into t values(2,8)").unwrap();
+        let begin = if repeatable {
+            "begin isolation level repeatable read"
+        } else {
+            "begin"
+        };
+        step(&mut core, &mut reader, begin).unwrap();
+        let query = sql::Query::from("select v from t where k=1 for key share");
+        assert!(query.retains_snapshot());
+        let Some(sql::Action::KeyShare(name, probe)) = query.lock_action(true) else {
+            panic!()
+        };
+        assert_eq!(name, "t");
+        let d = core.decide(&reader, probe, core.applied + 1);
+        assert!(d.proposal.is_none());
+        let homes = d.reply.unwrap();
+        assert_eq!(homes.row_mode(), sql::Mode::RowShare);
+        assert_eq!(homes.update_homes().len(), 1);
+        step(&mut core, &mut writer, "delete from t where k=1").unwrap();
+        step(&mut core, &mut writer, "insert into t values(1,9)").unwrap();
+        let current = core.decide(&d.session, query.recheck(homes), core.applied + 1);
+        assert!(current.proposal.is_none());
+        if repeatable {
+            assert_eq!(current.reply.err().unwrap().code, "40001");
+        } else {
+            assert!(current.reply.unwrap().collect_rows().is_empty());
+        }
+    }
+}
+
+#[test]
+fn key_share_admission_and_writer_modes() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    step(&mut core, &mut s, "create table t(k int unique,v int)").unwrap();
+    step(&mut core, &mut s, "insert into t values(1,7)").unwrap();
+    for (q, mode) in [
+        ("update t set k=2", sql::Mode::Exclusive),
+        ("delete from t", sql::Mode::Exclusive),
+        ("update t set v=2", sql::Mode::ShareUpdateExclusive),
+    ] {
+        let Some(sql::Action::Update(_, probe)) = sql::Query::from(q).lock_action(true) else {
+            panic!()
+        };
+        let selection = core.decide(&s, probe, core.applied + 1).reply.unwrap();
+        assert_eq!(selection.row_mode(), mode);
+        assert_eq!(selection.update_homes().len(), 1);
+    }
+    let q = "select * from t for key share";
+    for (session, code) in [(Session::default(), "0A000"), (Session::replica(), "25006")] {
+        assert_eq!(
+            core.decide(&session, q, core.applied + 1)
+                .reply
+                .err()
+                .unwrap()
+                .code,
+            code
+        );
+    }
+    for sql in [
+        "select * from t limit 1 for key share",
+        "select 1 for key share",
+        "select k from t group by k for key share",
+    ] {
+        assert_eq!(sql::parse(sql).err().unwrap().code, "0A000");
+    }
+}

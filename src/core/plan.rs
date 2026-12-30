@@ -28,6 +28,7 @@ impl Heap {
                     | Bound::View(..)
                     | Bound::Insert(..)
                     | Bound::Update(..)
+                    | Bound::Probe(..)
                     | Bound::Reserve(..)
                     | Bound::Catalog(..)
             )
@@ -178,6 +179,11 @@ impl Heap {
                 end.session.pending_timeout = None;
                 return end;
             }
+            Bound::Probe(mode, homes) => {
+                result.row_mode = Some(mode);
+                result.candidates = sql::Candidates::new(homes);
+                return success(session, result, None);
+            }
             Bound::Keys(keys) => {
                 result.unique_keys = keys;
                 return success(session, result, None);
@@ -316,6 +322,7 @@ impl Heap {
                     writer: session.writer(),
                     page: 0,
                     slot: 0,
+                    locked: request.candidates.clone(),
                     candidates: None,
                 }));
                 result.tag = "SELECT".into();
@@ -375,10 +382,8 @@ impl Heap {
                 let affected = request.update_count.unwrap_or(0) + homes.len();
                 let verb = if delete { "DELETE" } else { "UPDATE" };
                 result.tag = format!("{verb} {affected}");
-                if !request.probe {
-                    result.update_count = affected;
-                }
-                if request.probe || homes.is_empty() {
+                result.update_count = affected;
+                if homes.is_empty() {
                     result.candidates = sql::Candidates::new(homes);
                     return success(session, result, None);
                 }

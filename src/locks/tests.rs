@@ -820,3 +820,39 @@ async fn unique_key_waits_follow_transaction_outcome() {
     .await
     .unwrap();
 }
+
+#[test]
+fn row_modes_preserve_the_strongest_grant_and_queue_conflicts() {
+    use Mode::{Exclusive as delete, RowShare as share, ShareUpdateExclusive as update};
+    use Outcome::*;
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let row = Key::row(scope, 0, 2047);
+    let [a, b, c] = [Owner(1), Owner(2), Owner(3)];
+    for (held, requested, outcome) in [
+        (share, share, Granted),
+        (share, update, Granted),
+        (share, delete, Waiting),
+        (update, share, Granted),
+        (update, update, Waiting),
+        (update, delete, Waiting),
+        (delete, share, Waiting),
+        (delete, update, Waiting),
+        (delete, delete, Waiting),
+    ] {
+        let mut graph = Graph::default();
+        assert_eq!(graph.acquire(a, &row, held), Granted);
+        assert_eq!(graph.acquire(a, &row, share), Granted);
+        assert_eq!(graph.acquire(b, &row, requested), outcome);
+    }
+    let mut graph = Graph::default();
+    assert_eq!(graph.acquire(a, &row, share), Granted);
+    assert_eq!(graph.acquire(b, &row, delete), Waiting);
+    assert_eq!(graph.acquire(c, &row, share), Waiting);
+    assert_eq!(graph.acquire(a, &row, update), Granted);
+    assert_eq!(graph.acquire(a, &row, delete), Granted);
+    assert_eq!(graph.blockers(scope, c), [a, b].into());
+    assert!(graph.release(a));
+    assert_eq!(graph.acquire(b, &row, delete), Granted);
+    assert!(graph.release(b));
+    assert_eq!(graph.acquire(c, &row, share), Granted);
+}

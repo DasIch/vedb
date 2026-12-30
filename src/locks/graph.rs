@@ -44,14 +44,51 @@ impl Key {
 #[derive(Default)]
 struct Grants {
     tables: BTreeMap<Key, Vec<Mode>>,
-    rows: BTreeMap<(Scope, usize), [u64; 32]>,
+    rows: BTreeMap<(Scope, usize), RowGrants>,
+}
+
+// Two bits per slot encode increasing lock strength. The existing
+// conflict matrix on these three modes is the row lock matrix:
+// KEY SHARE coexists with NO KEY UPDATE, writers conflict with one
+// another, and a key change or DELETE conflicts with both.
+#[derive(Clone, Default)]
+struct RowGrants {
+    key_share: [u64; 32],
+    writer: [u64; 32],
+}
+
+impl RowGrants {
+    fn mode(&self, slot: usize) -> Option<Mode> {
+        let has = |bits: &[u64; 32]| bits[slot / 64] & (1 << (slot % 64)) != 0;
+        match (has(&self.key_share), has(&self.writer)) {
+            (false, false) => None,
+            (true, false) => Some(Mode::RowShare),
+            (false, true) => Some(Mode::ShareUpdateExclusive),
+            (true, true) => Some(Mode::Exclusive),
+        }
+    }
+
+    fn set(&mut self, slot: usize, mode: Mode) {
+        let bit = 1 << (slot % 64);
+        let i = slot / 64;
+        match mode {
+            Mode::RowShare => self.key_share[i] |= bit,
+            Mode::ShareUpdateExclusive => {
+                self.key_share[i] &= !bit;
+                self.writer[i] |= bit;
+            }
+            Mode::Exclusive => {
+                self.key_share[i] |= bit;
+                self.writer[i] |= bit;
+            }
+            _ => unreachable!("invalid row lock mode"),
+        }
+    }
 }
 
 impl Grants {
-    fn has_row(&self, scope: Scope, page: usize, slot: usize) -> bool {
-        self.rows
-            .get(&(scope, page))
-            .is_some_and(|bits| bits[slot / 64] & (1 << (slot % 64)) != 0)
+    fn row_mode(&self, scope: Scope, page: usize, slot: usize) -> Option<Mode> {
+        self.rows.get(&(scope, page))?.mode(slot)
     }
 
     fn full(&self) -> bool {
@@ -60,9 +97,7 @@ impl Grants {
 
     fn grant(&mut self, key: &Key, mode: Mode) {
         if let Resource::Row(page, slot) = key.1 {
-            debug_assert!(mode == Mode::Exclusive);
-            let bits = self.rows.entry((key.0, page)).or_default();
-            bits[slot / 64] |= 1 << (slot % 64);
+            self.rows.entry((key.0, page)).or_default().set(slot, mode);
         } else {
             self.tables.entry(key.clone()).or_default().push(mode);
         }
@@ -90,7 +125,9 @@ pub enum Outcome {
 impl Graph {
     fn conflicts(&self, owner: Owner, key: &Key, mode: Mode) -> bool {
         self.held.get(&owner).is_some_and(|held| match key.1 {
-            Resource::Row(page, slot) => held.has_row(key.0, page, slot),
+            Resource::Row(page, slot) => held
+                .row_mode(key.0, page, slot)
+                .is_some_and(|m| m.conflicts(mode)),
             _ => held
                 .tables
                 .get(key)
@@ -137,7 +174,10 @@ impl Graph {
                 return Outcome::Granted;
             }
             if let Resource::Row(page, slot) = key.1 {
-                if held.has_row(key.0, page, slot) {
+                if held
+                    .row_mode(key.0, page, slot)
+                    .is_some_and(|m| m == mode || m == Mode::Exclusive || mode == Mode::RowShare)
+                {
                     return Outcome::Granted;
                 }
                 if held.full() && !held.rows.contains_key(&(key.0, page)) {
