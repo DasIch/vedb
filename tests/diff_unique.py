@@ -1,6 +1,7 @@
 """Unique writes must wait outside the proposal gate and recheck the winner."""
 import pytest
 
+from ssi_watchdog import supervised
 from sessions import finish, run, send, session, wait_for
 
 
@@ -26,8 +27,10 @@ def compete(target, pg, constraint, end, extended):
 
 @pytest.mark.parametrize("constraint, extended", [("PRIMARY KEY", False), ("UNIQUE", True)])
 @pytest.mark.parametrize("end", ["COMMIT", "ROLLBACK"])
-def test_unique_wait(targets, constraint, end, extended):
-    pg, vedb = targets
+def test_unique_wait(request, constraint, end, extended):
+    if supervised(request):
+        return
+    pg, vedb = request.getfixturevalue("targets")
     expected = compete(pg, True, constraint, end, extended)
     assert compete(vedb, False, constraint, end, extended) == expected
     assert expected == ((b"23505", b"ROLLBACK", b"1") if end == "COMMIT"
@@ -55,8 +58,10 @@ def nulls(target):
         ]]
 
 
-def test_unique_nulls(targets):
-    pg, vedb = targets
+def test_unique_nulls(request):
+    if supervised(request):
+        return
+    pg, vedb = request.getfixturevalue("targets")
     expected = nulls(pg)
     assert nulls(vedb) == expected
     assert expected[1:4:2] == [b"23502"] * 2
@@ -86,8 +91,10 @@ def failed_owner(target, pg, extended, waiting):
 
 @pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize("waiting", [False, True])
-def test_unique_failed_owner(targets, extended, waiting):
-    pg, vedb = targets
+def test_unique_failed_owner(request, extended, waiting):
+    if supervised(request):
+        return
+    pg, vedb = request.getfixturevalue("targets")
     expected = failed_owner(pg, True, extended, waiting)
     assert expected == (b"INSERT 0 1", b"25P02", b"ROLLBACK", b"1")
     assert failed_owner(vedb, False, extended, waiting) == expected

@@ -5,13 +5,22 @@ use super::*;
 use sql::Constraint;
 use update::Home;
 
-pub(super) fn constraint(text: &str) -> Option<Constraint> {
-    let base = text.split_once(';').map_or(text, |(_, base)| base);
-    match base.as_bytes().get(..2)? {
-        b"!P" => Some(Constraint::Primary),
-        b"!U" => Some(Constraint::Unique),
-        _ => None,
+pub(super) fn split(text: &str) -> Option<(Constraint, &str)> {
+    if let Some(base) = text.strip_prefix("!P") {
+        return Some((Constraint::Primary, base));
     }
+    text.strip_prefix("!U")
+        .map(|base| (Constraint::Unique, base))
+}
+
+// Validated descriptors may have an identity envelope before the fields.
+pub(super) fn constraint(text: &str) -> Option<Constraint> {
+    let base = if text.starts_with("!@") {
+        text.split_once(';')?.1
+    } else {
+        text
+    };
+    split(base).map(|(kind, _)| kind)
 }
 
 pub(super) fn descriptor(

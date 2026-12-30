@@ -485,3 +485,39 @@ fn unique_immediate_checks_follow_home_order() {
     );
     assert_eq!(rows(&core, &s), [0, 1]);
 }
+
+#[test]
+fn unique_constraint_decodes_only_at_field_boundaries() {
+    for invalid in [
+        "€;!Pk",
+        "€;!Uk",
+        "pk;!Pk",
+        "!P!Uk",
+        "!U!@1/1/1/1;k",
+        "!@1/1/1/1;€;!Uk",
+    ] {
+        assert!(tuple::fields(invalid).is_err(), "{invalid}");
+    }
+    for (kind, prefix) in [
+        (sql::Constraint::Primary, "!P"),
+        (sql::Constraint::Unique, "!U"),
+    ] {
+        let fields = [sql::Field {
+            name: "k".into(),
+            ty: sql::Type::Int4,
+        }];
+        let seq = sql::Sequence {
+            identity: Some((0, false)),
+            start: 1,
+            step: 1,
+            cache: 1,
+        };
+        let text = unique::descriptor(&fields, Some(seq), Some(kind)).unwrap();
+        assert_eq!(text, format!("!@1/1/1/1;{prefix}k"));
+        assert!(unique::constraint(&text) == Some(kind));
+        assert_eq!(tuple::fields(&text).unwrap(), fields);
+        let (decoded, restored) = sequence::decode(&text).unwrap();
+        assert_eq!(decoded, fields);
+        assert_eq!(restored.identity, seq.identity);
+    }
+}

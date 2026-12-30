@@ -72,11 +72,7 @@ impl Command<'_> {
         let descriptor = descriptor
             .split_once(';')
             .map_or(descriptor, |(_, fields)| fields);
-        let descriptor = if super::unique::constraint(descriptor).is_some() {
-            &descriptor[2..]
-        } else {
-            descriptor
-        };
+        let descriptor = super::unique::split(descriptor).map_or(descriptor, |(_, base)| base);
         descriptor
             .strip_prefix('!')
             .is_some_and(|fields| fields.split(',').any(|field| field.starts_with(codes)))
