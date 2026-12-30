@@ -9,8 +9,9 @@ Run from the repository root with an authenticated GitHub CLI.
 
 The watcher prints a JSON array on each change and tracks the PR head across
 pushes. It expects quality, test, visibility, coverage and every shard in the
-[mutation workflow](../.github/workflows/mutations.yml). Missing jobs stay
-pending. A skipped or neutral required job fails verification. For a historical
+[mutation workflow](../.github/workflows/mutations.yml). Only GitHub Actions
+jobs in the PR repository count toward these requirements. Routine jobs must
+belong to `CI` and shards to `Mutation testing`. Missing jobs stay pending. A skipped or neutral required job fails verification. For a historical
 workflow use one `--require NAME` per expected job to replace the current list.
 
 | Exit | Meaning |
@@ -21,7 +22,8 @@ workflow use one `--require NAME` per expected job to replace the current list.
 | 8 | Pending or missing checks |
 
 Watch mode polls every 30 seconds for up to two hours. Override with
-`--timeout SECONDS`. It keeps reporting completed shards after a failure.
+`--timeout SECONDS`. The deadline covers all PRs, log lookups and retries.
+It keeps reporting completed shards after a failure.
 A `log_error` means GitHub could not supply diagnostics. Check the linked job
 or repeat the command once logs are available.
 

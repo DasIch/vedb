@@ -13,11 +13,11 @@ loader.exec_module(checks)
 
 
 def pr(head, *jobs):
-    return json.dumps(dict(headRefOid=head, mergeable="MERGEABLE", statusCheckRollup=jobs))
+    return json.dumps(dict(url="https://github.com/DasIch/vedb/pull/3", headRefOid=head, mergeable="MERGEABLE", statusCheckRollup=jobs))
 
 
 def run(status="COMPLETED", conclusion="SUCCESS"):
-    return dict(__typename="CheckRun", name="quality", status=status, conclusion=conclusion,
+    return dict(__typename="CheckRun", name="quality", workflowName="CI", status=status, conclusion=conclusion,
                 detailsUrl="https://github.com/DasIch/vedb/actions/runs/10/job/20")
 
 
@@ -38,7 +38,7 @@ def test_classification(job, expected):
 
 def test_batch_failure(monkeypatch, capsys):
     checks.job_details.cache_clear()
-    def gh(*args):
+    def gh(*args, deadline):
         if args[:2] == ("pr", "view"):
             if args[2] == "1":
                 return pr("abc", run(), dict(__typename="StatusContext", context="external",
@@ -64,7 +64,7 @@ def test_batch_failure(monkeypatch, capsys):
 
 def test_watch_tracks_new_heads_and_suppresses_unchanged_output(monkeypatch, capsys):
     responses = iter([pr("a"), pr("a"), pr("a", run("QUEUED", "")), pr("b", run())])
-    monkeypatch.setattr(checks, "gh", lambda *args: next(responses))
+    monkeypatch.setattr(checks, "gh", lambda *args, deadline: next(responses))
     sleeps = []
     monkeypatch.setattr(checks.time, "sleep", sleeps.append)
     assert checks.monitor([1], True) == 0
@@ -76,7 +76,7 @@ def test_watch_tracks_new_heads_and_suppresses_unchanged_output(monkeypatch, cap
 
 
 def test_errors_preserve_other_results(monkeypatch, capsys):
-    def gh(*args):
+    def gh(*args, deadline):
         if args[:3] == ("pr", "view", "2"):
             return pr("b", run(conclusion="FAILURE") | {"detailsUrl": run()["detailsUrl"] + "1"})
         raise subprocess.CalledProcessError(1, args, stderr="unavailable")
@@ -96,7 +96,7 @@ def test_truncation():
 def test_watch_retries_missing_logs(monkeypatch, capsys):
     responses = iter([pr("a", run(conclusion="FAILURE"), run("IN_PROGRESS", "")),
                       "", pr("a", run(conclusion="FAILURE"), run()), "error: broken"])
-    monkeypatch.setattr(checks, "gh", lambda *args: next(responses))
+    monkeypatch.setattr(checks, "gh", lambda *args, deadline: next(responses))
     monkeypatch.setattr(checks.time, "sleep", lambda seconds: None)
     checks.job_details.cache_clear()
     assert checks.monitor([3], True) == 1
@@ -113,7 +113,7 @@ def test_incremental_reports_preserve_all_faults_and_metadata(monkeypatch, capsy
     jobs = iter([pr("a" * 40, first, second), pr("a" * 40, first, run())])
     calls = []
 
-    def gh(*args):
+    def gh(*args, deadline):
         if args[:2] == ("pr", "view"):
             return next(jobs)
         calls.append(args)
@@ -163,21 +163,21 @@ def test_incremental_reports_preserve_all_faults_and_metadata(monkeypatch, capsy
 def test_required_matrix_and_missing_jobs(monkeypatch, capsys):
     required = checks.required_jobs()
     assert {"quality", "test", "coverage", "visibility", "mutations (0)"} <= required
-    monkeypatch.setattr(checks, "gh", lambda *args: pr("abc", run()))
+    monkeypatch.setattr(checks, "gh", lambda *args, deadline: pr("abc", run()))
     assert checks.monitor([3], False, required) == 8
     assert json.loads(capsys.readouterr().out)[0]["missing"] == sorted(required - {"quality"})
     assert checks.monitor([3], False, {"quality"}) == 0
     assert checks.monitor([3], True, required, timeout=0) == 8
-    monkeypatch.setattr(checks, "gh", lambda *args: pr("a", run(conclusion="SKIPPED") | {"detailsUrl": ""}))
+    monkeypatch.setattr(checks, "gh", lambda *args, deadline: pr("a", run(conclusion="SKIPPED")))
     assert checks.monitor([3], False, {"quality"}) == 1
 
 
 def test_collect_successful_shard_and_fallback(monkeypatch, tmp_path):
     checks.job_details.cache_clear()
 
-    def gh(*args):
+    def gh(*args, deadline):
         if args[0] == "pr":
-            return pr("abc", run() | {"name": "mutations (0)"})
+            return pr("abc", run() | {"name": "mutations (0)", "workflowName": "Mutation testing"})
         if args[0] == "api":
             raise subprocess.CalledProcessError(1, args)
         assert args == ("run", "view", "--job", "20", "--log")
@@ -200,3 +200,51 @@ def test_group_function_replacement_with_its_body():
     summary = checks.mutation_summary(report, Path("report"))
     assert summary["groups"] == {"src/a.rs X::f": {"1": 1, "2": 1}, "src/a.rs constant": {"5": 1}}
     assert "replay" not in summary
+
+
+@pytest.mark.parametrize("impostor", [
+    dict(__typename="StatusContext", context="quality", state="SUCCESS"),
+    run() | {"workflowName": "Other"},
+    run() | {"detailsUrl": "https://github.com/Other/vedb/actions/runs/10/job/20"},
+    run() | {"name": "mutations (0)"},
+])
+def test_required_job_identity(monkeypatch, capsys, impostor):
+    name = impostor.get("name") or impostor["context"]
+    monkeypatch.setattr(checks, "gh", lambda *args, deadline: pr("a", impostor))
+    assert checks.monitor([3], False, {name}) == 8
+    assert json.loads(capsys.readouterr().out)[0]["missing"] == [name]
+
+
+def test_global_deadline_covers_fallback_and_other_prs(monkeypatch):
+    checks.job_details.cache_clear()
+    now = [0]
+    calls = []
+
+    def invoke(args, timeout):
+        calls.append((args[0], timeout))
+        now[0] += 1
+        if args[0] == "pr":
+            return pr("abc", run(conclusion="FAILURE"))
+        if args[0] == "api":
+            raise subprocess.CalledProcessError(1, args)
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    monkeypatch.setattr(checks, "invoke", invoke)
+    monkeypatch.setattr(checks.time, "monotonic", lambda: now[0])
+    assert checks.monitor([3, 4], True, timeout=3) == 1
+    assert calls == [("pr", 3), ("api", 2), ("run", 1)]
+
+
+def test_deadline_prevents_another_poll(monkeypatch):
+    now = [0]
+    calls = []
+
+    def invoke(args, timeout):
+        calls.append(timeout)
+        return pr("abc", run("QUEUED", ""))
+
+    monkeypatch.setattr(checks, "invoke", invoke)
+    monkeypatch.setattr(checks.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(checks.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    assert checks.monitor([3], True, timeout=4) == 8
+    assert calls == [4]
