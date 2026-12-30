@@ -3593,3 +3593,54 @@ fn savepoint_checkpoint_rejects_spurious_update_header() {
     invalid.extend(image);
     assert!(Core::restore(core.applied, &invalid).is_err());
 }
+
+#[test]
+fn savepoint_survives_snapshot_pressure_but_expires_with_writer() {
+    let mut core = Core::default();
+    let mut tx = Session::default();
+    step(&mut core, &mut tx, "create table t(v int)").unwrap();
+    step(&mut core, &mut tx, "begin isolation level repeatable read").unwrap();
+    step(&mut core, &mut tx, "savepoint s").unwrap();
+    let pins: Vec<_> = (0..128)
+        .map(|_| core.heap.lock().unwrap().pin_snapshot(&core).unwrap())
+        .collect();
+    assert_eq!(
+        step(&mut core, &mut tx, "select * from t")
+            .err()
+            .unwrap()
+            .code,
+        "53300"
+    );
+    drop(pins);
+    step(&mut core, &mut tx, "rollback to s").unwrap();
+    assert!(
+        step(&mut core, &mut tx, "select * from t")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    step(
+        &mut core,
+        &mut Session::default(),
+        "insert into t values(3)",
+    )
+    .unwrap();
+    assert_eq!(
+        step(&mut core, &mut tx, "select * from missing")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+    step(&mut core, &mut tx, "rollback to s").unwrap();
+    assert!(rows(&core, &tx).is_empty());
+    core.abort_open();
+    assert_eq!(
+        step(&mut core, &mut tx, "rollback to s")
+            .err()
+            .unwrap()
+            .code,
+        "08003"
+    );
+    assert_eq!(tx.savepoint_depth(), 0);
+}
