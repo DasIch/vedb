@@ -137,8 +137,24 @@ pub(crate) struct Select {
     limit: usize,
 }
 
+#[cfg(feature = "scan-bench")]
+#[derive(Default)]
+struct Tick(std::sync::atomic::AtomicI64);
+
+#[cfg(feature = "scan-bench")]
+impl PartialEq for Tick {
+    fn eq(&self, other: &Self) -> bool {
+        // Separate volatile call sites are never interchangeable in ORDER BY.
+        std::ptr::eq(self, other)
+    }
+}
+
 #[derive(PartialEq)]
 enum Bound {
+    // One counter per bound call site. The scan benchmark compares it to
+    // PostgreSQL nextval without involving the replicated sequence allocator.
+    #[cfg(feature = "scan-bench")]
+    Tick(Tick),
     Literal(Scalar),
     Slot(usize),
     Negate(Box<Self>, Type),
@@ -348,6 +364,10 @@ impl Expr {
                     ));
                 }
                 let failure = |code, msg| diagnostic(&request.sql, &(start..name.end), code, msg);
+                #[cfg(feature = "scan-bench")]
+                if function == "vedb_tick" && args.is_empty() {
+                    return Ok(Term(Bound::Tick(Default::default()), Some(Type::Int8)));
+                }
                 if function == "round" {
                     // The two-argument overload accepts only an implicit
                     // conversion to int4 for its scale. A numeric or bigint
@@ -560,6 +580,8 @@ impl Bound {
     fn fold(&mut self) -> Result<bool, Diagnostic> {
         let constant = match self {
             Self::Literal(_) => return Ok(true),
+            #[cfg(feature = "scan-bench")]
+            Self::Tick(_) => return Ok(false),
             Self::Slot(_) => return Ok(false),
             Self::Abs(child, _)
             | Self::Negate(child, _)
@@ -594,6 +616,10 @@ impl Bound {
     fn eval(&self, row: &[Scalar]) -> Result<Scalar, Diagnostic> {
         use Scalar::{Bool, Null};
         Ok(match self {
+            #[cfg(feature = "scan-bench")]
+            Self::Tick(count) => {
+                Scalar::Integer(count.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+            }
             Self::Slot(i) => row[*i].clone(),
             Self::Abs(child, ty) => match child.eval(row)? {
                 Scalar::Numeric(n) => Scalar::Numeric(n.abs()),

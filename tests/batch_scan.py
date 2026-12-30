@@ -52,6 +52,31 @@ def unordered(conn, sql):
     return metadata, Counter(map(tuple, rows))
 
 
+def check_volatile(pg, db):
+    # One call site per statement. Restart the PostgreSQL counter to match
+    # the lifetime of the bound expression in the scan-bench build.
+    command(pg, "create sequence ticks")
+    command(pg, """create function vedb_tick() returns bigint language sql volatile
+                   as $$ select nextval('ticks') $$""")
+    # Each selected row must see one distinct, consecutive value. In the
+    # grouped case, only the final eligible row passes. Restrict the
+    # candidates to one key so the result is independent of scan order.
+    eligible = sum(i % 7 != 0 and i % 19 != 0 and i % 3 != 0 for i in range(ROWS))
+    for sql in (
+        b'select "vedb_tick"() as n from t where v > 1 or k is null',
+        (f'select k,count(*),count(v) from t where k is not null and k = 1 and v is not null and '
+         f'"vedb_tick"() >= {eligible} group by k').encode(),
+    ):
+        command(pg, "alter sequence ticks restart")
+        expected = unordered(pg, sql)
+        assert unordered(db, sql) == expected, sql
+        calls = pg.exec_(b"select last_value from ticks")
+        assert calls.status == pq.ExecStatus.TUPLES_OK, calls.error_message
+        assert int(calls.get_value(0, 0)) == (
+            eligible if b"group by" in sql else sum(expected[1].values())
+        )
+
+
 def first_row(conn, sql):
     start = perf_counter_ns()
     conn.send_query(sql)
@@ -111,6 +136,7 @@ def benchmark(mode, spill, binary="target/debug/vedb"):
         assert pg.server_version // 10000 == 18
         populate(pg, spill)
         populate(db, spill)
+        check_volatile(pg, db)
         for sql in (b"select v is null as missing,k,v from t where v > 1 or k is null",
                     b"select k,10/(v-1) as ratio from t where v <> 1"):
             assert unordered(db, sql) == unordered(pg, sql), sql
@@ -148,7 +174,9 @@ if __name__ == "__main__":
                        env=dict(os.environ, VEDB_SCAN_BENCH="scalar"), check=True)
         for spill in (False, True):
             benchmark("scalar", spill)
+        subprocess.run(["cargo", "build", "--locked", "--features", "scan-bench"],
+                       env=dict(os.environ, VEDB_SCAN_BENCH="batch"), check=True)
+        for spill in (False, True):
+            benchmark("batch", spill)
     finally:
         subprocess.run(["cargo", "build", "--locked"], check=True)
-    for spill in (False, True):
-        benchmark("batch", spill)
