@@ -13,7 +13,7 @@ if [[ $# == 0 ]]; then
 else
     image=$1
 fi
-run=("$engine" run --rm --network=none --cpus=1 --memory=1g --memory-swap=1g
+run=("$engine" run --rm --timeout 1800 --network=none --cpus=1 --memory=1g --memory-swap=1g
      -v /data -e TMPDIR=/data -e VEDB_TEST_VOLUME=/data
      -e VEDB_TEST_STORAGE_CLASS=local-volume -e VEDB_CHECKPOINT_ENTRIES=1024
      -e VEDB_ACTIVATE_INDEX_READER=/volume-test -e VEDB_ENGINE_BYTES=768MiB
