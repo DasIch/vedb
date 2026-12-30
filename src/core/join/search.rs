@@ -71,6 +71,8 @@ impl Graph {
 
     // None selects dynamic programming. Width one is greedy.
     fn search(&self, width: Option<usize>, budget: usize) -> (Option<Plan>, usize) {
+        let useful_order = self.useful_order();
+        let is_ordered = |plan: &Plan| Some(plan.order[0]) == useful_order;
         let mut frontier = vec![empty()];
         let mut expanded = 0;
         for _ in 0..self.adjacent.len() {
@@ -82,7 +84,7 @@ impl Graph {
                     }
                     expanded += 1;
                     if let Some(candidate) = self.extend(&plan, input) {
-                        let ordered = Some(candidate.order[0]) == self.useful_order();
+                        let ordered = is_ordered(&candidate);
                         let entry = next
                             .entry((candidate.mask, ordered))
                             .or_insert_with(|| candidate.clone());
@@ -99,8 +101,8 @@ impl Graph {
                 // ordered prefix alive until then, without widening the
                 // beam or changing the width-one greedy baseline.
                 if limit > 1
-                    && let Some(first) = self.useful_order()
-                    && let Some(index) = frontier.iter().position(|p| p.order[0] == first)
+                    && useful_order.is_some()
+                    && let Some(index) = frontier.iter().position(is_ordered)
                     && index >= limit
                 {
                     frontier.swap(limit - 1, index);
