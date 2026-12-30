@@ -30,15 +30,15 @@ impl Graph {
         if prefix.mask & bit != 0 || (prefix.mask != 0 && self.adjacent[input] & prefix.mask == 0) {
             return None;
         }
-        let order = prefix.order.iter().copied().chain([input]).collect();
-        let scans = self.rows[prefix.mask as usize];
         let mut plan = Plan {
-            order,
-            mask: prefix.mask | bit,
-            cost: prefix
-                .cost
-                .saturating_add(scans.saturating_mul(self.scan_cost[input])),
+            order: prefix.order.iter().copied().chain([input]).collect(),
+            ..*prefix
         };
+        plan.mask |= bit;
+        let scans = self.rows[prefix.mask as usize];
+        plan.cost = plan
+            .cost
+            .saturating_add(scans.saturating_mul(self.scan_cost[input]));
         if plan.order.len() == self.adjacent.len()
             && self.ordered.is_some()
             && self.ordered != plan.order.first().copied()
