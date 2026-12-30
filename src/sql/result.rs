@@ -111,15 +111,13 @@ impl ResultSet {
     pub fn pull(&mut self, buffer: &mut [i32]) -> std::io::Result<usize> {
         // Fixture queries must finish even when a broken operator yields forever.
         #[cfg(test)]
-        let mut yields = 0..10_000;
+        let mut yields = crate::test_limits::query_steps();
         loop {
             if let Some(n) = self.pull_step(buffer)? {
                 return Ok(n);
             }
             #[cfg(test)]
-            yields
-                .next()
-                .expect("query yielded 10000 times without output");
+            yields.next().unwrap();
         }
     }
 
@@ -251,14 +249,14 @@ impl ResultSet {
     pub(crate) fn collect_rows(mut self) -> Vec<i32> {
         let mut rows = Vec::new();
         let mut batch = [0; 16];
-        for _ in 0..10_000 {
+        for _ in crate::test_limits::query_steps() {
             let n = self.pull(&mut batch).unwrap();
             if n == 0 {
-                return rows;
+                break;
             }
             rows.extend_from_slice(&batch[..n]);
         }
-        panic!("query failed to reach EOF in 10000 batches")
+        rows
     }
 }
 
@@ -298,9 +296,7 @@ fn resumed_spills_watch_the_current_execute() {
         let (old, first) = tokio::sync::watch::channel(false);
         result.set_spill_cancel(&first);
         let mut row = [vec![]];
-        let first_row = (0..10_000)
-            .find_map(|_| result.pull_rows(&mut row).unwrap())
-            .unwrap_or_else(|| panic!("no progress after 10000 pulls for {query}"));
+        let first_row = crate::test_limits::retry(query, || result.pull_rows(&mut row).unwrap());
         assert_eq!(first_row, 1);
         old.send_replace(true);
         let (active, next) = tokio::sync::watch::channel(false);

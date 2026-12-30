@@ -176,6 +176,16 @@ async fn serve(
 
 #[tokio::test]
 async fn queued_query_reserves_bytes_before_receiving_body() {
+    crate::protocol::within(
+        std::time::Duration::from_secs(10),
+        "queued query admission",
+        queued_query(),
+    )
+    .await;
+}
+
+#[cfg(test)]
+async fn queued_query() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Server::Local(Arc::new(Mutex::new(
         Database::open(dir.path()).unwrap(),
@@ -221,6 +231,16 @@ async fn queued_query_reserves_bytes_before_receiving_body() {
 
 #[tokio::test]
 async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
+    crate::protocol::within(
+        std::time::Duration::from_secs(10),
+        "waiting query cancellation",
+        cancel_waiting_query(),
+    )
+    .await;
+}
+
+#[cfg(test)]
+async fn cancel_waiting_query() {
     let dir = tempfile::tempdir().unwrap();
     let local = Arc::new(Mutex::new(Database::open(dir.path()).unwrap()));
     let db = Arc::new(Server::Local(local.clone()));
@@ -253,7 +273,7 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
     let guard = local.lock().await;
     send(&mut conn, b'Q', b"select 1\0").await.unwrap();
     conn.flush().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    crate::protocol::within(std::time::Duration::from_secs(5), "cancellation", async {
         while pool.available_permits() == 1 << 20 {
             tokio::task::yield_now().await;
         }
@@ -268,8 +288,7 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
         assert_eq!(conn.read_u8().await.unwrap(), b'Z');
         assert_eq!(payload(&mut conn, 1024).await.unwrap(), b"E");
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(pool.available_permits(), 1 << 20);
     drop(guard);
     drop(conn);

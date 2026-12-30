@@ -1,6 +1,8 @@
 use super::*;
+use crate::protocol::within;
 use crate::{Shared, payload, session};
 use hegel::{TestCase, generators as gs};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufWriter},
     net::{TcpListener, TcpStream},
@@ -51,23 +53,35 @@ fn malformed_messages() {
 }
 
 async fn read(conn: &mut Connection, tags: &[u8]) -> Vec<u8> {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut body = vec![];
-        for tag in tags {
-            assert_eq!(conn.read_u8().await.unwrap(), *tag);
-            body = payload(conn, 1024).await.unwrap();
-        }
-        body
-    })
+    within(
+        Duration::from_secs(5),
+        String::from_utf8_lossy(tags),
+        async {
+            let mut body = vec![];
+            for tag in tags {
+                assert_eq!(conn.read_u8().await.unwrap(), *tag);
+                body = payload(conn, 1024).await.unwrap();
+            }
+            body
+        },
+    )
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {:?}", String::from_utf8_lossy(tags)))
 }
 
 async fn write(conn: &mut Connection, messages: &[(u8, &[u8])]) {
-    for (tag, body) in messages {
-        send(conn, *tag, body).await.unwrap();
-    }
-    conn.flush().await.unwrap();
+    within(Duration::from_secs(5), "frontend write", async {
+        for (tag, body) in messages {
+            send(conn, *tag, body).await.unwrap();
+        }
+        conn.flush().await.unwrap();
+    })
+    .await;
+}
+
+async fn session_exit(task: tokio::task::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    within(Duration::from_secs(5), "session exit", task)
+        .await
+        .unwrap()
 }
 
 async fn connect(
@@ -147,21 +161,19 @@ async fn simple_batches_have_one_ready_and_stop_at_first_error() {
     }
     drop(c);
     assert_eq!(
-        task.await.unwrap().unwrap_err().kind(),
+        session_exit(task).await.unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
     let (mut c, task) = connect(db, pool).await;
     write(&mut c, &[(b'Q', b"SELECT * FROM t\0"), (b'X', b"")]).await;
     assert_eq!(read(&mut c, b"TDC").await, b"SELECT 1\0");
     read(&mut c, b"Z").await;
-    task.await.unwrap().unwrap();
+    session_exit(task).await.unwrap();
 }
 
 #[tokio::test]
 async fn pipeline_portals_and_disconnect() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), exercise())
-        .await
-        .unwrap();
+    within(Duration::from_secs(10), "portal pipeline", exercise()).await;
 }
 
 async fn exercise() {
@@ -292,7 +304,7 @@ async fn exercise() {
     assert!(pool.available_permits() < budget);
     drop(c);
     assert_eq!(
-        task.await.unwrap().unwrap_err().kind(),
+        session_exit(task).await.unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
     assert_eq!(pool.available_permits(), budget);
@@ -357,7 +369,7 @@ async fn typed_portal_formats_resume_and_runtime_failure() {
     );
     assert_eq!(read(&mut client, b"Z").await, b"E");
     drop(client);
-    assert!(task.await.unwrap().is_err());
+    assert!(session_exit(task).await.is_err());
 }
 
 #[tokio::test]
@@ -511,7 +523,7 @@ async fn check_workspace(query: &str, kib: usize, finish: bool) {
     assert_eq!(read(&mut c, b"3Z").await, b"T");
     assert!(pool.available_permits() >= held + kib * 1024);
     write(&mut c, &[(b'X', b"")]).await;
-    task.await.unwrap().unwrap();
+    session_exit(task).await.unwrap();
     assert_eq!(pool.available_permits(), budget);
 }
 
