@@ -254,4 +254,75 @@ mod tests {
         let cut = tc.draw(gs::integers::<usize>().max_value(bytes.len() - 5));
         assert!(Secondary::read(&mut &bytes[4..4 + cut]).is_err());
     }
+
+    #[test]
+    fn secondary_restore_bounds_one_leaf_and_preserves_strict_order() {
+        let read = |items| {
+            let mut bytes = vec![];
+            Leaf(items).write(&mut bytes);
+            Leaf::read(&mut bytes.as_slice())
+        };
+        let largest = (SIZE - HEADER) / 3 - 1;
+        let mut keys = (0..LIMIT).map(|i| (i as i64, largest)).collect::<Vec<_>>();
+        assert_eq!(read(keys.clone()).unwrap().0, keys);
+        keys.push((i64::MAX, largest));
+        assert!(read(keys).is_err());
+        assert!(read(vec![(0, largest + 1)]).is_err());
+        assert!(read(vec![(0, 0), (0, 0)]).is_err());
+    }
+
+    #[test]
+    fn secondary_checkpoint_enforces_partition_and_total_limits() {
+        fn restore(index: &Secondary) -> Result<Secondary, InvalidRedo> {
+            let mut bytes = vec![];
+            index.write(&mut bytes);
+            Secondary::read(&mut &bytes[4..])
+        }
+        let mut index = Secondary::default();
+        for page in 0..PAGE_LIMIT {
+            index.append(page, 0, vec![None]);
+        }
+        assert_eq!(restore(&index).unwrap().pages.len(), PAGE_LIMIT);
+        index.pages.insert(PAGE_LIMIT, Partition::default());
+        assert!(restore(&index).is_err());
+        index.pages.remove(&PAGE_LIMIT);
+        for key in 0..PARTITION_LIMIT {
+            index.record((0, 0), Some(key as i64));
+        }
+        index.pages.get_mut(&0).unwrap().keys.insert((-1, 0));
+        assert!(restore(&index).is_err());
+        index.pages.get_mut(&0).unwrap().keys.remove(&(-1, 0));
+        for n in PARTITION_LIMIT..ENTRY_LIMIT {
+            index.record((n / PARTITION_LIMIT, 0), Some(n as i64));
+        }
+        let overflow = ENTRY_LIMIT / PARTITION_LIMIT;
+        index.record((overflow, (SIZE - HEADER) / 3 - 1), Some(42));
+        let copy = restore(&index).unwrap();
+        assert_eq!(copy.entries, ENTRY_LIMIT);
+        assert!(copy.covers((overflow, (SIZE - HEADER) / 3 - 1), 42));
+        assert!(!copy.covers((overflow, 0), 42));
+        assert!(!copy.covers((overflow, (SIZE - HEADER) / 3 - 1), 43));
+        index.pages.get_mut(&overflow).unwrap().keys.insert((1, 0));
+        assert!(restore(&index).is_err());
+    }
+
+    #[test]
+    fn secondary_checkpoint_rejects_malformed_overflow() {
+        let read = |low: i64, high: i64, slots: &[u8]| {
+            let mut bytes = vec![];
+            bytes.extend(1u16.to_le_bytes()); // one home
+            bytes.extend(0u64.to_le_bytes()); // page zero
+            bytes.extend(0u16.to_le_bytes()); // no postings
+            bytes.extend((slots.len() as u16).to_le_bytes());
+            bytes.extend(low.to_le_bytes());
+            bytes.extend(high.to_le_bytes());
+            bytes.extend(slots);
+            Secondary::read(&mut bytes.as_slice())
+        };
+        assert!(read(-1, 1, &[0, 1]).is_ok());
+        assert!(read(1, -1, &[0, 1]).is_err());
+        assert!(read(-1, 1, &[1, 0]).is_err());
+        assert!(read(-1, 1, &[2, 1]).is_err());
+        assert!(read(-1, 1, &[1; (SIZE - HEADER) / 3 + 1]).is_err());
+    }
 }
