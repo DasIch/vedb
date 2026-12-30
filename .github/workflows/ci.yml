@@ -44,9 +44,15 @@ jobs:
       - run: rustup component add llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: sudo apt-get update && sudo apt-get install -y postgresql-client
-      - run: ./scripts/check coverage
+      - name: Check coverage against the tested merge parent
         env:
-          VEDB_COVERAGE_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          export VEDB_COVERAGE_BASE=""
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            VEDB_COVERAGE_BASE=$(./scripts/pr-base "$PR_HEAD")
+          fi
+          ./scripts/check coverage
 
   visibility:
     runs-on: ubuntu-24.04

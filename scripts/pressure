@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ${VEDB_RESOURCES:-} != container ]]; then
+    exec ./scripts/with-resources container bash ./scripts/pressure "$@"
+fi
 engine=${VEDB_CONTAINER_ENGINE:-podman}
 if [[ -z ${VEDB_CONTAINER_ENGINE:-} ]] && ! command -v podman >/dev/null; then
     engine=docker

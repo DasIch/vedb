@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Run the supplied Cargo command against an isolated AWS Emulator instance.
 set -euo pipefail
+if [[ ${VEDB_RESOURCES:-} != container ]]; then
+    exec ./scripts/with-resources container bash "$0" "$@"
+fi
 engine=${CONTAINER_ENGINE:-docker}
 tmp=$(mktemp -d)
 container=

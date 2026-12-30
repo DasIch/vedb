@@ -1,0 +1,126 @@
+"""Offline Git fixtures and an end-to-end cargo-mutants smoke test."""
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = SourceFileLoader("mutations", str(ROOT / "scripts/mutations"))
+mutations = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(mutations)
+
+
+class Repository(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("GIT_", "VEDB_", "CARGO_", "GITHUB_", "HEGEL_"))}
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "test")
+        self.git("config", "commit.gpgsign", "false")
+        self.write(".gitignore", "/target\n/mutants.out*\n")
+        self.write("src/lib.rs", "pub fn a() -> bool { true }\n")
+        self.base = self.commit("base")
+
+    def write(self, name, data):
+        file = self.root / name
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_text(data)
+
+    def invoke(self, *args, ok=True, **extra):
+        result = subprocess.run(args, cwd=self.root, env=self.env | extra,
+                                capture_output=True, text=True, timeout=90)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+        return result.stdout.strip()
+
+    def git(self, *args):
+        return self.invoke("git", *args)
+
+    def commit(self, label):
+        self.git("add", ".")
+        self.git("commit", "-qm", label)
+        return self.git("rev-parse", "HEAD")
+
+    def test_merge_parent_is_the_tested_base(self):
+        resolve = ROOT / "scripts/pr-base"
+        self.invoke(resolve, self.base, ok=False)
+        self.git("switch", "-qc", "feature")
+        self.write("src/index.rs", "fn index() {}")
+        feature = self.commit("feature")
+        self.git("switch", "-q", "main")
+        self.write("src/join.rs", "fn join() {}")
+        main = self.commit("unrelated")
+        self.git("merge", "--no-edit", feature)
+        self.invoke(resolve, self.base, ok=False)
+        self.invoke(resolve, main, ok=False)
+        actual = self.invoke(resolve, feature)
+        self.assertEqual(actual, main)
+        self.assertEqual(self.git("diff", "--name-only", actual), "src/index.rs")
+
+    def test_sample_spreads_across_files(self):
+        names = ["src/a.rs:1:2: replace - with +", "src/a.rs:2:2: delete !",
+                 "src/b.rs:3:3: delete !"]
+        self.assertEqual(mutations.sample(names, 2), names[1:])
+        self.assertCountEqual(mutations.sample(names, 6), names)
+
+    def test_archived_faults(self):
+        evidence = json.loads((ROOT / "tests/mutations-252.json").read_text())
+        self.assertEqual(len(set(evidence["survivors"])), 50)
+        self.assertEqual(len(set(evidence["timeouts"])), 3)
+        self.assertEqual(evidence["seed"], "52785727126")
+
+    @unittest.skipUnless(shutil.which("cargo-mutants"), "run by the mutation workflow")
+    def test_real_focused_and_fallback_runs(self):
+        self.write("Cargo.toml", '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n')
+        self.write("src/main.rs", "fn main() {}\n")
+        self.write("tests/startup.rs", "#[test] fn starts() {}\n")
+        self.write("src/lib.rs", "pub mod core { pub mod secondary; }\n")
+        self.invoke("cargo", "generate-lockfile", "--offline")
+        shutil.copytree(ROOT / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        base = self.commit("tiny project")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        # Entirely untracked production source. Only one of the two mutations
+        # can fail the focused test. The other requires the broad fallback.
+        file = "src/core/secondary.rs"
+        self.write(file, """pub fn a() -> bool { true }
+pub fn b() -> bool { true }
+#[test] fn secondary_check() { assert!(a()); }
+""")
+        self.write("tests/startup.rs", "#[test] fn starts() { assert!(sample::core::secondary::b()); }\n")
+        check = "./scripts/check", "mutations"
+        self.assertIn("Selected 2 of 2", self.invoke(*check))
+        out = self.root / "target/mutations/quick"
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(len(report["caught"]), 2)
+        logs = "".join(p.read_text() for p in (out / "mutants.out/log").glob("*.log"))
+        self.assertEqual(logs.count("VEDB_FOCUS secondary"), 2)
+        self.assertEqual(logs.count("VEDB_BROAD_FALLBACK"), 1)
+        self.assertIn("Reused", self.invoke(*check))
+        self.assertNotIn("Reused", self.invoke(*check, HEGEL_SEED="91"))
+        self.write("tests/startup.rs", "#[test] fn starts() {}\n")
+        self.assertIn("MISSED", self.invoke(*check, ok=False, HEGEL_SEED="91"))
+        self.assertNotIn("changed by", (self.root / file).read_text())
+        head = self.commit("survivor")
+        missed = json.loads((out / "report.json").read_text())["missed"]
+        self.write("job.json", json.dumps(dict(merge=head, seed="91", cases=100,
+                                               survivors=missed, timeouts=[])))
+        self.write(file, "compile_error!(\"replay must use the recorded revision\");\n")
+        replay = "./scripts/mutations", "replay", "--report", "job.json"
+        self.assertIn("MISSED", self.invoke(*replay, ok=False))
+        self.assertIn("compile_error!", (self.root / file).read_text())
+        self.invoke(*replay, "--group", "src/missing", ok=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -25,13 +25,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       HEGEL_SEED: ${{ github.run_id }}
-      VEDB_MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
       VEDB_MUTATION_FILE: ${{ inputs.file }}
-      VEDB_MUTATION_SHARD: ${{ matrix.shard }}/4
+      VEDB_MUTATION_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,12 +41,21 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
+      - name: Verify the mutation runner with a small Rust project
+        if: matrix.shard == 0
+        run: python3 tests/test_mutations.py
       - name: Rotate nightly target
         if: github.event_name == 'schedule'
         run: |
           files=(sequence snapshot scan)
           echo "VEDB_MUTATION_FILE=src/core/${files[$(( $(date -u +%s) / 86400 % 3 ))]}.rs" >> "$GITHUB_ENV"
-      - run: ./scripts/mutations
+      - name: Run mutations against the tested merge parent
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            VEDB_MUTATION_BASE=$(./scripts/pr-base "$PR_HEAD")
+            export VEDB_MUTATION_BASE
+          fi
+          ./scripts/mutations
       - name: Report mutation results
         if: always()
         run: |

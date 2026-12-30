@@ -1,29 +1,265 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
+#!/usr/bin/env python3
+"""Exhaustive mutation gate, focused working-tree checks and exact CI replay."""
+import argparse
+import collections
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 
-export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
-export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-100}
-echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
-mkdir -p target
-args=(--no-shuffle --cargo-arg=--locked --cargo-arg=--lib --cargo-arg=--bins --cargo-arg=--test=startup)
-if [[ -n ${VEDB_MUTATION_FILE:-} ]]; then
-    if [[ ! -f "$VEDB_MUTATION_FILE" ]]; then
-        echo "Missing mutation target $VEDB_MUTATION_FILE" >&2
-        exit 1
-    fi
-    args+=(--file "$VEDB_MUTATION_FILE")
-else
-    base=${VEDB_MUTATION_BASE:-$(git merge-base origin/main HEAD)}
-    echo "VEDB_MUTATION_BASE=$base"
-    git diff --no-color --no-ext-diff "$base" HEAD -- 'src/*.rs' > target/mutations.diff
-    args+=(--in-diff target/mutations.diff)
-fi
-if [[ -n ${VEDB_MUTATION_SHARD:-} ]]; then
-    args+=(--shard "$VEDB_MUTATION_SHARD")
-fi
-if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-    args+=(--in-place)
-fi
-echo "cargo mutants ${args[*]}"
-cargo mutants "${args[@]}"
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target/mutations"
+CARGO_ARGS = ["--cargo-arg=" + arg for arg in ("--locked", "--lib", "--bins", "--test=startup")]
+
+
+def output(*args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def git(*args):
+    return output("git", *args)
+
+
+def working_diff(base):
+    patch = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-color",
+                                     base, "--", "src/*.rs"])
+    for path in git("ls-files", "-z", "--others", "--exclude-standard", "--", "src/*.rs").split("\0"):
+        if path:
+            diff = subprocess.run(["git", "diff", "--no-index", "--no-color", "--no-ext-diff",
+                                   "--", "/dev/null", path], stdout=subprocess.PIPE)
+            if diff.returncode != 1:
+                sys.exit(f"Cannot diff {path}")
+            patch += diff.stdout
+    return patch
+
+
+def snapshot(dest, index=None):
+    if index:
+        # Only materialize an explicitly selected, locally available revision.
+        subprocess.run(["git", "checkout-index", "--all", "--prefix=" + str(dest) + "/"],
+                       env=index, check=True)
+        return
+    paths = git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    for path in filter(None, paths.split("\0")):
+        if Path(path).is_file():
+            (dest / path).parent.mkdir(parents=True, exist_ok=True)
+            # A cached build may contain the last mutant. Cargo uses mtimes
+            # to determine freshness, so each snapshot needs fresh mtimes.
+            shutil.copy(path, dest / path)
+
+
+def sample(names, limit):
+    """Cover distinct files and conditions before similar operator variants."""
+    groups = collections.defaultdict(list)
+    for name in names:
+        groups[name.split(":")[0]].append(name)
+    for group in groups.values():
+        group.sort(key=lambda name: not any(s in name for s in ("&&", "||", "delete !", " with <=",
+                                                               " with >=", " with !=")))
+    result = []
+    while groups and len(result) < limit:
+        for path in list(groups):
+            result.append(groups[path].pop(0))
+            if not groups[path]:
+                del groups[path]
+            if len(result) == limit:
+                break
+    return result
+
+
+def selection(names, work, diff):
+    # Rust regex literals, never options or shell code from a downloaded log.
+    escaped = [re.sub(r"([\\.^$|?*+(){}\[\]])", r"\\\1", name) for name in names]
+    # cargo-mutants 27.1 can emit field deletions outside --re. Also
+    # intersect with the selected source lines, then verify the inventory.
+    locations = collections.defaultdict(set)
+    for name in names:
+        match = re.fullmatch(r"(src/[\w./-]+\.rs):([1-9]\d*):\d+: .+", name)
+        if not match or ".." in match[1]:
+            sys.exit("Invalid mutation location")
+        locations[match[1]].add(int(match[2]))
+    with diff.open("w") as patch:
+        for path, numbers in locations.items():
+            lines = (work / path).read_text().splitlines()
+            print(f"--- a/{path}\n+++ b/{path}", file=patch)
+            for offset, line in enumerate(sorted(numbers), 1):
+                if line > len(lines):
+                    sys.exit(f"Missing mutation location {path}:{line}")
+                print(f"@@ -{line-offset},0 +{line},1 @@\n+{lines[line-1]}", file=patch)
+    return ["--in-diff", str(diff), "--re=^(?:" + "|".join(escaped) + ")$"]
+
+
+def fingerprint(dest, env, names, base, revision):
+    # No reuse across source/test edits, toolchain changes or different test settings.
+    digest = hashlib.sha256()
+    for path in sorted(dest.rglob("*")):
+        if path.is_file():
+            digest.update(os.fsencode(path.relative_to(dest)) + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    settings = {k: v for k, v in env.items() if k.startswith(("HEGEL_", "CARGO", "RUST", "VEDB_"))}
+    for item in (settings, names, base, revision, output("rustc", "-vV"), output("cargo", "-V"),
+                 output("cargo-mutants", "mutants", "--version")):
+        digest.update(json.dumps(item, sort_keys=True).encode())
+    return digest.hexdigest()
+
+
+def replay_input(path, group):
+    data = json.loads(path.read_text())
+    rev = data["merge"]
+    if not re.fullmatch("[a-f0-9]{40}", rev or "") or not str(data["seed"]).isdigit():
+        sys.exit("Replay needs the tested merge SHA and seed")
+    if git("rev-parse", "--verify", rev + "^{commit}") != rev:
+        sys.exit("Missing tested revision")
+    names = [name for name in data["survivors"] + data["timeouts"] if name.startswith(group)]
+    return rev, names, str(data["seed"]), str(int(data.get("cases") or 100))
+
+
+def run(args, work, temp):
+    started = time.monotonic()
+    env = os.environ.copy()
+    ci = env.get("GITHUB_ACTIONS") == "true" and args.mode == "full"
+    revision = git("rev-parse", "HEAD")
+    seed = env.get("HEGEL_SEED") or env.get("GITHUB_RUN_ID") or "42"
+    cases = env.get("HEGEL_TEST_CASES", "100")
+    shard = env.get("VEDB_MUTATION_SHARD", "")
+    base = env.get("VEDB_MUTATION_BASE")
+    file = env.get("VEDB_MUTATION_FILE")
+    cmd = ["cargo-mutants", "mutants", "--no-shuffle", "--colors=never", *CARGO_ARGS]
+    runner = cmd.copy()
+    diff = temp / "mutations.diff"
+    if args.mode == "replay":
+        revision, wanted, seed, cases = replay_input(args.report, args.group)
+        if not wanted:
+            sys.exit("No failures in that group")
+        index = dict(env, GIT_INDEX_FILE=str(temp / "index"))
+        subprocess.run(["git", "read-tree", revision], env=index, check=True)
+        snapshot(work, index)
+        cmd += selection(wanted, work, diff)
+        shard = ""
+    else:
+        if file:
+            if not Path(file).is_file():
+                sys.exit(f"Missing mutation target {file}")
+            cmd.append("--file=" + file)
+        else:
+            base = base or git("merge-base", "origin/main", "HEAD")
+            diff.write_bytes(working_diff(base))
+            cmd += ["--in-diff", str(diff)]
+        if shard:
+            cmd += ["--shard", shard]
+        if not ci:
+            snapshot(work)
+    if base:
+        print("VEDB_MUTATION_BASE=" + base)
+    print(f"VEDB_MUTATION_MERGE={revision} VEDB_MUTATION_SHARD={shard}")
+    print(f"HEGEL_SEED={seed} HEGEL_TEST_CASES={cases}", flush=True)
+    env.update(HEGEL_SEED=seed, HEGEL_TEST_CASES=cases)
+    if not ci:
+        env["CARGO_TARGET_DIR"] = str(OUT.parent / "mutation-build")
+    if not args.broad:
+        env.update(CARGO=str(ROOT / "scripts/mutation-cargo"), VEDB_REAL_CARGO=shutil.which("cargo"))
+    # --in-place is confined to disposable jobs and private local snapshots.
+    def inventory(command):
+        return output(*command, "--list", cwd=work, env=env).splitlines()
+
+    names = inventory(cmd)
+    if args.mode == "replay" and set(wanted) != set(names):
+        sys.exit(f"Replay differs from requested set: {sorted(set(wanted) ^ set(names))}")
+    total = len(names)
+    if args.mode == "quick" and names:
+        wanted = [n for n in names if n.startswith(args.group)]
+        if not wanted:
+            sys.exit("No matching mutation group")
+        if not args.all:
+            wanted = sample(wanted, args.limit)
+        if len(wanted) != total:
+            if shard:
+                sys.exit("Select a sample or a shard, not both")
+            cmd = runner + selection(wanted, work, diff)
+            names = inventory(cmd)
+            if not set(wanted) <= set(names):
+                sys.exit("Mutation filter omitted selected candidates")
+    print(f"Selected {len(names)} of {total} candidates", flush=True)
+    if args.list:
+        print("\n".join(names))
+        return 0
+    target = ROOT if ci else OUT / args.mode
+    target.mkdir(parents=True, exist_ok=True)
+    summary = (target / "mutants.out" if ci else target) / "report.json"
+    if not names:
+        print("No mutants to test")
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        summary.write_text(json.dumps(dict(merge=revision, base=base, total=0, selected=[],
+                                           seed=seed, cases=int(cases), exit=0)))
+        return 0
+    cache = None
+    if args.mode == "quick":
+        cache = fingerprint(work, env, names, base, revision)
+        if not args.refresh and summary.exists():
+            previous = json.loads(summary.read_text())
+            if previous.get("key") == cache and previous["exit"] == 0:
+                print(f"Reused successful local results: {summary}")
+                return 0
+    print(f"Results: {target}/mutants.out", flush=True)
+    result = subprocess.run([*cmd, "--in-place", "--output", str(target), "--caught"],
+                            cwd=work, env=env)
+    report = dict(key=cache, merge=revision, base=base, seed=seed, cases=int(cases),
+                  total=total, selected=names, exit=result.returncode,
+                  seconds=round(time.monotonic() - started, 2))
+    results = target / "mutants.out"
+    for status in ("missed", "timeout", "caught", "unviable"):
+        path = results / (status + ".txt")
+        report[status] = path.read_text().splitlines() if path.exists() else []
+    if not results.is_dir():
+        sys.exit("Missing cargo-mutants results")
+    if not result.returncode and collections.Counter(report["caught"] + report["unviable"]) != collections.Counter(names):
+        report["exit"] = 1
+        print("Incomplete mutation results", file=sys.stderr)
+    with tempfile.NamedTemporaryFile("w", dir=summary.parent, delete=False) as f:
+        json.dump(report, f, indent=2)
+    Path(f.name).replace(summary)
+    return report["exit"]
+
+
+def main():
+    os.chdir(ROOT)
+    if not os.environ.get("CI"):
+        os.environ["PATH"] = f"{ROOT}/target/tools/bin:{ROOT}/.venv/bin:" + os.environ["PATH"]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["full", "quick", "replay"], default="full", nargs="?")
+    parser.add_argument("--report", type=Path, help="Local job report from scripts/pr-checks")
+    parser.add_argument("--group", default="", help="Source path prefix for quick or replay")
+    parser.add_argument("--limit", type=int, default=6, help="Quick sample size")
+    parser.add_argument("--all", action="store_true", help="Select all candidates in quick mode")
+    parser.add_argument("--refresh", action="store_true", help="Ignore a prior local success")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--broad", action="store_true", help="Use the original test order")
+    args = parser.parse_args()
+    if args.limit < 1 or (args.mode == "replay") != bool(args.report):
+        parser.error("Use a positive limit and supply --report only for replay")
+    if not shutil.which("cargo-mutants"):
+        sys.exit("Install cargo-mutants via ./scripts/doctor --bootstrap --check mutations")
+    OUT.mkdir(parents=True, exist_ok=True)
+    with (OUT / "lock").open("a") as lock, tempfile.TemporaryDirectory(dir=OUT) as directory:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another mutation run owns this worktree's build and report directories")
+        temp = Path(directory)
+        work = ROOT if os.getenv("GITHUB_ACTIONS") == "true" and args.mode == "full" else temp / "source"
+        work.mkdir(exist_ok=True)
+        return run(args, work, temp)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
