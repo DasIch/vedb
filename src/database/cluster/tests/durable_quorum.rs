@@ -39,6 +39,7 @@ fn boot(root: &Path, images: &[Image; 3], offline: Option<usize>) -> Sim<Journal
         offline,
         cut: offline,
         messages: VecDeque::new(),
+        traffic: None,
     }
 }
 
