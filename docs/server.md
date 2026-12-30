@@ -100,6 +100,7 @@ Use whole bytes or append a case-sensitive unit. For example, `64MiB`,
 | `VEDB_NODE_BYTES` | Disabled | Total budget used at startup to cap SQL admission |
 | `VEDB_RECOVERY_BYTES` | Required with a node budget | Memory withheld from SQL for recovery and replication progress |
 | `VEDB_HEADROOM_BYTES` | Required with a node budget | Allowance for untracked memory such as runtime stacks and allocator overhead |
+| `VEDB_SPILL_BYTES` | `64MiB` | Temporary file credits shared by sorts and grouped counts on both listeners |
 | `VEDB_FOREGROUND_BYTES` | `64MiB` | SQL requests across both listeners, including queued work and streaming results |
 | `VEDB_ENGINE_BYTES` | `512MiB` | Growth threshold for the in-memory log and heap |
 | `VEDB_HEAP_BYTES` | `8MiB` | Shared live heap cache per voter |
@@ -139,7 +140,10 @@ updates under a 960 KiB SQL cap for each operator. It measures sampled server
 RSS, update p99 and the time from the cancellation request through draining
 the response. The extra file descriptor count includes anonymous spill files
 and may include other server activity. The script compares complete results
-with PostgreSQL before cancellation and after retry.
+with PostgreSQL before cancellation and after retry. It then caps temporary
+file credits at 13 runs, forces a competing query to fail with `53100` and
+kills the server during each operator's merge. It checks for leftover files
+and compares both queries with PostgreSQL after each restart.
 
 ## When the server runs out of space
 
@@ -168,8 +172,11 @@ behind. Heartbeats and retries continue.
   reservations. If the reservation fails the statement returns `53300`.
   Close unused portals to release their reservations.
   Sorts and grouped counts that spill reserve 128 KiB per run from a
-  process-wide 64 MiB pool before opening anonymous files in the system
-  temporary directory. Exhaustion returns `53100`. Reaching EOF or
+  process-wide spill disk pool before opening anonymous files in the system
+  temporary directory. Set `VEDB_SPILL_BYTES` to fit the space available on
+  that volume. Only whole runs fit. A value below 128 KiB disables spilling,
+  including zero. Queries that need more credits return `53100` immediately.
+  Restarting the process creates a fresh pool. Reaching EOF or
   dropping the portal releases the files and credits.
   If a sort or group directory, spill buffer or merge row fails a checked
   allocation, the statement returns `53200`. An unfinished run releases

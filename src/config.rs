@@ -1,4 +1,27 @@
 use std::io;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+const DEFAULT_SPILL: usize = 64 << 20;
+static SPILL: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Install the shared temporary file budget before opening either listener.
+pub fn configure_spill() -> io::Result<()> {
+    let bytes = byte_setting("VEDB_SPILL_BYTES", DEFAULT_SPILL as u64)?;
+    if bytes > Semaphore::MAX_PERMITS as u64 {
+        return Err(io::Error::other("VEDB_SPILL_BYTES too large"));
+    }
+    SPILL
+        .set(Arc::new(Semaphore::new(bytes as usize)))
+        .map_err(|_| io::Error::other("spill pool already initialized"))
+}
+
+pub(crate) fn spill_pool() -> Arc<Semaphore> {
+    // Simulations and library callers can execute SQL without server startup.
+    SPILL
+        .get_or_init(|| Arc::new(Semaphore::new(DEFAULT_SPILL)))
+        .clone()
+}
 
 pub(crate) const DEFAULT_ENGINE: u64 = 512 << 20;
 pub(crate) const DEFAULT_CHECKPOINT: u64 = 64 << 20;
@@ -91,6 +114,50 @@ fn parse_bytes(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spill_budget_accepts_the_exact_semaphore_limit() {
+        // Each process installs a single pool. Isolate the boundary cases
+        // from SQL tests that may have already reserved temporary files.
+        let max = Semaphore::MAX_PERMITS;
+        if let Ok(expected) = std::env::var("VEDB_TEST_SPILL") {
+            if expected == "error" {
+                assert!(configure_spill().is_err());
+                assert!(SPILL.get().is_none());
+            } else {
+                configure_spill().unwrap();
+                assert_eq!(
+                    spill_pool().available_permits(),
+                    expected.parse::<usize>().unwrap()
+                );
+            }
+            return;
+        }
+        for bytes in [0, max - 1, max, max + 1] {
+            let expected = if bytes > max {
+                "error".to_owned()
+            } else {
+                bytes.to_string()
+            };
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::spill_budget_accepts_the_exact_semaphore_limit",
+                ])
+                .env("VEDB_SPILL_BYTES", bytes.to_string())
+                .env("VEDB_TEST_SPILL", expected)
+                .status()
+                .unwrap();
+            assert!(status.success(), "limit {bytes}");
+        }
+    }
+
+    #[test]
+    fn startup_cannot_replace_live_spill_credits() {
+        let active = spill_pool();
+        assert!(configure_spill().is_err());
+        assert!(Arc::ptr_eq(&active, &spill_pool()));
+    }
 
     #[test]
     fn node_budget_protects_progress_and_caps_both_listeners() {

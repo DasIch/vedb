@@ -8,10 +8,14 @@ unconstrained control on the same filesystem. RSS samples cover VEDB
 alone. The client and PostgreSQL also count toward the cgroup limit.
 """
 from collections import Counter
+from contextlib import contextmanager
 import os
+from pathlib import Path
 import signal
 import socket
+import subprocess
 import sys
+import tempfile
 from time import perf_counter_ns
 
 import psutil
@@ -57,21 +61,25 @@ def result(conn, query, grouped):
     return observe(response), Counter(rows) if grouped else rows
 
 
-def pressure(process, reader, writer, blocker, waiter, query):
-    command(blocker, "begin")
-    assert run(blocker, "update locked set v=1") == b"UPDATE 1"
-    send(waiter, "update locked set v=2", False)
-    wait_for(writer, waiter, blocker, False)
-
+def hold_spill(process, reader, query):
     baseline = process.num_fds()
     reader.send_query(query)
     reader.set_single_row_mode()
     first = reader.get_result()
     assert first.status == pq.ExecStatus.SINGLE_TUPLE, first.error_message
     # Both operators hold anonymous run files throughout the merge.
-    # All four client connections predate the descriptor baseline.
     held = process.num_fds() - baseline
     assert held > 1, ("expected open spill files", held)
+    return baseline, held
+
+
+def pressure(process, reader, writer, blocker, waiter, query):
+    command(blocker, "begin")
+    assert run(blocker, "update locked set v=1") == b"UPDATE 1"
+    send(waiter, "update locked set v=2", False)
+    wait_for(writer, waiter, blocker, False)
+
+    baseline, held = hold_spill(process, reader, query)
     # The waiting UPDATE holds 192 KiB. With the slow reader also
     # active, short writes fit but 448 KiB for a second grouped sort
     # plus its own 192 KiB request cannot fit in 960 KiB.
@@ -112,8 +120,51 @@ def pressure(process, reader, writer, blocker, waiter, query):
             f"update_p99_us={sorted(writes)[98]/1000:.1f} cancel_us={elapsed/1000:.1f}")
 
 
+@contextmanager
+def standalone(binary, env):
+    with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, text=True) as db:
+        try:
+            port = int(db.stdout.readline().split(":")[-1])
+            target = f"host=127.0.0.1 port={port}"
+            with session(target) as reader, session(target) as contender:
+                yield db, reader, contender
+        finally:
+            db.kill()
+            db.wait(timeout=5)
+
+
+def restart(binary, cases):
+    # Either query fits alone in 13 runs. Together they exceed the disk
+    # cap, even though their requests and workspaces fit in 960 KiB.
+    with tempfile.TemporaryDirectory() as root:
+        scratch = Path(root) / "scratch"
+        scratch.mkdir()
+        env = dict(os.environ, VEDB_PORT="0", VEDB_DATA_DIR=root + "/data",
+                   TMPDIR=str(scratch), VEDB_SPILL_BYTES="1664KiB")
+        for attempt in range(3):
+            with standalone(binary, env) as (db, reader, contender):
+                if attempt == 0:
+                    populate(reader)
+                for query, grouped, expected in cases:
+                    assert result(reader, query, grouped) == expected
+                if attempt == 2:
+                    break
+                with socket.fromfd(reader.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+                    _, held = hold_spill(psutil.Process(db.pid), reader, cases[attempt][0])
+                    reply = contender.exec_(cases[1 - attempt][0])
+                    code = reply.error_field(pq.DiagnosticField.SQLSTATE)
+                    assert code == b"53100", (code, reply.error_message)
+                    db.kill()
+                    assert db.wait(timeout=5) == -signal.SIGKILL
+            assert not list(scratch.iterdir()), "orphaned temporary files after crash"
+            print(binary, "crash", attempt, f"extra_fds={held}", flush=True)
+        print(binary, "replayed both queries after both crashes", flush=True)
+
+
 def benchmark(binary):
     os.environ["VEDB_FOREGROUND_BYTES"] = "960KiB"
+    cases = []
     with (servers(binary) as (reference, target), session(reference) as pg, session(target) as reader,
           session(target) as writer, session(target) as blocker, session(target) as waiter):
         process, = [p for p in psutil.Process().children() if p.name() == "vedb"]
@@ -132,6 +183,8 @@ def benchmark(binary):
             grouped = name != "sort"
             query = b"select " + columns + suffix
             expected = result(pg, query, grouped)
+            if name in ("sort", "group"):
+                cases.append((query, grouped, expected))
             assert result(reader, query, grouped) == expected
             with socket.fromfd(reader.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
                 size = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
@@ -140,6 +193,7 @@ def benchmark(binary):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
             assert result(reader, query, grouped) == expected
             print(binary, name, metrics, flush=True)
+    restart(binary, cases)
 
 
 if __name__ == "__main__":

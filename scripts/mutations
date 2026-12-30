@@ -6,7 +6,7 @@ export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
 export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-100}
 echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
 mkdir -p target
-args=(--no-shuffle --cargo-arg=--locked --cargo-arg=--lib --cargo-arg=--bins)
+args=(--no-shuffle --cargo-arg=--locked --cargo-arg=--lib --cargo-arg=--bins --cargo-arg=--test=startup)
 if [[ -n ${VEDB_MUTATION_FILE:-} ]]; then
     if [[ ! -f "$VEDB_MUTATION_FILE" ]]; then
         echo "Missing mutation target $VEDB_MUTATION_FILE" >&2

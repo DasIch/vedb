@@ -103,7 +103,8 @@ with `@example` or the local Hypothesis example database.
 The Mutation testing workflow runs four shards on the proposed merge.
 It changes one expression or function at a time on lines added or modified
 relative to the PR base. Each shard runs the library and binary unit tests
-with 100 Hegel cases and the same run seed for the baseline and each mutant.
+and the server startup integration test. The baseline and each mutant use
+100 Hegel cases with the same run seed.
 A surviving mutant, timeout or baseline failure fails the check. Mutants
 that do not compile are reported separately. An empty shard succeeds.
 

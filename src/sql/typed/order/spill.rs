@@ -3,13 +3,11 @@
 use super::*;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_RUNS: usize = 32;
 const MAX_RECORD: usize = 16 * 1024;
-static DISK: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(64 * 1024 * 1024)));
 
 struct Run {
     file: File,
@@ -34,7 +32,7 @@ impl Default for Runs {
     fn default() -> Self {
         Self {
             cancel: None,
-            pool: DISK.clone(),
+            pool: crate::config::spill_pool(),
             runs: vec![],
             head_bytes: 0,
             scratch: vec![],
