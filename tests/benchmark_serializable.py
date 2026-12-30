@@ -1,5 +1,7 @@
 """Replay matched overlapping transactions against two fresh VEDB stores."""
 from contextlib import ExitStack
+import faulthandler
+import os
 from math import ceil
 import sys
 from time import perf_counter
@@ -8,6 +10,7 @@ from psycopg import pq
 
 from serializable import Primary
 from servers import servers
+from ssi_watchdog import supervise
 from sessions import run, session
 
 
@@ -110,6 +113,10 @@ def benchmark(target, mode, rounds=20, batch=128):
 
 
 if __name__ == "__main__":
+    if not os.environ.get("VEDB_SSI_WORKER"):
+        supervise([__file__], 600)
+        sys.exit(0)
+    faulthandler.dump_traceback_later(540)
     for candidate in ("ssi", "commit-order"):
         with servers() as (_, vedb):
             benchmark(vedb, candidate)

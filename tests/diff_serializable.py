@@ -6,6 +6,7 @@ from threading import Barrier
 import pytest
 
 from serializable import Primary
+from ssi_watchdog import supervised
 from sessions import run, session
 
 
@@ -120,7 +121,9 @@ def test_one_way_conflict(mode, expected):
     assert finish(primary, a) == expected
 
 
-def test_atomic_reservations():
+def test_atomic_reservations(request):
+    if supervised(request):
+        return
     primary = Primary()
     a, b = primary.begin(), primary.begin()
     for i, tx in enumerate([a, b]):
@@ -160,7 +163,10 @@ def test_publication_order():
 
 
 @pytest.mark.parametrize("empty", [True, False])
-def test_write_skew(targets, empty):
+def test_write_skew(request, empty):
+    if supervised(request):
+        return
+    targets = request.getfixturevalue("targets")
     pg, vedb = targets
     for target in targets:
         primary = Primary()
