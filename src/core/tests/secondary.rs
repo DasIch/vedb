@@ -172,6 +172,14 @@ fn secondary_saturated_range_tracks_unread_deletion_through_recovery() {
         step(&mut core, &mut writer, &format!("update t set k={k}")).unwrap();
     }
     step(&mut core, &mut writer, "update t set k=32 where id>=62").unwrap();
+    // Roll back a second overflow key. The index must keep the original
+    // unread duplicate even after a later version moves the upper bound.
+    step(&mut core, &mut writer, "begin").unwrap();
+    step(&mut core, &mut writer, "update t set k=40 where id=63").unwrap();
+    let moved = "select id from t where k=40";
+    let own = indexed(step(&mut core, &mut writer, moved).unwrap(), 63);
+    assert!(own.collect_rows().is_empty());
+    step(&mut core, &mut writer, "rollback").unwrap();
     let query = "select id from t where k>=32";
     let heap = "select id from t where k+0>=32";
     let old = indexed(step(&mut core, &mut reader, query).unwrap(), 62);
@@ -192,6 +200,24 @@ fn secondary_saturated_range_tracks_unread_deletion_through_recovery() {
             [63]
         );
         assert_eq!(step(c, &mut reader, heap).unwrap().collect_rows(), [62, 63]);
+        for key in [-1, 41] {
+            let candidates = c
+                .heap
+                .lock()
+                .unwrap()
+                .secondary
+                .candidates(0, None, key..=key);
+            assert!(
+                candidates.unwrap().is_empty(),
+                "rechecked disjoint key {key}"
+            );
+        }
+        assert!(
+            step(c, &mut reader, moved)
+                .unwrap()
+                .collect_rows()
+                .is_empty()
+        );
     }
     assert!(recovered.apply_through(lsn, &record, Some(100)).unwrap());
     core.apply_committed(lsn, &record).unwrap();
