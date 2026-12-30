@@ -291,7 +291,9 @@ fn secondary_rejects_bad_leaves_before_installing_heap_or_index() {
         .decide(&writer, "insert into t values(4,1)", index)
         .proposal
         .unwrap();
+    let staged = core.checkpoint_size() + core.index_size();
     core.apply_committed(index, redo::ACTIVATE_INDEX).unwrap();
+    assert_eq!(core.checkpoint(u64::MAX).unwrap().len() as u64, staged);
     let lsn = core.applied + 1;
     assert!(core.apply_committed(lsn, redo::ACTIVATE_INDEX).is_err());
     let insert = core

@@ -296,6 +296,30 @@ mod tests {
     }
 
     #[test]
+    fn secondary_replay_reserves_one_partition_and_a_full_batch_of_masks() {
+        let mut index = Secondary::default();
+        for id in 0..update::MAX_ROWS {
+            index.append(id, 0, vec![None]);
+        }
+        let mut before = vec![];
+        index.write(&mut before);
+        // Model the staging allowance by encoding a new partition and
+        // one maximum-width overflow mask per home in the update batch.
+        index.append(update::MAX_ROWS, 0, vec![None]);
+        for id in 0..update::MAX_ROWS {
+            index.pages.get_mut(&id).unwrap().overflow = Some(Overflow {
+                low: i64::MIN,
+                high: i64::MAX,
+                slots: vec![true; (SIZE - HEADER) / 3],
+            });
+        }
+        let mut after = vec![];
+        index.write(&mut after);
+        assert_eq!(after.len(), index.size());
+        assert_eq!((after.len() - before.len()) as u64, Core::MAX_INDEX_GROWTH);
+    }
+
+    #[test]
     fn secondary_checkpoint_enforces_partition_and_total_limits() {
         fn restore(index: &Secondary) -> Result<Secondary, InvalidRedo> {
             let mut bytes = vec![];
