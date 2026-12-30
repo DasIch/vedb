@@ -232,6 +232,29 @@ mod tests {
     }
 
     #[test]
+    fn stream_splits_the_batch_budget_across_result_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = vedb::Database::open(dir.path()).unwrap();
+        db.execute("create table t(k int, v int)").unwrap();
+        for k in 0..4 {
+            db.execute(&format!("insert into t values({k},1)")).unwrap();
+        }
+        let mut result = db.execute("select k,v from t").unwrap();
+        let mut stream = Stream::<4>::new(vec![], 0);
+        for pending in [1, 0, 1, 0] {
+            assert!(matches!(
+                stream.next(&mut result),
+                Some(Step::Send((b'D', _)))
+            ));
+            assert_eq!(stream.pending.len(), pending);
+        }
+        assert!(matches!(
+            stream.next(&mut result),
+            Some(Step::Send((b'C', _)))
+        ));
+    }
+
+    #[test]
     fn primary_point_stream_does_not_allocate_a_batch() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = vedb::Database::open(dir.path()).unwrap();
