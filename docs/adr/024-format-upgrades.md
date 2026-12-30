@@ -344,3 +344,16 @@ Allow up to 2 MiB extra for a full index in each image plus the existing
 642 bytes to a command. Run `python tests/upgrade.py --index PREVIOUS CURRENT`
 with binaries from 909c9a3 and the new revision. The archive suite covers
 replay across activation and recovery from an indexed base.
+
+## Unique constraints
+
+After [upgrading readers](../upgrades.md#unique-constraints), field 1014
+advertises reader (1) or protected (3) support. VEDI framing protects
+the first constrained catalog append and subsequent traffic, including
+when secondary index pages are active. All earlier capability checks apply.
+
+The catalog and typed page header prefix the column descriptor with
+`!P` for PRIMARY KEY or `!U` for UNIQUE, after any sequence metadata.
+Both refer to the first integer column. The descriptor still fits in
+63 bytes. Each checkpoint restores the capability from catalog history,
+including aborted and dropped roots. Key locks are local to the leader.

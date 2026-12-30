@@ -1,5 +1,6 @@
 use super::*;
 pub(super) enum Bound {
+    Keys(Vec<(usize, i64)>),
     Reserve(Relation, i64, i64),
     Lock,
     SearchPath(Option<String>),
@@ -235,7 +236,15 @@ impl Heap {
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
-                    Bound::Update(self.update(binding.relation, session, request, plan, delete)?)
+                    let write = self.update(binding.relation, session, request, plan, delete)?;
+                    if !request.probe
+                        && let Some(kind) = unique::constraint(&binding.descriptor)
+                        && let Some(wait) =
+                            self.enforce(&binding, session, request, kind, &fields, &write.keys)?
+                    {
+                        return Ok(wait);
+                    }
+                    Bound::Update(write)
                 }
             }
             Statement::Insert(t, cols, values) => {
@@ -252,11 +261,38 @@ impl Heap {
                 )?;
                 if generate && !matches!(request.phase, sql::Phase::Describe) {
                     let seq = seq.unwrap();
-                    let Some(value) = values_state.next(binding.relation, seq)? else {
+                    // A key grant resumes this same INSERT. The session
+                    // cannot evaluate another statement during its wait.
+                    let issued = if request
+                        .unique_keys
+                        .first()
+                        .is_some_and(|(id, _)| *id == binding.relation.1)
+                    {
+                        Some(values_state.current(binding.relation)?)
+                    } else {
+                        values_state.next(binding.relation, seq)?
+                    };
+                    let Some(value) = issued else {
                         let (first, last) = seq.reservation().unwrap();
                         return Ok(Bound::Reserve(binding.relation, first, last));
                     };
                     row[identity.unwrap().0] = sql::Scalar::Integer(value);
+                }
+                if !matches!(request.phase, sql::Phase::Describe)
+                    && let Some(kind) = unique::constraint(&binding.descriptor)
+                {
+                    let col = secondary::column(&fields).unwrap();
+                    let key = secondary::key(&row[col]);
+                    if let Some(wait) = self.enforce(
+                        &binding,
+                        session,
+                        request,
+                        kind,
+                        &fields,
+                        &[(None, None, Some(key))],
+                    )? {
+                        return Ok(wait);
+                    }
                 }
                 let bytes = tuple::Encoded::new(&last, &fields, row)?;
                 Bound::Insert(id, last, bytes)
@@ -287,7 +323,7 @@ impl Heap {
                     descriptor: "schema".into(),
                 })
             }
-            Statement::Create(t, c, seq) => {
+            Statement::Create(t, c, seq, constraint) => {
                 let after = self.creation_key(session, &query[t.clone()])?;
                 if self.lookup(database, &after, owner).is_some() {
                     return Err(sql::diagnostic(query, &t, "42P07", "table already exists"));
@@ -298,7 +334,7 @@ impl Heap {
                     expected_version: 0,
                     before: String::new(),
                     after,
-                    descriptor: sequence::descriptor(&c, seq)?,
+                    descriptor: unique::descriptor(&c, seq, constraint)?,
                 })
             }
             Statement::Access(access) => {

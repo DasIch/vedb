@@ -105,6 +105,12 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Constraint {
+    Primary,
+    Unique,
+}
+
 pub(crate) enum Statement {
     Metadata(Box<typed::Metadata>),
     View(View, typed::Select),
@@ -125,7 +131,7 @@ pub(crate) enum Statement {
     Begin(bool),
     Commit,
     Rollback,
-    Create(Span, Vec<Field>, Option<Sequence>),
+    Create(Span, Vec<Field>, Option<Sequence>, Option<Constraint>),
     Sequence(String, bool),
     Rename(Span, Span),
     Drop(Span),

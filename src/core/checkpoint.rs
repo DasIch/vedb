@@ -189,6 +189,7 @@ impl Core {
         let mut numeric_active = false;
         let mut temporal_active = false;
         let mut delete_active = false;
+        let mut unique_active = false;
         let mut typed_active = false;
         let mut databases = Vec::new();
         for expected in 0..pages {
@@ -288,6 +289,7 @@ impl Core {
                 continue;
             }
             let row = Change::decode(body).map_err(io::Error::other)?;
+            unique_active |= unique::constraint(&row.descriptor).is_some();
             schema_active |= row.qualified();
             access_active |= row.has_access();
             if row.before.is_empty() {
@@ -354,6 +356,7 @@ impl Core {
             numeric_active,
             update_active,
             delete_active,
+            unique_active,
             temporal_active,
             typed_active,
             last_time,

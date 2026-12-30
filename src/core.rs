@@ -13,6 +13,7 @@ mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
 mod tuple;
+mod unique;
 mod update;
 pub(crate) use catalog::Relation;
 use catalog::{Binding, Catalog, Change};
@@ -109,6 +110,7 @@ pub(crate) struct Core {
     pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
     pub(crate) delete_active: bool,
+    pub(crate) unique_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
     pub(crate) namespace_active: bool,
@@ -233,6 +235,7 @@ impl Core {
         let sequence = command.sequence();
         let numeric = command.numeric();
         let deleted = command.delete();
+        let constrained = command.unique();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
         let typed = command.typed();
@@ -258,6 +261,7 @@ impl Core {
         self.numeric_active |= numeric;
         self.update_active |= updated;
         self.delete_active |= deleted;
+        self.unique_active |= constrained;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
         self.access_active |= access;
@@ -451,33 +455,32 @@ impl Heap {
         let result = sql::parse(&request.sql)
             .and_then(|syntax| self.bind(current, &request, syntax, &mut values))
             .map(|statement| self.plan(core, current, statement, &request, index));
-        result
-            .map(|mut d| {
-                d.session.values = values;
-                d
-            })
-            .unwrap_or_else(|error| {
-                let state = match current.state {
-                    State::Active(writer) => State::Failed(writer),
-                    state => state,
-                };
-                Decision {
-                    session: Session {
-                        snapshot: None,
-                        repeatable: false,
-                        last_commit: None,
-                        state,
-                        term: 0,
-                        lease: current.lease.clone(),
-                        search_path: current.search_path.clone(),
-                        pending_path: current.pending_path.clone(),
-                        values: current.values.clone(),
-                        ..*current
-                    },
-                    reply: Err(error),
-                    proposal: None,
-                }
-            })
+        let mut decision = result.unwrap_or_else(|error| {
+            let state = match current.state {
+                State::Active(writer) => State::Failed(writer),
+                state => state,
+            };
+            Decision {
+                session: Session {
+                    snapshot: None,
+                    repeatable: false,
+                    last_commit: None,
+                    state,
+                    term: 0,
+                    lease: current.lease.clone(),
+                    search_path: current.search_path.clone(),
+                    pending_path: current.pending_path.clone(),
+                    values: current.values.clone(),
+                    ..*current
+                },
+                reply: Err(error),
+                proposal: None,
+            }
+        });
+        // nextval is nontransactional even when checking the generated
+        // value against an existing key rejects the statement.
+        decision.session.values = values;
+        decision
     }
 }
 #[cfg(test)]

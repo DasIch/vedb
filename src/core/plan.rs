@@ -153,7 +153,12 @@ impl Heap {
                 let commit = !failed && matches!(statement, Bound::Commit);
                 let proposal = session.writer().map(|id| outcome(id, commit));
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
-                let mut end = success(State::Idle, result, proposal);
+                let state = if failed && matches!(request.phase, sql::Phase::AbortFailed) {
+                    State::Failed(None)
+                } else {
+                    State::Idle
+                };
+                let mut end = success(state, result, proposal);
                 if commit && let Some(ms) = current.pending_timeout {
                     end.session.timeout = ms;
                 }
@@ -172,6 +177,10 @@ impl Heap {
                 end.session.local_timeout = None;
                 end.session.pending_timeout = None;
                 return end;
+            }
+            Bound::Keys(keys) => {
+                result.unique_keys = keys;
+                return success(session, result, None);
             }
             Bound::Reserve(id, first, last) => {
                 return success(
@@ -356,6 +365,7 @@ impl Heap {
                 return success(session, result, Some(redo));
             }
             Bound::Update(update::Write {
+                keys: _,
                 delete,
                 homes,
                 mut page,

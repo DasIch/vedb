@@ -770,6 +770,7 @@ pub(crate) fn parse(
                     ty,
                 }],
                 Some(p.sequence(ty, None)?),
+                None,
             )
         }
         "create" => {
@@ -777,6 +778,7 @@ pub(crate) fn parse(
             let t = p.relation()?;
             p.require("(")?;
             let mut seq = None;
+            let mut constraint = None;
             let mut col = 0;
             let fields = p.list(|p| {
                 if matches!(p.peek(), "true" | "false" | "null") {
@@ -797,11 +799,34 @@ pub(crate) fn parse(
                     p.require("identity")?;
                     seq = Some(p.sequence(ty, Some((col, always)))?);
                 }
+                let kind = if p.take("primary") {
+                    p.require("key")?;
+                    Some(crate::sql::Constraint::Primary)
+                } else if p.take("unique") {
+                    Some(crate::sql::Constraint::Unique)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    if constraint.is_some() {
+                        return Err(error("0A000", "only one indexed constraint supported"));
+                    }
+                    constraint = Some((col, kind));
+                }
                 col += 1;
                 Ok(Field { name, ty })
             })?;
             p.require(")")?;
-            Statement::Create(t, fields, seq)
+            let first = fields
+                .iter()
+                .position(|f| matches!(f.ty, Type::Int2 | Type::Int4 | Type::Int8));
+            if constraint.is_some_and(|(i, _)| Some(i) != first) {
+                return Err(error(
+                    "0A000",
+                    "constraint requires the first integer column",
+                ));
+            }
+            Statement::Create(t, fields, seq, constraint.map(|(_, kind)| kind))
         }
         "update" | "delete" => {
             let delete = words[0] == "delete";

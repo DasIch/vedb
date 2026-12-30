@@ -387,3 +387,189 @@ fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
         [10, 11, 12]
     );
 }
+
+#[test]
+fn unique_descriptor_limits_survive_restart() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    let name = "a".repeat(61);
+    let ddl = |name: &str| format!("create table t({name} int primary key)");
+    for (q, state) in [
+        (ddl(&format!("{name}a")), "54000"),
+        ("create table t(k text unique)".into(), "0A000"),
+        ("create table t(v int,k int unique)".into(), "0A000"),
+        (
+            "create table t(v int primary key,k int unique)".into(),
+            "0A000",
+        ),
+    ] {
+        assert_eq!(step(&mut core, &mut s, &q).err().unwrap().code, state);
+    }
+    step(&mut core, &mut s, &ddl(&name)).unwrap();
+    step(&mut core, &mut s, "insert into t values(1)").unwrap();
+    let mut fresh = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert!(fresh.unique_active);
+    for (q, state) in [
+        ("insert into t values(null)", "23502"),
+        ("insert into t values(1)", "23505"),
+    ] {
+        assert_eq!(step(&mut fresh, &mut s, q).err().unwrap().code, state);
+    }
+}
+
+#[test]
+fn unique_rechecks_updates_deletions_and_overflow() {
+    for full in [false, true] {
+        let mut core = Core::default();
+        let mut a = Session::default();
+        let mut b = Session::default();
+        step(&mut core, &mut a, "create table t(k int unique)").unwrap();
+        if full {
+            core.heap.lock().unwrap().secondary.fill_budget(100);
+        }
+        for q in [
+            "insert into t values(1)",
+            "insert into t values(2)",
+            "insert into t values(null)",
+            "insert into t values(null)",
+            "begin",
+            "update t set k=3 where k=1",
+        ] {
+            step(&mut core, &mut a, q).unwrap();
+        }
+        assert_eq!(
+            step(&mut core, &mut b, "insert into t values(3)")
+                .err()
+                .unwrap()
+                .code,
+            "55P03"
+        );
+        for q in [
+            "rollback",
+            "insert into t values(3)",
+            "delete from t where k=2",
+            "insert into t values(2)",
+            "update t set k=k where k=1",
+        ] {
+            step(&mut core, &mut a, q).unwrap();
+        }
+        for q in [
+            "update t set k=3 where k=1",
+            "update t set k=4",
+            "insert into t values(2)",
+        ] {
+            assert_eq!(step(&mut core, &mut b, q).err().unwrap().code, "23505");
+        }
+    }
+}
+
+#[test]
+fn unique_immediate_checks_follow_home_order() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for q in [
+        "create table t(k int primary key)",
+        "insert into t values(1)",
+        "insert into t values(2)",
+        "update t set k=k-1",
+    ] {
+        step(&mut core, &mut s, q).unwrap();
+    }
+    assert_eq!(rows(&core, &s), [0, 1]);
+    assert_eq!(
+        step(&mut core, &mut s, "update t set k=k+1")
+            .err()
+            .unwrap()
+            .code,
+        "23505"
+    );
+    assert_eq!(rows(&core, &s), [0, 1]);
+}
+
+#[test]
+fn unique_constraint_decodes_only_at_field_boundaries() {
+    for invalid in [
+        "€;!Pk",
+        "€;!Uk",
+        "pk;!Pk",
+        "!P!Uk",
+        "!U!@1/1/1/1;k",
+        "!@1/1/1/1;€;!Uk",
+    ] {
+        assert!(tuple::fields(invalid).is_err(), "{invalid}");
+    }
+    for (kind, prefix) in [
+        (sql::Constraint::Primary, "!P"),
+        (sql::Constraint::Unique, "!U"),
+    ] {
+        let fields = [sql::Field {
+            name: "k".into(),
+            ty: sql::Type::Int4,
+        }];
+        let seq = sql::Sequence {
+            identity: Some((0, false)),
+            start: 1,
+            step: 1,
+            cache: 1,
+        };
+        let text = unique::descriptor(&fields, Some(seq), Some(kind)).unwrap();
+        assert_eq!(text, format!("!@1/1/1/1;{prefix}k"));
+        assert!(unique::constraint(&text) == Some(kind));
+        assert_eq!(tuple::fields(&text).unwrap(), fields);
+        let (decoded, restored) = sequence::decode(&text).unwrap();
+        assert_eq!(decoded, fields);
+        assert_eq!(restored.identity, seq.identity);
+    }
+}
+
+#[test]
+fn secondary_duplicate_clears_previous_statement_context() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "create table t(k int primary key)",
+        "insert into t values(1)",
+        "begin isolation level repeatable read",
+        "select k from t",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    assert!(session.repeatable && session.snapshot.is_some());
+    session.term = 7;
+    session.last_commit = Some((
+        ArchiveSource {
+            cluster: 2,
+            history: 3,
+        },
+        2,
+    ));
+    let err = step(&mut core, &mut session, "insert into t values(1)")
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "23505");
+    assert_eq!(session.status(), b'E');
+    assert!(!session.repeatable);
+    assert!(session.snapshot.is_none());
+    assert!(session.last_commit.is_none());
+    assert_eq!(session.term, 0);
+}
+
+#[test]
+fn unique_grant_round_trip_requests_only_the_bound_key() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let ddl = step(&mut core, &mut session, "create table t(k int unique)").unwrap();
+    assert!(ddl.unique_keys().is_empty());
+    let insert = sql::Query::from("insert into t values (41)").with_lock_grant();
+    let pending = core.decide(&session, insert.clone(), core.applied + 1);
+    assert!(pending.proposal.is_none());
+    let request = pending.reply.unwrap();
+    assert_eq!(request.unique_keys(), &[(0, 41)]);
+    let granted = core.decide(
+        &session,
+        insert.with_unique_grants(request),
+        core.applied + 1,
+    );
+    assert!(granted.proposal.is_some());
+    assert!(granted.reply.unwrap().unique_keys().is_empty());
+}

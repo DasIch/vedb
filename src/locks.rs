@@ -151,6 +151,57 @@ impl Locks {
         }
     }
 
+    // The core derives exact keys from bound values after row locks.
+    // Wait outside the proposal gate and rebind against the latest heap.
+    async fn execute_with_keys(
+        &mut self,
+        conn: &mut (impl AsyncRead + Unpin),
+        db: &crate::Server,
+        state: &mut Session,
+        mut query: Query,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<ResultSet, Diagnostic> {
+        loop {
+            let set = db
+                .execute_cancellable(state, query.clone(), cancel.clone())
+                .await?;
+            if set.unique_keys().is_empty() {
+                return Ok(set);
+            }
+            let (database, epoch) = state.lock_scope();
+            for &(id, value) in set.unique_keys() {
+                if let Err(e) = self
+                    .acquire(
+                        conn,
+                        Key::unique(Scope(database, epoch), id, value),
+                        Mode::Exclusive,
+                        false,
+                        state.lock_timeout(),
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    state.fail();
+                    return Err(e);
+                }
+            }
+            query = query.with_unique_grants(set);
+        }
+    }
+
+    pub async fn release_failed(
+        &mut self,
+        db: &crate::Server,
+        state: &mut Session,
+    ) -> Result<(), Diagnostic> {
+        if let Some(abort) = state.failed_rollback() {
+            // Cancellation of the statement cannot cancel its cleanup.
+            db.execute_in(state, abort).await?;
+        }
+        self.release();
+        Ok(())
+    }
+
     pub async fn execute(
         &mut self,
         conn: &mut (impl AsyncRead + Unpin),
@@ -203,7 +254,7 @@ impl Locks {
                     .execute_cancellable(state, self.resolve(check).await, cancel.clone())
                     .await
             {
-                self.release();
+                self.release_failed(db, state).await?;
                 return Err(error);
             }
             for (key, mode, nowait) in requests.into_iter().flatten() {
@@ -222,7 +273,7 @@ impl Locks {
                     .await
                 {
                     state.fail();
-                    self.release();
+                    self.release_failed(db, state).await?;
                     return Err(error);
                 }
                 query = query.with_lock_grant();
@@ -234,7 +285,7 @@ impl Locks {
             let set = match db.execute_cancellable(state, probe, cancel.clone()).await {
                 Ok(set) => set,
                 Err(error) => {
-                    self.release();
+                    self.release_failed(db, state).await?;
                     return Err(error);
                 }
             };
@@ -244,8 +295,9 @@ impl Locks {
                 if i != 0 && i % 128 == 0 {
                     tokio::task::yield_now().await;
                     if *cancel.borrow() {
-                        self.release();
-                        return Err(state.cancel_statement());
+                        let error = state.cancel_statement();
+                        self.release_failed(db, state).await?;
+                        return Err(error);
                     }
                 }
                 if let Err(error) = self
@@ -260,7 +312,7 @@ impl Locks {
                     .await
                 {
                     state.fail();
-                    self.release();
+                    self.release_failed(db, state).await?;
                     return Err(error);
                 }
             }
@@ -270,7 +322,9 @@ impl Locks {
             let mut previous = set;
             let result = loop {
                 let batch = query.clone().update_batch(previous);
-                let result = db.execute_cancellable(state, batch, cancel.clone()).await;
+                let result = self
+                    .execute_with_keys(conn, db, state, batch, cancel.clone())
+                    .await;
                 #[cfg(test)]
                 if let Ok(page) = &result
                     && let Some(hook) = &mut self.after_update_page
@@ -294,20 +348,20 @@ impl Locks {
                 // Cleanup must survive cancellation of the originating query.
                 let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
                 if let Err(error) = db.execute_in(state, end).await {
-                    self.release();
+                    self.release_failed(db, state).await?;
                     return Err(error);
                 }
             }
             if result.is_err() {
-                self.release();
+                self.release_failed(db, state).await?;
             }
             return result;
         }
-        let result = db
-            .execute_cancellable(state, self.resolve(query).await, cancel)
+        let result = self
+            .execute_with_keys(conn, db, state, self.resolve(query).await, cancel)
             .await;
         if result.is_err() {
-            self.release();
+            self.release_failed(db, state).await?;
         }
         let mut set = result?;
         if let Some(pid) = inspect {
@@ -328,7 +382,7 @@ impl Locks {
                 .snapshot(view, state, scope)
         }) {
             state.fail();
-            self.release();
+            self.release_failed(db, state).await?;
             return Err(error);
         }
         Ok(set)

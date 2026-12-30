@@ -3,6 +3,7 @@ use super::{Diagnostic, Field, Row, Scalar};
 use crate::core::Rows;
 
 pub struct ResultSet {
+    pub(crate) unique_keys: Vec<(usize, i64)>,
     pub(crate) update_count: usize,
     pub(crate) candidates: super::Candidates,
     pub fields: Vec<Field>,
@@ -19,6 +20,7 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
+            unique_keys: vec![],
             candidates: Default::default(),
             update_count: 0,
             fields: vec![],
@@ -31,6 +33,10 @@ impl ResultSet {
             tag: String::new(),
         }
     }
+    pub fn unique_keys(&self) -> &[(usize, i64)] {
+        &self.unique_keys
+    }
+
     pub fn has_update_candidates(&self) -> bool {
         !self.candidates.as_slice().is_empty()
     }

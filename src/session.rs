@@ -49,11 +49,7 @@ pub(super) async fn session(
             state.authenticated(identity.role)
         };
     }
-    let result = serve(conn, &db, &mut state, pool, locks, auth, user).await;
-    if state.status() != b'I' {
-        let _ = db.execute_in(&mut state, "ROLLBACK").await;
-    }
-    result
+    serve(conn, &db, &mut state, pool, locks, auth, user).await
 }
 
 async fn serve(
@@ -71,6 +67,22 @@ async fn serve(
     let mut extended =
         extended::Extended::new(locks::Locks::new(locks, backend.pid()).with_auth(auth));
     extended.locks.register(state, user);
+    let result = messages(conn, db, state, pool, &mut extended, backend).await;
+    // Keep listener grants until a disconnect's provisional writes are hidden.
+    if state.status() != b'I' {
+        let _ = db.execute_in(state, "ROLLBACK").await;
+    }
+    result
+}
+
+async fn messages(
+    mut conn: Connection,
+    db: &Shared,
+    state: &mut Session,
+    pool: Arc<tokio::sync::Semaphore>,
+    extended: &mut extended::Extended,
+    backend: cancel::Backend,
+) -> io::Result<()> {
     let mut ready = true;
     loop {
         if ready {
@@ -159,7 +171,11 @@ async fn serve(
             Err(extended::Failure::Io(error)) => return Err(error),
             Err(extended::Failure::Sql(error)) => {
                 state.fail();
-                extended.locks.release();
+                extended
+                    .locks
+                    .release_failed(db, state)
+                    .await
+                    .map_err(|_| io::Error::other("failed to abort writer"))?;
                 extended.cleanup(state);
                 extended.skipping = !ready;
                 let fatal = error.code == "08006";

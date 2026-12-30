@@ -180,22 +180,25 @@ impl Values {
         if self.entries.len() >= 256 && !self.entries.contains_key(&id) {
             return Err(error("54000", "too many sequences in this session"));
         }
-        let entry = Arc::make_mut(&mut self.entries).entry(id).or_default();
-        if let Some((first, last)) = entry.range {
+        // An exhausted sequence must not claim a new session slot.
+        let mut entry = self.entries.get(&id).copied().unwrap_or_default();
+        let issued = if let Some((first, last)) = entry.range {
             entry.current = Some(first);
             entry.range = if first == last {
                 None
             } else {
                 Some((first + seq.definition.step, last))
             };
-            Ok(Some(first))
+            Some(first)
         } else {
             entry.range = Some(
                 seq.reservation()
                     .ok_or_else(|| error("2200H", "sequence limit reached"))?,
             );
-            Ok(None)
-        }
+            None
+        };
+        Arc::make_mut(&mut self.entries).insert(id, entry);
+        Ok(issued)
     }
 }
 

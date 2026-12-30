@@ -288,3 +288,14 @@ throughout. Verify the [reader and storage requirements](adr/024-format-upgrades
    then create and verify a new base. Restore targets on either side of
    the switch with the new reader. After activation has applied on all
    voters, the setting can be removed on future restarts.
+
+## Unique constraints
+
+Install the upgraded recovery tools, standalone servers and all voters
+before creating a table with a primary key or unique constraint. Until
+both peers confirm support in the current term the primary returns
+`0A000` for the first such definition. No index activation is required.
+
+The last safe downgrade point is before the first constrained CREATE
+proposal, even if its transaction later aborts. Thereafter use a forward
+fix or restore an earlier verified backup and reconcile subsequent writes.

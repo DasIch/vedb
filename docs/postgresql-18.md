@@ -109,6 +109,27 @@ text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
 32 output fields and 32 KiB plus twice the SQL length in variable-width
 output per row before wire formatting. Exceeding these limits raises `54000`.
 
+## Unique constraints
+
+[Upgrade every reader](upgrades.md#unique-constraints) before creating a
+constrained table. Declare one inline constraint on the first integer
+column, for example `CREATE TABLE items (id bigint PRIMARY KEY, label text)`.
+Use `UNIQUE` to allow multiple NULLs. A primary key rejects NULL with
+`23502`. Composite keys and table-level declarations are unsupported.
+
+Both SQL protocols wait on the affected non-NULL values before writing.
+The check uses current committed rows and the transaction's own changes,
+even under REPEATABLE READ. A conflicting commit returns `23505`. A
+rollback lets the waiter retry. The synchronous embedded API returns
+`55P03` on a conflicting provisional key. See the [PostgreSQL 18
+comparison](../tests/diff_unique.py).
+
+Each distinct old or new non-NULL key counts against the transaction's
+128 lock entries. Exceeding the limit returns `53200`. Each batch checks
+at most 65,536 index partitions across its keys and rechecks at most
+4,096 candidate homes, including heap fallback. A larger check returns
+`54000` before proposing the batch.
+
 ## Row updates
 
 Check the [upgrade boundary](upgrades.md#row-updates) first.
@@ -127,7 +148,7 @@ UPDATE scans at most 64 home pages and 4,096 slots, including aborted
 inserts. Exceeding either bound returns `54000` before writing. The SQL
 listener can update all matching rows in that scan. It records exact row
 locks in one bitmap per home page. A transaction can hold up to 128
-entries across these bitmaps, relation locks and name reservations.
+entries across these bitmaps, relation locks, key locks and name reservations.
 
 Each redo batch holds up to 64 rows on a new 4 KiB page. A multi-page
 update has one transaction outcome and one command tag. Synchronous
@@ -239,8 +260,9 @@ SELECT * FROM numbers;
 
 Plain `BEGIN` and `BEGIN ISOLATION LEVEL READ UNCOMMITTED` use the same isolation level. Each statement sees earlier
 inserts, updates and deletes in its transaction and other sessions' commits as of statement
-start. Use `COMMIT` to keep changes. After an error, use `ROLLBACK` before
-continuing. Disconnecting rolls back open work. VEDB retains aborted rows
+start. Use `COMMIT` to keep changes. When a statement fails, the listener
+aborts provisional writes before releasing locks. The transaction block
+remains failed until you end it. Use `ROLLBACK` before continuing. Disconnecting rolls back open work. VEDB retains aborted rows
 and transaction metadata. If the connection drops during a commit,
 [check the outcome before retrying](cluster.md#failover).
 
