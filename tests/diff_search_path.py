@@ -107,14 +107,18 @@ def transactional(target):
     with session(target) as writer, session(target) as reader:
         for conn in (writer, reader):
             assert observe(conn, "set search_path = fresh, west") == ((), [])
+        # A diagnostic aborts the writer transaction. Keep this probe
+        # separate from both ordinary DDL outcomes below.
+        for sql in ("begin", "create schema fresh"):
+            assert observe(writer, sql) == ((), [])
+        assert observe(writer, "select fresh.abs(1)") == (b"42883", b"8")
+        assert observe(writer, "rollback") == ((), [])
         for outcome in ("rollback", "commit"):
             for sql in ("begin", "create schema fresh", "create table t(v int)",
                         "insert into t values(42)"):
                 assert observe(writer, sql) == ((), []), sql
             assert observe(writer, "select v from t") == ((23,), [(b"42",)])
             assert observe(reader, "select v from t") == ((23,), [(b"1",)])
-            if outcome == "rollback":
-                assert observe(writer, "select fresh.abs(1)") == (b"42883", b"8")
             qualified_names(reader, "fresh", False)
             assert observe(writer, outcome) == ((), [])
             qualified_names(reader, "fresh", outcome == "commit")
