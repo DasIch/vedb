@@ -171,7 +171,16 @@ impl ResultSet {
                             Ok((n != 0).then_some(n))
                         }
                     }
-                    Rows::Scan(scan) => scan.pull_page(dest),
+                    Rows::Scan(scan) => {
+                        #[cfg(test)]
+                        let before = scan.position();
+                        let result = scan.pull_page(dest);
+                        #[cfg(test)]
+                        if let Ok(None) = result {
+                            assert!(scan.position() > before, "scan yielded without advancing");
+                        }
+                        result
+                    }
                     Rows::Join(join) => join.pull(dest),
                     _ => unreachable!(),
                 };

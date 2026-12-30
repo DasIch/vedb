@@ -172,7 +172,15 @@ impl Join {
             return Ok(Some(1));
         }
         let next = order[self.depth];
-        let Some(n) = self.scans[next].pull_page(&mut buffer[..1])? else {
+        let scan = &mut self.scans[next];
+        #[cfg(test)]
+        let before = scan.position();
+        let Some(n) = scan.pull_page(&mut buffer[..1])? else {
+            #[cfg(test)]
+            assert!(
+                scan.position() > before,
+                "join scan yielded without advancing"
+            );
             return Ok(None);
         };
         if n == 0 {
