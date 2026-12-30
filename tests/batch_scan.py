@@ -4,6 +4,8 @@ Run from the root with Cargo's default target and no concurrent builds. For
 constrained runs put this command in a cgroup with cpu.max and io.max set
 for the temporary directory's device. Both servers inherit the same limits.
 Set VEDB_HEAP_BYTES to vary cache pressure. Repeat without limits as a control.
+The in-memory and spilling cases have identical hot keys and NULLs. Both
+check a guarded projection and an ordered LIMIT before timing reports.
 The benchmark reports observations, never a timing threshold.
 """
 from collections import Counter
@@ -25,14 +27,18 @@ from sessions import session
 
 ROWS = 1024
 GROUP = b"select k,count(*),count(v) from t where v > 1 or k is null group by k"
+ORDERED = GROUP + b" order by k nulls last limit 10"
 
 
-def populate(conn):
+def populate(conn, spill):
     command(conn, "create table t(k int,v int)")
     for i in range(ROWS):
         if i % 128 == 0:
             command(conn, "begin")
-        k = "null" if i % 19 == 0 else (i % 41 if i % 4 == 0 else 1)
+        # Leave two thirds of non-NULL inputs on the same hot key.
+        # Spread the remainder beyond the 128-key group directory on demand.
+        cold = 2 + (i // 3 if spill else (i // 3) % 41)
+        k = "null" if i % 19 == 0 else (cold if i % 3 == 0 else 1)
         v = "null" if i % 7 == 0 else i % 5
         command(conn, f"insert into t values({k},{v})")
         if i % 128 == 127:
@@ -46,9 +52,9 @@ def unordered(conn, sql):
     return metadata, Counter(map(tuple, rows))
 
 
-def first_row(conn):
+def first_row(conn, sql):
     start = perf_counter_ns()
-    conn.send_query(GROUP)
+    conn.send_query(sql)
     conn.set_single_row_mode()
     result = conn.get_result()
     elapsed = perf_counter_ns() - start
@@ -99,19 +105,24 @@ def mixed(reader, writer, groups):
     return sorted(writes)[98], reports_done
 
 
-def benchmark(mode):
+def benchmark(mode, spill):
     with servers() as targets, session(targets[0]) as pg, session(targets[1]) as db:
         process, = [p for p in psutil.Process().children() if p.name() == "vedb"]
         assert pg.server_version // 10000 == 18
-        populate(pg)
-        populate(db)
+        populate(pg, spill)
+        populate(db, spill)
         for sql in (b"select v is null as missing,k,v from t where v > 1 or k is null",
                     b"select k,10/(v-1) as ratio from t where v <> 1"):
             assert unordered(db, sql) == unordered(pg, sql), sql
         expected = unordered(pg, GROUP)
         assert unordered(db, GROUP) == expected
         groups = sum(expected[1].values())
-        first = median(first_row(db) for _ in range(9))
+        assert (groups > 128) == spill, groups
+        ordered = pg.exec_(ORDERED)
+        assert ordered.ntuples == 10, ordered.error_message
+        assert observe(db.exec_(ORDERED)) == observe(ordered)
+        ordered_first = median(first_row(db, ORDERED) for _ in range(9))
+        first = median(first_row(db, GROUP) for _ in range(9))
         # Sample server RSS between reports. CPU includes the server's
         # background work but excludes client CPU and the mixed phase.
         rss = []
@@ -125,7 +136,8 @@ def benchmark(mode):
         used = cpu(process) - before
         with session(targets[1]) as writer:
             p99, completed = mixed(db, writer, groups)
-        print(mode, f"rows_s={ROWS*40*1e9/elapsed:.0f} cpu_ns_row={used*1e9/(ROWS*40):.0f}",
+        print(mode, f"groups={groups} ordered_limit_first_us={ordered_first/1000:.1f}",
+              f"rows_s={ROWS*40*1e9/elapsed:.0f} cpu_ns_row={used*1e9/(ROWS*40):.0f}",
               f"first_us={first/1000:.1f} sampled_max_rss_bytes={max(rss)}",
               f"update_p99_us={p99/1000:.1f} concurrent_reports={completed}")
 
@@ -134,7 +146,9 @@ if __name__ == "__main__":
     try:
         subprocess.run(["cargo", "build", "--locked", "--features", "scan-bench"],
                        env=dict(os.environ, VEDB_SCAN_BENCH="scalar"), check=True)
-        benchmark("scalar")
+        for spill in (False, True):
+            benchmark("scalar", spill)
     finally:
         subprocess.run(["cargo", "build", "--locked"], check=True)
-    benchmark("batch")
+    for spill in (False, True):
+        benchmark("batch", spill)
