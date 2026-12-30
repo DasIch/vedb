@@ -1101,3 +1101,27 @@ pub(crate) fn insert(
     }
     Ok((row, generate))
 }
+
+#[test]
+fn update_projection_accepts_exact_inline_budget() {
+    let sql = "update t set v=v";
+    let Statement::Update(_, update) = super::parse(sql).unwrap().statement else {
+        panic!("expected update");
+    };
+    let fields = [Field {
+        name: "v".into(),
+        ty: Type::Text,
+    }];
+    let (mut plan, _) = update
+        .bind(
+            BindContext::new(&Query::from(sql), &|_| false),
+            &fields,
+            None,
+            None,
+        )
+        .unwrap();
+    let budget = 32_768 + sql.len() * 2;
+    let row = |size| vec![Scalar::Text("x".repeat(size))];
+    assert_eq!(plan.project(&row(budget)).unwrap(), Some(row(budget)));
+    assert_eq!(plan.project(&row(budget + 1)).unwrap_err().code, "54000");
+}

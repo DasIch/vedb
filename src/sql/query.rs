@@ -277,3 +277,9 @@ impl Query {
         }
     }
 }
+
+#[test]
+fn only_locking_table_scans_retain_a_home_snapshot() {
+    assert!(!Query::from("select * from t").retains_snapshot());
+    assert!(Query::from("select * from t for key share").retains_snapshot());
+}

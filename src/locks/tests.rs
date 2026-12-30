@@ -850,6 +850,8 @@ fn row_modes_preserve_the_strongest_grant_and_queue_conflicts() {
     assert_eq!(graph.acquire(c, &row, share), Waiting);
     assert_eq!(graph.acquire(a, &row, update), Granted);
     assert_eq!(graph.acquire(a, &row, delete), Granted);
+    // A later non-key write must not downgrade an exclusive grant.
+    assert_eq!(graph.acquire(a, &row, update), Granted);
     assert_eq!(graph.blockers(scope, c), [a, b].into());
     assert!(graph.release(a));
     assert_eq!(graph.acquire(b, &row, delete), Granted);
