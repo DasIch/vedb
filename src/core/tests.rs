@@ -3133,6 +3133,30 @@ fn qualified_cast_names_select_catalog_overloads() {
 }
 
 #[test]
+fn quoted_catalog_calls_preserve_case_and_labels() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let result = step(
+        &mut core,
+        &mut session,
+        r#"select "pg_catalog"."abs"(2::"pg_catalog"."int2")::"int8", "round"(1.25, 1)"#,
+    )
+    .unwrap();
+    assert_eq!(result.fields[0].name, "abs");
+    assert_eq!(result.fields[0].ty, sql::Type::Int8);
+    assert_eq!(result.fields[1].name, "round");
+    assert_eq!(result.fields[1].ty, sql::Type::Numeric);
+    for (sql, code) in [
+        (r#"select "ABS"(1)"#, "42883"),
+        (r#"select 1::"INT2""#, "42704"),
+        (r#"select 1::"public"."int2""#, "42704"),
+        (r#"select "generate_series"(null,null)"#, "42725"),
+    ] {
+        assert_eq!(step(&mut core, &mut session, sql).err().unwrap().code, code);
+    }
+}
+
+#[test]
 fn schema_numeric_overloads_respect_types_nulls_and_ambiguity() {
     let mut core = Core::default();
     let mut session = Session::default();

@@ -536,7 +536,8 @@ the product of the input sizes. No output order is guaranteed.
 
 ## SQL schemas and search paths
 
-After the [schema upgrade](upgrades.md#sql-schemas), use unquoted names.
+After the [schema upgrade](upgrades.md#sql-schemas), use unquoted names for
+user schemas and tables.
 
 ```sql
 CREATE SCHEMA east;
@@ -556,4 +557,7 @@ table lock key. System views retain precedence for unqualified names.
 
 The [PG18 comparison](../tests/diff_search_path.py) covers integer and
 numeric `abs`, two-argument `round` and ambiguous `generate_series` calls.
+You can quote built-in function and cast type names, as in
+`SELECT "pg_catalog"."abs"(v::"int2") FROM t`. Quoted names must match the
+catalog spelling exactly. For example, use `"int4"` or unquoted `integer`.
 Executing set-returning functions remains unsupported.
