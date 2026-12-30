@@ -19,6 +19,12 @@ pub(super) struct Plan {
 }
 
 impl Graph {
+    // When sorting is free, prefixes with the same subset have identical
+    // continuation costs regardless of their first input.
+    fn useful_order(&self) -> Option<usize> {
+        self.ordered.filter(|_| self.sort_cost > 0)
+    }
+
     fn extend(&self, prefix: &Plan, input: usize) -> Option<Plan> {
         let bit = 1u64 << input;
         if prefix.mask & bit != 0 || (prefix.mask != 0 && self.adjacent[input] & prefix.mask == 0) {
@@ -49,7 +55,7 @@ impl Graph {
             return (None, 0);
         }
         let subsets = (1u128 << n) - 1;
-        let extra = if self.ordered.is_some() {
+        let extra = if self.useful_order().is_some() {
             (1u128 << (n - 1)).saturating_sub(2)
         } else {
             0
@@ -65,6 +71,8 @@ impl Graph {
 
     // None selects dynamic programming. Width one is greedy.
     fn search(&self, width: Option<usize>, budget: usize) -> (Option<Plan>, usize) {
+        let useful_order = self.useful_order();
+        let is_ordered = |plan: &Plan| Some(plan.order[0]) == useful_order;
         let mut frontier = vec![empty()];
         let mut expanded = 0;
         for _ in 0..self.adjacent.len() {
@@ -76,7 +84,7 @@ impl Graph {
                     }
                     expanded += 1;
                     if let Some(candidate) = self.extend(&plan, input) {
-                        let ordered = candidate.order.first().copied() == self.ordered;
+                        let ordered = is_ordered(&candidate);
                         let entry = next
                             .entry((candidate.mask, ordered))
                             .or_insert_with(|| candidate.clone());
@@ -93,9 +101,8 @@ impl Graph {
                 // ordered prefix alive until then, without widening the
                 // beam or changing the width-one greedy baseline.
                 if limit > 1
-                    && self.sort_cost > 0
-                    && let Some(first) = self.ordered
-                    && let Some(index) = frontier.iter().position(|p| p.order[0] == first)
+                    && useful_order.is_some()
+                    && let Some(index) = frontier.iter().position(is_ordered)
                     && index >= limit
                 {
                     frontier.swap(limit - 1, index);
@@ -288,4 +295,28 @@ fn free_sort_does_not_displace_a_cheaper_beam_prefix() {
     let (plan, attempts) = graph.plan(15);
     assert_eq!(attempts, 15);
     assert_eq!(plan.unwrap().order, [1, 2, 0]);
+}
+
+#[test]
+fn free_sort_does_not_consume_an_extra_state_per_subset() {
+    let mut graph = Graph {
+        adjacent: vec![14, 13, 11, 7],
+        scan_cost: vec![10, 4, 5, 6],
+        rows: vec![1; 16],
+        ordered: None,
+        sort_cost: 0,
+    };
+    // 60 attempts cover all proper subsets on four inputs.
+    for budget in 16..=60 {
+        graph.ordered = None;
+        let baseline = graph.plan(budget);
+        for first in 0..4 {
+            graph.ordered = Some(first);
+            assert_eq!(
+                graph.plan(budget),
+                baseline,
+                "budget={budget} first={first}"
+            );
+        }
+    }
 }
