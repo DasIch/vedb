@@ -820,3 +820,24 @@ async fn unique_key_waits_follow_transaction_outcome() {
     .await
     .unwrap();
 }
+
+#[test]
+fn savepoint_rewinds_child_grants_and_cancels_only_its_wait() {
+    use Outcome::{Granted, Waiting};
+    let mut graph = Graph::default();
+    let scope = Scope(DatabaseId::default(), None);
+    let (a, b, c) = (Owner(1), Owner(2), Owner(3));
+    let parent = Key::unique(scope, 1, 7);
+    let child = Key::row(scope, 1, 2);
+    let busy = Key::unique(scope, 1, 8);
+    assert_eq!(graph.acquire(a, &parent, Mode::Exclusive), Granted);
+    let saved = graph.grants(a);
+    assert_eq!(graph.acquire(a, &child, Mode::Exclusive), Granted);
+    assert_eq!(graph.acquire(b, &busy, Mode::Exclusive), Granted);
+    assert_eq!(graph.acquire(a, &busy, Mode::Exclusive), Waiting);
+    assert_eq!(graph.acquire(c, &parent, Mode::Exclusive), Waiting);
+    graph.rewind(a, saved);
+    assert!(graph.blockers(scope, a).is_empty());
+    assert_eq!(graph.blockers(scope, c), [a].into());
+    assert_eq!(graph.acquire(b, &child, Mode::Exclusive), Granted);
+}

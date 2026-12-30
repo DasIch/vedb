@@ -348,6 +348,8 @@ fn savepoint_fences_incompatible_peers_before_first_marker() {
     });
     let append = primary.advertise(msg);
     assert_eq!(format::magic(&append), b"VEDJ");
+    // Marker records use the ordered catalog stream even in an empty database.
+    assert_eq!(append.get_unknown_fields().get(1001).unwrap().varint, [3]);
     let mut bytes = vec![];
     write_frame(&mut bytes, &append, 19).unwrap();
     assert!(read_frame(&bytes[..], 19).is_ok());
