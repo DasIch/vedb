@@ -391,6 +391,16 @@ scans with no guaranteed ordering. The Rust permutation tests cover synthetic
 ordering requirements. When a sort would cost extra, beams of width two
 or greater retain a slot for the cheapest ordered prefix if one exists.
 
+The standalone probes also replay the skew case with a hypothetical
+ordered scan on the largest leaf. Charge one cost unit more for the
+final sort than the difference between the cheapest ordered and
+unrestricted plans, found by enumerating every connected permutation.
+The beam, default and exact strategies must pick the ordered winner.
+Greedy drops it at the first step. Both probes must agree on the plan
+and stay within budget. The exact budget includes the additional
+ordered states. These lines start with `ordered` and measure search
+only. The table below describes the server's unordered scans.
+
 The skew case uses the first N sizes from `[10, 37, 23, 34, 34, 34, 34, 34]`.
 After scanning 10 and 23 rows, choosing 37 next gives a smaller estimated
 prefix than choosing 34 because the estimator rounds in FROM order.

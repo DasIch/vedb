@@ -88,8 +88,8 @@ fn main() {
         adjacent,
         scan_cost,
         rows: numbers(),
-        ordered: None,
-        sort_cost: 0,
+        ordered: args.next().map(|s| s.parse().unwrap()),
+        sort_cost: args.next().map_or(0, |s| s.parse().unwrap()),
     };
     let (plan, attempts) = graph.plan(budget);
     let value = measure(|| {
