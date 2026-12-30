@@ -7,7 +7,11 @@ import subprocess
 import sys
 import time
 
+import pytest
 from psycopg import pq
+
+from serializable import Primary
+from ssi_watchdog import supervised
 from deploy.kubernetes import routes
 from servers import servers
 
@@ -94,6 +98,8 @@ def exercise():
     followers = [n for n in NAMES if n != leader]
     assert wait(ready) == leader
     replica = connect(followers[0], REPLICA)
+    error = replica.exec_(b"begin isolation level serializable")
+    assert error.error_field(pq.DiagnosticField.SQLSTATE) == b"0A000"
     assert replica.exec_(b"begin isolation level repeatable read").command_status == b"BEGIN"
     for name in followers:
         Path("pause-" + name).touch()
@@ -111,11 +117,24 @@ def exercise():
     pinned = replica.exec_(b"select * from t")
     assert pinned.status == pq.ExecStatus.TUPLES_OK and pinned.ntuples == 0
 
+    # Reserve an outcome without sending COMMIT to the old leader.
+    epoch = Primary()
+    approved = epoch.begin()
+    writer = connect(leader, PRIMARY)
+    assert writer.exec_(b"begin isolation level repeatable read").command_status == b"BEGIN"
+    assert writer.exec_(b"insert into t values (99)").command_status == b"INSERT 0 1"
+    approved.writes.add("t", (99, 99))
+    assert epoch.reserve(approved) == b"COMMIT"
+
     # Leave the old selector results in place through a planned transfer.
     target = followers[0]
     subprocess.run([BINARY, "transfer-leadership", f"member-{NAMES.index(leader)+1}",
                     str(NAMES.index(target)+1)], timeout=8, check=True)
     wait(lambda: check(target, PRIMARY))
+    epoch.lose_leadership()
+    with pytest.raises(ConnectionError):
+        epoch.publish(approved, lambda: pytest.fail("stale approval"))
+    writer.finish()
     assert old.exec_(b"select * from t").status == pq.ExecStatus.FATAL_ERROR
     assert connect(leader, PRIMARY).status == pq.ConnStatus.BAD
     assert connect(target, REPLICA).status == pq.ConnStatus.BAD
@@ -137,7 +156,12 @@ def exercise():
             conn.finish()
 
 
-def test_routes(tmp_path, monkeypatch):
+def test_routes(request, tmp_path, monkeypatch):
+    if not supervised(request):
+        run_cluster(tmp_path, monkeypatch, exercise)
+
+
+def run_cluster(tmp_path, monkeypatch, workload):
     global ports, voters, pods
     verifier = credentials()
     monkeypatch.chdir(tmp_path)
@@ -156,6 +180,6 @@ def test_routes(tmp_path, monkeypatch):
                  for name in NAMES for port in (PRIMARY, REPLICA, 5600)}
     voters, pods = [], {}
     try:
-        exercise()
+        workload()
     finally:
         stop()

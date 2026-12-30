@@ -14,6 +14,8 @@ classDiagram
     Portal --> ForegroundMemoryPool : reserves workspace from
     Portal --> SpillDiskPool : reserves temporary files from
     NodeMemoryBudget --> ForegroundMemoryPool : caps
+    Transaction --> PredicateMarker : records prototype reads with
+    PredicateMarker --> Relation : covers keys in
     Transaction --> Snapshot : reads through
     Transaction --> "0..1" Writer : writes as
     Database --> Catalog : scopes
@@ -60,6 +62,7 @@ classDiagram
 | Portal | A prepared statement bound to parameter values and result formats. Execution can pause and resume here. |
 | Transaction | Unit of SQL work that commits or rolls back together. An explicit transaction can remain open in a failed state. |
 | Writer | Identity assigned to group an open transaction's provisional writes. A read-only transaction needs none. |
+| Predicate marker | In the [SERIALIZABLE prototype](testing.md#serializable-prototype), a retained read footprint covering a key range, a whole relation or all relations. It covers absent keys and survives changes to physical homes. |
 | Snapshot | A local view that bounds which versions a reader can see. Read Committed refreshes the view per statement. Repeatable Read can retain it across statements. |
 
 See [session state](../src/core/session.rs), [extended queries](../src/extended.rs)
