@@ -113,7 +113,11 @@ impl Heap {
             if self.tables[&table].len() > MAX_PAGES {
                 return Err(limit());
             }
-            let pending = |writer: &u64| Some(*writer) != owner && self.open.contains(writer);
+            let pending = |segment: &u64| {
+                self.markers
+                    .owner(*segment)
+                    .is_some_and(|writer| Some(writer) != owner && self.open.contains(&writer))
+            };
             for &id in &self.tables[&table] {
                 let n = count(&*self.pages.pin(table.0, id, true).map_err(storage_error)?);
                 remaining = remaining.checked_sub(n).ok_or_else(limit)?;

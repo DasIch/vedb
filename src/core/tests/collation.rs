@@ -287,3 +287,46 @@ fn collation_rejects_malformed_maintenance_and_catalog_redo() {
         .is_err()
     );
 }
+
+#[test]
+fn collation_pending_tracks_live_savepoint_segments() {
+    for change in [
+        "insert into t values('b')",
+        "update t set k='b'",
+        "alter table t rename to u",
+    ] {
+        let mut c = Core::default();
+        let mut writer = Session::default();
+        let mut other = Session::default();
+        for q in [
+            CREATE,
+            "insert into t values('a')",
+            "begin",
+            "savepoint outer_s",
+            "savepoint inner_s",
+            change,
+        ] {
+            step(&mut c, &mut writer, q).unwrap();
+        }
+        if !change.starts_with("alter") {
+            range(&mut c, &mut writer, "k='b'", true, &["b"]);
+            assert_eq!(
+                step(&mut c, &mut other, "insert into t values('b')")
+                    .err()
+                    .unwrap()
+                    .code,
+                "55P03"
+            );
+        }
+        assert_eq!(
+            step(&mut c, &mut other, UPGRADE).err().unwrap().code,
+            "55P03"
+        );
+        step(&mut c, &mut writer, "rollback to outer_s").unwrap();
+        step(&mut c, &mut other, "insert into t values('b')").unwrap();
+        step(&mut c, &mut other, UPGRADE).unwrap();
+        step(&mut c, &mut writer, "commit").unwrap();
+        step(&mut c, &mut other, VALIDATE).unwrap();
+        range(&mut c, &mut other, "k='B'", true, &["b"]);
+    }
+}

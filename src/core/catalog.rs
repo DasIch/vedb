@@ -166,7 +166,11 @@ impl Heap {
                     .iter()
                     .rev()
                     .take_while(|v| !self.visible_version(v.writer, None))
-                    .any(|v| v.writer.is_some_and(|w| self.open.contains(&w)))
+                    .any(|v| {
+                        v.writer
+                            .and_then(|segment| self.markers.owner(segment))
+                            .is_some_and(|w| self.open.contains(&w))
+                    })
             })
     }
 
