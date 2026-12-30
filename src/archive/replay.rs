@@ -127,6 +127,21 @@ pub(super) fn replay_staged(
         };
         let entry = archive.verify(index, &bytes).map_err(checked)?;
         let redo = entry_redo(&entry)?;
+        if let Some(budget) = &mut staging {
+            // Activation materializes the existing partitions in the next
+            // backup. Later writes grow only the affected leaves and masks.
+            let extra = if redo == crate::core::redo::ACTIVATE_INDEX {
+                core.index_size()
+            } else if core.index_active {
+                Core::MAX_INDEX_GROWTH
+            } else {
+                0
+            };
+            budget.reserve(
+                core.checkpoint_size() + Core::MAX_CHECKPOINT_GROWTH + extra,
+                bytes.len() as u64,
+            )?;
+        }
         if !core
             .apply_through(index, redo, limit)
             .map_err(io::Error::other)
@@ -448,8 +463,19 @@ fn secondary_relocation_from_base_or_redo() {
         let data = redo::stamp(decision.proposal.unwrap(), core.commit_floor(), 10, false);
         core.apply_committed(index, &data).unwrap();
     });
-    let base = core.applied;
-    base::publish_base(&archive, base, &core.checkpoint(16384).unwrap()).unwrap();
+    let legacy = core.applied;
+    base::publish_base(&archive, legacy, &core.checkpoint(16384).unwrap()).unwrap();
+    let base = legacy + 1;
+    core.apply_committed(base, redo::ACTIVATE_INDEX).unwrap();
+    let activation = archive
+        .seal(&Entry {
+            index: base,
+            term: 1,
+            data: redo::ACTIVATE_INDEX.to_vec().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    archive.request(base, Some(&activation)).unwrap();
     // Publish the second base with the writer still open. The change commits
     // at time 30 and the short commit at 40 establishes coverage beyond it.
     for sql in [
@@ -477,14 +503,17 @@ fn secondary_relocation_from_base_or_redo() {
             .unwrap();
         archive.request(index, Some(&bytes)).unwrap();
         if index == base + 1 {
-            base::publish_base(&archive, index, &core.checkpoint(16384).unwrap()).unwrap();
+            let image = core.checkpoint(16384).unwrap();
+            assert!(image.starts_with(b"VSI1"));
+            base::publish_base(&archive, index, &image).unwrap();
         }
     }
-    for start in [base, base + 1] {
+    for start in [legacy, base + 1] {
         for target in [29, 30] {
             let (mut restored, position) =
                 replay_to(&archive, archive.load(start).unwrap(), Cut::Time(target)).unwrap();
             assert_eq!(position, base + if target == 30 { 2 } else { 1 });
+            assert!(restored.index_active);
             restored.abort_open();
             check(
                 |sql| {

@@ -33,17 +33,39 @@ impl Core {
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
         4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
 
+    // One new partition header or up to 64 updates to separate homes.
+    // Charge a full overflow interval and slot mask for each changed home.
+    pub(crate) const MAX_INDEX_GROWTH: u64 =
+        (12 + update::MAX_ROWS * (16 + (SIZE - HEADER) / 3)) as u64;
+
+    fn image_size(&self, heap: &Heap) -> usize {
+        encoded_size(heap)
+            + usize::from(self.activated) * 4
+            + if self.index_active {
+                heap.secondary.size()
+            } else {
+                0
+            }
+    }
+
     pub(crate) fn checkpoint_size(&self) -> u64 {
-        encoded_size(&self.heap.lock().unwrap()) as u64 + u64::from(self.activated) * 4
+        self.image_size(&self.heap.lock().unwrap()) as u64
+    }
+
+    pub(crate) fn index_size(&self) -> u64 {
+        self.heap.lock().unwrap().secondary.size() as u64
     }
 
     pub(crate) fn checkpoint(&self, budget: u64) -> io::Result<Vec<u8>> {
         let mut heap = self.heap.lock().unwrap();
-        let size = encoded_size(&heap) + usize::from(self.activated) * 4;
+        let size = self.image_size(&heap);
         if size as u64 > budget {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
+        if self.index_active {
+            heap.secondary.write(&mut bytes);
+        }
         if !heap.updates.batches.is_empty() {
             bytes.extend(b"VECU");
         }
@@ -112,6 +134,14 @@ impl Core {
         frames: buffer::Pages,
     ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
+        let index_active = bytes.starts_with(b"VSI1");
+        let mut bytes = bytes;
+        let secondary = if let Some(rest) = bytes.strip_prefix(b"VSI1") {
+            bytes = rest;
+            secondary::Secondary::read(&mut bytes).map_err(io::Error::other)?
+        } else {
+            secondary::Secondary::default()
+        };
         let update_active = bytes.starts_with(b"VECU");
         let bytes = bytes.strip_prefix(b"VECU").unwrap_or(bytes);
         let (mut sequences, bytes) = if let Some(mut input) = bytes.strip_prefix(b"VES1") {
@@ -153,6 +183,7 @@ impl Core {
         let outcomes = word(&mut input)?;
         let mut heap = Heap {
             pages: frames,
+            secondary,
             ..Heap::default()
         };
         let mut numeric_active = false;
@@ -165,7 +196,12 @@ impl Core {
                 .split_at_checked(redo::checkpoint_record_size(input))
                 .ok_or_else(invalid)?;
             input = rest;
-            let command = redo::decode(image).map_err(io::Error::other)?;
+            let command = redo::decode_inner(image).map_err(io::Error::other)?;
+            let source = if index_active {
+                secondary::Source::Checkpoint
+            } else {
+                secondary::Source::Derived
+            };
             numeric_active |= command.numeric();
             temporal_active |= command.temporal();
             typed_active |= command.typed();
@@ -178,9 +214,9 @@ impl Core {
                 heap.apply_update(
                     lsn,
                     db,
-                    id,
-                    page,
+                    (id, page),
                     update::Batch { writer, homes },
+                    source,
                     catalog::Apply::Restore,
                 )
                 .map_err(io::Error::other)?;
@@ -194,8 +230,12 @@ impl Core {
             if id != expected || !(1..=position).contains(&lsn) {
                 return Err(invalid());
             }
-            heap.apply(lsn, command, false).map_err(io::Error::other)?;
+            heap.apply(lsn, command, false, source)
+                .map_err(io::Error::other)?;
             databases.push(db);
+        }
+        if !heap.secondary.valid_homes(&heap) {
+            return Err(invalid());
         }
         for _ in 0..outcomes {
             let writer = word(&mut input)?;
@@ -305,6 +345,7 @@ impl Core {
         Ok(Self {
             applied: position,
             activated,
+            index_active,
             namespace_active,
             access_active,
             catalog_active: !heap.catalog.records.is_empty(),

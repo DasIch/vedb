@@ -23,7 +23,7 @@ const IMAGE: u64 = 36;
 const WAL: u64 = 256;
 
 impl Staging {
-    fn reserve(&mut self, image: u64, wal: u64) -> io::Result<()> {
+    pub(super) fn reserve(&mut self, image: u64, wal: u64) -> io::Result<()> {
         let need = u128::from(SCRATCH)
             + u128::from(image) * u128::from(IMAGE)
             + u128::from(wal) * u128::from(WAL);

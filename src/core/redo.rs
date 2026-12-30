@@ -167,6 +167,34 @@ impl Command<'_> {
     }
 }
 
+const INDEXED: u8 = 5;
+pub(crate) const ACTIVATE_INDEX: &[u8] = &[VERSION, 30, 3];
+
+pub(super) fn indexed(data: Vec<u8>, leaf: super::secondary::Leaf) -> Vec<u8> {
+    let mut bytes = vec![INDEXED];
+    leaf.write(&mut bytes);
+    bytes.extend(data);
+    bytes
+}
+
+pub(super) fn unwrap_index(
+    mut data: &[u8],
+) -> Result<(Option<super::secondary::Leaf>, &[u8]), InvalidRedo> {
+    if let Some(rest) = data.strip_prefix(&[INDEXED]) {
+        data = rest;
+        let leaf = super::secondary::Leaf::read(&mut data)?;
+        if !matches!(
+            data,
+            [VERSION, AUTO | PROVISIONAL | UPDATE | PENDING_UPDATE, ..]
+        ) {
+            return Err("invalid secondary index command");
+        }
+        Ok((Some(leaf), data))
+    } else {
+        Ok((None, data))
+    }
+}
+
 const TIMED: u8 = 2;
 const FENCE: u8 = 3;
 pub(super) const CHECKED: u8 = 4;
@@ -199,12 +227,22 @@ pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64, activated: bool) -> Vec
     }
 }
 
-pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
+pub(super) struct Envelope<'a> {
+    pub time: Option<u64>,
+    pub leaf: Option<super::secondary::Leaf>,
+    pub inner: &'a [u8],
+}
+
+pub(super) fn split(data: &[u8]) -> Result<Envelope<'_>, InvalidRedo> {
     if let [FENCE, body @ ..] = data {
         if body.len() != 8 || matches!(word(body), 0 | u64::MAX) {
             return Err("invalid time fence");
         }
-        return Ok((Some(word(body)), &[]));
+        return Ok(Envelope {
+            time: Some(word(body)),
+            leaf: None,
+            inner: &[],
+        });
     }
     if let [tag @ (TIMED | CHECKED), body @ ..] = data {
         let (time, inner) = body.split_at_checked(8).ok_or("short commit time")?;
@@ -217,6 +255,7 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         } else {
             inner
         };
+        let (leaf, inner) = unwrap_index(inner)?;
         if word(time) == 0
             || !matches!(
                 inner,
@@ -229,9 +268,18 @@ pub(super) fn split(data: &[u8]) -> Result<(Option<u64>, &[u8]), InvalidRedo> {
         {
             return Err("invalid timed commit");
         }
-        return Ok((Some(word(time)), inner));
+        return Ok(Envelope {
+            time: Some(word(time)),
+            leaf,
+            inner,
+        });
     }
-    Ok((None, data))
+    let (leaf, inner) = unwrap_index(data)?;
+    Ok(Envelope {
+        time: None,
+        leaf,
+        inner,
+    })
 }
 
 pub(super) fn checkpoint_record_size(data: &[u8]) -> usize {
@@ -247,12 +295,12 @@ pub(super) fn checkpoint_record_size(data: &[u8]) -> usize {
 }
 
 pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
-    decode_inner(split(data)?.1)
+    decode_inner(split(data)?.inner)
 }
 
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
-        [] | ACTIVATE => Ok(Command::Noop),
+        [] | ACTIVATE | ACTIVATE_INDEX => Ok(Command::Noop),
         [VERSION, DATABASE, body @ ..] => {
             Ok(Command::Database(super::namespace::Change::decode(body)?))
         }
@@ -361,5 +409,11 @@ pub(crate) fn upgrade(data: &[u8]) -> Result<Vec<u8>, InvalidRedo> {
 }
 
 pub(crate) fn reserved(bytes: &[u8]) -> bool {
-    matches!(split(bytes), Ok((_, [VERSION, RESERVE, ..])))
+    matches!(
+        split(bytes),
+        Ok(Envelope {
+            inner: [VERSION, RESERVE, ..],
+            ..
+        })
+    )
 }

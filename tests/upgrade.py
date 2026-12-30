@@ -41,7 +41,9 @@ with tempfile.TemporaryDirectory() as root:
             env.update(VEDB_PEERS=",".join(ports[3:]), VEDB_TRANSFER="1",
                        VEDB_BOOTSTRAP=str(int(bootstrap)), VEDB_CLUSTER_ID="57",
                        VEDB_NODE_ID=str(i + 1))
-            if binary == current and ved1 not in ("--typed", "--update", "--numeric", "--temporal", "--sequence"):
+            if binary == current and ved1 == "--index":
+                env["VEDB_ACTIVATE_INDEX_READER"] = current
+            elif binary == current and ved1 not in ("--typed", "--update", "--numeric", "--temporal", "--sequence"):
                 env["VEDB_ACTIVATE_FORMAT_2_READER"] = current
         with (root / f"{i}.log").open("ab") as log:
             processes[i] = subprocess.Popen([binary], env=env, stderr=log)
@@ -129,23 +131,24 @@ with tempfile.TemporaryDirectory() as root:
 
         # Interrupt after a complete source frame. Verify both histories
         # on independent copies with their corresponding recovery binaries.
-        old = root / "old"
-        old.mkdir()
-        wal = old / "0000000000000000.wal"
-        fixture = Path("tests/fixtures/ved1.wal").read_bytes()
-        wal.write_bytes(fixture + b"VED9")
-        partial = root / "partial"
-        assert subprocess.run([current, "upgrade", old, partial]).returncode != 0
-        start(0, current, partial)
-        refused()
-        wal.write_bytes(fixture)
-        new = root / "new"
-        subprocess.run([current, "upgrade", old, new], check=True)
-        for binary, source in [(ved1, old), (current, new)]:
-            copy = shutil.copytree(source, root / (source.name + "-restore"))
-            start(0, binary, copy)
-            assert sql(leader(), "select * from t").stdout == "1\n2\n"
-            stop(0)
+        if ved1 != "--index":
+            old = root / "old"
+            old.mkdir()
+            wal = old / "0000000000000000.wal"
+            fixture = Path("tests/fixtures/ved1.wal").read_bytes()
+            wal.write_bytes(fixture + b"VED9")
+            partial = root / "partial"
+            assert subprocess.run([current, "upgrade", old, partial]).returncode != 0
+            start(0, current, partial)
+            refused()
+            wal.write_bytes(fixture)
+            new = root / "new"
+            subprocess.run([current, "upgrade", old, new], check=True)
+            for binary, source in [(ved1, old), (current, new)]:
+                copy = shutil.copytree(source, root / (source.name + "-restore"))
+                start(0, binary, copy)
+                assert sql(leader(), "select * from t").stdout == "1\n2\n"
+                stop(0)
 
         for i in members:
             start(i, current if i else previous, bootstrap=True)
@@ -165,7 +168,8 @@ with tempfile.TemporaryDirectory() as root:
         start(0, current)
         for _ in range(100):
             sql(leader(), "select * from t").check_returncode()
-            if all("applied format epoch 2" in (root / f"{i}.log").read_text()
+            marker = "applied secondary index format" if ved1 == "--index" else "applied format epoch 2"
+            if all(marker in (root / f"{i}.log").read_text()
                    for i in members):
                 break
             time.sleep(.05)
@@ -178,6 +182,8 @@ with tempfile.TemporaryDirectory() as root:
         assert "invalid redo command" in (root / "0.log").read_text()
         start(0, current)
         assert sql(leader(), "select * from t").stdout == "1\n2\n"
+        if ved1 == "--index":
+            assert sql(leader(), "select v from t where v=2").stdout == "2\n"
     finally:
         for i in list(processes):
             stop(i)

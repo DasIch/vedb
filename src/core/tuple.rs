@@ -94,16 +94,19 @@ pub(super) fn typed(page: &[u8]) -> bool {
 }
 
 pub(super) struct Encoded {
+    pub key: Option<i64>,
     bytes: Vec<u8>,
     typed: bool,
 }
 
 impl Encoded {
     pub(super) fn new(page: &Page, fields: &[Field], row: Row) -> Result<Self, Diagnostic> {
+        let key = secondary::column(fields).and_then(|i| secondary::key(&row[i]));
         if !typed(page)
             && let [Scalar::Integer(n)] = row.as_slice()
         {
             return Ok(Self {
+                key,
                 bytes: (*n as i32).to_le_bytes().to_vec(),
                 typed: false,
             });
@@ -132,7 +135,11 @@ impl Encoded {
             }
             bytes.extend(data);
         }
-        Ok(Self { bytes, typed: true })
+        Ok(Self {
+            key,
+            bytes,
+            typed: true,
+        })
     }
 
     pub(super) fn fits(&self, page: &Page) -> bool {
@@ -250,10 +257,7 @@ pub(super) fn validate(page: &Page, first: usize) -> Result<Vec<Option<i64>>, In
             if i >= first
                 && let Some(col) = column
             {
-                keys.push(match row[col] {
-                    Scalar::Integer(n) => Some(n),
-                    _ => None,
-                });
+                keys.push(secondary::key(&row[col]));
             }
         } else {
             let at = offset(page, i + 1);

@@ -19,6 +19,11 @@ classDiagram
     Database --> Catalog : scopes
     Catalog --> Relation : binds names to
     Relation --> Home : contains
+    Relation --> SecondaryIndex : supports integer lookups through
+    SecondaryIndex --> IndexLeaf : stores keys in
+    IndexLeaf --> Home : identifies candidates at
+    RedoCommand --> IndexLeaf : may carry
+    Checkpoint --> IndexLeaf : may contain
     Home --> RowVersion : tracks
     Snapshot --> RowVersion : bounds visibility of
     Writer --> ProvisionalChange : owns
@@ -67,6 +72,8 @@ and [snapshot pins](../src/core/snapshot.rs).
 | Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
 | Home | The original page and slot of an inserted row. Updates keep this address even when the new values live elsewhere. |
+| Secondary index | A bounded, non-unique lookup on the first integer field of a relation. It retains candidate homes across key changes. Readers recheck each visible row version. |
+| Index leaf | A sorted page of up to 64 integer keys and slot numbers. A checkpoint leaf identifies home slots directly. A redo leaf identifies inserted or updated rows in the accompanying image, which supplies the home mapping. |
 | Row version | A row's values at one point in its history. A deletion marker tells readers when the row disappears. |
 
 See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/update.rs).

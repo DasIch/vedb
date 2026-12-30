@@ -119,12 +119,16 @@ fn secondary_cursor_across_promotion() {
     use crate::core::secondary_fixture::{RANGE, check, indexed, relocate, setup};
     for commit in [false, true] {
         let mut sim = Sim::new();
+        for member in &mut sim.members {
+            member.rollout.index_requested = true;
+        }
         assert_eq!(sim.elect(), PRIMARY);
         let mut writer = Session::default();
         setup(|sql| {
             sim.sql(PRIMARY, &mut writer, sql);
         });
         sim.tick();
+        assert!(sim.members.iter().all(|m| m.node.core.index_active));
         let mut reader = Session::replica();
         let scan = sim.execute(READER, &mut reader, RANGE.into()).unwrap();
         let old = indexed(scan, 92);

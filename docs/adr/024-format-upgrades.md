@@ -308,3 +308,39 @@ receives a tombstone at the page LSN. A visible tombstone ends version
 lookup. Older snapshots and readers of aborted changes can still follow
 the history to the previous version. VECU checkpoints retain these records
 alongside updates, including their original writer IDs.
+
+## Secondary index pages
+
+The [rolling rollout](../upgrades.md#secondary-index-pages) uses VED4
+extension 1013. Values 1, 2 and 3 indicate reader support, a verified
+request and protection respectively. The primary requires both other
+voters to acknowledge its current term and applied prefix with value 2.
+The first activation append and traffic after application use VEDH framing.
+All earlier feature checks still apply. The standalone server commits
+activation locally. The activation command is the three bytes `1,30,3`.
+
+After activation an insert or non-delete update prefixes its version 1
+command with byte 5 and a sorted index leaf. The prefix is inside any
+timestamp and checksum envelope. The enclosing log entry supplies the
+position and checksum protection. A leaf has a one-byte count from 0 to 64
+and pairs of little-endian i64 key and u16 slot in strict ascending order.
+For an insert slot 0 refers to the appended tuple. For an update the slot
+selects a home in the existing update list. NULL and unchanged keys need
+no new posting. Replay checks each key against the row image and rejects
+missing coverage before installing the page.
+
+VSI1 wraps the prior checkpoint format with the index. All multibyte
+fields are little endian. A u16 partition count precedes partitions in
+increasing home page order. Each has a u64 page number, a u16 entry
+count and sorted leaves of 64 entries each except the last, with direct
+home slots. A u16 overflow mask length follows. If positive, it precedes
+inclusive i64 low and high keys and one byte per slot, either 0 or 1,
+ending at the last set slot. Restore loads the persisted partitions,
+checks bounds and verifies coverage against every retained heap version.
+Legacy checkpoints still derive the index from validated heap images.
+
+Allow up to 2 MiB extra for a full index in each image plus the existing
+[backup staging allowances](../backups.md). An indexed update can add
+642 bytes to a command. Run `python tests/upgrade.py --index PREVIOUS CURRENT`
+with binaries from 909c9a3 and the new revision. The archive suite covers
+replay across activation and recovery from an indexed base.

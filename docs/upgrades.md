@@ -259,3 +259,32 @@ The first schema proposal can leave catalog keys unreadable by older
 binaries even after rollback. Stop before that proposal to retain downgrade
 support. After activation use a forward fix or restore a verified earlier
 backup and reconcile subsequent writes.
+
+## Secondary index pages
+
+This switch is independent of format epoch 2. Run it separately from
+other upgrades. Keep the same cluster, archive history and contiguous WAL
+throughout. Verify the [reader and storage requirements](adr/024-format-upgrades.md#secondary-index-pages).
+
+1. Keep `VEDB_ACTIVATE_INDEX_READER` unset. Install the new voters one at
+   a time and upgrade every recovery tool. Transfer leadership and verify
+   reads and writes while the old format is still in use. Test an isolated
+   restore of a retained base and record its history and position.
+2. Allow space for index pages in checkpoints, backups and restore staging.
+   Retain an immutable executable copy of the new build on each host and
+   wherever restores run for the whole retention window.
+3. Restart one voter at a time with
+   `VEDB_ACTIVATE_INDEX_READER=/path/to/retained/vedb`. Each host checks
+   that the executable matches its server. The last safe downgrade point
+   is **before starting the final opted-in voter**. For a standalone
+   server the boundary is before its first opted-in start.
+4. Let the voters catch up with stable membership. Issue `SELECT 1` on
+   the primary for a fresh barrier and check all logs for
+   `applied secondary index format at index`. Record the position.
+   If interrupted, retain the upgraded binaries and resume the rollout.
+   Never truncate WAL to undo an activation. An uncommitted activation
+   can already prevent downgrade.
+5. Verify an isolated restore from the old base through an indexed update,
+   then create and verify a new base. Restore targets on either side of
+   the switch with the new reader. After activation has applied on all
+   voters, the setting can be removed on future restarts.

@@ -102,6 +102,7 @@ pub(crate) struct Core {
     // Latest UTC label, inclusive for a fence and exclusive for SQL coverage.
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
+    pub(crate) index_active: bool,
     pub(crate) catalog_active: bool,
     pub(crate) schema_active: bool,
     pub(crate) sequence_active: bool,
@@ -203,11 +204,21 @@ impl Core {
         if lsn != self.applied + 1 {
             return Err("noncontiguous apply");
         }
-        let (time, inner) = redo::split(data)?;
+        let redo::Envelope { time, inner, leaf } = redo::split(data)?;
         if time.is_some_and(|t| t < self.commit_floor()) {
             return Err("decreasing commit time");
         }
         let command = redo::decode_inner(inner)?;
+        let needs_leaf = match &command {
+            Command::Update(_, _, page, ..) => count(page) != 0,
+            Command::Image(_, _, page, _) => count((*page).try_into().unwrap()) != 0,
+            _ => false,
+        };
+        if (data == redo::ACTIVATE_INDEX && self.index_active)
+            || leaf.is_some() != (needs_leaf && self.index_active)
+        {
+            return Err("secondary index format disagrees with capability epoch");
+        }
         if data == redo::ACTIVATE && self.activated {
             return Err("duplicate activation");
         }
@@ -228,7 +239,11 @@ impl Core {
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let namespace = matches!(command, Command::Database(..));
         let catalog = namespace || matches!(command, Command::Catalog(..));
-        self.heap.lock().unwrap().apply(lsn, command, beyond)?;
+        let source = leaf.map_or(secondary::Source::Derived, secondary::Source::Redo);
+        self.heap
+            .lock()
+            .unwrap()
+            .apply(lsn, command, beyond, source)?;
         if beyond {
             return Ok(false);
         }
@@ -247,6 +262,7 @@ impl Core {
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
+        self.index_active |= data == redo::ACTIVATE_INDEX;
         self.applied = lsn;
         Ok(true)
     }
@@ -265,6 +281,7 @@ impl Heap {
         lsn: u64,
         command: Command<'_>,
         validate_only: bool,
+        source: secondary::Source,
     ) -> Result<(), InvalidRedo> {
         let (database, id, page, writer) = match command {
             Command::Reserve(id, first, last) => {
@@ -291,9 +308,9 @@ impl Heap {
                 return self.apply_update(
                     lsn,
                     db,
-                    id,
-                    page,
+                    (id, page),
                     update::Batch { writer, homes },
+                    source,
                     if validate_only {
                         catalog::Apply::Validate
                     } else {
@@ -351,7 +368,12 @@ impl Heap {
             }
             count(&previous)
         };
-        let keys = tuple::validate(&page, prior_count)?;
+        if matches!(source, secondary::Source::Redo(_)) && count(&page) != prior_count + 1 {
+            return Err("expected one indexed insert");
+        }
+        let keys =
+            self.secondary
+                .validated(source, tuple::validate(&page, prior_count)?, None, id)?;
         if validate_only {
             debug_assert!(writer.is_none());
             return Ok(());

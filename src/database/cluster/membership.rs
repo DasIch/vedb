@@ -143,6 +143,7 @@ impl<W: Wal> Replica<W> {
             for entry in &msg.entries {
                 use crate::core::redo::{Command, decode};
                 growth |= entry.data.as_ref() == crate::core::redo::ACTIVATE
+                    || entry.data.as_ref() == crate::core::redo::ACTIVATE_INDEX
                     || entry.context.as_ref() == b"read"
                     || crate::core::redo::is_fence(&entry.data);
                 match decode(&entry.data) {

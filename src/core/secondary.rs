@@ -1,9 +1,11 @@
-//! A bounded, derived secondary index on the first integer field. Each
-//! partition belongs to one globally unique home page. Redo and checkpoint
-//! restore both rebuild it from the validated images, including relocations.
+//! A bounded, non-unique secondary index on the first integer field. Each
+//! partition belongs to one globally unique home page. Legacy records
+//! derive keys from heap images. Activated histories carry sorted leaves.
 //! Entries are candidates only: neither rollback nor a later key change can
 //! remove a key that may still be needed by another statement.
 use super::*;
+mod pages;
+pub(super) use pages::{Leaf, Source};
 
 const PAGE_LIMIT: usize = 1024;
 const ENTRY_LIMIT: usize = 65536;
@@ -34,6 +36,13 @@ fn mark(slots: &mut Vec<bool>, slot: usize) {
         slots.resize(slot + 1, false);
     }
     slots[slot] = true;
+}
+
+pub(super) fn key(value: &sql::Scalar) -> Option<i64> {
+    match value {
+        sql::Scalar::Integer(n) => Some(*n),
+        _ => None,
+    }
 }
 
 pub(super) fn column(fields: &[sql::Field]) -> Option<usize> {
