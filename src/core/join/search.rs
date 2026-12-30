@@ -273,3 +273,19 @@ fn beam_compares_retained_ordering_with_sorting_at_completion() {
     graph.sort_cost = 1;
     assert_eq!(graph.plan(15).0.unwrap().order, [0, 1, 2]);
 }
+
+#[test]
+fn free_sort_does_not_displace_a_cheaper_beam_prefix() {
+    let graph = Graph {
+        adjacent: vec![6, 5, 3],
+        scan_cost: vec![1, 2, 10],
+        rows: vec![1, 2, 1, 10, 2, 1, 1, 1],
+        ordered: Some(2),
+        sort_cost: 0,
+    };
+    // [1, 2] needs the second beam slot. Starting at 2 costs more
+    // and saves nothing when the final sort is free.
+    let (plan, attempts) = graph.plan(15);
+    assert_eq!(attempts, 15);
+    assert_eq!(plan.unwrap().order, [1, 2, 0]);
+}
