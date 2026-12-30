@@ -73,6 +73,7 @@ impl Heap {
         edit: Edit,
     ) {
         let rights = |role| self.rights(relation, role, writer);
+        let writer = writer.map(|w| self.markers.segment(w));
         let (role, updated) = match edit {
             Edit::Owner(role) => {
                 let inherited = old_owner.map_or(Rights::ALL, |id| rights(Some(id)));

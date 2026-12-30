@@ -4,6 +4,7 @@ const VERSION: u8 = 1;
 const PAGE_VERSION: u8 = 1;
 const AUTO: u8 = 1;
 const PROVISIONAL: u8 = 2;
+const MARK: u8 = 6;
 const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
 const DATABASE: u8 = 34;
@@ -24,6 +25,7 @@ pub(crate) enum Command<'a> {
 
     Reserve(super::Relation, i64, i64),
     Catalog(Change, Option<u64>),
+    Mark(u64, u64),
     Outcome(u64, bool),
     Update(
         DatabaseId,
@@ -101,6 +103,12 @@ impl Command<'_> {
 
     pub(super) fn encode(self) -> Vec<u8> {
         match self {
+            Self::Mark(writer, cut) => {
+                let mut data = vec![VERSION, MARK];
+                data.extend(writer.to_le_bytes());
+                data.extend(cut.to_le_bytes());
+                data
+            }
             Self::Noop => vec![],
             Self::Database(change) => {
                 let mut data = vec![VERSION, DATABASE];
@@ -305,6 +313,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
         [] | ACTIVATE | ACTIVATE_INDEX => Ok(Command::Noop),
+        [VERSION, MARK, body @ ..] if body.len() == 16 => {
+            Ok(Command::Mark(word(body), word(&body[8..])))
+        }
         [VERSION, DATABASE, body @ ..] => {
             Ok(Command::Database(super::namespace::Change::decode(body)?))
         }

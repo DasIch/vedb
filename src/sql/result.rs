@@ -117,10 +117,14 @@ impl ResultSet {
         Ok(())
     }
 
+    pub fn is_point(&self) -> bool {
+        matches!(self.rows, Rows::Point(_))
+    }
+
     pub fn is_scan(&self) -> bool {
         matches!(
             self.rows,
-            Rows::Metadata(..) | Rows::View(..) | Rows::Scan(_) | Rows::Join(_)
+            Rows::Point(_) | Rows::Metadata(..) | Rows::View(..) | Rows::Scan(_) | Rows::Join(_)
         )
     }
 
@@ -187,6 +191,13 @@ impl ResultSet {
                 } else {
                     0
                 }
+            }
+            Rows::Point(point) => {
+                let Some(row) = point.pull()? else {
+                    return Ok(self.progress(Some(0)));
+                };
+                buffer[0] = row;
+                return Ok(self.progress(Some(1)));
             }
             Rows::Single(value) => {
                 buffer[0] = std::mem::take(value);

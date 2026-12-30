@@ -890,6 +890,14 @@ impl Plan {
         }
     }
 
+    pub(crate) fn point_key(&self, column: usize) -> Option<i64> {
+        if self.groups.is_some() || !self.order.is_empty() || self.limit != usize::MAX {
+            return None;
+        }
+        let range = self.integer_range(column)?;
+        (range.start() == range.end()).then_some(*range.start())
+    }
+
     // Restrict pruning to a complete, infallible comparison. Skipping
     // rows in just one arm of a boolean expression can suppress errors.
     pub(crate) fn integer_range(&self, column: usize) -> Option<std::ops::RangeInclusive<i64>> {

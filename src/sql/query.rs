@@ -82,6 +82,7 @@ pub enum Kind {
     Insert,
     Ddl,
     Database,
+    Savepoint,
     Begin,
     End,
     Empty,
@@ -101,6 +102,7 @@ impl Query {
         }
         let cast = matches!(syntax.statement, Statement::Parameter(_, true));
         let (kind, slot) = match syntax.statement {
+            Statement::Savepoint(_) => (Kind::Savepoint, None),
             Statement::Begin(_) => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
             Statement::Lock(..) => (Kind::Lock, None),

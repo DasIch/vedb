@@ -22,6 +22,7 @@ use redo::Command;
 mod bind;
 mod join;
 mod plan;
+mod savepoint;
 mod scan;
 mod secondary;
 mod sequence;
@@ -110,6 +111,7 @@ pub(crate) struct Core {
     pub(crate) numeric_active: bool,
     pub(crate) update_active: bool,
     pub(crate) delete_active: bool,
+    pub(crate) savepoint_active: bool,
     pub(crate) unique_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
@@ -127,6 +129,7 @@ struct Heap {
     updates: update::Versions,
     secondary: secondary::Secondary,
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
+    markers: savepoint::Markers,
     open: BTreeSet<u64>,
     outcomes: BTreeMap<u64, Outcome>,
     pages: buffer::Pages,
@@ -236,13 +239,14 @@ impl Core {
         let sequence = command.sequence();
         let numeric = command.numeric();
         let deleted = command.delete();
+        let marked = matches!(command, Command::Mark(..));
         let constrained = command.unique();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
         let typed = command.typed();
         let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
         let namespace = matches!(command, Command::Database(..));
-        let catalog = namespace || matches!(command, Command::Catalog(..));
+        let catalog = marked || namespace || matches!(command, Command::Catalog(..));
         let source = leaf.map_or(secondary::Source::Derived, secondary::Source::Redo);
         self.heap
             .lock()
@@ -262,6 +266,7 @@ impl Core {
         self.numeric_active |= numeric;
         self.update_active |= updated;
         self.delete_active |= deleted;
+        self.savepoint_active |= marked;
         self.unique_active |= constrained;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
@@ -323,6 +328,7 @@ impl Heap {
                     },
                 );
             }
+            Command::Mark(writer, cut) => return self.mark(lsn, writer, cut, false),
             Command::Noop => return Ok(()),
             Command::Outcome(writer, commit) => {
                 let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
@@ -398,8 +404,10 @@ impl Heap {
                 self.open.insert(writer);
                 self.outcomes.insert(writer, Outcome::Open);
             }
-            self.writers
-                .insert((database, id, count(&page) - 1), writer);
+            self.writers.insert(
+                (database, id, count(&page) - 1),
+                self.markers.segment(writer),
+            );
         }
         if writer.is_none() && !new && count(&page) > prior_count {
             self.record_append(id, prior_count);
@@ -428,6 +436,7 @@ impl Heap {
         {
             return Decision {
                 session: Session {
+                    savepoints: Default::default(),
                     snapshot: None,
                     repeatable: false,
                     last_commit: None,
@@ -457,23 +466,19 @@ impl Heap {
             .and_then(|syntax| self.bind(current, &request, syntax, &mut values))
             .map(|statement| self.plan(core, current, statement, &request, index));
         let mut decision = result.unwrap_or_else(|error| {
-            let state = match current.state {
-                State::Active(writer) => State::Failed(writer),
-                state => state,
+            let mut session = Session {
+                savepoints: current.savepoints.clone(),
+                snapshot: current.snapshot.clone(),
+                term: 0,
+                lease: current.lease.clone(),
+                search_path: current.search_path.clone(),
+                pending_path: current.pending_path.clone(),
+                values: current.values.clone(),
+                ..*current
             };
+            session.fail();
             Decision {
-                session: Session {
-                    snapshot: None,
-                    repeatable: false,
-                    last_commit: None,
-                    state,
-                    term: 0,
-                    lease: current.lease.clone(),
-                    search_path: current.search_path.clone(),
-                    pending_path: current.pending_path.clone(),
-                    values: current.values.clone(),
-                    ..*current
-                },
+                session,
                 reply: Err(error),
                 proposal: None,
             }

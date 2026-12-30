@@ -41,8 +41,8 @@ impl Key {
 // One lock entry per touched home page. Every slot needs at least a
 // two-byte offset on a 4 KiB page. Keep exact row keys in the wait queue
 // so unrelated rows on the same page never conflict.
-#[derive(Default)]
-struct Grants {
+#[derive(Clone, Default)]
+pub(super) struct Grants {
     tables: BTreeMap<Key, Vec<Mode>>,
     rows: BTreeMap<(Scope, usize), RowGrants>,
 }
@@ -221,6 +221,15 @@ impl Graph {
             }
         }
         Outcome::Waiting
+    }
+
+    pub(super) fn grants(&self, owner: Owner) -> Grants {
+        self.held.get(&owner).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn rewind(&mut self, owner: Owner, grants: Grants) {
+        self.queue.retain(|(id, ..)| *id != owner);
+        self.held.insert(owner, grants);
     }
 
     pub fn release(&mut self, owner: Owner) -> bool {

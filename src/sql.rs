@@ -111,7 +111,14 @@ pub(crate) enum Constraint {
     Unique,
 }
 
+pub(crate) enum Savepoint {
+    Create(String),
+    Release(String),
+    Rollback(String),
+}
+
 pub(crate) enum Statement {
+    Savepoint(Savepoint),
     Metadata(Box<typed::Metadata>),
     View(View, typed::Select),
     Database(Span, bool),
@@ -267,6 +274,28 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             ["isolation", "level", "repeatable", "read"] => Statement::Begin(true),
             _ => return Err(unsupported(&span)),
         },
+        ["prepare", "transaction", ..] => {
+            return Err(diagnostic(
+                sql,
+                &span,
+                "0A000",
+                "prepared transactions are not supported",
+            ));
+        }
+        ["savepoint", s] if typed::identifier(s) => {
+            Statement::Savepoint(Savepoint::Create(s.to_string()))
+        }
+        ["release", s] | ["release", "savepoint", s] if typed::identifier(s) => {
+            Statement::Savepoint(Savepoint::Release(s.to_string()))
+        }
+        ["rollback", "to", s]
+        | ["rollback", "to", "savepoint", s]
+        | ["rollback", "transaction" | "work", "to", s]
+        | ["rollback", "transaction" | "work", "to", "savepoint", s]
+            if typed::identifier(s) =>
+        {
+            Statement::Savepoint(Savepoint::Rollback(s.to_string()))
+        }
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
         ["rollback"] | ["rollback", "transaction" | "work"] => Statement::Rollback,
         ["select", function @ ("nextval" | "currval"), "(", name, ")"]

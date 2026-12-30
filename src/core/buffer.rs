@@ -85,6 +85,11 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    #[cfg(test)]
+    pub(super) fn accesses(&self) -> u64 {
+        self.pool.accesses
+    }
+
     pub(crate) fn buffered(capacity: usize, dirty: usize, backing: Box<dyn Backing>) -> Self {
         assert!((1..=capacity).contains(&dirty));
         Self {

@@ -16,6 +16,9 @@ classDiagram
     NodeMemoryBudget --> ForegroundMemoryPool : caps
     Transaction --> PredicateMarker : records prototype reads with
     PredicateMarker --> Relation : covers keys in
+    Transaction --> "0..*" Savepoint : can roll back to
+    Savepoint --> "0..1" UndoMarker : records a primary boundary with
+    UndoMarker --> Writer : partitions changes by
     Transaction --> Snapshot : reads through
     Transaction --> "0..1" Writer : writes as
     Database --> Catalog : scopes
@@ -67,7 +70,9 @@ classDiagram
 | Prepared statement | SQL saved for reuse within a connection. |
 | Portal | A prepared statement bound to parameter values and result formats. Execution can pause and resume here. |
 | Transaction | Unit of SQL work that commits or rolls back together. An explicit transaction can remain open in a failed state. |
-| Writer | Identity assigned to group an open transaction's provisional writes. A read-only transaction needs none. |
+| Savepoint | Named boundary in an open transaction. Rolling back to it discards later changes and restores the locks and transactional settings held there. |
+| Undo marker | Redo command that starts a group of provisional versions for one writer. A rollback marker also invalidates the groups from its target onward. |
+| Writer | Identity assigned to group an open transaction's provisional writes and undo markers. |
 | Predicate marker | In the [SERIALIZABLE prototype](testing.md#serializable-prototype), a retained read footprint covering a key range, a whole relation or all relations. It covers absent keys and survives changes to physical homes. |
 | Snapshot | A local view that bounds which versions a reader can see. Read Committed refreshes the view per statement. Repeatable Read can retain it across statements. |
 

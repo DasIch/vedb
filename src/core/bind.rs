@@ -13,6 +13,7 @@ pub(super) enum Bound {
     AppliedIndex,
     LastCommit,
     Begin(bool),
+    Savepoint(sql::Savepoint),
     Commit,
     Rollback,
     Database(namespace::Change),
@@ -23,6 +24,12 @@ pub(super) enum Bound {
     Update(update::Write),
     Insert(usize, buffer::Pin, tuple::Encoded),
     Join(Box<join::Logical>),
+    Point(
+        Relation,
+        Option<update::Home>,
+        Vec<sql::Field>,
+        sql::typed::Plan,
+    ),
     Scan(
         Relation,
         usize,
@@ -60,8 +67,8 @@ impl Heap {
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
         let owner = session.state.writer();
-        let mut resolve = |table: sql::Span, usage: Usage| {
-            let binding = self
+        let lookup = |heap: &Self, table: sql::Span, usage: Usage| {
+            let binding = heap
                 .resolve_relation(session, &query[table.clone()])
                 .map(|(_, b)| b)
                 .ok_or_else(|| sql::diagnostic(query, &table, "42P01", "unknown table"))?
@@ -69,9 +76,13 @@ impl Heap {
             if binding.descriptor.starts_with("!@0/") {
                 return Err(error("42809", "not a table"));
             }
-            if !self.permits(session, &binding, usage) {
+            if !heap.permits(session, &binding, usage) {
                 return Err(access::denied("permission denied for table"));
             }
+            Ok(binding)
+        };
+        let mut resolve = |table, usage: Usage| {
+            let binding = lookup(self, table, usage)?;
             let ids = &self.tables[&binding.relation];
             let id = *ids.last().unwrap();
             let last = self
@@ -83,6 +94,28 @@ impl Heap {
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
             Statement::Rollback => Bound::Rollback,
+            Statement::Savepoint(action) => {
+                if !matches!(request.phase, sql::Phase::Describe) {
+                    if session.status() == b'I' {
+                        return Err(error("25P01", "savepoint requires a transaction block"));
+                    }
+                    if session.status() == b'E' && !matches!(action, sql::Savepoint::Rollback(_)) {
+                        return Err(error("25P02", "current transaction is aborted"));
+                    }
+                    match &action {
+                        sql::Savepoint::Create(_) if session.savepoint_depth() >= 16 => {
+                            return Err(error("54000", "too many savepoints"));
+                        }
+                        sql::Savepoint::Rollback(name) | sql::Savepoint::Release(name)
+                            if !session.savepoints.iter().any(|s| s.name == *name) =>
+                        {
+                            return Err(error("3B001", "savepoint does not exist"));
+                        }
+                        _ => (),
+                    }
+                }
+                Bound::Savepoint(action)
+            }
             Statement::Empty => Bound::Empty,
             _ if matches!(session.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
@@ -216,7 +249,7 @@ impl Heap {
                     ));
                 }
                 let usage = if locking { Usage::Update } else { Usage::Read };
-                let (_, pages, last, binding) = resolve(t, usage)?;
+                let binding = lookup(self, t, usage)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.
                 for field in &mut fields {
@@ -228,7 +261,6 @@ impl Heap {
                 )?;
                 if locking && !matches!(request.phase, sql::Phase::Describe) {
                     if request.probe {
-                        drop(last);
                         // A selection probe evaluates only the filter. Decode
                         // the complete input tuple even for narrow projections.
                         let mut probe = plan;
@@ -252,7 +284,21 @@ impl Heap {
                         ));
                     }
                 }
-                Bound::Scan(binding.relation, pages, last, fields, plan)
+                let ids = &self.tables[&binding.relation];
+                if !locking
+                    && unique::constraint(&binding.descriptor) == Some(sql::Constraint::Primary)
+                    && let Some(column) = secondary::column(&fields)
+                    && let Some(key) = plan.point_key(column)
+                    && let Some(home) = self.secondary.point(ids, key)
+                {
+                    Bound::Point(binding.relation, home, fields, plan)
+                } else {
+                    let last = self
+                        .pages
+                        .pin(database, *ids.last().unwrap(), ids.len() > 1)
+                        .map_err(storage_error)?;
+                    Bound::Scan(binding.relation, ids.len(), last, fields, plan)
+                }
             }
             Statement::Update(t, update) => {
                 let (_, _, last, binding) = resolve(t, Usage::Update)?;
