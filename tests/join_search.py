@@ -1,5 +1,6 @@
 """Calibrate private planner builds on skewed star joins. Run from the repository root."""
 from itertools import permutations
+import json
 from math import comb
 import os
 import socket
@@ -29,18 +30,40 @@ def workload(conn, sizes):
     return f"select {columns} from t0{joins} order by {columns}".encode()
 
 
+def estimated_rows(prefix, sizes):
+    # Connected prefixes of length >= 2 contain the hub. Apply
+    # selectivity in logical relation order for each hub-leaf edge.
+    rows = 1
+    for i in sorted(prefix):
+        rows *= sizes[i]
+        if i and 0 in prefix:
+            rows = (rows + 99) // 100
+    return rows
+
+
 def cost(order, sizes):
-    # Every table fits one page. Connected prefixes of length >= 2
-    # contain the hub. Apply selectivity in logical relation order.
-    result = 0
-    for depth, source in enumerate(order):
-        rows = 1
-        for j, i in enumerate(sorted(order[:depth])):
-            rows *= sizes[i]
-            if j:
-                rows = (rows + 99) // 100
-        result += rows * (100 + sizes[source])
-    return result
+    # Every table fits one page.
+    return sum(estimated_rows(order[:depth], sizes) * (100 + sizes[source])
+               for depth, source in enumerate(order))
+
+
+def probe(sizes, budget, order, expanded):
+    n = len(sizes)
+    rows = [estimated_rows([i for i in range(n) if mask & (1 << i)], sizes)
+            for mask in range(1 << n)]
+    scans = [100 + size for size in sizes]
+
+    def sample(binary):
+        output = subprocess.check_output(
+            [binary, str(budget), ",".join(map(str, scans)), ",".join(map(str, rows))],
+            text=True)
+        value, attempts, chosen = output.split(maxsplit=2)
+        assert tuple(json.loads(chosen)) == order and int(attempts) == expanded, output
+        return int(value)
+
+    peak = sample("target/search-heap")
+    assert peak > 0
+    return peak, sample("target/search-time")
 
 
 def actual_prefix_rows(order, sizes, depth):
@@ -120,27 +143,36 @@ def compare(strategy, sizes):
         best = min((cost(p, sizes), p) for p in legal)
         estimation_excess = actual_cost(best[1], sizes) - min(actual_cost(p, sizes) for p in legal)
         selected = cost(order, sizes)
-        width = {"exact": 2 ** n, "greedy": 1, "beam": 2,
-                 "default": 2 ** n if n == 4 else (512 - n) // (n * (n - 1))}[strategy]
+        exact = n * (2 ** n - 1)
+        budget = {"exact": exact, "greedy": n * n, "beam": n + 2 * n * (n - 1),
+                  "default": 512}[strategy]
+        width = 2 ** n if budget >= exact else (budget - n) // (n * (n - 1))
         attempts, payload = estimate_work(n, width)
         expanded = int(lines[0].split()[2].split("=")[1])
         if strategy == "default":
             assert 0 < expanded <= min(512, attempts), lines
         else:
             assert expanded == attempts, lines
-        if strategy == "exact" or (strategy == "default" and n == 4):
+        if budget >= exact:
             assert (selected, order) == best
+        peak, search_ns = probe(sizes, budget, order, expanded)
         bind, execute = zip(*(elapsed(db, query) for _ in range(9)))
         print(strategy, n, order, f"search_excess={selected-best[0]}",
               f"estimation_excess={estimation_excess}",
+              f"search_peak_bytes={peak} search_ns={search_ns}",
               f"plan_payload_bound_64bit={payload} bind_us={median(bind)} execute_us={median(execute)}")
         print(*lines, sep="\n")
 
 
 if __name__ == "__main__":
+    os.makedirs("target", exist_ok=True)
+    for name, flags in [("time", []), ("heap", ["--cfg", "heap"])]:
+        subprocess.run(["rustc", "--edition=2024", "-O", *flags,
+                        "tests/join_search/probe.rs", "-o", f"target/search-{name}"], check=True)
     for strategy in ("greedy", "beam", "exact", "default"):
         features = [] if strategy == "default" else ["--features", "join-bench"]
         subprocess.run(["cargo", "build", "--locked", *features],
                        env=dict(os.environ, VEDB_JOIN_BENCH=strategy), check=True)
         compare(strategy, [10, 37, 23, 34])
-        compare(strategy, [21, 4, 17, 7, 3, 8, 2])
+        for n in (6, 7, 8):
+            compare(strategy, [21, 4, 17, 7, 3, 8, 2, 5][:n])
