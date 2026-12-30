@@ -60,6 +60,9 @@ results. It does not instrument physical execution plans.
   immediately stops PostgreSQL. Reconnect to the surviving promoted
   member and verify the original data without copying or conversion.
   The client rediscovers the primary by probing the remaining members.
+  If the reader's original replica becomes primary, an existing socket can
+  keep serving reads there. The driver discards that cell. Rerun it with
+  two writers, one reader, 48 seconds and the leader fault.
 * **archive** stalls the dedicated AWS Emulator on loopback for three
   seconds with ordinary WAL headroom. Sample the primary's applied index
   after the pause and before resume. Archive progress cannot exceed the

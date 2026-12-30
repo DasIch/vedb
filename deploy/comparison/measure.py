@@ -183,6 +183,10 @@ def run(args, primary, replica, inject):
             fault_time = began - start
             details["fault_end"] = ended - start
         samples = [job.result() for job in jobs]
+    # An existing replica connection can survive promotion. Rediscovery
+    # only redirects new connections, so discard this entire sample.
+    if args.fault == "leader" and args.readers and details["reader_node"] == details["new_leader"]:
+        raise RuntimeError("reader replica promoted, rerun cell to measure replica reads")
     events = [event for batch, _, _ in samples for event in batch]
     attempted = set().union(*(ids for _, ids, _ in samples))
     acknowledged = {ticket for _, ticket, _ in events if ticket}

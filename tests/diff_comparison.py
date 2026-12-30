@@ -56,3 +56,34 @@ def test_silent_server(monkeypatch, before_result):
         conn.socket = reader.fileno()
         with pytest.raises(measure.Disconnect):
             query(conn, "SELECT 1")
+
+
+def test_promoted_reader_invalidates_cell(monkeypatch):
+    from contextlib import nullcontext
+    from threading import Event
+    from types import SimpleNamespace
+    from deploy.comparison import measure
+
+    connected, promoted = Event(), Event()
+    monkeypatch.setattr(measure, "connect", lambda dsn: nullcontext())
+    monkeypatch.setattr(measure, "setup", lambda *args: None)
+    monkeypatch.setattr(measure, "query", lambda *args, **kwargs: SimpleNamespace(ntuples=1))
+    monkeypatch.setattr(measure, "sleep", lambda delay: None)
+
+    def worker(dsn, index, *args):
+        if index:
+            connected.set()
+            assert promoted.wait(3)
+            # Same socket reports a successful read after becoming primary.
+            return [(.8, None, None)], set(), 0
+        return [], set(), 0
+
+    def inject(fault):
+        assert connected.wait(3)
+        promoted.set()
+        return 0, 1, {"reader_node": 0, "new_leader": 0}
+
+    monkeypatch.setattr(measure, "worker", worker)
+    args = SimpleNamespace(mode="async", readers=1, writers=1, seconds=1, fault="leader")
+    with pytest.raises(RuntimeError, match="reader replica promoted, rerun"):
+        measure.run(args, None, None, inject)

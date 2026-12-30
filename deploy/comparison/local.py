@@ -147,10 +147,12 @@ def cluster(mode, archive):
                 if patroni:
                     stop_postgres(leader)
                 began = monotonic()
+                reader_node = followers[0]
                 leader, followers = discover(1)
                 if original == leader:
                     raise RuntimeError("no promotion")
-                return began, monotonic(), {"old_leader": original, "new_leader": leader}
+                return began, monotonic(), {"old_leader": original, "new_leader": leader,
+                                            "reader_node": reader_node}
             else:
                 targets = followers if fault == "quorum" else followers[-1:]
                 pids = []
