@@ -560,4 +560,7 @@ numeric `abs`, two-argument `round` and ambiguous `generate_series` calls.
 You can quote built-in function and cast type names, as in
 `SELECT "pg_catalog"."abs"(v::"int2") FROM t`. Quoted names must match the
 catalog spelling exactly. For example, use `"int4"` or unquoted `integer`.
+Qualifying these functions or cast types with a different schema disables
+lookup in `pg_catalog`. A missing schema reports `3F000`. An existing user
+schema reports `42883` for the function or `42704` for the type.
 Executing set-returning functions remains unsupported.

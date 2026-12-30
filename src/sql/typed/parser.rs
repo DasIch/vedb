@@ -118,6 +118,25 @@ impl Parser<'_> {
         }
         Ok(ty)
     }
+    fn schema_prefix(&self) -> bool {
+        self.words.get(self.at + 1) == Some(&".")
+            && (identifier(self.peek()) || self.peek().starts_with('"'))
+    }
+    fn cast(&mut self, inner: Expr) -> Result<Expr, Diagnostic> {
+        if self.schema_prefix() && !self.catalog_prefix() {
+            let schema = self.span();
+            self.at += 2;
+            if self.peek().starts_with('"') {
+                self.at += 1;
+            } else {
+                self.ident()?;
+            }
+            // Only pg_catalog supplies types. Resolve the schema against
+            // the statement's catalog snapshot before reporting a miss.
+            return Ok(Expr::NonCatalogCast(Box::new(inner), schema));
+        }
+        Ok(Expr::Cast(Box::new(inner), self.cast_type()?))
+    }
     fn catalog_prefix(&self) -> bool {
         self.words.get(self.at + 1) == Some(&".")
             && (self.peek() == "pg_catalog" || &self.sql[self.span()] == r#""pg_catalog""#)
@@ -155,9 +174,12 @@ impl Parser<'_> {
         let span = self.span();
         // Preserve the qualifier for error positions, but use the function
         // token alone for overload lookup and the default column label.
-        if self.catalog_prefix() && self.function_call(self.at + 2) {
+        let schema = if self.schema_prefix() && self.function_call(self.at + 2) {
             self.at += 2;
-        }
+            Some(span.clone())
+        } else {
+            None
+        };
         let mut lhs = if self.take("(") {
             let inner = self.expr(0, depth + 1)?;
             self.require(")")?;
@@ -166,9 +188,9 @@ impl Parser<'_> {
             self.require("(")?;
             let inner = self.expr(0, depth + 1)?;
             self.require("as")?;
-            let ty = self.cast_type()?;
+            let cast = self.cast(inner)?;
             self.require(")")?;
-            Expr::Cast(Box::new(inner), ty)
+            cast
         } else if self.function_call(self.at) {
             let name = self.span();
             self.at += 2;
@@ -178,7 +200,7 @@ impl Parser<'_> {
                 self.list(|p| p.expr(0, depth + 1))?
             };
             self.require(")")?;
-            Expr::Call(name, span.start, args)
+            Expr::Call(name, schema, args)
         } else if matches!(self.peek(), "timestamp" | "timestamptz")
             && self
                 .words
@@ -271,7 +293,7 @@ impl Parser<'_> {
                     return Err(self.syntax());
                 }
                 self.require(":")?;
-                lhs = Expr::Cast(Box::new(lhs), self.cast_type()?);
+                lhs = self.cast(lhs)?;
                 continue;
             }
             if min <= 4 && self.take("is") {
