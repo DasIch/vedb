@@ -870,6 +870,10 @@ async fn savepoint_preserves_parent_lock_after_error() {
         assert_eq!(a.query(parent).await, "INSERT 0 1");
         assert_eq!(a.query("savepoint s").await, "SAVEPOINT");
         assert_eq!(a.query(child).await, "INSERT 0 1");
+        assert_eq!(a.query("rollback to s").await, "ROLLBACK");
+        assert_eq!(b.query("insert into t values(2)").await, "INSERT 0 1");
+        assert_eq!(b.query("delete from t where k=2").await, "DELETE 1");
+        assert_eq!(a.query(child).await, "INSERT 0 1");
         assert_eq!(a.query(child).await, "23505");
         assert_eq!(b.query(child).await, "INSERT 0 1");
         b.start(parent).await;
@@ -881,4 +885,26 @@ async fn savepoint_preserves_parent_lock_after_error() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn savepoint_release_wakes_waiter() {
+    let manager = Manager::default();
+    let mut locks = Locks::new(manager.clone(), 1);
+    let key = Key::unique(Scope(DatabaseId::default(), None), 1, 7);
+    let acquire = |id| {
+        manager
+            .graph
+            .lock()
+            .unwrap()
+            .acquire(Owner(id), &key, Mode::Exclusive)
+    };
+    assert_eq!(acquire(1), Outcome::Granted);
+    locks.savepoint(1, false);
+    assert_eq!(acquire(2), Outcome::Waiting);
+    let changes = manager.changes.subscribe();
+    locks.release();
+    assert!(changes.has_changed().unwrap());
+    assert!(locks.savepoints.is_empty());
+    assert_eq!(acquire(2), Outcome::Granted);
 }

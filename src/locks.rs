@@ -217,12 +217,9 @@ impl Locks {
         if let Some(abort) = state.failed_rollback() {
             // Cancellation of the statement cannot cancel its cleanup.
             if let Err(error) = db.execute_in(state, abort).await {
-                if error.code != "53100" || state.savepoint_depth() == 0 {
-                    return Err(error);
-                }
                 // A rewind needs fresh WAL for its marker and quorum
                 // barrier. Only the full outcome has reserved headroom.
-                let full = state.failed_abort();
+                let full = state.cleanup_fallback(error)?;
                 db.execute_in(state, full).await?;
             }
         }

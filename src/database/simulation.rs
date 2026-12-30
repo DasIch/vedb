@@ -384,8 +384,19 @@ fn savepoint_cleanup_keeps_one_final_outcome_reserved() {
             result.unwrap();
             run(&mut node, &mut tx, "rollback to s");
         } else {
-            assert_eq!(result.err().unwrap().code, "53100");
-            let abort = tx.failed_abort();
+            let error = result.err().unwrap();
+            assert_eq!(error.code, "53100");
+            assert!(Session::default().cleanup_fallback(stopped()).is_err());
+            let storage_error = Diagnostic {
+                code: "58030",
+                message: "storage failure",
+                position: 0,
+            };
+            assert_eq!(
+                tx.cleanup_fallback(storage_error).err().unwrap().code,
+                "58030"
+            );
+            let abort = tx.cleanup_fallback(error).unwrap();
             node.execute(&mut tx, abort).unwrap();
             assert_eq!(tx.status(), b'E');
             assert_eq!(tx.savepoint_depth(), 0);

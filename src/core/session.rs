@@ -112,7 +112,14 @@ impl Session {
 
     /// Spend the protected outcome reservation when no foreground WAL
     /// remains for the savepoint marker. Preserve failed-block status.
-    pub fn failed_abort(&self) -> sql::Query {
+    pub fn cleanup_fallback(&self, error: Diagnostic) -> Result<sql::Query, Diagnostic> {
+        if error.code != "53100" || self.savepoints.is_empty() {
+            return Err(error);
+        }
+        Ok(self.failed_abort())
+    }
+
+    fn failed_abort(&self) -> sql::Query {
         sql::Query {
             phase: sql::Phase::AbortFailed,
             ..sql::Query::from("ROLLBACK")
