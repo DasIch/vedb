@@ -108,6 +108,17 @@ workloads that support `--seed`. Hypothesis generates and shrinks integer
 arithmetic examples separately. Rerun a failure using the values it prints
 with `@example` or the local Hypothesis example database.
 
+## Primary-key reads
+
+Run `cargo test --locked --test point -- --ignored --nocapture` on a quiet
+host. The isolated test counts allocation calls across the process and
+times embedded SQL execution through EOF. It warms each query 32 times,
+then reports 1,000 samples on 256 rows. Compare a hit and a miss with
+`k+0` predicates that force heap scans. Keep the same build profile
+across runs. These measurements exclude the network and client.
+`tests/diff_point.py` compares text and binary libpq results with PostgreSQL
+18 and the forced scans.
+
 ## Mutation testing
 
 Start with `./scripts/doctor --bootstrap --check mutations` in a new

@@ -358,11 +358,32 @@ Both refer to the first integer column. The descriptor still fits in
 63 bytes. Each checkpoint restores the capability from catalog history,
 including aborted and dropped roots. Key locks are local to the leader.
 
+## Savepoints
+
+Field 1015 advertises reader (1) or protected (3) support.
+VEDJ framing protects the first marker append and subsequent traffic.
+Follow the [reader upgrade](../upgrades.md#savepoints) before first use.
+
+Version 1 opcode 6 carries two little-endian u64 values, the writer
+and the target marker position. A zero target starts a savepoint.
+A nonzero target invalidates that writer's live groups from the target
+onward. Both operations start a fresh group identified by the entry's
+log position. RELEASE changes only session state. One final writer
+outcome publishes all remaining groups together.
+
+Checkpoints interleave markers with catalog records in log order, using
+the reserved writer value 2^64 − 2 and a 16-byte body matching the
+command payload. Insert slot owners and update batches carry the group
+position where one exists. Recovery reconstructs ownership and rollback
+before serving rows. It retains invalidated groups so that physical page
+contents, slot addresses and index candidates stay stable.
+
 ## Collated indexes
 
 Field 1016 advertises support for both immutable versions of
 `vedb_ascii`. Reader (1) and protected (3) follow the catalog protocol.
-VEDK protects the first append and subsequent traffic. The initial typed
+VEDK protects the first append and subsequent traffic, including when
+savepoints are active. The initial typed
 page descriptor starts with `!C11` followed by the ordinary text descriptor.
 Only the catalog prefix changes. Its digits identify the active and
 validated versions respectively. Same-name catalog changes without an ACL

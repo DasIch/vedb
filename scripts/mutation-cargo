@@ -10,6 +10,7 @@ import sys
 FOCUS = {
     # Verify both handoffs directly before running clients that wait for
     # a reservation or grant to complete.
+    "src/locks.rs": ("savepoint_release_wakes_waiter",),
     "src/core/sequence.rs": ("sequence_replay_validates_ranges_and_checkpoint",),
     "src/sql/result.rs": ("unique_grant_round_trip",),
     "src/core/unique.rs": ("unique",),

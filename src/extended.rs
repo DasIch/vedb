@@ -168,6 +168,7 @@ impl Prepared {
 }
 
 struct Portal {
+    depth: usize,
     statement: Arc<Prepared>,
     value: Option<i32>,
     binary: Vec<bool>,
@@ -230,9 +231,21 @@ impl Extended {
     }
 
     pub fn cleanup(&mut self, state: &Session) {
-        if state.status() != b'T' {
+        let depth = state.savepoint_depth();
+        let rewind = std::mem::take(&mut self.locks.rewound_portals);
+        if state.status() != b'T' && depth == 0 {
             self.portals.clear();
             self.locks.release();
+        } else {
+            // RELEASE transfers portals to the parent. ROLLBACK TO closes
+            // only the portals created inside the discarded scope.
+            self.portals.retain(|_, portal| {
+                if rewind && portal.depth >= depth {
+                    return false;
+                }
+                portal.depth = portal.depth.min(depth);
+                true
+            });
         }
     }
 
@@ -312,7 +325,8 @@ impl Extended {
                 } else if self.portals.contains_key(name) {
                     return Err(error("42P03", "duplicate portal").into());
                 }
-                if state.status() == b'E' && statement.kind != Kind::End {
+                if state.status() == b'E' && !matches!(statement.kind, Kind::End | Kind::Savepoint)
+                {
                     return Err(error("25P02", "current transaction is aborted").into());
                 }
                 let (value, bound) = if statement.query.expects_text() {
@@ -367,6 +381,7 @@ impl Extended {
                 self.portals.insert(
                     name.into(),
                     Portal {
+                        depth: state.savepoint_depth(),
                         statement: statement.clone(),
                         value,
                         binary,
@@ -433,12 +448,16 @@ impl Extended {
                             | Kind::Ddl
                             | Kind::Insert
                             | Kind::Update
+                            | Kind::Savepoint
                             | Kind::Begin
                             | Kind::Lock
                             | Kind::Setting
                     )
                 {
                     return Err(error("55000", "portal cannot be run again").into());
+                }
+                if self.implicit && kind == Kind::Savepoint {
+                    return Err(error("25P01", "savepoint requires an explicit transaction").into());
                 }
                 if portal.result.is_none() {
                     // Hold pipeline writes until Sync so later errors roll back the group.
@@ -489,6 +508,9 @@ impl Extended {
                     portal.workspace = None;
                 }
                 portal.result = Some(completed.set);
+                if kind == Kind::Savepoint {
+                    self.cleanup(state);
+                }
                 if kind == Kind::End {
                     self.locks.release();
                     self.portals.clear();

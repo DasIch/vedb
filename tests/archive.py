@@ -593,7 +593,12 @@ def disaster_recovery():
         assert sql("BEGIN", "DELETE FROM numbers WHERE answer=1", indexed, "ROLLBACK") == "2\n"
         before = cut("UPDATE numbers SET answer=3 WHERE answer=2")
         assert sql(indexed) == sql(heap) == "1\n3\n"
-        after = cut("BEGIN", "DELETE FROM numbers WHERE answer=3", "COMMIT")
+        # A committed deletion survives while its nested suffix disappears
+        # on promotion and at both recovery targets.
+        after = cut("BEGIN", "DELETE FROM numbers WHERE answer=3", "SAVEPOINT s",
+                    "UPDATE numbers SET answer=4 WHERE answer=1", "SAVEPOINT s",
+                    "INSERT INTO numbers VALUES (5)", "RELEASE s", "ROLLBACK TO s",
+                    "COMMIT")
         leader = servers[client[-1]]
         leader.terminate()
         leader.wait()

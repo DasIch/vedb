@@ -282,3 +282,35 @@ fn torn_page_and_second_crash_during_repair(tc: TestCase) {
         .unwrap();
     assert_eq!(read(&repaired), [10, 20, 30]);
 }
+
+#[test]
+fn primary_scan_tail_is_cold_only_for_multi_page_reads() {
+    for rows in [1, 2] {
+        let mut core = Core::with_simulated_heap(1, 1);
+        let session = Session::default();
+        let mut write = |sql: &str| {
+            let index = core.applied + 1;
+            let decision = core.decide(&session, sql, index);
+            decision.reply.unwrap();
+            core.apply_committed(index, &decision.proposal.unwrap())
+                .unwrap();
+        };
+        write("create table t(k int primary key, v text)");
+        for k in 0..rows {
+            write(&format!("insert into t values({k},'{}')", "x".repeat(2200)));
+        }
+        // Evict the hot write frame before binding the forced scan.
+        write("create table other(k int)");
+        let result = core
+            .decide(&session, "select k from t where k+0=0", core.applied + 1)
+            .reply
+            .unwrap();
+        {
+            let heap = core.heap.lock().unwrap();
+            let pool = &heap.pages.pool;
+            assert_eq!(pool.frames.len(), 1);
+            assert_eq!(pool.frames.values().next().unwrap().hot, rows == 1);
+        }
+        assert_eq!(result.collect_rows(), [0]);
+    }
+}

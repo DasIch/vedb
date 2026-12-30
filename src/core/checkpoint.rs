@@ -254,16 +254,7 @@ impl Core {
                 return Err(invalid());
             }
         }
-        if update_active == heap.updates.batches.is_empty()
-            || heap
-                .updates
-                .batches
-                .values()
-                .filter_map(|b| b.writer)
-                .any(|w| !heap.outcomes.contains_key(&w))
-        {
-            return Err(invalid());
-        }
+        let mut savepoint_active = false;
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
@@ -281,6 +272,17 @@ impl Core {
             let writer = word(&mut catalog)?;
             let (&len, rest) = catalog.split_first().ok_or_else(invalid)?;
             let (body, rest) = rest.split_at_checked(len as usize).ok_or_else(invalid)?;
+            if writer == savepoint::MARKER {
+                let mut input = body;
+                if input.len() != 16 {
+                    return Err(invalid());
+                }
+                heap.mark(version, word(&mut input)?, word(&mut input)?, true)
+                    .map_err(io::Error::other)?;
+                savepoint_active = true;
+                catalog = rest;
+                continue;
+            }
             if writer == u64::MAX {
                 let change = namespace::Change::decode(body).map_err(io::Error::other)?;
                 heap.apply_namespace(version, change, false)
@@ -310,6 +312,16 @@ impl Core {
             .map_err(io::Error::other)?;
             catalog = rest;
         }
+        if update_active == heap.updates.batches.is_empty()
+            || heap
+                .updates
+                .batches
+                .values()
+                .filter_map(|b| b.writer)
+                .any(|w| !heap.markers.valid(w, &heap.outcomes))
+        {
+            return Err(invalid());
+        }
         if sequences.len() != heap.sequences.len() * 25 {
             return Err(invalid());
         }
@@ -337,7 +349,7 @@ impl Core {
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
             if heap.updates.batches.contains_key(&id)
                 || slot >= count(&page)
-                || !heap.outcomes.contains_key(&writer)
+                || !heap.markers.valid(writer, &heap.outcomes)
                 || heap.writers.insert((db, id, slot), writer).is_some()
             {
                 return Err(invalid());
@@ -358,6 +370,7 @@ impl Core {
             numeric_active,
             update_active,
             delete_active,
+            savepoint_active,
             collation_active,
             unique_active,
             temporal_active,

@@ -6,6 +6,7 @@ use super::{Diagnostic, Statement, parse, scan};
 pub struct Command<'a> {
     pub text: &'a str,
     pub begin: bool,
+    pub savepoint: bool,
     offset: usize,
 }
 
@@ -56,9 +57,13 @@ fn command(text: &str, offset: usize) -> Result<Command<'_>, Diagnostic> {
         text,
         offset,
         begin: false,
+        savepoint: false,
     };
     match parse(text) {
-        Ok(syntax) => item.begin = matches!(syntax.statement, Statement::Begin(_)),
+        Ok(syntax) => {
+            item.begin = matches!(syntax.statement, Statement::Begin(_));
+            item.savepoint = matches!(syntax.statement, Statement::Savepoint(_));
+        }
         // Invalid setting values are runtime failures. Preserve successful
         // earlier tags and the effects of any intervening COMMIT.
         Err(e) if e.code == "22023" => (),

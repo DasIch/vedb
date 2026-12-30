@@ -89,6 +89,9 @@ impl Heap {
                     && match batch.writer {
                         None => lsn <= frontier,
                         Some(writer) => {
+                            let Some(writer) = self.markers.owner(writer) else {
+                                continue;
+                            };
                             owner == Some(writer)
                                 || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
                         }
@@ -172,6 +175,7 @@ impl Heap {
                         chain.iter().any(|(id, _)| {
                             heap.updates.batches[id]
                                 .writer
+                                .and_then(|id| heap.markers.owner(id))
                                 .is_some_and(|id| Some(id) != owner && heap.open.contains(&id))
                         })
                     })
@@ -335,6 +339,10 @@ impl Heap {
                 .or_default()
                 .push((id, slot));
         }
+        let mut batch = batch;
+        if matches!(mode, catalog::Apply::Redo) {
+            batch.writer = batch.writer.map(|w| self.markers.segment(w));
+        }
         self.updates.slots += batch.homes.len();
         self.updates.batches.insert(id, batch);
         Ok(())
@@ -355,6 +363,7 @@ impl Heap {
             .writers
             .get(&(db, home.0, home.1))
             .copied()
+            .and_then(|w| self.markers.owner(w))
             .filter(|w| self.open.contains(w))
             .or_else(|| {
                 self.updates
@@ -363,6 +372,7 @@ impl Heap {
                     .iter()
                     .rev()
                     .filter_map(|(id, _)| self.updates.batches[id].writer)
+                    .filter_map(|w| self.markers.owner(w))
                     .find(|w| self.open.contains(w))
             });
         if writer.is_some() && writer != owner {

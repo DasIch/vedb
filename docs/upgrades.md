@@ -300,6 +300,19 @@ The last safe downgrade point is before the first constrained CREATE
 proposal, even if its transaction later aborts. Thereafter use a forward
 fix or restore an earlier verified backup and reconcile subsequent writes.
 
+## Savepoints
+
+Upgrade every voter, backup and recovery tool before issuing the first
+`SAVEPOINT` on a primary. Even a transaction that rolls back leaves
+[durable markers](adr/024-format-upgrades.md#savepoints). The primary
+checks that all three voters advertise support before first use.
+A replica serving read-only SQL keeps savepoints local.
+
+After the first marker, earlier readers cannot replay the journal, restore
+later bases or join the cluster. Keep the upgraded readers. To return to
+an earlier binary, restore a verified backup and replay only through the
+position before the first marker, losing subsequent commits.
+
 ## Collated indexes
 
 Install matching recovery tools and upgrade every voter before proposing
