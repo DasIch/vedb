@@ -3480,6 +3480,12 @@ fn savepoint_checkpoint_preserves_catalog_and_visibility() {
 
 #[test]
 fn savepoint_validates_boundary_and_settings() {
+    let unsupported = sql::parse("prepare transaction 'hold'").err().unwrap();
+    assert_eq!(unsupported.code, "0A000");
+    assert_eq!(
+        unsupported.message,
+        "prepared transactions are not supported"
+    );
     let mut core = Core::default();
     let mut tx = Session::default();
     let mut other = Session::default();

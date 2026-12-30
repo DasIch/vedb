@@ -356,6 +356,7 @@ fn savepoint_fences_incompatible_peers_before_first_marker() {
     let mut session = Session::default();
     sim.sql(0, &mut session, "begin");
     sim.sql(0, &mut session, "savepoint s");
+    assert!(sim.members[0].node.core.catalog_active);
     assert!(!sim.members[0].compatible(&legacy));
 }
 
