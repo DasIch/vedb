@@ -2537,6 +2537,9 @@ fn filtered_projection_compacts_in_order_across_buffer_refills() {
         expected[..2]
     );
     assert_eq!(pull("select k from t", 5, false).len(), 7);
+    // Keep the reporting workload in tests/batch_scan.py eligible.
+    let report = "select k,count(*),count(v) from t where v > 1 or k is null group by k";
+    assert_eq!(pull(report, 2, true).len(), 3);
 }
 
 #[test]
