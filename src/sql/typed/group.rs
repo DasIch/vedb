@@ -1,8 +1,20 @@
-//! Scalar GROUP BY with a bounded, sorted directory. The small fixed limit
-//! bounds insertion work and lets us drain from the end after EOF.
+//! Hash aggregate with bounded linear probing. Sort only sealed runs for
+//! the existing merge, retaining the first representative of each key.
 use super::*;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const LIMIT: usize = 128;
+// One-based indices into entries. At most half the buckets are occupied,
+// so even adversarial collisions terminate after at most LIMIT + 1 probes.
+const BUCKETS: usize = LIMIT * 2;
+const _: () = assert!(LIMIT <= u8::MAX as usize);
+
+fn bucket(key: &Scalar) -> usize {
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    hash.finish() as usize % BUCKETS
+}
+
 const KEY_BYTES: usize = 32 * 1024;
 
 #[derive(PartialEq)]
@@ -34,6 +46,7 @@ impl Group {
 pub(super) struct Groups {
     key: usize,
     output: Vec<Output>,
+    buckets: [u8; BUCKETS],
     entries: Vec<Group>,
     sealed: Vec<Group>,
     remaining: usize,
@@ -54,6 +67,7 @@ impl Groups {
         Box::new(Self {
             key,
             output: vec![],
+            buckets: [0; BUCKETS],
             entries: vec![],
             sealed: vec![],
             remaining: KEY_BYTES,
@@ -122,40 +136,44 @@ impl Groups {
 
     pub(super) fn add(&mut self, row: &[Scalar]) -> Result<(), Diagnostic> {
         let key = &row[self.key];
-        let index = match self.entries.binary_search_by(|g| g.key.cmp(key)) {
-            Ok(i) => i,
-            Err(i) => {
-                let charge = bytes(key);
-                if charge > KEY_BYTES {
-                    return Err(error("54000", "group key exceeds memory limit"));
-                }
-                let i = if self.entries.len() == LIMIT || charge > self.remaining {
-                    // Heap scans can still hold a page pin here. A scan
-                    // step visits at most 128 rows on one 4 KiB page,
-                    // so at most one directory fills before we yield.
-                    if !self.sealed.is_empty() {
-                        return Err(error("54000", "group spill buffer exhausted"));
-                    }
-                    self.sealed = std::mem::take(&mut self.entries);
-                    self.remaining = KEY_BYTES;
-                    0
-                } else {
-                    i
-                };
-                self.entries
-                    .try_reserve(1)
-                    .map_err(order::allocation_error)?;
-                self.remaining -= charge;
-                self.entries.insert(
-                    i,
-                    Group {
-                        key: key.clone(),
-                        counts: [0; MAX_OUTPUT],
-                    },
-                );
-                i
+        let start = bucket(key);
+        let mut slot = start;
+        while self.buckets[slot] != 0 {
+            let index = usize::from(self.buckets[slot]) - 1;
+            if self.entries[index].key == *key {
+                return self.increment(index, row);
             }
-        };
+            slot = (slot + 1) % BUCKETS;
+        }
+        let charge = bytes(key);
+        if charge > KEY_BYTES {
+            return Err(error("54000", "group key exceeds memory limit"));
+        }
+        if self.entries.len() == LIMIT || charge > self.remaining {
+            // A scan can still hold a page pin here. Defer file I/O until
+            // the next yield, retaining at most one sealed directory.
+            if !self.sealed.is_empty() {
+                return Err(error("54000", "group spill buffer exhausted"));
+            }
+            self.sealed = std::mem::take(&mut self.entries);
+            self.buckets.fill(0);
+            slot = start;
+            self.remaining = KEY_BYTES;
+        }
+        self.entries
+            .try_reserve(1)
+            .map_err(order::allocation_error)?;
+        self.remaining -= charge;
+        let index = self.entries.len();
+        self.entries.push(Group {
+            key: key.clone(),
+            counts: [0; MAX_OUTPUT],
+        });
+        self.buckets[slot] = (index + 1) as u8;
+        self.increment(index, row)
+    }
+
+    fn increment(&mut self, index: usize, row: &[Scalar]) -> Result<(), Diagnostic> {
         let group = &mut self.entries[index];
         for (output, count) in self.output.iter().zip(&mut group.counts) {
             if let Output::Count(column) = output
@@ -176,7 +194,8 @@ impl Groups {
         let width = self.output.len();
         // Move each sorted entry directly to the file, avoiding a second
         // materialized directory. Each key occurs at most once in a run.
-        let groups = std::mem::take(&mut self.sealed);
+        let mut groups = std::mem::take(&mut self.sealed);
+        groups.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         self.runs
             .write_sorted(groups.into_iter().map(|g| g.spill_row(width)))
     }
@@ -318,4 +337,41 @@ fn failed_group_spill_allocation_discards_the_partial_run() {
     assert!(groups.next_group().unwrap().is_none());
     drop(groups);
     assert_eq!(disk.available_permits(), capacity);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hegel::{TestCase, generators as gs};
+    use std::collections::BTreeMap;
+
+    #[hegel::test]
+    fn hash_counts_match_ordered_counts_across_seals(tc: TestCase) {
+        let values = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(256));
+        let mut groups = Groups::new(0);
+        groups.output.push(Output::Count(None));
+        let disk = groups.runs.isolate_disk(3);
+        let capacity = disk.available_permits();
+        let mut expected = BTreeMap::new();
+        // Begin at the directory limit. Hits must not cause a spill,
+        // misses must reset all probe chains before accepting more input.
+        for value in (0..LIMIT as u8).chain(values) {
+            let key = if value == 0 {
+                Scalar::Null
+            } else {
+                Scalar::Integer(value.into())
+            };
+            *expected.entry(key.clone()).or_insert(0) += 1;
+            groups.add(&[key]).unwrap();
+            groups.flush().unwrap();
+        }
+        assert_eq!(groups.runs.is_empty(), expected.len() == LIMIT);
+        for _ in 0..expected.len() {
+            let group = groups.next_group().unwrap().unwrap();
+            assert_eq!(expected.remove(&group.key), Some(group.counts[0]));
+        }
+        assert!(groups.next_group().unwrap().is_none());
+        drop(groups);
+        assert_eq!(disk.available_permits(), capacity);
+    }
 }

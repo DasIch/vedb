@@ -69,8 +69,13 @@ if __name__ == "__main__":
         os.fsync(cache.fileno())
         try:
             for mode, binary in (("scalar", "/scalar/vedb"), ("batch", "target/debug/vedb")):
+                # Exercise the node cap itself. The foreground override is
+                # deliberately larger than the 960 KiB left for requests.
+                spill_env = dict(os.environ, VEDB_NODE_BYTES=str(96 * MIB + 960 * 1024),
+                                 VEDB_ENGINE_BYTES="48MiB", VEDB_CHECKPOINT_BYTES="8MiB",
+                                 VEDB_RECOVERY_BYTES="8MiB", VEDB_HEADROOM_BYTES="32MiB")
                 subprocess.run([sys.executable, "tests/spill_pressure.py", binary],
-                               check=True, timeout=150)
+                               env=spill_env, check=True, timeout=150)
                 subprocess.run([sys.executable, "-u", __file__, "scan", mode, binary],
                                check=True, timeout=300)
         finally:

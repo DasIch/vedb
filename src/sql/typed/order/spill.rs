@@ -22,6 +22,8 @@ pub(in super::super) struct Runs {
     runs: Vec<Run>,
     head_bytes: usize,
     scratch: Vec<u8>,
+    #[cfg(test)]
+    fail_scratch: bool,
 }
 
 fn io_error(_: std::io::Error) -> Diagnostic {
@@ -36,6 +38,8 @@ impl Default for Runs {
             runs: vec![],
             head_bytes: 0,
             scratch: vec![],
+            #[cfg(test)]
+            fail_scratch: false,
         }
     }
 }
@@ -84,8 +88,15 @@ impl Runs {
             .map_err(|_| error("53100", "query temporary disk credits exhausted"))?;
         self.runs.try_reserve(1).map_err(allocation_error)?;
         self.scratch.clear();
+        let capacity = MAX_RECORD;
+        #[cfg(test)]
+        let capacity = if self.fail_scratch {
+            usize::MAX
+        } else {
+            capacity
+        };
         self.scratch
-            .try_reserve_exact(MAX_RECORD)
+            .try_reserve_exact(capacity)
             .map_err(allocation_error)?;
         let mut file = tempfile::tempfile().map_err(io_error)?;
         let mut remaining = MAX_BYTES;
@@ -357,4 +368,21 @@ fn spill_accounts_for_widest_row_of_every_run() {
     assert_eq!(disk.available_permits(), MAX_BYTES);
     drop(runs);
     assert_eq!(disk.available_permits(), 6 * MAX_BYTES);
+}
+
+#[test]
+fn sort_allocation_failure_returns_disk_before_retry() {
+    let mut runs = Runs::default();
+    let pool = runs.isolate_disk(1);
+    let rows = || vec![vec![Scalar::Integer(1)]];
+    runs.fail_scratch = true;
+    let err = runs.write(&mut rows(), &[], 1).unwrap_err();
+    assert_eq!(err.code, "53200");
+    assert!(runs.is_empty());
+    assert_eq!(pool.available_permits(), MAX_BYTES);
+    runs.fail_scratch = false;
+    runs.write(&mut rows(), &[], 1).unwrap();
+    assert_eq!(pool.available_permits(), 0);
+    drop(runs);
+    assert_eq!(pool.available_permits(), MAX_BYTES);
 }
