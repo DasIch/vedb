@@ -382,7 +382,9 @@ debug binary. Add `--release` to restore the release binary. Strategy selection 
 at compile time under the `join-bench` feature and creates no SQL setting.
 
 Each build runs the same four-, six-, seven- and eight-input star joins.
-Six and seven straddle the default 512-expansion cutoff for exact search.
+Six and seven straddle the default 512-expansion cutoff for unordered exact
+search. The extra ordered alternatives raise the six-input bound from 378
+to 558 attempts, so the default policy uses a beam in that case.
 Eight is the largest supported join. Each table fits
 one page and contributes two rows with the same hot key. Compare the ordered
 rows and descriptors with PostgreSQL 18. The plan report omits the final sort

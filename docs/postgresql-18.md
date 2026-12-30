@@ -529,8 +529,9 @@ Estimates ignore visibility, NULL frequency, skew and WHERE selectivity.
 
 The planner considers connected loop orders, charging 100 units per page
 and one per scanned row. Ties use FROM order. It uses dynamic programming
-through six inputs and deterministic beam search for seven or eight, with
-at most 512 candidate attempts. The executor restarts inner scans at the
+through six inputs, or five when preserving a useful ordering adds
+alternatives. Larger joins use deterministic beam search. Both strategies
+allow at most 512 candidate attempts. The executor restarts inner scans at the
 original snapshot. Work can grow with the product of the input sizes.
 Without ORDER BY, no output order is guaranteed.
 
