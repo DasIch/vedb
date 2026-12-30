@@ -2,6 +2,8 @@
 from pathlib import Path
 import runpy
 
+import pytest
+
 plan = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/backlog"))["plan"]
 
 
@@ -47,3 +49,45 @@ def test_cycle():
     data = plan([issue(1, "#2"), issue(2, "#1")])
     assert data["batches"] == []
     assert any("cycle" in w for w in data["warnings"])
+
+
+def pull(number, body, state="open", merged=False):
+    return dict(number=number, body=body, title="Add scans", state=state,
+                merged_at="yesterday" if merged else None)
+
+
+def test_progress_distinguishes_scope_from_incidental_mentions():
+    pulls = [pull(10, "Refs #1 and #2. Compare with #3.", "closed", True),
+             pull(11, "For #2, add scans"), pull(12, "Fixes #3", "closed")]
+    data = plan([issue(1), issue(2), issue(3), issue(4, "#1")], pulls)
+    assert data["unblocked"] == [1, 2, 3]
+    assert data["batches"] == [[1, 3]]
+    rows = data["progress"]
+    assert [r["status"] for r in rows.values()] == [
+        "partially implemented", "in progress", "ready", "blocked"]
+    assert rows[1]["merged_prs"] == rows[2]["merged_prs"] == [10]
+    assert rows[1]["outstanding"]
+    assert rows[2]["open_prs"] == [dict(number=11, scope="Add scans")]
+
+
+def test_closure_requires_current_acceptance_and_no_pending_work():
+    issues = [dict(issue(n), updated_at="today") for n in range(1, 6)]
+    note = dict(main="abc", updated_at="today", outstanding="", passed="all scenarios passed")
+    notes = {"1": note, "2": dict(note, outstanding="check restart"),
+             "3": dict(note, main="old"), "4": dict(note, updated_at="old"), "5": note}
+    data = plan(issues, [pull(9, "For #5")], notes, "abc")
+    rows = data["progress"]
+    assert rows[1]["status"] == "closure candidate"
+    assert rows[1]["passed"] == note["passed"]
+    assert rows[2]["outstanding"] == "check restart"
+    assert rows[2]["status"] == "partially implemented"
+    assert rows[3]["passed"] == rows[4]["passed"] == ""
+    assert len(data["warnings"]) == 2
+    assert rows[5]["status"] == "in progress"
+    assert data["batches"] == [[2, 3, 4]]
+
+
+def test_closure_requires_explicit_account_of_remaining_criteria():
+    note = dict(main="abc", updated_at="today", passed="first scenario passed")
+    with pytest.raises(ValueError, match="Invalid evidence for #1"):
+        plan([dict(issue(1), updated_at="today")], evidence={"1": note}, main="abc")
