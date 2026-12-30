@@ -55,6 +55,8 @@ impl Scan {
             // Bound expensive predicates even if no row matches.
             let mut evaluated = 0;
             let batch = self.plan.as_ref().is_some_and(|p| p.can_batch());
+            #[cfg(feature = "scan-bench")]
+            let batch = batch && option_env!("VEDB_SCAN_BENCH") != Some("scalar");
             // A compacted prefix may survive several fills of the remaining buffer.
             let mut projected = 0;
             while self.slot < end && evaluated < 128 {
