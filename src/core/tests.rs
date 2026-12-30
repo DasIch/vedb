@@ -1,12 +1,8 @@
 mod discovery;
 mod secondary;
 use super::*;
+use crate::test_limits::query_steps;
 use hegel::{TestCase, generators as gs};
-
-// A yield is valid, but even the largest fixture must eventually reach EOF.
-fn query_steps() -> impl Iterator<Item = usize> {
-    (0..).inspect(|&step| assert!(step < 10_000, "query failed to reach EOF"))
-}
 
 fn step(core: &mut Core, session: &mut Session, sql: &str) -> Result<ResultSet, Diagnostic> {
     let index = core.applied + 1;

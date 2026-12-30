@@ -152,7 +152,11 @@ async fn disconnect_while_writing_a_scan() {
         drop(writer);
         result
     };
-    let (result, ()) = tokio::join!(write, read);
+    let (result, ()) =
+        crate::protocol::within(std::time::Duration::from_secs(5), "disconnect", async {
+            tokio::join!(write, read)
+        })
+        .await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
     db.execute_in(&mut session, "insert into t values (4)")
         .await
@@ -216,5 +220,10 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             }
         }
     };
-    tokio::join!(write, read);
+    crate::protocol::within(
+        std::time::Duration::from_secs(5),
+        "mid-frame cancellation",
+        async { tokio::join!(write, read) },
+    )
+    .await;
 }

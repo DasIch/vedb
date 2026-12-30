@@ -187,6 +187,17 @@ impl<const N: usize> Stream<N> {
 }
 
 #[cfg(test)]
+pub(crate) async fn within<T>(
+    deadline: std::time::Duration,
+    operation: impl std::fmt::Display,
+    exchange: impl Future<Output = T>,
+) -> T {
+    tokio::time::timeout(deadline, exchange)
+        .await
+        .unwrap_or_else(|_| panic!("protocol timed out after {deadline:?} waiting for {operation}"))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
@@ -263,5 +274,22 @@ mod tests {
             );
             assert_eq!(&body[6..], value.to_string().as_bytes());
         }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "protocol timed out after 1ms waiting for ReadyForQuery")]
+    async fn silent_peer_fails_at_the_deadline() {
+        let (mut client, _peer) = tokio::io::duplex(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            within(
+                std::time::Duration::from_millis(1),
+                "ReadyForQuery",
+                tokio::io::AsyncReadExt::read_u8(&mut client),
+            ),
+        )
+        .await
+        .expect("deadline missing")
+        .unwrap();
     }
 }

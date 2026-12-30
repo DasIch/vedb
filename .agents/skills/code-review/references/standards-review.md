@@ -26,4 +26,6 @@ Apply E6 and T10 when a change touches a model, its runner or a contract, implem
 
 ## Verification
 
+For tests that consume results, retry work or wait on a peer, trace what happens if the implementation keeps producing rows, yields forever or stays silent. Verify each wait has a bound and exhaustion fails with a diagnostic. Check that the bound still permits the largest valid fixture.
+
 Select and combine rows from the testing standards for each changed behavior. Run applicable CI checks on the reviewed snapshot, including fmt, Clippy, locked tests and the built server's integration suites where relevant. Report commands, results, exploration bounds and gaps. Distinguish observed failures from plausible risks. Classify findings using the [review rules](../SKILL.md#findings-and-verdict).

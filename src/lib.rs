@@ -12,3 +12,5 @@ pub use core::{DatabaseId, RoleId, Session};
 pub use database::Database;
 pub use database::{Cluster, Peers};
 pub use journal::upgrade;
+#[cfg(test)]
+mod test_limits;
