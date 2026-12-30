@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SortKey {
+    pub fold_ascii: bool,
     pub slot: usize,
     pub descending: bool,
     pub nulls_first: bool,
@@ -65,6 +66,7 @@ impl OrderBy {
             }
         };
         Ok(SortKey {
+            fold_ascii: false,
             slot,
             descending: self.descending,
             nulls_first: self.nulls_first,
@@ -89,6 +91,17 @@ fn compare(keys: &[SortKey], a: &Row, b: &Row) -> Ordering {
                     Ordering::Greater
                 } else {
                     Ordering::Less
+                }
+            }
+            (Scalar::Text(x), Scalar::Text(y)) if key.fold_ascii => {
+                let order = x
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .cmp(y.bytes().map(|b| b.to_ascii_lowercase()));
+                if key.descending {
+                    order.reverse()
+                } else {
+                    order
                 }
             }
             _ if key.descending => b.cmp(a),
@@ -261,6 +274,7 @@ mod tests {
     #[test]
     fn matching_prefix_pulls_exactly_the_limit() {
         let key = SortKey {
+            fold_ascii: false,
             slot: 0,
             descending: false,
             nulls_first: false,
@@ -299,6 +313,7 @@ mod tests {
     #[test]
     fn exact_row_cap_then_spill() {
         let keys = [SortKey {
+            fold_ascii: false,
             slot: 0,
             descending: false,
             nulls_first: true,
@@ -362,6 +377,7 @@ mod tests {
         }
         expected.truncate(limit);
         let key = SortKey {
+            fold_ascii: false,
             slot: 0,
             descending,
             nulls_first,

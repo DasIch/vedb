@@ -444,7 +444,7 @@ impl Extended {
                 if portal.result.is_some()
                     && matches!(
                         kind,
-                        Kind::Database
+                        Kind::AutocommitDdl
                             | Kind::Ddl
                             | Kind::Insert
                             | Kind::Update

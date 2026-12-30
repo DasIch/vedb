@@ -251,6 +251,42 @@ fn unique_wait_recheck_after_split_and_promotion() {
 }
 
 #[test]
+fn collation_ddl_rejects_missing_reader_and_fences_old_members() {
+    let (mut sim, response) = ready();
+    let mut legacy = response.clone();
+    legacy.mut_unknown_fields().remove(1016);
+    let primary = &mut sim.members[0];
+    let create = "create table t(k text collate vedb_ascii unique)";
+    let redo = primary
+        .node
+        .core
+        .decide(&Session::default(), create, primary.node.voter.next_index())
+        .proposal
+        .unwrap();
+    assert!(primary.compatible(&legacy));
+    assert!(!primary.catalog_ready(response.term, &redo));
+    assert!(primary.compatible(&response));
+    assert!(primary.catalog_ready(response.term, &redo));
+    let mut msg = Message::default();
+    msg.mut_entries().push(raft::eraftpb::Entry {
+        data: redo.into(),
+        ..Default::default()
+    });
+    let append = primary.advertise(msg);
+    assert_eq!(format::magic(&append), b"VEDK");
+    // A savepoint-capable peer can still lack collation support.
+    let mut both = append.clone();
+    both.mut_unknown_fields().remove(1015);
+    both.mut_unknown_fields().add_varint(1015, 3);
+    assert_eq!(format::magic(&both), b"VEDK");
+    let mut bytes = vec![];
+    write_frame(&mut bytes, &append, 19).unwrap();
+    assert!(read_frame(&bytes[..], 19).is_ok());
+    sim.sql(0, &mut Session::default(), create);
+    assert!(!sim.members[0].compatible(&legacy));
+}
+
+#[test]
 fn unique_ddl_rejects_missing_reader_and_fences_old_members() {
     let (mut sim, response) = ready();
     let mut legacy = response.clone();
@@ -289,6 +325,15 @@ fn unique_activation_discards_join_from_before_the_capability_change() {
 #[test]
 fn savepoint_activation_discards_join_from_before_the_capability_change() {
     check_join_fence("savepoint s", 1015, b"VEDJ");
+}
+
+#[test]
+fn collation_activation_discards_legacy_join() {
+    check_join_fence(
+        "create table t(k text collate vedb_ascii unique)",
+        1016,
+        b"VEDK",
+    );
 }
 
 fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
@@ -333,6 +378,7 @@ fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     let leader = &mut sim.members[0];
     assert_eq!(leader.node.core.unique_active, feature == 1014);
     assert_eq!(leader.node.core.savepoint_active, feature == 1015);
+    assert_eq!(leader.node.core.collation_active, feature == 1016);
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());
@@ -441,6 +487,34 @@ fn savepoint_prefix_replays_on_followers_and_promotion() {
             expected
         );
     }
+}
+
+#[test]
+fn collation_fence_survives_promotion() {
+    let mut sim = Sim::new();
+    let primary = sim.elect();
+    let mut s = Session::default();
+    for q in [
+        "create table t(k text collate vedb_ascii unique)",
+        "insert into t values('Z')",
+        "alter table t upgrade collation",
+    ] {
+        sim.sql(primary, &mut s, q);
+    }
+    sim.tick();
+    sim.crash(primary);
+    let next = sim.elect();
+    let mut fresh = Session::default();
+    let insert = "insert into t values('z')";
+    assert_eq!(
+        sim.try_sql(next, &mut fresh, insert).unwrap_err().code,
+        "55000"
+    );
+    sim.sql(next, &mut fresh, "alter table t validate collation");
+    assert_eq!(
+        sim.try_sql(next, &mut fresh, insert).unwrap_err().code,
+        "23505"
+    );
 }
 
 #[test]

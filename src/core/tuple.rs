@@ -50,6 +50,12 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
 }
 
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if let Some((_, base)) = collation::State::split(descriptor) {
+        if !base.starts_with("!t") || base.contains(',') {
+            return Err("invalid collated field");
+        }
+        return fields(base);
+    }
     if let Some((_, base)) = unique::split(descriptor) {
         if unique::split(base).is_some() || base.starts_with("!@") {
             return Err("invalid constrained descriptor");

@@ -9,6 +9,7 @@ use std::{
 mod access;
 pub(crate) mod buffer;
 mod catalog;
+mod collation;
 mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
@@ -112,6 +113,7 @@ pub(crate) struct Core {
     pub(crate) update_active: bool,
     pub(crate) delete_active: bool,
     pub(crate) savepoint_active: bool,
+    pub(crate) collation_active: bool,
     pub(crate) unique_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
@@ -127,6 +129,7 @@ struct Heap {
     // of the same page includes inserts by several different writers.
     snapshots: Vec<std::sync::Weak<Snapshot>>,
     updates: update::Versions,
+    text_index: Option<collation::Index>,
     secondary: secondary::Secondary,
     writers: BTreeMap<(DatabaseId, usize, usize), u64>,
     markers: savepoint::Markers,
@@ -240,6 +243,7 @@ impl Core {
         let numeric = command.numeric();
         let deleted = command.delete();
         let marked = matches!(command, Command::Mark(..));
+        let collated = command.collation();
         let constrained = command.unique();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
@@ -267,6 +271,7 @@ impl Core {
         self.update_active |= updated;
         self.delete_active |= deleted;
         self.savepoint_active |= marked;
+        self.collation_active |= collated;
         self.unique_active |= constrained;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
@@ -293,6 +298,11 @@ impl Heap {
         validate_only: bool,
         source: secondary::Source,
     ) -> Result<(), InvalidRedo> {
+        // Catalog changes select by relation and version, so validation
+        // can publish its completed tree. Read barriers keep the cache warm.
+        if !matches!(command, Command::Noop | Command::Catalog(..)) {
+            self.text_index = None;
+        }
         let (database, id, page, writer) = match command {
             Command::Reserve(id, first, last) => {
                 let seq = self.sequences.get_mut(&id).ok_or("unknown sequence")?;

@@ -214,6 +214,7 @@ impl Groups {
         }
         // The directory uses Scalar::cmp, which places NULL first.
         let keys = [SortKey {
+            fold_ascii: false,
             slot: 0,
             descending: false,
             nulls_first: true,

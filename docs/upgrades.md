@@ -312,3 +312,35 @@ After the first marker, earlier readers cannot replay the journal, restore
 later bases or join the cluster. Keep the upgraded readers. To return to
 an earlier binary, restore a verified backup and replay only through the
 position before the first marker, losing subsequent commits.
+
+## Collated indexes
+
+Install matching recovery tools and upgrade every voter before proposing
+the first collated table. Keep this build throughout backup retention.
+Older readers cannot follow the new history even if the CREATE aborts.
+After the first proposal use a forward fix or restore an older verified
+backup and reconcile subsequent writes.
+
+```sql
+CREATE TABLE labels (label text COLLATE vedb_ascii UNIQUE);
+ALTER TABLE labels UPGRADE COLLATION;
+ALTER TABLE labels VALIDATE COLLATION;
+```
+
+The initial version compares UTF-8 bytes. Version 2 maps ASCII A through Z
+to a through z before comparison and leaves all other bytes unchanged.
+Both tables of rules are built into the executable and independent of the
+host locale. Stored text keeps its original spelling.
+
+Run each ALTER separately in autocommit. UPGRADE switches reads to version
+2 and disables indexed ranges and writes. VALIDATE scans current rows,
+checks uniqueness and publishes version 2 for the index in one catalog
+change. A collision returns 23505 and leaves writes fenced. Run
+`ALTER TABLE labels REVERT COLLATION` to restore version 1, correct
+conflicting values and repeat both steps. REVERT is available only while
+validation is pending. Other bytewise tables remain usable.
+
+This release admits a single text column with the unique declaration
+shown above. Joins and version 2 grouping are unsupported. Writers share
+one exclusive key grant. The derived index scans up to 64 home pages and
+4096 slots including historical inserts. Keep the table within both limits.
