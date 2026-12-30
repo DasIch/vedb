@@ -303,12 +303,33 @@ impl<W: Wal> Replica<W> {
                         // Retain the same gate and term. Only rebind the original SQL
                         // after the independent range has reached committed apply.
                         let reserved = crate::core::redo::reserved(&redo);
+                        let first_len = redo.len();
                         self.node.voter.propose(redo)?;
-                        request.stage = if reserved {
-                            Stage::Reservation(decision.session, sql)
+                        if reserved {
+                            request.stage = Stage::Reservation(decision.session, sql);
                         } else {
-                            Stage::Apply(decision)
-                        };
+                            // Charge both unflushed records, preserving the existing
+                            // writer's outcome reservation. Fall back to a single
+                            // page when the journal cannot admit both.
+                            let index = self.node.voter.next_index();
+                            if let Some((mut next, bytes)) =
+                                self.node
+                                    .core
+                                    .following_update(&decision, sql, request.target)
+                                && self.catalog_ready(request.term, &bytes)
+                                && self.node.journal.permits(
+                                    (first_len + bytes.len()) as u64 + 2 * OVERHEAD,
+                                    self.node.core.open_count() * OVERHEAD,
+                                    index,
+                                )
+                            {
+                                self.node.voter.propose(bytes)?;
+                                request.target = index;
+                                next.session.term = request.term;
+                                decision = next;
+                            }
+                            request.stage = Stage::Apply(decision);
+                        }
                     }
                 }
             }

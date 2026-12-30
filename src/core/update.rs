@@ -25,6 +25,34 @@ pub(super) struct Write {
     pub remaining: sql::Candidates,
 }
 
+impl Core {
+    // The first page must apply before the session can use its writer.
+    // Later pages consume disjoint suffixes of the same locked selection.
+    // The proposal gate excludes any intervening page allocation.
+    pub(crate) fn following_update(
+        &self,
+        first: &Decision,
+        mut query: sql::Query,
+        index: u64,
+    ) -> Option<(Decision, Vec<u8>)> {
+        let rows = first.reply.as_ref().ok()?;
+        if !rows.has_update_candidates() || first.session.state.writer()? == index {
+            return None;
+        }
+        query.candidates = Some(rows.candidates.clone());
+        query.update_count = Some(rows.update_count);
+        let mut next = self.decide(&first.session, query, index + 1);
+        // Both decisions see the same applied heap. Reserve the next page
+        // after the preceding proposal without installing either image.
+        let data = next.proposal.take()?;
+        let Command::Update(db, id, page, Some(writer), homes) = redo::decode(&data).ok()? else {
+            return None;
+        };
+        let redo = Command::Update(db, id + 1, page, Some(writer), homes).encode();
+        Some((next, redo))
+    }
+}
+
 impl Heap {
     // Resolve at the statement frontier, including for own writes made
     // after a suspended portal began. A rollback hides the whole batch.
