@@ -5,8 +5,9 @@ from sessions import run, session, suspended_column
 
 
 @pytest.mark.parametrize("outcome", ["COMMIT", "ROLLBACK"])
-def test_secondary_key_change(targets, outcome):
-    indexed = b"SELECT id FROM t WHERE k>=46"
+@pytest.mark.parametrize("range_filter", [b"k>=46", b"46<=k"])
+def test_secondary_key_change(targets, outcome, range_filter):
+    indexed = b"SELECT id FROM t WHERE " + range_filter
     heap = b"SELECT id FROM t WHERE k+0>=46"
     original = list(range(92, 96))
     for target in targets:
