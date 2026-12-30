@@ -118,6 +118,20 @@ impl Parser<'_> {
         }
         Ok(ty)
     }
+    fn cast_type(&mut self) -> Result<Type, Diagnostic> {
+        if self.words.get(self.at..self.at + 2) != Some(&["pg_catalog", "."]) {
+            return self.ty();
+        }
+        let start = self.span().start;
+        self.at += 2;
+        let name = self.ident()?;
+        let word = self.words[self.at - 1];
+        // SQL aliases such as integer are grammar shortcuts. Qualified
+        // names must match the actual catalog entry (int4).
+        Type::parse(word)
+            .filter(|ty| ty.name() == word)
+            .ok_or_else(|| diagnostic(self.sql, &(start..name.end), "42704", "unknown type"))
+    }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr, Diagnostic> {
         if depth >= 32 {
             return Err(error("54001", "expression nested too deeply"));
@@ -139,7 +153,7 @@ impl Parser<'_> {
             self.require("(")?;
             let inner = self.expr(0, depth + 1)?;
             self.require("as")?;
-            let ty = self.ty()?;
+            let ty = self.cast_type()?;
             self.require(")")?;
             Expr::Cast(Box::new(inner), ty)
         } else if matches!(self.peek(), "abs" | "round" | "generate_series")
@@ -246,7 +260,7 @@ impl Parser<'_> {
                     return Err(self.syntax());
                 }
                 self.require(":")?;
-                lhs = Expr::Cast(Box::new(lhs), self.ty()?);
+                lhs = Expr::Cast(Box::new(lhs), self.cast_type()?);
                 continue;
             }
             if min <= 4 && self.take("is") {
