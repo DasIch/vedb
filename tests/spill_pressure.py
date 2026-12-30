@@ -1,0 +1,132 @@
+"""Run cargo build --locked then python tests/spill_pressure.py with psutil and the PG18 test environment.
+
+For a constrained run, set memory.max and io.max on a cgroup containing
+this command and its children. Set VEDB_NODE_BYTES, VEDB_HEADROOM_BYTES
+and VEDB_RECOVERY_BYTES to leave at least 960 KiB for SQL. The harness
+caps VEDB_FOREGROUND_BYTES at 960 KiB for the admission probe. Compare with an
+unconstrained control on the same filesystem. RSS samples cover VEDB
+alone. The client and PostgreSQL also count toward the cgroup limit.
+"""
+from collections import Counter
+import os
+import signal
+import socket
+from time import perf_counter_ns
+
+import psutil
+from psycopg import pq
+
+from comparison import observe
+from diff_joins import command
+from servers import servers
+from sessions import finish, run, send, session, wait_for
+
+
+def populate(conn):
+    command(conn, "create table report(k text)")
+    for i in range(512):
+        if i % 64 == 0:
+            command(conn, "begin")
+        # Repeat keys across runs. Keep 256 groups, each wide enough for a
+        # backpressured merge when the client stops consuming after one row.
+        command(conn, f"insert into report values('{i % 256:03}{'x' * 765}')")
+        if i % 64 == 63:
+            command(conn, "commit")
+
+
+def result(conn, query, grouped):
+    response = conn.exec_(query)
+    assert response.status == pq.ExecStatus.TUPLES_OK, response.error_message
+    *metadata, rows = observe(response)
+    assert len(rows) == (256 if grouped else 512)
+    return metadata, Counter(map(tuple, rows)) if grouped else rows
+
+
+def pressure(process, reader, writer, blocker, waiter, query):
+    command(blocker, "begin")
+    assert run(blocker, "update locked set v=1") == b"UPDATE 1"
+    send(waiter, "update locked set v=2", False)
+    wait_for(writer, waiter, blocker, False)
+
+    baseline = process.num_fds()
+    reader.send_query(query)
+    reader.set_single_row_mode()
+    first = reader.get_result()
+    assert first.status == pq.ExecStatus.SINGLE_TUPLE, first.error_message
+    # Both operators hold anonymous run files throughout the merge.
+    # All four client connections predate the descriptor baseline.
+    held = process.num_fds() - baseline
+    assert held > 1, ("expected open spill files", held)
+    # The waiting UPDATE holds 192 KiB. With the slow reader also
+    # active, short writes fit but 448 KiB for a second grouped sort
+    # plus its own 192 KiB request cannot fit in 960 KiB.
+    probe = "select k,count(*) from report group by k order by k"
+    assert run(writer, probe) == b"53300"
+    rss = []
+    writes = []
+    for i in range(100):
+        start = perf_counter_ns()
+        tag = run(writer, f"update hot set v={i}")
+        writes.append(perf_counter_ns() - start)
+        assert tag == b"UPDATE 1", tag
+        rss.append(process.memory_info().rss)
+    assert run(writer, "select v from hot") == b"99"
+    wait_for(writer, waiter, blocker, False)
+
+    start = perf_counter_ns()
+    cancel = reader.cancel_conn()
+    try:
+        cancel.blocking()
+    finally:
+        cancel.finish()
+    response = reader.get_result()
+    while response.status == pq.ExecStatus.SINGLE_TUPLE:
+        response = reader.get_result()
+    assert response.error_field(pq.DiagnosticField.SQLSTATE) == b"57014", response.error_message
+    assert reader.get_result() is None
+    elapsed = perf_counter_ns() - start
+    assert run(reader, "select 1") == b"1"
+    assert process.num_fds() <= baseline + 1, "spill files remained open"
+    # Keep the waiter live. Even a leaked 128 KiB sort reservation
+    # would prevent admission after the canceled request drops.
+    retry = writer.exec_(probe.encode())
+    assert retry.ntuples == 256, retry.error_message
+    command(blocker, "rollback")
+    assert finish(waiter) == b"UPDATE 1"
+    return (f"extra_fds={held} sampled_max_rss_bytes={max(rss)} "
+            f"update_p99_us={sorted(writes)[98]/1000:.1f} cancel_us={elapsed/1000:.1f}")
+
+
+def benchmark():
+    os.environ["VEDB_FOREGROUND_BYTES"] = "960KiB"
+    with (servers() as (reference, target), session(reference) as pg, session(target) as reader,
+          session(target) as writer, session(target) as blocker, session(target) as waiter):
+        process, = [p for p in psutil.Process().children() if p.name() == "vedb"]
+        assert pg.server_version // 10000 == 18
+        populate(pg)
+        populate(reader)
+        for table in ("hot", "locked"):
+            command(writer, f"create table {table}(v int)")
+            command(writer, f"insert into {table} values(0)")
+        columns = b",".join([b"k"] * 24)
+        for grouped in (False, True):
+            suffix = b", count(*) from report group by k" if grouped else b" from report order by k"
+            query = b"select " + columns + suffix
+            expected = result(pg, query, grouped)
+            assert result(reader, query, grouped) == expected
+            with socket.fromfd(reader.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
+                size = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+                metrics = pressure(process, reader, writer, blocker, waiter, query)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+            assert result(reader, query, grouped) == expected
+            print("group" if grouped else "sort", metrics, flush=True)
+
+
+if __name__ == "__main__":
+    def timeout(*_):
+        raise TimeoutError("spill pressure test exceeded 120 seconds")
+
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(120)
+    benchmark()
