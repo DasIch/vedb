@@ -167,3 +167,105 @@ fn batched_recovery() {
         visible(&mut sim, 0, Session::replica(), committed);
     }
 }
+
+// Sample the simulated transport before each delivery. Count both follower
+// copies and any retries, excluding Raft headers and journal framing.
+#[derive(Default)]
+pub(super) struct Traffic {
+    peak: usize,
+    provisional: usize,
+    abort: usize,
+}
+
+impl Traffic {
+    pub(super) fn observe(&mut self, messages: &VecDeque<Message>) {
+        let queued = messages
+            .iter()
+            .flat_map(|m| m.get_entries())
+            .map(|entry| entry.data.len())
+            .sum();
+        self.peak = self.peak.max(queued);
+        for entry in messages.front().unwrap().get_entries() {
+            match decode(&entry.data).unwrap() {
+                Command::Update(_, _, _, Some(_), _) => self.provisional += entry.data.len(),
+                Command::Outcome(_, false) => self.abort += entry.data.len(),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_page_abort_pressure() {
+    use std::time::Instant;
+
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let mut writer = Session::default();
+    let mut short = Session::default();
+    sim.sql(0, &mut writer, "create table t(k int,v text)");
+    for k in 0..=100 {
+        sim.sql(0, &mut writer, &format!("insert into t values({k},'old')"));
+    }
+    let query = Query::from(&format!(
+        "update t set v='{}' where k<100",
+        "x".repeat(3000)
+    ));
+    let Some(Action::Update(_, probe)) = query.lock_action(false) else {
+        panic!()
+    };
+    let mut batch = sim.execute(0, &mut writer, probe).unwrap();
+    assert_eq!(batch.update_homes().len(), 100);
+    assert_eq!(batch.update_homes()[99], (0, 99));
+    let short_query = Query::from("update t set v='1' where k=100");
+    let Some(Action::Update(_, probe)) = short_query.lock_action(false) else {
+        panic!()
+    };
+    assert_eq!(
+        sim.execute(0, &mut short, probe).unwrap().update_homes(),
+        [(0, 100)]
+    );
+    sim.traffic = Some(Traffic::default());
+    let mut latencies = Vec::new();
+    for page in 1..=100 {
+        batch = sim
+            .execute(0, &mut writer, query.clone().update_batch(batch))
+            .unwrap();
+        assert_eq!(batch.tag, format!("UPDATE {page}"));
+        assert_eq!(batch.has_update_candidates(), page < 100);
+        let sql = Query::from(&format!("update t set v='{page}' where k=100"));
+        let start = Instant::now();
+        let reply = sim.execute(0, &mut short, sql).unwrap();
+        latencies.push(start.elapsed());
+        assert_eq!(reply.tag, "UPDATE 1");
+    }
+    while !sim.messages.is_empty() {
+        assert!(sim.deliver().is_none());
+    }
+    let traffic = sim.traffic.as_ref().unwrap();
+    assert!(traffic.provisional >= 200 * crate::core::SIZE);
+    assert!(traffic.peak <= 2 * (crate::core::SIZE + 128));
+    assert_eq!(traffic.abort, 0);
+
+    let start = Instant::now();
+    sim.crash(0);
+    let leader = sim.elect();
+    let mut reader = Session::default();
+    let rows = sim.sql(leader, &mut reader, OLD);
+    let promotion = start.elapsed();
+    assert_eq!(rows, (0..100).collect::<Vec<_>>());
+    assert_eq!(
+        sim.sql(leader, &mut reader, "select k from t where v='100'"),
+        [100]
+    );
+    while !sim.messages.is_empty() {
+        assert!(sim.deliver().is_none());
+    }
+    let traffic = sim.traffic.unwrap();
+    assert!(traffic.abort > 0 && traffic.abort < crate::core::SIZE);
+    latencies.sort_unstable();
+    eprintln!(
+        "simulated transport peak={} wasted={} abort={} bytes, short p99={:?}, promotion through first read={promotion:?}",
+        traffic.peak, traffic.provisional, traffic.abort, latencies[98]
+    );
+}

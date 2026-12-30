@@ -8,6 +8,7 @@ struct Sim<W = Disk> {
     members: [Replica<W>; 3],
     offline: Option<usize>,
     messages: VecDeque<Message>,
+    traffic: Option<batched_recovery::Traffic>,
     cut: Option<usize>,
 }
 
@@ -16,6 +17,7 @@ impl Sim {
         Self {
             members: std::array::from_fn(|i| reopen(VOTERS[i], Disk::default())),
             messages: VecDeque::new(),
+            traffic: None,
             offline: None,
             cut: None,
         }
@@ -36,6 +38,9 @@ impl<W: Wal> Sim<W> {
     }
 
     fn deliver(&mut self) -> Option<Reply> {
+        if let Some(traffic) = &mut self.traffic {
+            traffic.observe(&self.messages);
+        }
         let msg = self.messages.pop_front().unwrap();
         let i = slot(msg.to);
         if self.cut == Some(i) || self.cut == Some(slot(msg.from)) {
