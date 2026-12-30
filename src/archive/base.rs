@@ -23,7 +23,7 @@ const IMAGE: u64 = 36;
 const WAL: u64 = 256;
 
 impl Staging {
-    fn reserve(&mut self, image: u64, wal: u64) -> io::Result<()> {
+    pub(super) fn reserve(&mut self, image: u64, wal: u64) -> io::Result<()> {
         let need = u128::from(SCRATCH)
             + u128::from(image) * u128::from(IMAGE)
             + u128::from(wal) * u128::from(WAL);
@@ -169,4 +169,63 @@ fn staging_exhaustion_and_retry(tc: hegel::TestCase) {
     assert_eq!(budget.peak, required);
     budget.limit = u64::MAX;
     assert!(budget.reserve(u64::MAX, wal).is_err());
+}
+
+#[test]
+fn staged_replay_reserves_index_growth_before_apply() {
+    use crate::core::{Session, redo};
+
+    let mut archive = Archive {
+        client: super::Client::emulator(),
+        bucket: "test".into(),
+        cluster: 17,
+        history: 9,
+    };
+    let mut core = Core::default();
+    for sql in ["create table t(k int,v int)", "insert into t values(3,0)"] {
+        let index = core.applied + 1;
+        let data = core
+            .decide(&Session::default(), sql, index)
+            .proposal
+            .unwrap();
+        core.apply_committed(index, &data).unwrap();
+    }
+    // Before activation the index is reconstructed from the heap. Activation
+    // stages the entire index. Later entries need room for changed leaves.
+    for (data, growth) in [
+        (&[][..], 0),
+        (redo::ACTIVATE_INDEX, core.index_size()),
+        (&[][..], Core::MAX_INDEX_GROWTH),
+    ] {
+        let index = core.applied + 1;
+        let segment = archive
+            .seal(&super::Entry {
+                index,
+                term: 1,
+                data: data.to_vec().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let image = core.checkpoint(u64::MAX).unwrap();
+        let limit = SCRATCH
+            + IMAGE * (image.len() as u64 + Core::MAX_CHECKPOINT_GROWTH + growth)
+            + WAL * segment.len() as u64;
+        archive.client = super::Client::segment(index, segment);
+        let mut staging = Staging {
+            limit: limit - 1,
+            peak: 0,
+        };
+        let replay = |staging: &mut Staging| {
+            let base = Core::restore(index - 1, &image).unwrap();
+            replay_staged(&archive, base, Cut::Replay(Some(index)), Some(staging))
+        };
+        let error = replay(&mut staging).err().unwrap();
+        assert!(error.to_string().contains("staging budget"));
+        staging.limit = limit;
+        let (restored, position) = replay(&mut staging).unwrap();
+        assert_eq!(position, index);
+        assert_eq!(staging.peak, limit);
+        core = restored;
+    }
+    assert!(core.index_active);
 }

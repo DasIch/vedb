@@ -1,7 +1,7 @@
 //! A request is local policy. Only application of the committed record
 //! changes the write format. The same executable supplies the PITR tools.
 use super::*;
-use crate::core::redo::ACTIVATE;
+use crate::core::redo::{ACTIVATE, ACTIVATE_INDEX};
 use raft::eraftpb::MessageType;
 
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
@@ -10,6 +10,7 @@ const NUMERIC: u32 = 1009;
 const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
+const INDEX: u32 = 1013;
 const DELETE: u32 = 1012;
 const SEQUENCE: u32 = 1008;
 const UPDATE: u32 = 1006;
@@ -23,6 +24,8 @@ const PROTECTED: u64 = 3;
 #[derive(Default)]
 pub(super) struct Rollout {
     pub(super) requested: bool,
+    pub(super) index_requested: bool,
+    index_acks: [Option<(u64, u64, u64)>; 3],
     // One acknowledgment per physical slot, scoped to the complete member
     // identity, leader term and exact pre-activation prefix.
     access_readers: [Option<(u64, u64)>; 3],
@@ -69,15 +72,23 @@ pub(super) fn check_reader(reader: &Path) -> io::Result<()> {
     }
 }
 
-fn capability(msg: &Message) -> Option<u64> {
-    match msg.get_unknown_fields().get(CAPABILITY)?.varint.as_slice() {
+pub(in crate::database) fn index_requested() -> io::Result<bool> {
+    if let Some(reader) = std::env::var_os("VEDB_ACTIVATE_INDEX_READER") {
+        check_reader(reader.as_ref())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn capability(msg: &Message, feature: u32) -> Option<u64> {
+    match msg.get_unknown_fields().get(feature)?.varint.as_slice() {
         [value @ (READER | REQUEST | PROTECTED)] => Some(*value),
         _ => None,
     }
 }
 
 pub(super) fn protected(msg: &Message) -> bool {
-    capability(msg) == Some(PROTECTED)
+    capability(msg, CAPABILITY) == Some(PROTECTED)
 }
 
 fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
@@ -88,7 +99,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, DELETE) == Some(PROTECTED) {
+    if capability(msg, INDEX) == Some(PROTECTED) {
+        b"VEDH"
+    } else if catalog_support(msg, DELETE) == Some(PROTECTED) {
         b"VEDG"
     } else if catalog_support(msg, SCHEMA) == Some(PROTECTED) {
         b"VEDF"
@@ -215,6 +228,20 @@ impl<W: Wal> Replica<W> {
         } else {
             READER
         };
+        let index = if self.node.core.index_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| e.data.as_ref() == ACTIVATE_INDEX)
+        {
+            PROTECTED
+        } else if self.rollout.index_requested {
+            REQUEST
+        } else {
+            READER
+        };
+        msg.mut_unknown_fields().remove(INDEX);
+        msg.mut_unknown_fields().add_varint(INDEX, index);
         let numeric = self.node.core.numeric_active
             || msg
                 .entries
@@ -362,19 +389,35 @@ impl<W: Wal> Replica<W> {
                 }
             }
         }
-        let support = capability(msg);
-        if self.node.core.activated {
-            return support.is_some();
-        }
-        if self.rollout.requested
-            && msg.to == self.node.voter.id()
-            && self.node.voter.leader_term() == Some(msg.term)
-        {
-            let ack = &mut self.rollout.acknowledgments[slot(msg.from)];
-            if support != Some(REQUEST) {
-                *ack = None;
-            } else if msg.get_msg_type() == MessageType::MsgAppendResponse && !msg.reject {
-                *ack = Some((msg.from, msg.term, msg.index));
+        for (field, active, requested, acks) in [
+            (
+                CAPABILITY,
+                self.node.core.activated,
+                self.rollout.requested,
+                &mut self.rollout.acknowledgments,
+            ),
+            (
+                INDEX,
+                self.node.core.index_active,
+                self.rollout.index_requested,
+                &mut self.rollout.index_acks,
+            ),
+        ] {
+            let support = capability(msg, field);
+            if active && support.is_none() {
+                return false;
+            }
+            if requested
+                && !active
+                && msg.to == self.node.voter.id()
+                && self.node.voter.leader_term() == Some(msg.term)
+            {
+                let ack = &mut acks[slot(msg.from)];
+                if support != Some(REQUEST) {
+                    *ack = None;
+                } else if msg.get_msg_type() == MessageType::MsgAppendResponse && !msg.reject {
+                    *ack = Some((msg.from, msg.term, msg.index));
+                }
             }
         }
         true
@@ -382,12 +425,16 @@ impl<W: Wal> Replica<W> {
 
     pub(super) fn activate(&mut self) -> io::Result<bool> {
         let node = &mut self.node;
-        if !self.rollout.requested
-            || node.core.activated
-            || node.core.applied + 1 != node.voter.next_index()
-        {
+        if node.core.applied + 1 != node.voter.next_index() {
             return Ok(false);
         }
+        let (command, acknowledgments) = if self.rollout.requested && !node.core.activated {
+            (ACTIVATE, &self.rollout.acknowledgments)
+        } else if self.rollout.index_requested && !node.core.index_active {
+            (ACTIVATE_INDEX, &self.rollout.index_acks)
+        } else {
+            return Ok(false);
+        };
         let Some(term) = node.voter.leader_term() else {
             return Ok(false);
         };
@@ -398,18 +445,18 @@ impl<W: Wal> Replica<W> {
             || conf.voters.len() != 3
             || !conf.voters.iter().all(|&id| {
                 id == node.voter.id()
-                    || self.rollout.acknowledgments[slot(id)] == Some((id, term, node.core.applied))
+                    || acknowledgments[slot(id)] == Some((id, term, node.core.applied))
                         && node.voter.caught_up(id)
             })
             || !node.journal.permits(
-                OVERHEAD + ACTIVATE.len() as u64,
+                OVERHEAD + command.len() as u64,
                 node.core.open_count() * OVERHEAD,
                 node.voter.next_index(),
             )
         {
             return Ok(false);
         }
-        node.voter.propose(ACTIVATE.to_vec())?;
+        node.voter.propose(command.to_vec())?;
         Ok(true)
     }
 }

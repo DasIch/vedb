@@ -555,10 +555,13 @@ def disaster_recovery():
             query = "SELECT id FROM t WHERE {}" + predicate + " ORDER BY id"
             assert sql(query.format("k")) == sql(query.format("k+0")) == expected
 
+    env["VEDB_ACTIVATE_INDEX_READER"] = str(binary)
     with quorum("secondary", "17", "22", True) as client:
+        del env["VEDB_ACTIVATE_INDEX_READER"]
         base = cut("CREATE TABLE t(k int,id int,v text)",
                    *(f"INSERT INTO t VALUES ({i // 2},{i},'a')" for i in range(96)))
         inspect("archive-backup", base, "8388608")
+        assert s3("GET", f"/17/22/{base}.base").startswith(b"VSI1")
         change = f"UPDATE t SET k=9,v='{'x' * 3000}' WHERE id=94"
         sql("BEGIN", change, "ROLLBACK")
         before = cut("UPDATE t SET v='b' WHERE id=0")

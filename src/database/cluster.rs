@@ -2,7 +2,7 @@
 //! but replication and elections continue while a statement waits for quorum.
 use super::*;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
-mod format;
+pub(super) mod format;
 mod membership;
 mod snapshot;
 mod transfer;
@@ -169,6 +169,7 @@ impl<W: Wal> Replica<W> {
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
             let was_active = self.node.core.activated;
+            let had_index = self.node.core.index_active;
             let had_numeric = self.node.core.numeric_active;
             let had_namespace = self.node.core.namespace_active;
 
@@ -218,6 +219,7 @@ impl<W: Wal> Replica<W> {
                     .checkpoint(&self.node.core, &self.node.voter)?;
             }
             if !was_active && self.node.core.activated
+                || !had_index && self.node.core.index_active
                 || !had_catalog && self.node.core.catalog_active
                 || !had_numeric && self.node.core.numeric_active
                 || !had_namespace && self.node.core.namespace_active
@@ -244,7 +246,14 @@ impl<W: Wal> Replica<W> {
                 continue;
             }
             let Some(mut request) = self.pending.take() else {
+                #[cfg(test)]
+                let before = self.node.voter.next_index();
                 if self.activate()? {
+                    #[cfg(test)]
+                    assert!(
+                        self.node.voter.next_index() > before,
+                        "activation made no progress"
+                    );
                     continue;
                 }
                 // A new leader appends a term barrier. Require the entire
@@ -493,6 +502,7 @@ impl Cluster {
         let started = Instant::now();
         let peers = ports.into();
         peers.validate()?;
+        let index_requested = format::index_requested()?;
         let reader = std::env::var_os("VEDB_ACTIVATE_FORMAT_2_READER");
         if let Some(path) = &reader {
             format::check_reader(path.as_ref())?;
@@ -520,6 +530,7 @@ impl Cluster {
             replica.fences = Some(FenceSchedule::configured()?);
         }
         replica.rollout.requested = reader.is_some();
+        replica.rollout.index_requested = index_requested;
         replica.origin = index;
         let origin = core.applied;
         replica.node.core = core;
@@ -799,6 +810,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
             | b"VEDD"
             | b"VEDF"
             | b"VEDG"
+            | b"VEDH"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

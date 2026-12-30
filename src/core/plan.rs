@@ -148,7 +148,7 @@ impl Heap {
             return success(session, result, None);
         }
         let failed = matches!(session, State::Failed(_));
-        let (id, mut page) = match statement {
+        let (id, mut page, key) = match statement {
             Bound::Commit | Bound::Rollback => {
                 let commit = !failed && matches!(statement, Bound::Commit);
                 let proposal = session.writer().map(|id| outcome(id, commit));
@@ -359,6 +359,7 @@ impl Heap {
                 delete,
                 homes,
                 mut page,
+                leaf,
                 remaining,
             }) => {
                 let affected = request.update_count.unwrap_or(0) + homes.len();
@@ -379,22 +380,33 @@ impl Heap {
                 result.candidates = remaining;
                 page[..8].copy_from_slice(&index.to_le_bytes());
                 let writer = session.begin_write(index);
-                let redo =
+                let mut redo =
                     Command::Update(database, self.pages.len(), &page, writer, homes).encode();
+                if core.index_active && !delete {
+                    redo = redo::indexed(redo, leaf);
+                }
                 return success(session, result, Some(redo));
             }
             Bound::Insert(mut id, last, value) => {
                 let mut page = *last;
+                let key = value.key;
                 if value.append(&mut page) {
                     id = self.pages.len();
                 }
                 result.tag = "INSERT 0 1".into();
-                (id, page)
+                (id, page, key)
             }
         };
         page[..8].copy_from_slice(&index.to_le_bytes());
         let writer = session.begin_write(index);
-        let redo = Command::Image(database, id as u64, &page, writer).encode();
+        let mut redo = Command::Image(database, id as u64, &page, writer).encode();
+        if core.index_active {
+            let mut leaf = secondary::Leaf::default();
+            if let Some(key) = key {
+                leaf.push(0, key);
+            }
+            redo = redo::indexed(redo, leaf);
+        }
         success(session, result, Some(redo))
     }
 }

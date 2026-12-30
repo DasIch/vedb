@@ -22,6 +22,7 @@ pub(super) struct Write {
     pub delete: bool,
     pub homes: Vec<Home>,
     pub page: Box<Page>,
+    pub leaf: secondary::Leaf,
     pub remaining: sql::Candidates,
 }
 
@@ -56,10 +57,15 @@ impl Core {
         // Both decisions see the same applied heap. Reserve the next page
         // after the preceding proposal without installing either image.
         let data = next.proposal.take()?;
-        let Command::Update(db, id, page, Some(writer), homes) = redo::decode(&data).ok()? else {
+        let (leaf, inner) = redo::unwrap_index(&data).ok()?;
+        let Command::Update(db, id, page, Some(writer), homes) = redo::decode_inner(inner).ok()?
+        else {
             return None;
         };
-        let redo = Command::Update(db, id + 1, page, Some(writer), homes).encode();
+        let mut redo = Command::Update(db, id + 1, page, Some(writer), homes).encode();
+        if let Some(leaf) = leaf {
+            redo = redo::indexed(redo, leaf);
+        }
         Some((next, redo))
     }
 }
@@ -123,6 +129,8 @@ impl Heap {
         );
         page[9] = 0x80;
         let mut homes = Vec::new();
+        let mut leaf = secondary::Leaf::default();
+        let column = secondary::column(&plan.output);
         let mut remaining = sql::Candidates::default();
         // The probe keeps only stable handles, bounded by the scan budget.
         // The listener packs row locks by home page.
@@ -141,6 +149,7 @@ impl Heap {
                     return Ok(true);
                 }
             } else {
+                let previous = column.and_then(|i| secondary::key(&row[i]));
                 let Some(row) = plan.project(&row)? else {
                     return Ok(true);
                 };
@@ -193,6 +202,11 @@ impl Heap {
                 if homes.len() == MAX_ROWS || !encoded.fits(&page) {
                     return Ok(false);
                 }
+                if let Some(key) = encoded.key
+                    && encoded.key != previous
+                {
+                    leaf.push(homes.len(), key);
+                }
                 encoded.append(&mut page);
             }
             homes.push(home);
@@ -240,6 +254,7 @@ impl Heap {
             delete,
             homes,
             page,
+            leaf,
             remaining,
         })
     }
@@ -248,9 +263,9 @@ impl Heap {
         &mut self,
         lsn: u64,
         db: DatabaseId,
-        id: usize,
-        page: &Page,
+        (id, page): (usize, &Page),
         batch: Batch,
+        source: secondary::Source,
         mode: catalog::Apply,
     ) -> Result<(), InvalidRedo> {
         let invalid = "invalid update image";
@@ -268,7 +283,9 @@ impl Heap {
         {
             return Err(invalid);
         }
-        let keys = tuple::validate(page, 0)?;
+        let keys =
+            self.secondary
+                .validated(source, tuple::validate(page, 0)?, Some(&batch.homes), id)?;
         for &(home, slot) in &batch.homes {
             let anchor = self.pages.pin(db, home, true)?;
             if self.updates.batches.contains_key(&home)

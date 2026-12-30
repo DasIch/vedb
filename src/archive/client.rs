@@ -50,6 +50,8 @@ struct Connection {
 }
 
 enum Target {
+    #[cfg(test)]
+    Segment(String, Vec<u8>),
     Emulator,
     Signed {
         endpoint: Option<String>,
@@ -88,6 +90,11 @@ impl Client {
             target,
             cached: OnceCell::new(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn segment(index: u64, bytes: Vec<u8>) -> Self {
+        Self::new(Target::Segment(format!("{index}.wal"), bytes))
     }
 
     pub(super) fn emulator() -> Self {
@@ -132,6 +139,8 @@ impl Connection {
     async fn connect(&self) -> io::Result<aws_sdk_s3::Client> {
         let mut loader = aws_config::defaults(BehaviorVersion::latest());
         let endpoint = match &self.target {
+            #[cfg(test)]
+            Target::Segment(..) => unreachable!("offline segment cannot connect"),
             Target::Emulator => {
                 let port = env::var("VEDB_TEST_EMULATOR_PORT")
                     .ok()
@@ -195,6 +204,15 @@ impl Client {
         put: Option<&[u8]>,
         limit: u64,
     ) -> io::Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        if let Target::Segment(name, data) = &self.0.target {
+            assert!(put.is_none());
+            assert_eq!(key, name);
+            if data.len() as u64 > limit {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(Some(data.clone()));
+        }
         // Synchronous callers include both Tokio tasks and the archive worker.
         static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let runtime = RUNTIME.get_or_init(|| {

@@ -190,6 +190,20 @@ behind. Heartbeats and retries continue.
   rebuilds this list and resolves writers one at a time. A full disk or
   sync failure can still block rollback or restart.
 
+### Secondary indexes
+
+VEDB automatically indexes the first smallint, integer or bigint field of
+a relation. Equality and range scans recheck visible versions at candidate
+homes. Duplicate keys can identify multiple homes. Updates retain older
+keys, including across rollback. A change to another field leaves the
+index entry in place.
+
+One server indexes up to 1,024 home pages, 2,048 entries per page and
+65,536 entries overall. At capacity, queries recheck affected slots for
+overlapping ranges or scan unindexed pages. To persist the index in redo
+and backups, follow the [index rollout](upgrades.md#secondary-index-pages).
+Until activation VEDB reconstructs the index from heap images.
+
 ### Inspect the heap cache
 
 Run `SHOW vedb_heap` to see page counts, current and peak resident and dirty

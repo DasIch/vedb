@@ -14,6 +14,9 @@ fn secondary_global_pressure_during_key_change() {
 fn check_key_change(full: bool) {
     for outcome in ["commit", "rollback"] {
         let mut core = Core::default();
+        if !full {
+            core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+        }
         let mut a = Session::default();
         let mut b = Session::default();
         secondary_fixture::setup(|sql| {
@@ -156,6 +159,7 @@ fn secondary_rejects_rewritten_homes() {
 #[test]
 fn secondary_saturated_range_tracks_unread_deletion_through_recovery() {
     let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
     let mut writer = Session::default();
     let mut reader = Session::default();
     step(&mut core, &mut writer, "create table t(k int,id int)").unwrap();
@@ -274,4 +278,112 @@ fn secondary_literal_first_comparisons(tc: TestCase) {
         );
         assert_eq!(set.collect_rows(), expected[1..]);
     }
+}
+
+#[test]
+fn secondary_rejects_bad_leaves_before_installing_heap_or_index() {
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    step(&mut core, &mut writer, "create table t(k int,v int)").unwrap();
+    step(&mut core, &mut writer, "insert into t values(3,0)").unwrap();
+    let index = core.applied + 1;
+    let legacy = core
+        .decide(&writer, "insert into t values(4,1)", index)
+        .proposal
+        .unwrap();
+    let staged = core.checkpoint_size() + core.index_size();
+    core.apply_committed(index, redo::ACTIVATE_INDEX).unwrap();
+    assert_eq!(core.checkpoint(u64::MAX).unwrap().len() as u64, staged);
+    let lsn = core.applied + 1;
+    assert!(core.apply_committed(lsn, redo::ACTIVATE_INDEX).is_err());
+    let insert = core
+        .decide(&writer, "insert into t values(4,1)", lsn)
+        .proposal
+        .unwrap();
+    assert_eq!(insert.len(), legacy.len() + 12);
+    let image = core.checkpoint(core.checkpoint_size()).unwrap();
+    assert!(image.starts_with(b"VSI1"));
+    assert!(core.checkpoint(image.len() as u64 - 1).is_err());
+    // Change the persisted key without changing the heap slot. The
+    // restore must fail rather than silently rebuilding a missing key.
+    let mut damaged = image.clone();
+    damaged[17] ^= 1;
+    assert!(Core::restore(core.applied, &damaged).is_err());
+    for end in 0..29 {
+        assert!(Core::restore(core.applied, &image[..end]).is_err());
+    }
+    for i in [1, 2, 10] {
+        let mut bad = insert.clone();
+        bad[i] ^= 1;
+        assert!(core.apply_committed(lsn, &bad).is_err());
+        assert_eq!(core.checkpoint(u64::MAX).unwrap(), image);
+    }
+    assert!(core.apply_committed(lsn, &insert[12..]).is_err());
+    core.apply_committed(lsn, &insert).unwrap();
+    let unchanged = core
+        .decide(&writer, "update t set v=42", lsn + 1)
+        .proposal
+        .unwrap();
+    assert_eq!(unchanged[1], 0);
+    core.apply_committed(lsn + 1, &unchanged).unwrap();
+    let changed = core
+        .decide(&writer, "update t set k=7", lsn + 2)
+        .proposal
+        .unwrap();
+    assert_eq!(changed[1], 2);
+    let mut omitted = changed.clone();
+    omitted[1] = 1;
+    omitted.drain(2..12);
+    assert!(core.apply_committed(lsn + 2, &omitted).is_err());
+    core.apply_committed(lsn + 2, &changed).unwrap();
+    let image = core.checkpoint(core.checkpoint_size()).unwrap();
+    let mut restored = Core::restore(core.applied, &image).unwrap();
+    assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
+    assert_eq!(
+        step(&mut restored, &mut writer, "select v from t where k=7")
+            .unwrap()
+            .collect_rows(),
+        [42, 42]
+    );
+}
+
+#[test]
+fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
+    let mut core = Core::default();
+    let mut writer = Session::default();
+    step(&mut core, &mut writer, "create table t(k int,v text)").unwrap();
+    for k in 0..3 {
+        step(
+            &mut core,
+            &mut writer,
+            &format!("insert into t values({k},'old')"),
+        )
+        .unwrap();
+    }
+    core.apply_committed(core.applied + 1, redo::ACTIVATE_INDEX)
+        .unwrap();
+    let query = sql::Query::from(&format!("update t set k=k+10,v='{}'", "x".repeat(3000)));
+    let Some(sql::Action::Update(_, probe)) = query.lock_action(false) else {
+        panic!()
+    };
+    let first = core.applied + 1;
+    let batch = core.decide(&writer, probe, first).reply.unwrap();
+    let d = core.decide(&writer, query.clone().update_batch(batch), first);
+    core.apply_committed(first, &d.proposal.unwrap()).unwrap();
+    let d = core.decide(
+        &d.session,
+        query.clone().update_batch(d.reply.unwrap()),
+        first + 1,
+    );
+    let (mut last, bytes) = core.following_update(&d, query, first + 1).unwrap();
+    core.apply_committed(first + 1, &d.proposal.unwrap())
+        .unwrap();
+    core.apply_committed(first + 2, &bytes).unwrap();
+    step(&mut core, &mut last.session, "commit").unwrap();
+    assert_eq!(
+        step(&mut core, &mut writer, "select k from t where k>=10")
+            .unwrap()
+            .collect_rows(),
+        [10, 11, 12]
+    );
 }
