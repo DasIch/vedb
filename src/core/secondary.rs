@@ -38,7 +38,12 @@ pub(super) fn column(fields: &[sql::Field]) -> Option<usize> {
 
 impl Secondary {
     pub(super) fn append(&mut self, id: usize, first: usize, keys: Vec<Option<i64>>) {
-        if first == 0 && !keys.is_empty() && self.pages.len() < PAGE_LIMIT {
+        // New pages fall back to heap scans once the global budget is full.
+        if first == 0
+            && !keys.is_empty()
+            && self.pages.len() < PAGE_LIMIT
+            && self.entries < ENTRY_LIMIT
+        {
             self.pages.entry(id).or_default();
         }
         for (slot, key) in (first..).zip(keys) {
@@ -53,14 +58,9 @@ impl Secondary {
         if partition.keys.contains(&(key, slot)) {
             return;
         }
-        if self.entries == ENTRY_LIMIT {
-            // Never use an incomplete partition. Existing cursors keep
-            // only the candidate bitmap for their frozen page bounds.
-            self.entries -= partition.keys.len();
-            self.pages.remove(&id);
-            return;
-        }
-        if partition.keys.len() == PARTITION_LIMIT {
+        // A new key at either limit only makes this home uncertain.
+        // Keep all earlier keys available to readers with older snapshots.
+        if self.entries == ENTRY_LIMIT || partition.keys.len() == PARTITION_LIMIT {
             mark(&mut partition.recheck, slot);
             return;
         }
@@ -116,18 +116,36 @@ fn secondary_saturation_rechecks_only_overflowing_homes() {
     assert_eq!(index.candidates(3, Some(2), 1..=1).unwrap(), [true, false]);
 }
 
-#[test]
-fn secondary_global_capacity_discards_whole_partition() {
-    let mut index = Secondary::default();
-    for id in 0..ENTRY_LIMIT / PARTITION_LIMIT {
-        index.append(id, 0, vec![Some(0)]);
-        for key in 1..PARTITION_LIMIT as i64 {
-            index.record((id, 0), Some(key));
+#[cfg(test)]
+impl Secondary {
+    // Use unrelated pages for the pressure fixture. Fill the final
+    // partition only up to the exact global boundary.
+    pub(super) fn fill_budget(&mut self, first_page: usize) {
+        for id in first_page..first_page + ENTRY_LIMIT.div_ceil(PARTITION_LIMIT) {
+            self.append(id, 0, vec![Some(0)]);
+            for key in 1..PARTITION_LIMIT as i64 {
+                if self.entries == ENTRY_LIMIT {
+                    return;
+                }
+                self.record((id, 0), Some(key));
+            }
         }
+        assert_eq!(self.entries, ENTRY_LIMIT);
     }
-    assert_eq!(index.entries, ENTRY_LIMIT);
+}
+
+#[test]
+fn secondary_global_capacity_keeps_indexed_homes() {
+    let mut index = Secondary::default();
+    index.fill_budget(0);
     index.record((3, 0), Some(-1));
-    assert_eq!(index.entries, ENTRY_LIMIT - PARTITION_LIMIT);
-    index.append(3, 3, vec![Some(4)]);
-    assert!(index.candidates(3, Some(4), 4..=4).is_none());
+    index.append(3, 1, vec![None, Some(4)]);
+    assert_eq!(index.entries, ENTRY_LIMIT);
+    assert_eq!(
+        index.candidates(3, None, -1..=-1).unwrap(),
+        [true, false, true]
+    );
+    assert_eq!(index.candidates(3, Some(1), 4..=4).unwrap(), [true]);
+    index.append(100, 0, vec![Some(4)]);
+    assert!(index.candidates(100, None, 4..=4).is_none());
 }

@@ -14,6 +14,15 @@ fn indexed(mut set: ResultSet, first: i32) -> ResultSet {
 
 #[test]
 fn secondary_rechecks_old_and_new_versions_after_splits() {
+    check_key_change(false);
+}
+
+#[test]
+fn secondary_global_pressure_during_key_change() {
+    check_key_change(true);
+}
+
+fn check_key_change(full: bool) {
     for outcome in ["commit", "rollback"] {
         let mut core = Core::default();
         let mut a = Session::default();
@@ -26,6 +35,9 @@ fn secondary_rechecks_old_and_new_versions_after_splits() {
                 &format!("insert into t values({},{n},'a')", n / 2),
             )
             .unwrap();
+        }
+        if full {
+            core.heap.lock().unwrap().secondary.fill_budget(100);
         }
         let query = "select id from t where k>=46";
         let heap = "select id from t where k+0>=46";
@@ -67,26 +79,26 @@ fn secondary_rechecks_old_and_new_versions_after_splits() {
         assert!(core.apply_through(index, &record, Some(100)).unwrap());
         assert_eq!(old.collect_rows(), [93, 94, 95]);
         assert_eq!(old_heap.collect_rows(), [92, 93, 94, 95]);
-        core = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
-        let expected = if outcome == "commit" {
-            vec![92, 93, 95]
-        } else {
-            vec![92, 93, 94, 95]
-        };
-        assert_eq!(
-            step(&mut core, &mut a, heap).unwrap().collect_rows(),
-            expected
-        );
-        assert_eq!(
-            indexed(step(&mut core, &mut a, query).unwrap(), 92).collect_rows(),
-            expected[1..]
-        );
-        assert_eq!(
-            step(&mut core, &mut a, exact).unwrap().collect_rows(),
-            step(&mut core, &mut a, "select id from t where k+0=9")
-                .unwrap()
-                .collect_rows()
-        );
+        let mut restored =
+            Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+        for core in [&mut core, &mut restored] {
+            let expected = if outcome == "commit" {
+                vec![92, 93, 95]
+            } else {
+                vec![92, 93, 94, 95]
+            };
+            assert_eq!(step(core, &mut a, heap).unwrap().collect_rows(), expected);
+            assert_eq!(
+                indexed(step(core, &mut a, query).unwrap(), 92).collect_rows(),
+                expected[1..]
+            );
+            assert_eq!(
+                indexed(step(core, &mut a, exact).unwrap(), 18).collect_rows(),
+                step(core, &mut a, "select id from t where k+0=9")
+                    .unwrap()
+                    .collect_rows()[1..]
+            );
+        }
     }
 }
 
