@@ -292,7 +292,10 @@ COMMIT;
 
 The insert of 7 survives. The insert of 8 disappears. A statement error
 aborts work since the innermost savepoint before releasing that level's locks.
-Use `ROLLBACK TO` to resume work, or roll back the transaction. The target
+If storage pressure prevents recording this rollback, VEDB spends the
+reserved transaction outcome to abort the entire writer and releases all
+locks. End the failed transaction with `ROLLBACK` and retry it in full.
+Otherwise use `ROLLBACK TO` to resume work, or roll back the transaction. The target
 remains available for another retry. Reused names select the newest match.
 `RELEASE` keeps changes and locks and removes the target and its descendants.
 Sequence values already allocated remain consumed. VEDB rejects

@@ -353,3 +353,49 @@ fn one_sync_covers_all_images_in_a_ready() {
     let repaired = boot(node.journal.durable);
     assert_eq!(repaired.core.applied, node.core.applied + 1);
 }
+
+#[test]
+fn savepoint_cleanup_keeps_one_final_outcome_reserved() {
+    // Two WAL frames of headroom plus a version, opcode and two u64s.
+    let exact = 2 * OVERHEAD + 18;
+    for remaining in [0, exact - 1, exact] {
+        let mut node = boot(vec![]);
+        let mut tx = Session::default();
+        for sql in [
+            "create table t(v int primary key)",
+            "begin",
+            "insert into t values(1)",
+            "savepoint s",
+            "insert into t values(2)",
+        ] {
+            run(&mut node, &mut tx, sql);
+        }
+        assert_eq!(
+            node.execute(&mut tx, "insert into t values(2)")
+                .err()
+                .unwrap()
+                .code,
+            "23505"
+        );
+        node.journal.remaining = Some(remaining);
+        let cleanup = tx.failed_rollback().unwrap();
+        let result = node.execute(&mut tx, cleanup);
+        if remaining == exact {
+            result.unwrap();
+            run(&mut node, &mut tx, "rollback to s");
+        } else {
+            assert_eq!(result.err().unwrap().code, "53100");
+            let abort = tx.failed_abort();
+            node.execute(&mut tx, abort).unwrap();
+            assert_eq!(tx.status(), b'E');
+            assert_eq!(tx.savepoint_depth(), 0);
+            assert_eq!(node.core.open_count(), 0);
+        }
+        node.journal.remaining = Some(0);
+        run(&mut node, &mut tx, "commit");
+        assert_eq!(
+            run(&mut node, &mut tx, "select * from t"),
+            if remaining == exact { vec![1] } else { vec![] }
+        );
+    }
+}

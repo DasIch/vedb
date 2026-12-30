@@ -58,3 +58,31 @@ def test_savepoint(request, extended):
         assert run(a, "PREPARE TRANSACTION 'x'", extended) == b"0A000"
         assert run(a, "ROLLBACK", extended) == b"ROLLBACK"
         assert run(b, "INSERT INTO t VALUES (5)", extended) == b"INSERT 0 1"
+
+
+def test_savepoint_pressure_releases_waiter(request, monkeypatch):
+    if supervised(request):
+        return
+    monkeypatch.setenv("VEDB_WAL_BYTES", "28000")
+    _, vedb = request.getfixturevalue("targets")
+    with session(vedb) as a, session(vedb) as b, session(vedb) as observer:
+        assert run(a, "CREATE TABLE t(k int PRIMARY KEY)") == b"CREATE TABLE"
+        assert run(a, "BEGIN") == b"BEGIN"
+        assert run(a, "SAVEPOINT s") == b"SAVEPOINT"
+        insert = "INSERT INTO t VALUES (1)"
+        assert run(a, insert) == b"INSERT 0 1"
+        send(b, insert, False)
+        wait_for(observer, b, a, False)
+        # Fill the journal with bounded markers while the waiter is queued.
+        for _ in range(256):
+            result = run(a, "SAVEPOINT nested")
+            if result == b"53100":
+                break
+            assert result == b"SAVEPOINT"
+            assert run(a, "RELEASE nested") == b"RELEASE"
+        else:
+            pytest.fail("journal never stopped admitting markers")
+        assert finish(b) == b"INSERT 0 1"
+        assert run(a, "SELECT 1") == b"25P02"
+        assert run(a, "COMMIT") == b"ROLLBACK"
+        assert run(observer, "SELECT k FROM t") == b"1"

@@ -107,10 +107,16 @@ impl Session {
                 ..sql::Query::from(format!("ROLLBACK TO {}", target.name).as_str())
             });
         }
-        matches!(self.state, State::Failed(Some(_))).then(|| sql::Query {
+        matches!(self.state, State::Failed(Some(_))).then(|| self.failed_abort())
+    }
+
+    /// Spend the protected outcome reservation when no foreground WAL
+    /// remains for the savepoint marker. Preserve failed-block status.
+    pub fn failed_abort(&self) -> sql::Query {
+        sql::Query {
             phase: sql::Phase::AbortFailed,
             ..sql::Query::from("ROLLBACK")
-        })
+        }
     }
 
     pub fn fail(&mut self) {
