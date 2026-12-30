@@ -1,4 +1,42 @@
 use super::*;
+use std::time::{Duration, Instant};
+
+fn wait_for_phase(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let failure = match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Ok(None) => io::Error::from(io::ErrorKind::TimedOut),
+            Err(error) => error,
+        };
+        let killed = child.kill();
+        child.wait()?;
+        killed?;
+        return Err(failure);
+    }
+}
+
+#[test]
+fn stalled_repair_is_killed_and_reaped() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let error = wait_for_phase(&mut child, Duration::from_millis(20)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(
+        child.try_wait().unwrap().unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
+}
 
 fn files() -> DataFiles {
     DataFiles {
@@ -161,9 +199,13 @@ fn secondary_repair_survives_another_crash() {
                 }
                 _ => (),
             }
+            let mut child = child.spawn().unwrap();
+            let status = wait_for_phase(&mut child, Duration::from_secs(30))
+                .unwrap_or_else(|error| panic!("{mode_name} {phase}: {error}"));
             assert_eq!(
-                child.status().unwrap().code(),
-                Some(if phase == "crash" { 77 } else { 0 })
+                status.code(),
+                Some(if phase == "crash" { 77 } else { 0 }),
+                "{mode_name} {phase}: {status}"
             );
         };
         run("create");
