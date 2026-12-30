@@ -478,6 +478,42 @@ def disaster_recovery():
         listing = ET.fromstring(s3("GET", "?prefix=17/14/"))
         return {key.text: s3("GET", "/" + key.text) for key in listing.iterfind(".//{*}Key")}
 
+    # Recover the key change from the log, independently of restoring
+    # a base that already contains the new version. Include a rolled-back
+    # relocation to the same duplicate key before committing the change.
+    env.update(VEDB_ARCHIVE_HISTORY="22")
+    Path("secondary").mkdir()
+
+    def check_keys(moved):
+        for predicate, expected in [
+            (">=46", "92\n93\n95\n" if moved else "92\n93\n94\n95\n"),
+            ("=9", "18\n19\n94\n" if moved else "18\n19\n"),
+        ]:
+            query = "SELECT id FROM t WHERE {}" + predicate + " ORDER BY id"
+            assert sql(query.format("k")) == sql(query.format("k+0")) == expected
+
+    with quorum("secondary", "17", "22", True) as client:
+        base = cut("CREATE TABLE t(k int,id int,v text)",
+                   *(f"INSERT INTO t VALUES ({i // 2},{i},'a')" for i in range(96)))
+        inspect("archive-backup", base, "8388608")
+        change = f"UPDATE t SET k=9,v='{'x' * 3000}' WHERE id=94"
+        sql("BEGIN", change, "ROLLBACK")
+        before = cut("UPDATE t SET v='b' WHERE id=0")
+        check_keys(False)
+        after = cut("BEGIN", change, "COMMIT")
+        leader = servers[client[-1]]
+        leader.terminate()
+        leader.wait()
+        client = primary()
+        check_keys(True)
+    for target in [before, after]:
+        root = "secondary-" + target
+        result = inspect("archive-restore", base, target, root, peers)
+        ids = dict(field.split("=") for field in result.split())
+        assert ids["position"] == target and ids["open"] == "0"
+        with quorum(root, ids["cluster"], ids["history"]) as client:
+            check_keys(target == after)
+
     # Both tombstones follow the base. The first is rolled back, and the
     # second deletes a relocated row on the same home page.
     env.update(VEDB_ARCHIVE_HISTORY="21")
