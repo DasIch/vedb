@@ -39,11 +39,11 @@ impl<W: Wal> Replica<W> {
             || !conf.voters_outgoing.is_empty()
         {
             Some("transfer, statement or membership change in progress")
-        } else if !self.node.journal.permits(
-            OVERHEAD,
-            self.node.core.open_count() * OVERHEAD,
-            v.next_index(),
-        ) {
+        } else if !self
+            .node
+            .journal
+            .permits(OVERHEAD, self.node.core.open_count(), v.next_index())
+        {
             Some("insufficient space for transfer barrier")
         } else {
             None

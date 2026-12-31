@@ -61,6 +61,8 @@ classDiagram
     Cluster --> Voter : includes
     Voter --> Journal : persists Raft state in
     Journal --> LogEntry : records
+    Journal --> RollbackReservation : protects
+    RollbackReservation --> Writer : protects cleanup for
     Voter --> LogEntry : applies committed
     Voter --> Checkpoint : saves
     Checkpoint --> AppliedIndex : records
@@ -143,6 +145,7 @@ See [decisions](../src/core.rs), [redo commands](../src/core/redo.rs),
 | Term | Meaning in VEDB |
 | --- | --- |
 | Journal | A voter's local write-ahead log (WAL). It persists Raft state and entries, including entries whose commitment is still undecided. |
+| Rollback reservation | Journal capacity protected for an open writer’s final outcome and its quorum barrier. Each voter reconstructs the total from open writers and accounts for pending proposals before admitting more growth. |
 | Checkpoint | Local restart state at an applied index. Recovery loads it and replays the required journal suffix. |
 | Archive history | One independent lineage of archived data identified by cluster and history IDs. Uploads can lag Raft commitment. |
 | Base | A full backup at one log position in an archive history. |

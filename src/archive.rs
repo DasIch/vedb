@@ -116,6 +116,15 @@ impl Archive {
         self.client.object(&self.bucket, &path, key, put, limit)
     }
     #[cfg(test)]
+    pub(crate) fn publish_test_base(&self, core: &Core) -> io::Result<()> {
+        base::publish_base(
+            self,
+            core.applied,
+            &core.checkpoint(core.checkpoint_size())?,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test(cluster: u64) -> Self {
         Self {
             client: Client::emulator(),

@@ -569,7 +569,7 @@ impl<W: Wal> Replica<W> {
             })
             || !node.journal.permits(
                 OVERHEAD + command.len() as u64,
-                node.core.open_count() * OVERHEAD,
+                node.core.open_count(),
                 node.voter.next_index(),
             )
         {

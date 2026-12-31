@@ -205,7 +205,7 @@ impl FenceSchedule {
         if matches!(time, 0 | u64::MAX)
             || !node.journal.permits(
                 OVERHEAD + record.len() as u64,
-                node.core.open_count() * OVERHEAD,
+                node.core.open_count(),
                 node.voter.next_index(),
             )
         {
@@ -213,6 +213,29 @@ impl FenceSchedule {
         }
         Some(record)
     }
+}
+
+enum Charge {
+    Outcome,
+    Growth(u64),
+}
+
+// A split, relocation or overflow replacement is fully represented in the
+// forward command. Undo changes visibility through the root outcome, never
+// by logging inverse images. Only the first command opens a new obligation.
+fn charge(redo: &[u8], index: u64) -> Option<Charge> {
+    use crate::core::redo::{Command, decode};
+    let writer = match decode(redo).ok()? {
+        Command::Image(_, _, _, writer)
+        | Command::Catalog(_, writer)
+        | Command::Update(_, _, _, writer, _) => writer,
+        Command::Mark(writer, _) => Some(writer),
+        Command::Database(_) | Command::Reserve(..) | Command::Noop => None,
+        Command::Outcome(..) => {
+            return (redo.len() <= crate::journal::MAX_OUTCOME).then_some(Charge::Outcome);
+        }
+    };
+    Some(Charge::Growth(u64::from(writer == Some(index))))
 }
 
 struct Node<W> {
@@ -336,27 +359,17 @@ impl<W: Wal> Node<W> {
         result
     }
 
-    // A provisional writer needs exactly one bounded outcome, independent
-    // of insert count. Allow a block for each of append and commit Ready.
     fn admit(&self, redo: &[u8]) -> bool {
-        use crate::core::redo::{Command, decode};
-        let writer = match decode(redo) {
-            Ok(
-                Command::Image(_, _, _, writer)
-                | Command::Catalog(_, writer)
-                | Command::Update(_, _, _, writer, _),
-            ) => writer,
-            Ok(Command::Mark(writer, _)) => Some(writer),
-            Ok(Command::Database(_)) => None,
-
-            Ok(Command::Reserve(..)) => None,
-            Ok(Command::Outcome(..)) => return true, // spend the existing reservation
-            _ => return false,
-        };
         let index = self.voter.next_index();
-        let writers = self.core.open_count() + u64::from(writer == Some(index));
-        self.journal
-            .permits(redo.len() as u64 + OVERHEAD, writers * OVERHEAD, index)
+        match charge(redo, index) {
+            Some(Charge::Outcome) => true,
+            Some(Charge::Growth(new)) => self.journal.permits(
+                redo.len() as u64 + OVERHEAD,
+                self.core.open_count() + new,
+                index,
+            ),
+            None => false,
+        }
     }
 
     fn decide(&self, session: &Session, query: impl Into<Query>) -> crate::core::Decision {

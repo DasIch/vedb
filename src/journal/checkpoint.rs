@@ -283,20 +283,8 @@ impl Journal {
         mut after: impl FnMut(Step) -> io::Result<()>,
     ) -> io::Result<()> {
         let budget = self.checkpoints.budget;
-        let size = core.checkpoint_size().saturating_add(METADATA);
-        // Every unapplied entry could add a new rollback obligation.
-        let pending = voter.next_index() - 1 - core.applied;
-        let rollback = core
-            .open_count()
-            .saturating_add(pending)
-            .saturating_mul(OVERHEAD);
-        if size > budget
-            || size.saturating_add(rollback) > available(&self.dir.0)?.saturating_sub(self.reserve)
-        {
-            return Err(io::Error::other(
-                "local checkpoint exceeds staging or disk budget",
-            ));
-        }
+        let free = available(&self.dir.0)?.saturating_sub(self.reserve);
+        check_image_space(core, voter, budget, free)?;
         let conf = voter.membership().write_to_bytes()?;
         let retired = voter.retired_ids();
         if 128 + conf.len() as u64 + retired.len() as u64 * 8 > METADATA {
@@ -456,6 +444,11 @@ pub(crate) struct Recycle {
 
 impl Recycle {
     #[cfg(test)]
+    pub(crate) fn test_archive_base(&mut self, base: u64) {
+        self.base = Some(base);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_limits(
         &mut self,
         threshold: u64,
@@ -552,5 +545,66 @@ impl Journal {
             remove_obsolete(&segment(&self.path, n))?;
         }
         self.dir.sync_all()
+    }
+}
+
+fn check_image_space(core: &Core, voter: &Voter, budget: u64, free: u64) -> io::Result<()> {
+    let size = core.checkpoint_size().saturating_add(METADATA);
+    // Every unapplied entry could add a new rollback obligation.
+    let pending = voter.next_index() - 1 - core.applied;
+    let writers = core.open_count().saturating_add(pending);
+    if size > budget || !fits_disk(free, size, writers) {
+        return Err(io::Error::other(
+            "local checkpoint exceeds staging or disk budget",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_charges_only_the_unapplied_suffix() {
+    let mut voter = Voter::new(1, vec![1]).unwrap();
+    voter.campaign().unwrap();
+    let mut core = Core::default();
+    let exact = core.checkpoint_size() + METADATA;
+    // The election no-op is still pending. Before apply, even this entry
+    // must be provisioned as a possible writer.
+    let pending = exact + cleanup_disk(1);
+    check_image_space(&core, &voter, exact, pending).unwrap();
+    assert!(check_image_space(&core, &voter, exact, pending - 1).is_err());
+    let ticket = voter.pending().unwrap().unwrap().0;
+    let entry = voter
+        .flushed(ticket)
+        .unwrap()
+        .unwrap()
+        .committed
+        .pop()
+        .unwrap();
+    core.apply_committed(entry.index, &entry.data).unwrap();
+    check_image_space(&core, &voter, exact, exact).unwrap();
+    assert!(check_image_space(&core, &voter, exact, exact - 1).is_err());
+}
+
+#[test]
+fn checkpoint_requires_both_staging_and_disk_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(dir.path(), &MemStorage::new()).unwrap();
+    let voter = Voter::new(1, vec![1]).unwrap();
+    let core = Core::default();
+    let exact = core.checkpoint_size() + METADATA;
+    journal.reserve = u64::MAX;
+    assert!(journal.room_for_snapshot(exact, 1).is_err());
+    journal.reserve = 0;
+    journal.room_for_snapshot(exact, 1).unwrap();
+    for (budget, reserve) in [(exact - 1, 0), (exact, u64::MAX)] {
+        journal.checkpoints.budget = budget;
+        journal.reserve = reserve;
+        let error = journal
+            .publish(&core, &voter, |_| panic!("unexpected staging"))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "local checkpoint exceeds staging or disk budget"
+        );
     }
 }

@@ -137,9 +137,15 @@ impl Session {
         }
     }
 
-    pub(crate) fn finishing(&self, sql: &str) -> bool {
-        self.status() != b'I'
-            && sql::parse(sql)
+    pub(crate) fn finishing(&self, query: &sql::Query) -> bool {
+        // Extended Parse binds transaction commands without executing them.
+        // Only a phase that can resolve the writer may spend its barrier.
+        self.state.writer().is_some()
+            && matches!(
+                query.phase,
+                sql::Phase::Simple | sql::Phase::Execute(_) | sql::Phase::AbortFailed
+            )
+            && sql::parse(&query.sql)
                 .is_ok_and(|s| matches!(s.statement, Statement::Commit | Statement::Rollback))
     }
 
