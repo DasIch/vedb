@@ -18,9 +18,24 @@ enum Selection {
     Empty,
     Homes(Arc<[(usize, usize)]>),
     Local(Arc<[usize]>),
+    Copy(Arc<crate::core::CopySource>),
 }
 
 impl Candidates {
+    pub(crate) fn copy(source: Arc<crate::core::CopySource>) -> Self {
+        Self {
+            selection: Selection::Copy(source),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn copy_source(&self) -> Option<&Arc<crate::core::CopySource>> {
+        match &self.selection {
+            Selection::Copy(source) => Some(source),
+            _ => None,
+        }
+    }
+
     pub(crate) fn local(ids: Vec<usize>) -> Self {
         Self {
             selection: Selection::Local(ids.into()),

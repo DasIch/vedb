@@ -1,7 +1,7 @@
 use super::*;
 pub(super) enum Bound {
     Local(Box<temp::Change>),
-    Copy(Box<Bound>, usize, Option<(Relation, Arc<temp::Table>)>),
+    Copy(Box<Bound>, usize, Option<Arc<CopySource>>),
     Keys(Vec<(usize, i64)>),
     Probe(sql::Mode, Vec<update::Home>),
     Reserve(Relation, i64, i64),
@@ -178,21 +178,26 @@ impl Heap {
                         return Err(error("0A000", "copy requires temporary or unlogged source"));
                     }
                     let id = binding.relation;
-                    if request.update_count.is_some_and(|n| n > 0) {
-                        Some(
-                            session
-                                .temp
-                                .copying
-                                .clone()
-                                .filter(|(r, _)| *r == id)
-                                .ok_or_else(|| error("40001", "unlogged source changed"))?,
-                        )
+                    if let Some(pin) = request.candidates.as_ref().and_then(|c| c.copy_source()) {
+                        if pin.id != id
+                            || pin.epoch != session.admission
+                            || !std::ptr::eq(session.temp.copying.as_ptr(), Arc::as_ptr(pin))
+                        {
+                            return Err(error("40001", "unlogged source changed"));
+                        }
+                        Some(pin.clone())
+                    } else if request.update_count.is_some_and(|n| n > 0) {
+                        return Err(error("40001", "unlogged source changed"));
                     } else {
-                        Some((id, self.shared_source(session, &binding)?))
+                        Some(Arc::new(CopySource {
+                            id,
+                            epoch: session.admission,
+                            table: self.shared_source(session, &binding)?,
+                        }))
                     }
                 };
                 let table = match &shared {
-                    Some((_, table)) => table.as_ref(),
+                    Some(pin) => pin.table.as_ref(),
                     None => session.temp.source(&query[source])?,
                 };
                 if session.temp.resolves(self, session, &query[target.clone()])
@@ -225,7 +230,8 @@ impl Heap {
                     check.phase = sql::Phase::Describe;
                     self.bind(session, &check, stmt, values_state, index)?;
                     if request.probe {
-                        return Ok(Bound::Probe(sql::Mode::RowExclusive, vec![]));
+                        let probe = Bound::Probe(sql::Mode::RowExclusive, vec![]);
+                        return Ok(Bound::Copy(Box::new(probe), len, shared));
                     }
                     if matches!(request.phase, sql::Phase::Describe) {
                         return Ok(Bound::Empty);

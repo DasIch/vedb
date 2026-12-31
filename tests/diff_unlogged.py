@@ -218,3 +218,32 @@ def test_unlogged_snapshot_and_waiters(request, extended):
             check(a, "COMMIT", b"COMMIT")
             check(a, "SELECT k FROM sink", b"2")
             assert keys(observer, extended) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_unlogged_copy_first_key_wait(request, extended):
+    if supervised(request):
+        return
+    pg, vedb = request.getfixturevalue("targets")
+    for target in (pg, vedb):
+        with session(target) as a, session(target) as b, session(target) as c:
+            def check(conn, sql, expected):
+                assert run(conn, sql, extended) == expected, sql
+
+            check(a, "CREATE UNLOGGED TABLE stage(k int)", b"CREATE TABLE")
+            check(a, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(a, "CREATE TABLE sink(k int PRIMARY KEY)", b"CREATE TABLE")
+            check(a, "BEGIN", b"BEGIN")
+            check(a, "INSERT INTO sink VALUES(1)", b"INSERT 0 1")
+            copy = "INSERT INTO sink SELECT * FROM stage"
+            send(b, copy, extended)
+            wait_for(c, b, a, target == pg)
+            check(c, "UPDATE stage SET k=2", b"UPDATE 1")
+            check(a, "ROLLBACK", b"ROLLBACK")
+            assert finish(b) == b"INSERT 0 1"
+            check(b, "SELECT k FROM sink", b"1")
+            check(b, copy, b"INSERT 0 1")
+            check(b, copy, b"23505")
+            check(c, "UPDATE stage SET k=3", b"UPDATE 1")
+            check(b, copy, b"INSERT 0 1")
+            check(b, "SELECT k FROM sink WHERE k=3", b"3")

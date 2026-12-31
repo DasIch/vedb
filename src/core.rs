@@ -17,6 +17,7 @@ use access::{Edit, Usage};
 mod checkpoint;
 mod overflow;
 mod temp;
+pub(crate) use temp::CopySource;
 mod tuple;
 mod unique;
 mod unlogged;

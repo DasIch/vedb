@@ -18,8 +18,16 @@ pub(super) struct Storage {
     committed: Tables,
     current: Tables,
     pub(super) shared: unlogged::Pending,
-    pub(super) copying: Option<(Relation, Arc<Table>)>,
+    // Only the statement selection owns the source. Cancellation or an
+    // error drops the image even if the session remains in a transaction.
+    pub(super) copying: std::sync::Weak<CopySource>,
     generation: usize,
+}
+
+pub(crate) struct CopySource {
+    pub(super) id: Relation,
+    pub(super) table: Arc<Table>,
+    pub(super) epoch: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -53,7 +61,7 @@ impl Storage {
         // Keep relation generations unique across rollback and re-creation.
         self.current = snapshot.current.clone();
         self.shared = snapshot.shared.clone();
-        self.copying = None;
+        self.copying = Default::default();
     }
 
     pub(super) fn expired(&self, core: &Core, epoch: Option<(u64, u64)>) -> bool {
@@ -151,7 +159,7 @@ impl Storage {
     }
 
     pub(super) fn finish(&mut self, commit: bool) {
-        self.copying = None;
+        self.copying = Default::default();
         if !commit {
             self.shared = Default::default();
         }

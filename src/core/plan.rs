@@ -11,11 +11,19 @@ impl Heap {
         if let Bound::Copy(inner, len, shared) = statement {
             let mut next = self.plan(core, current, *inner, request, index);
             if let Ok(rows) = &mut next.reply {
-                let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
-                rows.update_count = done;
-                rows.copy_more = done < len;
-                next.session.temp.copying = if rows.copy_more { shared } else { None };
-                rows.tag = format!("INSERT 0 {done}");
+                if !request.probe {
+                    let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
+                    rows.update_count = done;
+                    rows.copy_more = done < len;
+                    rows.tag = format!("INSERT 0 {done}");
+                }
+                next.session.temp.copying = Default::default();
+                if (request.probe || rows.copy_more)
+                    && let Some(source) = shared
+                {
+                    next.session.temp.copying = Arc::downgrade(&source);
+                    rows.candidates = sql::Candidates::copy(source);
+                }
             }
             return next;
         }

@@ -333,3 +333,48 @@ fn unlogged_clean_restart_preserves_timestamp_boundaries() {
     assert_eq!(scan(&mut db), expected);
     assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [42]);
 }
+
+#[test]
+fn unlogged_copy_pins_probe_through_every_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create unlogged table stage(k int)").unwrap();
+    db.execute("insert into stage values(1)").unwrap();
+    db.execute("insert into stage values(2)").unwrap();
+    db.execute("create table sink(k int)").unwrap();
+    let copy = Query::from("insert into sink select * from stage");
+    let Some(crate::sql::Action::Copy { probe, .. }) = copy.lock_action(false) else {
+        panic!()
+    };
+    let mut waiter = Session::default();
+    db.execute("create unlogged table other(k int)").unwrap();
+    let selection = db.execute_in(&mut waiter, probe.clone()).unwrap();
+    let redirected = Query::from("insert into sink select * from other").update_batch(selection);
+    assert_eq!(
+        db.execute_in(&mut waiter, redirected).err().unwrap().code,
+        "40001"
+    );
+    let selection = db.execute_in(&mut waiter, probe).unwrap();
+    let batch = copy.clone().update_batch(selection);
+    assert_eq!(db.execute(batch.clone()).err().unwrap().code, "40001");
+    db.execute("update stage set k=k+10").unwrap();
+    let first = db.execute_in(&mut waiter, batch).unwrap();
+    assert!(first.copy_more);
+    db.execute("delete from stage").unwrap();
+    db.execute("insert into stage values(3)").unwrap();
+    let last = db
+        .execute_in(&mut waiter, copy.clone().update_batch(first))
+        .unwrap();
+    assert_eq!(last.tag, "INSERT 0 2");
+    assert!(!last.copy_more);
+    db.execute_in(&mut waiter, "commit").unwrap();
+    assert_eq!(
+        db.execute("select * from sink").unwrap().collect_rows(),
+        [1, 2]
+    );
+    assert_eq!(db.execute_in(&mut waiter, copy).unwrap().tag, "INSERT 0 1");
+    assert_eq!(
+        db.execute("select * from sink").unwrap().collect_rows(),
+        [1, 2, 3]
+    );
+}
