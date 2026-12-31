@@ -159,7 +159,7 @@ fn secondary_standalone_reserves_activation_once() {
 #[test]
 fn unique_wait_recheck_after_split_and_promotion() {
     use crate::core::secondary_fixture::indexed;
-    for end in ["commit", "rollback"] {
+    for (end, pinned) in [("commit", false), ("rollback", true), ("rollback", false)] {
         let mut sim = Sim::new();
         for member in &mut sim.members {
             member.rollout.index_requested = true;
@@ -214,6 +214,10 @@ fn unique_wait_recheck_after_split_and_promotion() {
             sim.try_sql(primary, &mut waiter, insert).unwrap_err().code,
             "55P03"
         );
+        let pin = pinned.then(|| {
+            sim.execute(primary, &mut waiter, "select k from t where k>=95".into())
+                .unwrap()
+        });
         sim.sql(primary, &mut writer, end);
         let winner = if end == "commit" {
             assert_eq!(
@@ -232,11 +236,13 @@ fn unique_wait_recheck_after_split_and_promotion() {
         let result = sim
             .execute(next, &mut fresh, "select v from t where k=96".into())
             .unwrap();
-        if end == "commit" {
+        if !pinned {
             assert!(result.is_point());
+            assert_eq!(sim.members[next].node.core.purge_active, end == "rollback");
             assert_eq!(result.collect_rows(), [winner]);
         } else {
-            // The aborted insert and its replacement have distinct homes.
+            // A suspended reader keeps the aborted home pinned.
+            assert_eq!(pin.unwrap().collect_rows(), [95]);
             assert!(indexed(result, winner).collect_rows().is_empty());
         }
         assert_eq!(
@@ -531,4 +537,72 @@ fn catalog_heartbeat_before_savepoint_activation() {
         heartbeat.get_unknown_fields().get(1015).unwrap().varint,
         [1]
     );
+}
+
+#[test]
+fn purge_activation_waits_for_current_readers() {
+    let (mut sim, reply) = ready();
+    let mut writer = Session::default();
+    for q in [
+        "create table t(k int)",
+        "insert into t values(0)",
+        "update t set k=1",
+        "update t set k=2",
+    ] {
+        sim.sql(0, &mut writer, q);
+    }
+    sim.tick();
+    let leader = &mut sim.members[0];
+    let command = leader
+        .node
+        .core
+        .decide(&writer, "update t set k=3", leader.node.voter.next_index())
+        .proposal
+        .unwrap();
+    assert!(crate::core::redo::decode(&command).unwrap().recycles());
+    let mut old = reply.clone();
+    old.mut_unknown_fields().remove(1017);
+    assert!(leader.compatible(&old));
+    assert!(!leader.purge_ready(reply.term));
+    assert!(!leader.catalog_ready(reply.term, &command));
+    assert!(leader.compatible(&reply));
+    assert!(leader.purge_ready(reply.term));
+    assert!(leader.catalog_ready(reply.term, &command));
+    let mut append = Message::default();
+    append.mut_entries().push(raft::eraftpb::Entry {
+        data: command.into(),
+        ..Default::default()
+    });
+    assert_eq!(format::magic(&leader.advertise(append)), b"VEDL");
+    sim.begin_query(0, &mut writer, "update t set k=3");
+    for _ in 0..200 {
+        if matches!(
+            sim.members[0].pending.as_ref().unwrap().stage,
+            Stage::Apply(_)
+        ) {
+            break;
+        }
+        assert!(sim.deliver().is_none());
+    }
+    assert!(matches!(
+        sim.members[0].pending.as_ref().unwrap().stage,
+        Stage::Apply(_)
+    ));
+    // A pre-purge learner can request admission while the first reuse
+    // is in flight. Activation must discard it before reconciliation.
+    let mut join = old.clone();
+    join.from = 6;
+    join.set_msg_type(MessageType::MsgPropose);
+    sim.members[0].receive(join).unwrap();
+    assert_eq!(sim.members[0].join, Some(6));
+    sim.tick();
+    assert!(sim.members[0].node.voter.membership().learners.is_empty());
+    for member in &mut sim.members {
+        assert!(member.node.core.purge_active);
+        assert_eq!(
+            format::magic(&member.advertise(Message::default())),
+            b"VEDL"
+        );
+        assert!(!member.compatible(&old));
+    }
 }

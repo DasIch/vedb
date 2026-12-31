@@ -211,6 +211,39 @@ overlapping ranges or scan unindexed pages. To persist the index in redo
 and backups, follow the [index rollout](upgrades.md#secondary-index-pages).
 Until activation VEDB reconstructs the index from heap images.
 
+### Inspect version retention
+
+After the [reader upgrade](upgrades.md#incremental-reclamation), single-batch
+updates and deletes inspect at most 16 update pages in the metadata directory
+and can replace one obsolete page. A replacement can check up to 64 home
+tuples to remove obsolete integer keys. Original home keys, overflow
+intervals and saturated global indexes retain conservative candidates.
+Catalog and savepoint records retain their outcome dependencies.
+Autocommit inserts can reuse vacant slots on the relation's tail page
+when all read pins and frozen selections have drained. A vacancy probe
+checks at most 16 versions per home and 1,024 versions per page. When
+these limits prevent proving vacancy the insert appends instead.
+Recycling follows write demand and leaves allocated files at their high
+water mark. A long-lived reader or writer can still cause growth.
+
+Use `SHOW vedb_heap` to inspect the local policy and counters.
+
+- `horizon` and `horizon_age` give the oldest pinned position and its
+  distance from the applied position in log entries. `oldest_reader` and
+  `oldest_writer` identify blockers by position, with zero for none.
+  `frozen_selections` counts handles to selections waiting for rechecks.
+- `retained_bytes` and `reusable_bytes` estimate storage in 4 KiB update
+  pages. `purge_backlog` counts eligible batches. Each inspection covers up
+  to 512 batches and 1,024 home references. Compare `sampled_batches`
+  with `total_batches`. Unsampled pages count as retained, so reusable
+  space and backlog are lower bounds during large workloads.
+  A page may only be
+  recycled within its database and after all of the new batch's homes.
+- `recycled_batches`, `reused_homes` and `replay_conflicts` count events
+  since startup or checkpoint installation. The follower's
+  `replay_delay_ms=0` policy immediately fences conflicting local readers.
+  Discard partial results and retry the transaction on a fresh snapshot.
+
 ### Inspect the heap cache
 
 Run `SHOW vedb_heap` to see page counts, current and peak resident and dirty

@@ -629,3 +629,15 @@ excludes validation scratch space and server memory, and depends on
 interpreter allocation history. The runs include sampling and loopback cost.
 No writer exhausted the retry budget. This small, interleaved local workload
 cannot establish starvation freedom or select a production mechanism.
+
+### Indexed churn and reclamation
+
+After building the debug server, run
+`./scripts/with-resources timing python3 tests/benchmark_purge.py` from the
+repository root with the Python test environment active. A local libpq
+client changes one indexed key per durable autocommit. A second client
+retains a Repeatable Read snapshot across 256 changes and another 1,024 to show the cost of a longer chain. The next 2,048
+commits must reuse pages without increasing the page count. The script
+reports nearest-rank p99 for each phase. It includes local socket and
+server time. Treat these as separate workload phases with different
+sample counts, not a controlled throughput comparison.

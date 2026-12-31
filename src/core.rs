@@ -23,6 +23,7 @@ use redo::Command;
 mod bind;
 mod join;
 mod plan;
+mod purge;
 mod savepoint;
 mod scan;
 mod secondary;
@@ -114,6 +115,8 @@ pub(crate) struct Core {
     pub(crate) delete_active: bool,
     pub(crate) savepoint_active: bool,
     pub(crate) collation_active: bool,
+    pub(crate) purge_active: bool,
+    pub(crate) purge_paused: bool,
     pub(crate) unique_active: bool,
     pub(crate) temporal_active: bool,
     pub(crate) typed_active: bool,
@@ -127,6 +130,7 @@ pub(crate) struct Core {
 struct Heap {
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
+    purge: purge::Retention,
     snapshots: Vec<std::sync::Weak<Snapshot>>,
     updates: update::Versions,
     text_index: Option<collation::Index>,
@@ -244,6 +248,7 @@ impl Core {
         let deleted = command.delete();
         let marked = matches!(command, Command::Mark(..));
         let collated = command.collation();
+        let recycled = command.recycles();
         let constrained = command.unique();
         let updated = matches!(command, Command::Update(..));
         let temporal = command.temporal();
@@ -272,6 +277,7 @@ impl Core {
         self.delete_active |= deleted;
         self.savepoint_active |= marked;
         self.collation_active |= collated;
+        self.purge_active |= recycled;
         self.unique_active |= constrained;
         self.temporal_active |= temporal;
         self.typed_active |= typed;
@@ -414,6 +420,11 @@ impl Heap {
                 self.open.insert(writer);
                 self.outcomes.insert(writer, Outcome::Open);
             }
+            *self
+                .purge
+                .refs
+                .entry(self.markers.segment(writer))
+                .or_default() += 1;
             self.writers.insert(
                 (database, id, count(&page) - 1),
                 self.markers.segment(writer),
@@ -437,6 +448,27 @@ impl Heap {
     ) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
+        if let Some(snapshot) = &current.snapshot
+            && !snapshot.expired(core)
+            && let Err(error) = self.check_pin(snapshot.frontier)
+        {
+            return Decision {
+                session: Session {
+                    state: State::Failed(current.state.writer()),
+                    snapshot: None,
+                    repeatable: false,
+                    last_commit: None,
+                    savepoints: Default::default(),
+                    pending_path: None,
+                    lease: current.lease.clone(),
+                    search_path: current.search_path.clone(),
+                    values: current.values.clone(),
+                    ..*current
+                },
+                reply: Err(error),
+                proposal: None,
+            };
+        }
         if current.snapshot.as_ref().is_some_and(|s| s.expired(core))
             || self.namespaces.expired(current.database)
             || current

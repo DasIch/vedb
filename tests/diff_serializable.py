@@ -204,3 +204,28 @@ def test_write_skew(request, empty):
             assert sorted(outcomes) == [b"40001", b"COMMIT"]
             result = a.exec_(b"SELECT k FROM t WHERE v=0")
             assert result.ntuples == 1, result.error_message
+
+
+def test_empty_predicate_survives_home_reuse(request):
+    if supervised(request):
+        return
+    _, vedb = request.getfixturevalue("targets")
+    primary = Primary("commit-order")
+    with session(vedb) as conn:
+        assert run(conn, "CREATE TABLE t(k integer PRIMARY KEY)") == b"CREATE TABLE"
+        assert run(conn, "INSERT INTO t VALUES(1)") == b"INSERT 0 1"
+        reader = primary.begin()
+        reader.reads.add("t", (2, 2))
+        assert run(conn, "SELECT k FROM t WHERE k=2") == b"SELECT 0"
+        # The prototype retains the logical predicate independently of
+        # the completed SQL statement and its physical snapshot.
+        for sql, key, tag in [
+            ("DELETE FROM t", 1, b"DELETE 1"),
+            ("INSERT INTO t VALUES(2)", 2, b"INSERT 0 1"),
+        ]:
+            tx = primary.begin()
+            tx.writes.add("t", (key, key))
+            assert run(conn, sql) == tag
+            assert finish(primary, tx) == b"COMMIT"
+        assert b"reused_homes=1" in run(conn, "SHOW vedb_heap").split()
+        assert finish(primary, reader) == b"40001"

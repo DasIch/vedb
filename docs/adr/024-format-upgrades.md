@@ -394,3 +394,34 @@ Checkpoints retain these catalog records, including aborted and dropped
 definitions. Data and outcome records invalidate the derived tree.
 Each reader builds it locally from visible versions using the rules in
 [the upgrade procedure](../upgrades.md#collated-indexes).
+
+## Incremental reclamation
+
+Field 1017 advertises purge support with the catalog reader (1) and
+protected (3) values. VEDL protects the first append and later messages.
+Before the first use, the leader keeps appending ordinary pages until
+every voter supports purge, typed tuples and update records in this term.
+
+Version 1 uses the update payload with these additional opcodes.
+
+| Opcode | Operation |
+| --- | --- |
+| 44, 45 | Replace an obsolete batch with an update or deletion |
+| 46 | Append an update page for an insert into a vacant home |
+| 47 | Replace an obsolete batch for an insert into a vacant home |
+| 49, 50 | Replace an obsolete batch with a provisional update or deletion |
+
+Each replacement names the existing physical page. Its new log position
+identifies the generation. The page must follow every referenced home
+in allocation order. Replay verifies that every old slot has a committed
+successor or belongs to discarded work. The leader checks local pins
+before proposal. A follower cancels older conflicting snapshots on apply.
+A speculative new writer may roll back without requiring any retired slot.
+
+A checkpoint stores the latest image per physical page. VEP1 and one
+byte recording prior delete activation (0 or 1) precede VECU after the
+first purge. Restore orders update chains by page log position, rebuilds
+reference counts and retains the capability even after all tombstone
+pages have been replaced. Each replacement is an independent atomic
+step. Replaying a suffix resumes from the applied prefix without a
+separate durable queue.

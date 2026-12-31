@@ -88,6 +88,10 @@ impl Heap {
             return owner == Some(writer)
                 || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
         }
-        pin.is_none_or(|s| s.includes(page, slot))
+        self.purge
+            .births
+            .get(&home)
+            .is_none_or(|&at| at <= frontier)
+            && pin.is_none_or(|s| s.includes(page, slot))
     }
 }

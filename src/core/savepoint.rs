@@ -66,6 +66,7 @@ impl Heap {
             self.open.insert(writer);
             self.outcomes.insert(writer, Outcome::Open);
         }
+        self.purge.anchored.insert(writer);
         self.markers.live.entry(writer).or_default().insert(lsn);
         self.markers.owners.insert(lsn, Some(writer));
         // Replay in catalog order so a rename before a rollback can still

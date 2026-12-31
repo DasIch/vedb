@@ -52,6 +52,17 @@ pub(super) fn column(fields: &[sql::Field]) -> Option<usize> {
 }
 
 impl Secondary {
+    pub(super) fn forget(&mut self, (id, slot): update::Home, key: i64) {
+        // At global saturation a later partition may have been omitted.
+        // Keep the full tree until checkpoint validation can distinguish it.
+        if self.entries < ENTRY_LIMIT
+            && let Some(partition) = self.pages.get_mut(&id)
+            && partition.keys.remove(&(key, slot))
+        {
+            self.entries -= 1;
+        }
+    }
+
     pub(super) fn append(&mut self, id: usize, first: usize, keys: Vec<Option<i64>>) {
         // New pages fall back to heap scans once the global budget is full.
         if first == 0
@@ -254,6 +265,10 @@ fn secondary_global_capacity_keeps_indexed_homes() {
     assert_eq!(index.candidates(3, Some(1), 4..=4).unwrap(), [true]);
     index.append(100, 0, vec![Some(4)]);
     assert!(index.candidates(100, None, 4..=4).is_none());
+    // An omitted partition makes the global saturation marker sticky.
+    index.forget((0, 0), 0);
+    assert_eq!(index.entries, ENTRY_LIMIT);
+    assert_eq!(index.candidates(0, None, 0..=0).unwrap(), [true]);
 }
 
 #[test]

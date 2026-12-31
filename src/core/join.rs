@@ -189,6 +189,7 @@ impl Logical {
         core: &Core,
         writer: Option<u64>,
         snapshot: Option<Arc<Snapshot>>,
+        pin: Arc<u64>,
     ) -> Join {
         let n = self.sources.len();
         let outer = self.outer_order();
@@ -222,6 +223,7 @@ impl Logical {
                 last_count: source.last_count,
                 plan: None,
                 snapshot: snapshot.clone(),
+                pin: pin.clone(),
                 frontier: core.applied,
                 writer,
                 page: 0,

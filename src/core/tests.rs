@@ -3759,3 +3759,55 @@ fn savepoint_names_require_identifiers() {
         }
     }
 }
+
+mod purge;
+
+#[test]
+fn purge_conflict_discards_transaction_and_commit_position() {
+    let mut core = Core::default();
+    let mut reader = Session::replica();
+    step(&mut core, &mut Session::default(), "create table t(v int)").unwrap();
+    step(
+        &mut core,
+        &mut reader,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    step(&mut core, &mut reader, "select * from t").unwrap();
+    assert!(reader.repeatable && reader.snapshot.is_some());
+    reader.last_commit = Some((
+        ArchiveSource {
+            cluster: 2,
+            history: 3,
+        },
+        core.applied,
+    ));
+    core.heap.lock().unwrap().purge.floor = core.applied + 1;
+    let err = step(&mut core, &mut reader, "select * from t")
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "40001");
+    assert_eq!(reader.status(), b'E');
+    assert!(!reader.repeatable);
+    assert!(reader.last_commit.is_none());
+    assert!(reader.snapshot.is_none());
+}
+
+#[test]
+fn checkpoint_reserves_one_full_update_with_both_format_headers() {
+    let page = [0; SIZE];
+    let homes = (0..update::MAX_ROWS).map(|id| (id, 0)).collect();
+    let record = redo::Command::Update(
+        Session::default().database,
+        redo::Destination::append(update::MAX_ROWS),
+        &page,
+        Some(1),
+        homes,
+    )
+    .encode();
+    // VEP1 and delete flag, VECU, then the update and its writer outcome.
+    let headers = b"VEP1\x01VECU";
+    let outcome = [0_u64; 2];
+    let reservation = headers.len() + record.len() + size_of_val(&outcome);
+    assert_eq!(Core::MAX_CHECKPOINT_GROWTH, reservation as u64);
+}

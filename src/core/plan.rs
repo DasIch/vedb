@@ -119,7 +119,7 @@ impl Heap {
             }
             Bound::HeapStats => {
                 column = Some("vedb_heap".into());
-                result.text = Some(self.pages.stats());
+                result.text = Some(self.retention_stats(core.applied));
             }
             Bound::LastCommit => {
                 column = Some("vedb_last_commit".into());
@@ -212,6 +212,9 @@ impl Heap {
             Bound::Probe(mode, homes) => {
                 result.row_mode = Some(mode);
                 result.candidates = sql::Candidates::new(homes);
+                // A lock waiter owns a set of home addresses. It rechecks
+                // values at wakeup, so only identity must remain pinned.
+                result.candidates.pin = Some(self.purge.selections.clone());
                 return success(session, result, None);
             }
             Bound::Keys(keys) => {
@@ -327,7 +330,12 @@ impl Heap {
             }
             Bound::Join(join) => {
                 result.tag = if join.analyze { "EXPLAIN" } else { "SELECT" }.into();
-                let join = join.open(core, session.writer(), snapshot.clone());
+                let join = join.open(
+                    core,
+                    session.writer(),
+                    snapshot.clone(),
+                    self.statement_pin(snapshot.as_ref().map_or(core.applied, |s| s.frontier)),
+                );
                 let provided = if join.outer_sort.is_some() {
                     join.plan.order.as_slice()
                 } else {
@@ -350,6 +358,7 @@ impl Heap {
                     heap: core.heap.clone(),
                     database,
                     target,
+                    pin: self.statement_pin(frontier),
                     fields,
                     plan,
                 }));
@@ -366,6 +375,7 @@ impl Heap {
                     plan: Some(plan),
                     pages,
                     last_count: count(&last),
+                    pin: self.statement_pin(snapshot.as_ref().map_or(core.applied, |s| s.frontier)),
                     snapshot: snapshot.clone(),
                     frontier: core.applied,
                     writer: session.writer(),
@@ -444,8 +454,15 @@ impl Heap {
                 result.candidates = remaining;
                 page[..8].copy_from_slice(&index.to_le_bytes());
                 let writer = session.begin_write(index);
-                let mut redo =
-                    Command::Update(database, self.pages.len(), &page, writer, homes).encode();
+                let id = if !core.purge_paused
+                    && !result.has_update_candidates()
+                    && request.update_count.unwrap_or(0) == 0
+                {
+                    self.replacement(database, *homes.last().unwrap(), core.applied)
+                } else {
+                    redo::Destination::append(self.pages.len())
+                };
+                let mut redo = Command::Update(database, id, &page, writer, homes).encode();
                 if core.index_active && !delete {
                     redo = redo::indexed(redo, leaf);
                 }
@@ -454,6 +471,29 @@ impl Heap {
             Bound::Insert(mut id, last, value) => {
                 let mut page = *last;
                 let key = value.key;
+                if !core.purge_paused
+                    && matches!(session, State::Idle)
+                    && let Some(slot) = self.vacant_slot(database, id, count(&last))
+                {
+                    page[HEADER..].fill(0);
+                    page[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+                    page[..8].copy_from_slice(&index.to_le_bytes());
+                    value.relocated().append(&mut page);
+                    let mut destination = self.replacement(database, (id, slot), core.applied);
+                    destination.reinsert = true;
+                    let mut data =
+                        Command::Update(database, destination, &page, None, vec![(id, slot)])
+                            .encode();
+                    if core.index_active {
+                        let mut leaf = secondary::Leaf::default();
+                        if let Some(k) = key {
+                            leaf.push(0, k);
+                        }
+                        data = redo::indexed(data, leaf);
+                    }
+                    result.tag = "INSERT 0 1".into();
+                    return success(session, result, Some(data));
+                }
                 if value.append(&mut page) {
                     id = self.pages.len();
                 }

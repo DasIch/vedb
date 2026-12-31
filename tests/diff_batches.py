@@ -46,41 +46,41 @@ def check(target, pg):
             "SET LOCAL lock_timeout='5ms'; SHOW lock_timeout",
             "SHOW lock_timeout",
             "SELECT 'a;b';; SELECT $tag$;$tag$;",
-            "CREATE TABLE t(v int); INSERT INTO t VALUES (1); SELECT * FROM t",
+            "CREATE TABLE t(v int); INSERT INTO t VALUES (1); SELECT * FROM t ORDER BY v",
             "LOCK TABLE t; SELECT 1",
             "SELECT 1; CREATE TABLE t(v int)",
             "INSERT INTO t VALUES (2); SELECT 1/0; SELECT 99",
-            "SELECT * FROM t",
+            "SELECT * FROM t ORDER BY v",
             "INSERT INTO t VALUES (3); COMMIT; SELECT 1/0",
-            "INSERT INTO t VALUES (4); ROLLBACK; SELECT * FROM t",
+            "INSERT INTO t VALUES (4); ROLLBACK; SELECT * FROM t ORDER BY v",
             "INSERT INTO t VALUES (5); BEGIN; SELECT 1/0",
             "SELECT 2; COMMIT",
-            "COMMIT; SELECT * FROM t",
+            "COMMIT; SELECT * FROM t ORDER BY v",
             "CREATE TABLE u(v int); INSERT INTO u VALUES (7); SELECT 1/0",
             "SELECT * FROM u",
             "CREATE TABLE u(v text); INSERT INTO u VALUES('bad'); SELECT v::int FROM u; COMMIT",
             "SELECT * FROM u",
             "INSERT INTO t VALUES (6); COMMIT; SELECT (",
-            "SELECT * FROM t",
+            "SELECT * FROM t ORDER BY v",
             "BEGIN; INSERT INTO t VALUES (8); COMMIT; INSERT INTO t VALUES (9); SELECT 1/0",
-            "SELECT * FROM t",
+            "SELECT * FROM t ORDER BY v",
             "BEGIN; INSERT INTO t VALUES (10)",
         ]:
             yield sql, batch(c, sql)
     with session(target) as peer:
-        yield "disconnected", batch(peer, "SELECT * FROM t")
+        yield "disconnected", batch(peer, "SELECT * FROM t ORDER BY v")
 
     with session(target) as c:
         for seed in range(64):
             rng = random.Random(seed)
             parts = rng.choices([
                 "BEGIN", "COMMIT", "ROLLBACK", "", "SELECT 1/0",
-                f"INSERT INTO t VALUES ({seed})", "SELECT * FROM t",
+                f"INSERT INTO t VALUES ({seed})", "SELECT * FROM t ORDER BY v",
                 "SELECT 'π;''x'", "SELECT $test$a;b$test$", "SELECT 1+)",
             ], k=rng.randrange(2, 9))
             sql = "; /* ; */ ".join(parts)
             yield seed, sql, batch(c, sql)
-            yield seed, batch(c, "ROLLBACK; SELECT * FROM t")
+            yield seed, batch(c, "ROLLBACK; SELECT * FROM t ORDER BY v")
 
 
 def test_batches(targets):

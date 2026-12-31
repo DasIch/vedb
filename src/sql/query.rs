@@ -7,6 +7,7 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub(crate) struct Candidates {
     homes: Option<Arc<[(usize, usize)]>>,
+    pub(crate) pin: Option<Arc<()>>,
     start: usize,
 }
 
@@ -14,6 +15,7 @@ impl Candidates {
     pub fn new(homes: Vec<(usize, usize)>) -> Self {
         Self {
             homes: Some(homes.into()),
+            pin: None,
             start: 0,
         }
     }
@@ -25,6 +27,7 @@ impl Candidates {
     pub fn skip(&self, n: usize) -> Self {
         Self {
             homes: self.homes.clone(),
+            pin: self.pin.clone(),
             start: self.start + n,
         }
     }
