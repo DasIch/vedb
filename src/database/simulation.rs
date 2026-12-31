@@ -525,3 +525,29 @@ fn unbounded_outcome_cannot_spend_a_reservation() {
     ));
     assert!(charge(&wrapped, 2).is_none());
 }
+
+#[test]
+fn archive_fence_keeps_the_writer_reservation() {
+    let mut node = boot(vec![]);
+    let mut tx = Session::default();
+    node.clock = || 42;
+    for sql in ["create table t(v int)", "begin", "insert into t values(1)"] {
+        run(&mut node, &mut tx, sql);
+    }
+    let mut schedule = FenceSchedule {
+        period: Duration::from_secs(1),
+        elapsed: Duration::ZERO,
+        sample: Some(42),
+    };
+    assert!(schedule.poll(&node).is_none());
+    let fence = crate::core::redo::fence(42);
+    let exact = OVERHEAD + fence.len() as u64 + crate::journal::cleanup_wal(1);
+    for available in [exact - 1, exact] {
+        node.journal.remaining = Some(available);
+        schedule.elapsed = schedule.period;
+        assert_eq!(
+            schedule.poll(&node).as_ref(),
+            (available == exact).then_some(&fence)
+        );
+    }
+}

@@ -1,6 +1,7 @@
 """Nested savepoint and lock lifetimes over both libpq query protocols."""
 import pytest
 
+from diff_heap import server
 from sessions import finish, run, send, session, wait_for
 from ssi_watchdog import supervised
 
@@ -60,12 +61,11 @@ def test_savepoint(request, extended):
         assert run(b, "INSERT INTO t VALUES (5)", extended) == b"INSERT 0 1"
 
 
-def test_savepoint_pressure_releases_waiter(request, monkeypatch):
+def test_savepoint_pressure_releases_waiter(request, monkeypatch, tmp_path):
     if supervised(request):
         return
-    monkeypatch.setenv("VEDB_WAL_BYTES", "28000")
-    _, vedb = request.getfixturevalue("targets")
-    with session(vedb) as a, session(vedb) as b, session(vedb) as observer:
+    monkeypatch.setenv("VEDB_WAL_BYTES", "22000")
+    with server(tmp_path) as (a, b, observer):
         assert run(a, "CREATE TABLE t(k int PRIMARY KEY)") == b"CREATE TABLE"
         assert run(a, "BEGIN") == b"BEGIN"
         assert run(a, "SAVEPOINT s") == b"SAVEPOINT"
@@ -82,7 +82,13 @@ def test_savepoint_pressure_releases_waiter(request, monkeypatch):
             assert run(a, "RELEASE nested") == b"RELEASE"
         else:
             pytest.fail("journal never stopped admitting markers")
-        assert finish(b) == b"INSERT 0 1"
+        # The waiter must wake before the failed block ends. Releasing
+        # one outcome reservation cannot pay for another full page.
+        assert finish(b) == b"53100"
         assert run(a, "SELECT 1") == b"25P02"
         assert run(a, "COMMIT") == b"ROLLBACK"
+        assert run(observer, "SELECT k FROM t") == b"SELECT 0"
+    monkeypatch.delenv("VEDB_WAL_BYTES")
+    with server(tmp_path) as (_, b, observer):
+        assert run(b, insert) == b"INSERT 0 1"
         assert run(observer, "SELECT k FROM t") == b"1"

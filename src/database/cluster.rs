@@ -289,6 +289,11 @@ impl<W: Wal> Replica<W> {
                 if let Some(schedule) = &mut self.fences
                     && let Some(record) = schedule.poll(&self.node)
                 {
+                    #[cfg(test)]
+                    assert!(
+                        crate::core::redo::is_fence(&record),
+                        "expected an archive fence"
+                    );
                     self.node.voter.propose(record)?;
                     continue;
                 }
