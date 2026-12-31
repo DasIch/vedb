@@ -108,7 +108,11 @@ proc.wait()
         self.write("Cargo.toml", '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n')
         self.write("src/main.rs", "fn main() {}\n")
         self.write("tests/startup.rs", "#[test] fn starts() {}\n")
-        self.write("src/lib.rs", "pub mod core { pub mod secondary; }\n")
+        self.write("src/database/cluster/tests/batched_recovery.rs",
+                   "#[test] fn recycling_smoke() {}\n#[test] fn recycled_batches() {}\n")
+        self.write("src/lib.rs", """pub mod core { pub mod secondary; }
+pub mod database { pub mod cluster { pub mod tests { pub mod batched_recovery; } } }
+""")
         self.invoke("cargo", "generate-lockfile", "--offline")
         shutil.copytree(ROOT / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         base = self.commit("tiny project")
@@ -141,6 +145,10 @@ pub fn b() -> bool { true }
         self.assertNotIn("Reused", self.invoke(*check, HEGEL_SEED="91"))
         self.write("tests/startup.rs", "#[test] fn starts() {}\n")
         self.assertIn("MISSED", self.invoke(*check, ok=False, HEGEL_SEED="91"))
+        survivor, = (p.read_text() for p in (out / "mutants.out/log").glob("*.log")
+                     if "VEDB_STRESS_FALLBACK" in p.read_text())
+        for test in ("secondary_check", "recycling_smoke", "recycled_batches"):
+            self.assertEqual(survivor.count(f"::{test} ... ok"), 1, survivor)
         self.assertNotIn("changed by", (self.root / file).read_text())
         head = self.commit("survivor")
         missed = json.loads((out / "report.json").read_text())["missed"]
@@ -165,6 +173,8 @@ import os, sys
 with open("calls", "a") as out:
     print(*sys.argv[1:], file=out)
 fault = os.environ.get("FAIL_AT")
+if fault == "adapter-error" and "--skip" not in sys.argv and "primary_point" in sys.argv:
+    sys.exit(101)
 if fault in sys.argv and (fault == "--skip" or "--skip" not in sys.argv):
     print("test result: FAILED.")
     sys.exit(101)
@@ -179,7 +189,7 @@ if fault in sys.argv and (fault == "--skip" or "--skip" not in sys.argv):
             [adapter, "test", "--lib", *extra], cwd=tmp_path, timeout=10,
             env=dict(os.environ, VEDB_REAL_CARGO=str(fake), FAIL_AT=fail_at,
                      VEDB_QUICK_BASELINE=str(int(quick))))
-        assert result.returncode == (101 if fail_at else 0)
+        assert result.returncode == (101 if fail_at and fail_at != "adapter-error" else 0)
         return calls.read_text().splitlines()
 
     ordinary = f"test --lib -- --skip {stress}"
@@ -192,9 +202,19 @@ if fault in sys.argv and (fault == "--skip" or "--skip" not in sys.argv):
     assert run(extra=["--no-run"]) == ["test --lib --no-run"]
     focus, = run("primary_point")
     assert "primary_scan_tail" in focus
-    assert run("--skip") == [focus, ordinary]
-    assert run(stress) == [focus, ordinary, final]
-    assert run() == [focus, ordinary, final]
+    remaining = ordinary + "".join(" --skip " + name for name in focus.split()[3:])
+    assert run("--skip") == [focus, remaining]
+    assert run(stress) == [focus, remaining, final]
+    assert run() == [focus, remaining, final]
+    assert run("adapter-error") == [focus, ordinary, final]
+    for path, pattern in [("core/overflow.rs", "overflow_values::"),
+                          ("core/tuple.rs", "overflow_values::"),
+                          ("core/new.rs", "core::"), ("sql/new.rs", "sql::")]:
+        target = tmp_path / "src" / path
+        target.parent.mkdir(exist_ok=True)
+        bind.rename(target)
+        assert len(run(pattern)) == 1
+        target.rename(bind)
     bind.rename(tmp_path / "src/unknown.rs")
     assert run() == [ordinary, final]
     recovery.unlink()

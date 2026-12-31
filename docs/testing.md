@@ -165,13 +165,15 @@ The 100-row `recycled_batches` stress case remains in ordinary Rust tests,
 CI baselines, exhaustive campaigns, replay and `--broad` controls.
 
 For each mutation the [Cargo adapter](../scripts/mutation-cargo) runs
-matching component tests first. An assertion failure can end that trial.
-If the selection passes, is empty or has no mapping, the adapter runs
-the broader suite with the short simulation. Every surviving mutant then
-runs the long simulation as well. The same filter excludes and selects
-the long test. Historical sources without the short simulation use the
-original fallback. Compile commands are unchanged. Use `--broad` to
-compare against the original test order.
+matching component tests first. Overflow and tuple changes start with
+storage tests. Otherwise unmapped core and SQL files start with their
+module tests. A failing assertion can end the trial. After a successful
+focused pass, the ordinary pass skips the same filters to avoid duplicate
+work. Empty selections, missing mappings and unsuccessful launches without
+a test failure leave all ordinary tests eligible. Every surviving mutant
+still runs the long simulation. Historical sources without the short
+simulation use the original fallback. Compile commands are unchanged.
+Use `--broad` to compare against the original test order.
 
 Keep fast algorithm and encoding tests close to the module. Exercise
 protocol transitions with deterministic simulations, then run the
