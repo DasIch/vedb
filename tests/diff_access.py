@@ -142,6 +142,28 @@ def exercise(root, postgres, connections):
     owner = connect(target(leader), "app")
     readers = [connect(target(i), "reader") for i in (leader, follower+3)]
 
+    def alter_wait(endpoint, holder, observer):
+        from sessions import finish, run, send, wait_for
+
+        waiter = connect(endpoint, "app")
+        query = "ALTER TABLE pending ALTER v TYPE bigint"
+        for extended in (False, True):
+            assert run(holder, "CREATE TABLE pending(k int)") == b"CREATE TABLE"
+            assert run(holder, "BEGIN") == b"BEGIN"
+            assert run(holder, "ALTER TABLE pending ADD v integer DEFAULT 1") == b"ALTER TABLE"
+            assert run(waiter, "SET lock_timeout='100ms'") == b"SET"
+            assert run(waiter, query, extended) == b"55P03"
+            assert run(waiter, "SET lock_timeout='5s'") == b"SET"
+            send(waiter, query, extended)
+            wait_for(observer, waiter, holder, endpoint == postgres)
+            assert run(holder, "COMMIT") == b"COMMIT"
+            assert finish(waiter) == b"ALTER TABLE"
+            assert run(holder, "DROP TABLE pending") == b"DROP TABLE"
+        waiter.finish()
+
+    alter_wait(postgres, pg_owner, pg)
+    alter_wait(target(leader), owner, admin)
+
     def catch_up():
         def position(c):
             return int(c.exec_(b"SHOW vedb_applied_index").get_value(0, 0))

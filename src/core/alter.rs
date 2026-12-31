@@ -169,6 +169,11 @@ impl Heap {
             .resolve_relation(session, table)
             .ok_or_else(|| error("42P01", "unknown table"))?;
         binding.check_owner(session)?;
+        // ALTER has no output columns. Validate the operation only after
+        // acquiring the lock, when a concurrent schema change is visible.
+        if matches!(request.phase, sql::Phase::Describe) {
+            return Ok(Bound::Empty);
+        }
         let binding = binding.clone();
         if binding.descriptor.starts_with("!@") || binding.descriptor.starts_with("!C") {
             return Err(error(
@@ -233,21 +238,19 @@ impl Heap {
                 {
                     return Err(error("22003", "column default out of range"));
                 }
-                if !matches!(request.phase, sql::Phase::Describe) {
-                    if !request.probe {
-                        return Err(error("0A000", "rewrite requires the relation lock manager"));
-                    }
-                    let (plan, _) = sql::typed::Update::rewrite().bind(
-                        sql::typed::BindContext::new(request, &|_| false),
-                        &tuple::fields(&binding.descriptor).map_err(storage_error)?,
-                        None,
-                        None,
-                    )?;
-                    rewrite = Some(
-                        self.update(&binding, &current, request, plan, false, index)?
-                            .homes,
-                    );
+                if !request.probe {
+                    return Err(error("0A000", "rewrite requires the relation lock manager"));
                 }
+                let (plan, _) = sql::typed::Update::rewrite().bind(
+                    sql::typed::BindContext::new(request, &|_| false),
+                    &tuple::fields(&binding.descriptor).map_err(storage_error)?,
+                    None,
+                    None,
+                )?;
+                rewrite = Some(
+                    self.update(&binding, &current, request, plan, false, index)?
+                        .homes,
+                );
             }
         }
         let base = unique::descriptor(&fields, None, unique::constraint(&binding.descriptor))?;
