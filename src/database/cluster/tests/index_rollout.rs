@@ -574,8 +574,29 @@ fn purge_activation_waits_for_current_readers() {
         ..Default::default()
     });
     assert_eq!(format::magic(&leader.advertise(append)), b"VEDL");
-    sim.sql(0, &mut writer, "update t set k=3");
+    sim.begin_query(0, &mut writer, "update t set k=3");
+    for _ in 0..200 {
+        if matches!(
+            sim.members[0].pending.as_ref().unwrap().stage,
+            Stage::Apply(_)
+        ) {
+            break;
+        }
+        assert!(sim.deliver().is_none());
+    }
+    assert!(matches!(
+        sim.members[0].pending.as_ref().unwrap().stage,
+        Stage::Apply(_)
+    ));
+    // A pre-purge learner can request admission while the first reuse
+    // is in flight. Activation must discard it before reconciliation.
+    let mut join = old.clone();
+    join.from = 6;
+    join.set_msg_type(MessageType::MsgPropose);
+    sim.members[0].receive(join).unwrap();
+    assert_eq!(sim.members[0].join, Some(6));
     sim.tick();
+    assert!(sim.members[0].node.voter.membership().learners.is_empty());
     for member in &mut sim.members {
         assert!(member.node.core.purge_active);
         assert_eq!(
