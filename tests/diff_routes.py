@@ -67,8 +67,10 @@ def connect(name, listener):
     return pq.PGconn.connect(f"hostaddr=127.0.0.1 port={ports[name, listener]} dbname=postgres".encode())
 
 
-def start(ids, bootstrap=False):
+def start(ids, bootstrap=False, restart=None, proxies=None):
     for i, name in enumerate(NAMES):
+        if restart is not None and name != restart:
+            continue
         member = ids[i]
         env = dict(os.environ, VEDB_CLUSTER_ID="42", VEDB_BOOTSTRAP=str(int(bootstrap)),
                    VEDB_NODE_ID=str(i + 1), VEDB_DATA_DIR=f"member-{member}", VEDB_TRANSFER="1",
@@ -78,7 +80,15 @@ def start(ids, bootstrap=False):
                    VEDB_PORT=str(ports[name, PRIMARY]), VEDB_REPLICA_PORT=str(ports[name, REPLICA]),
                    VEDB_SQL_CERT="sql.pem", VEDB_SQL_KEY="sql.key", VEDB_SQL_ROLES="roles",
                    VEDB_TEST_PAUSE_APPLY_FILE=f"pause-{name}")
-        voters.append(subprocess.Popen([BINARY], env=env))
+        if proxies:
+            env["VEDB_RAFT_PORT"] = str(ports[name, 5600])
+            env["VEDB_PEERS"] = ",".join(
+                f"{m}@127.0.0.1:{proxies[name, n]}" for m, n in zip(ids, NAMES))
+        child = subprocess.Popen([BINARY], env=env)
+        if restart is None:
+            voters.append(child)
+        else:
+            voters[i] = child
         pods[name] = {"metadata": {"uid": name, "labels": {}, "resourceVersion": str(member)},
                       "status": {"podIP": name, "conditions": [{"type": "Ready", "status": "True"}]}}
 

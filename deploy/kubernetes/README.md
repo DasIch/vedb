@@ -168,3 +168,5 @@ PyYAML here. From the repository root build VEDB and run
 That drill uses a simulated Pod API and three real authenticated voter
 processes. It exercises paused replay, delayed labels, transfer, restart
 and learner replacement. It cannot validate scheduling, CSI or kube-proxy.
+
+For a disposable cluster, [replay simulator histories during failures](histories.md).
