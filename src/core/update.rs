@@ -159,6 +159,7 @@ impl Heap {
         // The probe keeps only stable handles, bounded by the scan budget.
         // The listener packs row locks by home page.
         const MAX_VISITS: usize = 4096;
+        let partitions = plan.partitions.clone();
         let mut visit = |heap: &mut Self, home: Home| -> Result<bool, Diagnostic> {
             if !heap.visible_insert(
                 db,
@@ -305,12 +306,21 @@ impl Heap {
             let mut visited = 0;
             for index in 0..pages {
                 let id = self.tables[&table][index];
-                let n = count(&*self.pages.pin(db, id, true).map_err(storage_error)?);
-                visited += n;
-                if visited > MAX_VISITS {
-                    return Err(limit());
-                }
+                let slots = partitions
+                    .as_ref()
+                    .and_then(|(_, ranges)| self.secondary.interval_candidates(id, None, ranges));
+                let n = match &slots {
+                    Some(bits) => bits.len(),
+                    None => count(&*self.pages.pin(db, id, true).map_err(storage_error)?),
+                };
                 for slot in 0..n {
+                    if slots.as_ref().is_some_and(|bits| !bits[slot]) {
+                        continue;
+                    }
+                    visited += 1;
+                    if visited > MAX_VISITS {
+                        return Err(limit());
+                    }
                     if !visit(self, (id, slot))? {
                         return Err(limit());
                     }

@@ -108,6 +108,7 @@ impl Command<'_> {
         let descriptor = descriptor
             .split_once(';')
             .map_or(descriptor, |(_, fields)| fields);
+        let descriptor = descriptor.strip_prefix("!R").unwrap_or(descriptor);
         let descriptor = super::unique::split(descriptor).map_or(descriptor, |(_, base)| base);
         descriptor
             .strip_prefix('!')

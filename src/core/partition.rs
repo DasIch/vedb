@@ -79,6 +79,14 @@ impl Heap {
         if low >= high {
             return Err(error("42P17", "empty partition range"));
         }
+        // Embedded sessions bypass listener locks. Serialize child allocation
+        // per parent through the owning writer's outcome, including capacity.
+        if self
+            .pending_bindings(parent.0, writer)
+            .any(|b| child(&b.descriptor).is_some_and(|(root, _, _)| root == parent.1))
+        {
+            return Err(error("55P03", "partition definition in progress"));
+        }
         for (i, bounds) in self.intervals(parent, writer).enumerate() {
             if overlap(&bounds, &(low..=high - 1)) {
                 return Err(error("42P17", "overlapping partition"));

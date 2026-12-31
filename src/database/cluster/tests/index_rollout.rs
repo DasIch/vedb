@@ -715,3 +715,82 @@ fn partition_requires_current_reader_acks_before_catalog_change() {
     sim.sql(0, &mut session, change);
     assert!(!sim.members[0].compatible(&legacy));
 }
+
+#[test]
+fn partition_reader_fences_follow_transfer_and_restore() {
+    for (ty, feature) in [("numeric", 1009), ("timestamp", 1007)] {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        let mut writer = Session::default();
+        sim.sql(0, &mut writer, "create table old(v int)");
+        let ddl = format!("create table t(v {ty},k int unique) partition by range(k)");
+        for leader in [0, 1] {
+            if leader == 1 {
+                let mut rx = transfer(&mut sim, 0, 2);
+                for _ in 0..15 {
+                    sim.tick();
+                }
+                assert_eq!(rx.try_recv().unwrap(), Ok(()));
+                assert_eq!(sim.elect(), 1);
+            }
+            let term = sim.members[leader].node.voter.leader_term().unwrap();
+            let mut msg = Message {
+                from: 3,
+                to: leader as u64 + 1,
+                term,
+                ..Default::default()
+            };
+            msg.set_msg_type(MessageType::MsgAppendResponse);
+            let ack = sim.members[2].advertise(msg);
+            let primary = &mut sim.members[leader];
+            let redo = primary
+                .node
+                .core
+                .decide(&writer, &ddl, primary.node.voter.next_index())
+                .proposal
+                .unwrap();
+            for missing in [feature, 1020] {
+                let mut old = ack.clone();
+                old.mut_unknown_fields().remove(missing);
+                assert!(primary.compatible(&old));
+                assert!(!primary.catalog_ready(term, &redo));
+            }
+            if leader == 1 {
+                assert!(primary.compatible(&ack));
+                assert!(primary.catalog_ready(term, &redo));
+            }
+        }
+        let core = &sim.members[1].node.core;
+        let start = core.applied;
+        let image = core.checkpoint(core.checkpoint_size()).unwrap();
+        sim.sql(1, &mut writer, &ddl);
+        sim.sql(
+            1,
+            &mut writer,
+            "create table a partition of t for values from (0) to (10)",
+        );
+        sim.sql(1, &mut writer, "insert into t values(null,4)");
+        let node = &sim.members[1].node;
+        let mut replay = Core::restore(start, &image).unwrap();
+        assert!(!replay.partition_active);
+        let (end, log) = node.voter.persisted_log();
+        for entry in &log[start as usize..end] {
+            replay.apply_committed(entry.index, &entry.data).unwrap();
+        }
+        let image = replay.checkpoint(replay.checkpoint_size()).unwrap();
+        let recovered = Core::restore(replay.applied, &image).unwrap();
+        for state in [&node.core, &replay, &recovered] {
+            assert!(state.partition_active);
+            assert_eq!(state.numeric_active, feature == 1009);
+            assert_eq!(state.temporal_active, feature == 1007);
+            assert_eq!(
+                state
+                    .decide(&Session::default(), "select k from a", state.applied + 1)
+                    .reply
+                    .unwrap()
+                    .collect_rows(),
+                [4]
+            );
+        }
+    }
+}

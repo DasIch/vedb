@@ -165,3 +165,33 @@ fn partition_routes_to_exactly_one_child(tc: TestCase) {
         );
     }
 }
+
+#[test]
+fn partition_probes_skip_excluded_sibling_before_visit_limit() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    for q in [
+        "create table t(k int) partition by range(k)",
+        "create table a partition of t for values from (-10) to (0)",
+        "create table b partition of t for values from (0) to (10)",
+        "insert into t values(-1)",
+    ] {
+        step(&mut c, &mut s, q).unwrap();
+    }
+    for _ in 0..4097 {
+        step(&mut c, &mut s, "insert into t values(0)").unwrap();
+    }
+    for sql in [
+        "select k from t where k<0 for key share",
+        "update t set k=-2 where k<0",
+        "delete from t where k<0",
+    ] {
+        let mut q = sql::Query::from(sql);
+        q.probe = true;
+        let result = c.decide(&s, q, c.applied + 1).reply.unwrap();
+        assert_eq!(result.update_homes().len(), 1);
+    }
+    step(&mut c, &mut s, "update t set k=1 where k<0").unwrap();
+    step(&mut c, &mut s, "delete from t where k<0").unwrap();
+    assert_eq!(rows(&c, &s).len(), 4098);
+}

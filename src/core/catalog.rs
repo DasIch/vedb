@@ -183,6 +183,24 @@ impl Heap {
             })
     }
 
+    pub(super) fn pending_bindings(
+        &self,
+        db: DatabaseId,
+        viewer: Option<u64>,
+    ) -> impl Iterator<Item = &Binding> {
+        self.catalog
+            .names
+            .iter()
+            .filter(move |((database, _), _)| *database == db)
+            .flat_map(|(_, versions)| versions)
+            .filter(move |v| {
+                v.writer
+                    .and_then(|segment| self.markers.owner(segment))
+                    .is_some_and(|id| Some(id) != viewer && self.open.contains(&id))
+            })
+            .filter_map(|v| v.row.as_ref())
+    }
+
     pub(super) fn pending_catalog(&self, db: DatabaseId, name: &str) -> bool {
         self.catalog
             .names

@@ -125,15 +125,7 @@ impl Scan {
                         return None;
                     }
                     if let Some((_, ranges)) = &plan.partitions {
-                        let mut union = Vec::new();
-                        for range in ranges {
-                            let slots = heap.secondary.candidates(id, tail, range.clone())?;
-                            union.resize(union.len().max(slots.len()), false);
-                            for (bit, hit) in union.iter_mut().zip(slots) {
-                                *bit |= hit;
-                            }
-                        }
-                        return Some(union);
+                        return heap.secondary.interval_candidates(id, tail, ranges);
                     }
                     let range = plan.integer_range(column)?;
                     heap.secondary.candidates(id, tail, range)

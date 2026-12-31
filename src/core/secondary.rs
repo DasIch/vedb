@@ -133,6 +133,22 @@ impl Secondary {
         Some(home)
     }
 
+    pub(super) fn interval_candidates(
+        &self,
+        id: usize,
+        tail: Option<usize>,
+        ranges: &[std::ops::RangeInclusive<i64>],
+    ) -> Option<Vec<bool>> {
+        let mut union = Vec::new();
+        for range in ranges {
+            let slots = self.candidates(id, tail, range.clone())?;
+            union.resize(union.len().max(slots.len()), false);
+            for (bit, hit) in union.iter_mut().zip(slots) {
+                *bit |= hit;
+            }
+        }
+        Some(union)
+    }
     pub(super) fn candidates(
         &self,
         id: usize,

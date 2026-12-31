@@ -375,6 +375,7 @@ impl Heap {
                     identity,
                     key_column,
                 )?;
+                self.prune(session, &binding, None, &fields, &mut plan);
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
