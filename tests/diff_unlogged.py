@@ -194,3 +194,13 @@ def test_unlogged_snapshot_and_waiters(request, extended):
             assert keys(a, extended) == [7, 7]
             check(a, "COMMIT", b"COMMIT")
             assert keys(observer, extended) == [7, 8]
+
+            check(a, "DELETE FROM stage", b"DELETE 2")
+            check(a, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(a, "INSERT INTO stage VALUES(2)", b"INSERT 0 1")
+            check(a, begin_rr, b"BEGIN")
+            assert keys(a, extended) == [1, 2]
+            check(b, "UPDATE stage SET k=3 WHERE k=1", b"UPDATE 1")
+            check(a, "UPDATE stage SET k=2 WHERE k=1", b"40001")
+            check(a, "ROLLBACK", b"ROLLBACK")
+            assert keys(observer, extended) == [2, 3]

@@ -424,6 +424,9 @@ impl Heap {
                             let replacement = plan.project(&row)?.unwrap();
                             charge(&mut bytes, &replacement)?;
                             if let Some(i) = key {
+                                if let (Some((id, source)), Some(stamp)) = (&shared, stamp) {
+                                    storage.shared.check_target(self, *id, source, stamp)?;
+                                }
                                 keys.remove(&row[i]);
                                 if replacement[i] != Scalar::Null
                                     && !keys.insert(replacement[i].clone())

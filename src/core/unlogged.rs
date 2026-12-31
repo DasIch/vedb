@@ -19,6 +19,16 @@ pub(super) struct Versions {
     next: usize,
 }
 impl Versions {
+    fn locate(&self, id: usize) -> Option<usize> {
+        self.rows.binary_search_by_key(&id, |stamp| stamp.id).ok()
+    }
+
+    fn unchanged(&self, stamp: Stamp) -> Result<usize, Diagnostic> {
+        self.locate(stamp.id)
+            .filter(|&i| self.rows[i] == stamp)
+            .ok_or_else(stale)
+    }
+
     pub(super) fn insert(&mut self, revision: usize) {
         self.rows.push(Stamp {
             id: self.next,
@@ -49,6 +59,27 @@ impl Pending {
     }
     pub(super) fn empty(&self) -> bool {
         self.edited.is_empty()
+    }
+
+    // PostgreSQL detects a stale target before checking replacement keys.
+    // Own updates retain their original identity. Own inserts have no base row.
+    pub(super) fn check_target(
+        &self,
+        heap: &Heap,
+        id: Relation,
+        source: &Table,
+        stamp: Stamp,
+    ) -> Result<(), Diagnostic> {
+        let base = self.base.get(&id).map_or(source, AsRef::as_ref);
+        if let Some(current) = heap
+            .local_rows
+            .get(&id)
+            .filter(|t| t.generation != base.generation)
+            && let Some(i) = base.versions.locate(stamp.id)
+        {
+            current.versions.unchanged(base.versions.rows[i])?;
+        }
+        Ok(())
     }
 
     // Key checks see concurrent commits, even when the writer's
@@ -128,22 +159,13 @@ fn merge(
     let mut result = current.clone();
     result._credit = credit;
     let revision = current.generation + 1;
-    let locate = |table: &Table, id| {
-        table
-            .versions
-            .rows
-            .binary_search_by_key(&id, |stamp| stamp.id)
-            .ok()
-    };
     let mut deleted = vec![false; current.rows.len()];
     for stamp in &base.versions.rows {
-        let change = locate(edited, stamp.id);
+        let change = edited.versions.locate(stamp.id);
         if change.is_some_and(|i| edited.versions.rows[i] == *stamp) {
             continue;
         }
-        let index = locate(current, stamp.id)
-            .filter(|&i| current.versions.rows[i] == *stamp)
-            .ok_or_else(stale)?;
+        let index = current.versions.unchanged(*stamp)?;
         if let Some(i) = change {
             result.rows[index] = edited.rows[i].clone();
             result.versions.rows[index].revision = revision;

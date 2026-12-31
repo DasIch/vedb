@@ -286,6 +286,8 @@ fn unlogged_repeatable_read_merges_disjoint_changes_and_rechecks_constraints() {
         ("insert into stage values(4)", "23505"),
         ("delete from stage where k=1", "40001"),
         ("update stage set k=7 where k=1", "40001"),
+        ("update stage set k=2 where k=1", "40001"),
+        ("update stage set k=3 where k=2", "23505"),
     ] {
         assert_eq!(db.execute(query).err().unwrap().code, state);
         db.execute("rollback to s").unwrap();
