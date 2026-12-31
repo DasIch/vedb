@@ -87,7 +87,9 @@ fn unlogged_writer_conflict_and_savepoint() {
     assert_eq!(db.execute("commit").err().unwrap().code, "40001");
     db.execute("rollback").unwrap();
     assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2]);
+    assert_eq!(db.node.lock().unwrap().core.local_table_count(), 1);
     db.execute("drop table stage").unwrap();
+    assert_eq!(db.node.lock().unwrap().core.local_table_count(), 0);
     db.execute("create unlogged table stage(k int)").unwrap();
     assert!(db.execute(SCAN).unwrap().collect_rows().is_empty());
 }
@@ -103,6 +105,14 @@ fn unlogged_requires_same_member_position_and_next_term() {
     let mut image = vec![];
     core.write_unlogged(&mut image, 2, 7).unwrap();
     let load = |member: u64| core.read_unlogged(image.as_slice(), member, &node.temp_pool);
+    let mut unknown_version = image.clone();
+    unknown_version[3] = b'2';
+    let (body, checksum) = unknown_version.split_at_mut(image.len() - 4);
+    checksum.copy_from_slice(&crc32fast::hash(body).to_le_bytes());
+    assert!(
+        core.read_unlogged(unknown_version.as_slice(), 2, &node.temp_pool)
+            .is_err()
+    );
     assert!(load(1).is_err());
     assert!(load(0).is_err());
     load(2).unwrap();
@@ -153,4 +163,29 @@ fn unlogged_restore_reserves_sql_headroom_for_the_whole_image() {
             assert_eq!(pool.available_permits(), bytes);
         }
     }
+}
+
+#[test]
+fn unlogged_only_executed_writes_require_the_table_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create unlogged table stage(k int)").unwrap();
+    let insert = "insert into stage values(1)";
+    let (describe, _, _) = Query::prepare(insert, None).unwrap();
+    let described = db.execute(describe.with_lock_grant()).unwrap();
+    assert!(described.unique_keys().is_empty());
+    let write = Query::from(insert).with_lock_grant();
+    let keys = db.execute(write.clone()).unwrap();
+    assert_eq!(keys.unique_keys().len(), 1);
+    assert!(db.execute(SCAN).unwrap().collect_rows().is_empty());
+    db.execute(write.with_unique_grants(keys)).unwrap();
+    db.execute("begin isolation level repeatable read").unwrap();
+    let scan = Query::from(SCAN).with_lock_grant();
+    assert_eq!(db.execute(scan.clone()).unwrap().collect_rows(), [1]);
+    db.execute_in(&mut Session::default(), "update stage set k=2")
+        .unwrap();
+    assert_eq!(db.execute(scan).unwrap().collect_rows(), [1]);
+    assert_eq!(db.execute(insert).err().unwrap().code, "40001");
+    db.execute("rollback").unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2]);
 }

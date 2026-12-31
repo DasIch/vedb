@@ -185,10 +185,19 @@ mod tests {
         if let Ok(expected) = std::env::var("VEDB_TEST_FOREGROUND") {
             match expected.as_str() {
                 "error" => assert!(foreground_bytes().is_err()),
-                _ => assert_eq!(
-                    foreground_bytes().unwrap(),
-                    expected.parse::<usize>().unwrap()
-                ),
+                "too large" => {
+                    assert!(configure_foreground().is_err());
+                    assert!(FOREGROUND.get().is_none());
+                }
+                _ => {
+                    let bytes = expected.parse::<usize>().unwrap();
+                    assert_eq!(foreground_bytes().unwrap(), bytes);
+                    configure_foreground().unwrap();
+                    let pool = foreground_pool();
+                    assert_eq!(pool.available_permits(), bytes);
+                    assert!(configure_foreground().is_err());
+                    assert!(Arc::ptr_eq(&pool, &foreground_pool()));
+                }
             }
             return;
         }
@@ -213,6 +222,15 @@ mod tests {
             assert!(status.success(), "{settings:?}");
         };
         check(&[], "67108864");
+        let max = Semaphore::MAX_PERMITS;
+        check(
+            &[("VEDB_FOREGROUND_BYTES", &max.to_string())],
+            &max.to_string(),
+        );
+        check(
+            &[("VEDB_FOREGROUND_BYTES", &(max + 1).to_string())],
+            "too large",
+        );
         check(&[("VEDB_NODE_BYTES", "608MiB")], "8388608");
         check(
             &[
