@@ -100,6 +100,11 @@ impl Plan {
     pub(crate) fn carries(&self, col: usize) -> bool {
         self.projection.get(col) == Some(&Bound::Slot(col))
     }
+    pub(crate) fn reads_column(&self, col: usize) -> bool {
+        self.groups.is_some()
+            || self.filter.as_ref().is_some_and(|e| e.reads(col))
+            || self.projection.iter().any(|e| e.reads(col))
+    }
     pub(crate) fn reads_for_update(&self, col: usize, probe: bool) -> bool {
         self.filter.as_ref().is_some_and(|e| e.reads(col))
             || !probe

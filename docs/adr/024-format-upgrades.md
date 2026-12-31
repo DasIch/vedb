@@ -449,7 +449,12 @@ requires them and fences conflicting follower readers.
 
 After activation VEO1 follows any VSI1 index and precedes any VEP1
 header. It stores a 64-bit count and each reference without the sentinel,
-followed by its payload. The remaining fields keep their prior encoding.
+followed by its payload. Next come a 64-bit retained slot count, the next
+sweep cursor and the retained slots in page order. Each cursor and slot
+contains a 64-bit page number and a 64-bit slot index. Each foreground
+record examines at most 128 slots and 16 subsequent versions per slot,
+retaining uncertain owners. Restoring this cursor and owner set preserves
+the same sweep order and allocation decisions after restart.
 A stale physical tuple may refer to a reclaimed payload only when
 discarded or superseded by a committed version. Restore rebuilds the
 slot references and checks owners before accepting reads.

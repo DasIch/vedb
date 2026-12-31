@@ -136,6 +136,43 @@ impl Encoded {
             });
         }
         let mut bytes = vec![0; fields.len().div_ceil(8)];
+        // Spill the largest remaining field first. Break ties in column order.
+        let mut spill = vec![false; fields.len()];
+        let mut size = bytes.len();
+        let mut candidates = vec![];
+        for (i, (f, v)) in fields.iter().zip(&row).enumerate() {
+            if carry.iter().any(|(col, _)| *col == i) {
+                size += 13;
+                continue;
+            }
+            if v == &Scalar::Null {
+                continue;
+            }
+            let n = match v {
+                Scalar::Text(s) => s.len(),
+                Scalar::Bytea(b) => b.len(),
+                _ if f.ty.size() < 0 => v.text().len(),
+                _ => f.ty.size() as usize,
+            };
+            size += usize::from(f.ty.size() < 0) * 2;
+            if matches!(f.ty, Type::Text | Type::Bytea) && n > overflow::INLINE {
+                spill[i] = true;
+                size += 11;
+            } else {
+                size += n;
+                if matches!(f.ty, Type::Text | Type::Bytea) && n > 11 {
+                    candidates.push((std::cmp::Reverse(n), i));
+                }
+            }
+        }
+        candidates.sort_unstable();
+        for (std::cmp::Reverse(n), i) in candidates {
+            if size <= SIZE - slot(1) {
+                break;
+            }
+            size -= n - 11;
+            spill[i] = true;
+        }
         let mut wide = carry.iter().map(|(_, r)| r.len as usize).sum::<usize>();
         for (i, (field, v)) in fields.iter().zip(row).enumerate() {
             if let Some((_, reference)) = carry.iter().find(|(col, _)| *col == i) {
@@ -151,7 +188,7 @@ impl Encoded {
             } else {
                 v.binary(field.ty)
             };
-            if matches!(field.ty, Type::Text | Type::Bytea) && data.len() > overflow::INLINE {
+            if spill[i] {
                 wide += data.len();
                 if wide > overflow::MAX_RECORD {
                     return Err(overflow::limit());

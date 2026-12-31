@@ -251,3 +251,96 @@ fn overflow_batch_undoes_partial_staging_at_the_record_limit() {
         Text("b".repeat(4096))
     );
 }
+
+#[test]
+fn overflow_combined_width_projection_and_restored_undo() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    c.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let a = "a".repeat(2500);
+    let b = "b".repeat(2500);
+    step(
+        &mut c,
+        &mut s,
+        "create table t(k int primary key,a text,b text)",
+    )
+    .unwrap();
+    step(
+        &mut c,
+        &mut s,
+        &format!("insert into t values(1,'{a}','{b}')"),
+    )
+    .unwrap();
+    let mut c = restore(&c);
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 2500);
+    for q in ["select k from t", "select k from t where k=1"] {
+        assert_eq!(value(&mut c, &mut s, q), sql::Scalar::Integer(1));
+    }
+    step(&mut c, &mut s, "update t set k=2").unwrap();
+    assert_eq!(c.heap.lock().unwrap().overflow.reads.get(), 0);
+    assert_eq!(c.heap.lock().unwrap().overflow.written, 0);
+    let old = c.applied;
+    let mut r = Session::default();
+    let mut pin = step(&mut c, &mut r, "select a from t").unwrap();
+    step(&mut c, &mut s, &format!("update t set a='{b}'")).unwrap();
+    let mut restored = restore(&c);
+    {
+        let mut h = restored.heap.lock().unwrap();
+        let (page, slot) = h.version((0, 0), None, old, old).unwrap();
+        let p = h.pages.pin(DatabaseId::default(), page, true).unwrap();
+        let f = tuple::fields(name(&p, 74).unwrap()).unwrap();
+        assert_eq!(h.overflow.row(&p, slot, &f).unwrap()[1], Text(a.clone()));
+    }
+    let mut row = [vec![]];
+    assert_eq!(pin.pull_rows(&mut row).unwrap(), Some(1));
+    assert_eq!(row[0], [Text(a)]);
+    assert_eq!(
+        value(&mut restored, &mut s, "select a from t where b=a"),
+        Text(b)
+    );
+}
+
+#[test]
+fn overflow_pinned_churn_sweeps_in_windows_and_resumes_at_capacity() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k int,v text)").unwrap();
+    step(
+        &mut c,
+        &mut s,
+        &format!("insert into t values(0,'{}')", "x".repeat(8191)),
+    )
+    .unwrap();
+    let pin = step(&mut c, &mut s, "select v from t").unwrap();
+    for _ in 0..300 {
+        step(&mut c, &mut s, "update t set k=k+1").unwrap();
+    }
+    let q = format!("update t set v='{}'", "z".repeat(12288));
+    for _ in 0..681 {
+        step(&mut c, &mut s, &q).unwrap();
+    }
+    let extra = format!("update t set v='{}'", "y".repeat(4097));
+    step(
+        &mut c,
+        &mut s,
+        &format!("update t set v='{}'", "y".repeat(8193)),
+    )
+    .unwrap();
+    assert_eq!(step(&mut c, &mut s, &extra).err().unwrap().code, "54000");
+    step(
+        &mut c,
+        &mut s,
+        &format!("update t set v='{}'", "y".repeat(4096)),
+    )
+    .unwrap();
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 8 * 1024 * 1024);
+    drop(pin);
+    step(&mut c, &mut s, "update t set k=1").unwrap();
+    assert!(c.heap.lock().unwrap().overflow.bytes > 4096);
+    let mut c = restore(&c);
+    for _ in 0..12 {
+        step(&mut c, &mut s, "update t set k=1").unwrap();
+    }
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 4096);
+    step(&mut c, &mut s, &q).unwrap();
+}

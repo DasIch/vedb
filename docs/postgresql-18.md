@@ -109,11 +109,13 @@ Numeric payloads use the bytes of their decimal text.
 [Upgrade all readers](upgrades.md#overflow-payloads) before storing text or
 bytea values larger than 3,072 bytes. New writes store those values as
 immutable chunks and count 11 reference bytes after the two length bytes.
-Smaller values remain inline. A row can reference up to 12 KiB of payloads
+If the tuple still exceeds the page limit, VEDB moves the largest
+remaining text or bytea value that saves space into chunks, repeating
+until the row fits. Ties use column order. A row can reference up to 12 KiB of payloads
 and one redo batch can create up to 12 KiB. Each server keeps up to 8 MiB
 of payload bytes in memory outside the page cache. A write that cannot fit
-returns `54000`. Close old snapshots and update a small column to let a
-later write reclaim obsolete payloads. `SHOW vedb_heap` reports current
+returns `54000`. Close old snapshots and update a small column to advance
+the bounded sweep. Large backlogs may need several writes. `SHOW vedb_heap` reports current
 `overflow_bytes`, payload fetches in `overflow_reads` and cumulative
 payload bytes in `overflow_written` since the last base restore.
 

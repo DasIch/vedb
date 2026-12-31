@@ -12,7 +12,7 @@ pub(super) const MAX_RECORD: usize = 12 * CHUNK;
 const CAPACITY: usize = 8 * 1024 * CHUNK;
 const INVALID: &str = "invalid overflow payload";
 const TAG: u8 = 6;
-pub(super) const GROWTH: u64 = (12 + MAX_RECORD + 3 * 11) as u64;
+pub(super) const GROWTH: u64 = (36 + MAX_RECORD + 255 * 11 + 16 * update::MAX_ROWS) as u64;
 
 pub(super) fn limit() -> Diagnostic {
     Diagnostic {
@@ -47,8 +47,8 @@ impl Reference {
             len: u16::from_le_bytes([bytes[9], bytes[10]]),
         };
         if r.generation == 0
-            || !(INLINE + 1..=MAX_RECORD).contains(&(r.len as usize))
-            || r.ordinal >= 3
+            || !(12..=MAX_RECORD).contains(&(r.len as usize))
+            || r.ordinal == u8::MAX
         {
             return Err(INVALID);
         }
@@ -88,7 +88,7 @@ impl Staged {
         self.size = mark.1;
     }
     pub(super) fn push(&mut self, data: Vec<u8>) -> Result<Reference, Diagnostic> {
-        if self.size + data.len() > MAX_RECORD {
+        if self.data.len() == 255 || self.size + data.len() > MAX_RECORD {
             return Err(limit());
         }
         let r = Reference {
@@ -136,7 +136,7 @@ pub(super) fn split(input: &[u8]) -> Result<(Option<Envelope<'_>>, &[u8]), Inval
     for _ in 0..header[8] {
         let (len, rest) = input.split_at_checked(2).ok_or(INVALID)?;
         let n = u16::from_le_bytes(len.try_into().unwrap()) as usize;
-        if n <= INLINE || n > left {
+        if n <= 11 || n > left {
             return Err(INVALID);
         }
         left -= n;
@@ -151,12 +151,15 @@ type Owner = (Home, usize, Type);
 struct Payload {
     chunks: Vec<Box<[u8]>>,
     owner: Option<Owner>,
+    refs: usize,
 }
 #[derive(Default)]
 pub(super) struct Store {
     blobs: BTreeMap<Reference, Payload>,
     // Physical slots, unlike logical homes, disappear on page reuse.
     slots: BTreeMap<Home, Vec<Reference>>,
+    cursor: Home,
+    retired: Vec<Reference>,
     pub bytes: usize,
     pub reads: Cell<u64>,
     pub written: u64,
@@ -170,7 +173,9 @@ impl Store {
     }
     pub(super) fn retire(&mut self, id: usize) {
         for slot in 0..update::MAX_ROWS {
-            self.slots.remove(&(id, slot));
+            if let Some(refs) = self.slots.remove(&(id, slot)) {
+                self.retired.extend(refs);
+            }
         }
     }
     pub(super) fn row(
@@ -192,12 +197,19 @@ impl Store {
     }
     fn insert(&mut self, r: Reference, data: &[u8], owner: Option<Owner>) {
         let chunks = data.chunks(CHUNK).map(Box::from).collect();
-        self.blobs.insert(r, Payload { chunks, owner });
+        self.blobs.insert(
+            r,
+            Payload {
+                chunks,
+                owner,
+                refs: 0,
+            },
+        );
         self.bytes += data.len();
         self.written += data.len() as u64;
     }
     pub(super) fn size(&self) -> usize {
-        12 + self.bytes + 11 * self.blobs.len()
+        36 + self.slots.len() * 16 + self.bytes + 11 * self.blobs.len()
     }
     pub(super) fn write(&self, out: &mut Vec<u8>) {
         out.extend(b"VEO1");
@@ -207,6 +219,11 @@ impl Store {
             for chunk in &blob.chunks {
                 out.extend_from_slice(chunk);
             }
+        }
+        out.extend((self.slots.len() as u64).to_le_bytes());
+        for &(page, slot) in std::iter::once(&self.cursor).chain(self.slots.keys()) {
+            out.extend((page as u64).to_le_bytes());
+            out.extend((slot as u64).to_le_bytes());
         }
     }
     pub(super) fn read(input: &mut &[u8], position: u64) -> Result<Self, InvalidRedo> {
@@ -226,6 +243,17 @@ impl Store {
             }
             *input = rest;
             store.insert(r, data, None);
+        }
+        let (header, rest) = input.split_at_checked(24).ok_or(INVALID)?;
+        *input = rest;
+        let home = |b: &[u8]| (redo::word(b) as usize, redo::word(&b[8..]) as usize);
+        store.cursor = home(&header[8..]);
+        for _ in 0..redo::word(header) {
+            let (entry, rest) = input.split_at_checked(16).ok_or(INVALID)?;
+            *input = rest;
+            if store.slots.insert(home(entry), vec![]).is_some() {
+                return Err(INVALID);
+            }
         }
         store.written = 0;
         Ok(store)
@@ -329,7 +357,7 @@ impl Heap {
 
     // Open writers can roll back to their predecessor. Only a committed
     // successor below the advertised horizon makes that predecessor dead.
-    fn obsolete(&self, slot: Home, home: Home, horizon: u64, applied: u64) -> bool {
+    fn obsolete(&self, slot: Home, home: Home, horizon: u64, applied: u64, limit: usize) -> bool {
         let (generation, segment) = if let Some(batch) = self.updates.batches.get(&slot.0) {
             (self.pages.lsn(slot.0), batch.writer)
         } else {
@@ -353,6 +381,8 @@ impl Heap {
         self.updates.targets.get(&home).is_some_and(|chain| {
             chain
                 .range((generation + 1)..=horizon)
+                .rev()
+                .take(limit)
                 .any(|(_, &(id, _))| match self.updates.batches[&id].writer {
                     None => true,
                     Some(w) => self.markers.owner(w).is_some_and(
@@ -367,34 +397,37 @@ impl Heap {
             self.overflow.insert(r, data, Some(owner));
         }
         for (slot, r) in change.refs {
+            self.overflow.blobs.get_mut(&r).unwrap().refs += 1;
             self.overflow.slots.entry(slot).or_default().push(r);
         }
-        if change.horizon == 0 {
-            return;
-        }
-        let mut live = BTreeSet::new();
-        let mut dead = vec![];
-        for (&slot, refs) in &self.overflow.slots {
-            let home = self.overflow.blobs[&refs[0]].owner.unwrap().0;
-            if self.obsolete(slot, home, change.horizon, lsn - 1) {
-                dead.push(slot);
-            } else {
-                live.extend(refs.iter().copied());
+        // Persist both the cursor and outstanding owners. Otherwise replay
+        // after checkpoint could reclaim different bytes on the next step.
+        let mut retired = std::mem::take(&mut self.overflow.retired);
+        if change.horizon > 0 {
+            let slots = &self.overflow.slots;
+            let cursor = self.overflow.cursor;
+            let window: Vec<_> = slots
+                .range(cursor..)
+                .chain(slots.range(..cursor))
+                .take(128)
+                .map(|(&slot, refs)| (slot, self.overflow.blobs[&refs[0]].owner.unwrap().0))
+                .collect();
+            for (slot, home) in window {
+                self.overflow.cursor = (slot.0, slot.1 + 1);
+                if self.obsolete(slot, home, change.horizon, lsn - 1, 16) {
+                    self.fence(change.horizon);
+                    retired.extend(self.overflow.slots.remove(&slot).unwrap());
+                }
             }
         }
-        if !dead.is_empty() {
-            self.fence(change.horizon);
-        }
-        for slot in dead {
-            self.overflow.slots.remove(&slot);
-        }
-        self.overflow.blobs.retain(|r, _| {
-            if live.contains(r) {
-                return true;
+        for r in retired {
+            let blob = self.overflow.blobs.get_mut(&r).unwrap();
+            blob.refs -= 1;
+            if blob.refs == 0 {
+                self.overflow.blobs.remove(&r);
+                self.overflow.bytes -= r.len as usize;
             }
-            self.overflow.bytes -= r.len as usize;
-            false
-        });
+        }
     }
 
     pub(super) fn restore_overflow(
@@ -425,13 +458,14 @@ impl Heap {
                     if r.generation > redo::word(&*page) {
                         return Err(INVALID);
                     }
-                    if !self.overflow.blobs.contains_key(&r) {
-                        if !self.obsolete((id, i), home, position, position) {
+                    if !self.overflow.slots.contains_key(&(id, i)) {
+                        if !self.obsolete((id, i), home, position, position, usize::MAX) {
                             return Err(INVALID);
                         }
                         return Ok(Scalar::Null);
                     }
-                    let blob = self.overflow.blobs.get_mut(&r).unwrap();
+                    let blob = self.overflow.blobs.get_mut(&r).ok_or(INVALID)?;
+                    blob.refs += 1;
                     if blob.owner.replace(owner).is_some_and(|prev| prev != owner) {
                         return Err(INVALID);
                     }
@@ -439,6 +473,9 @@ impl Heap {
                     Ok(Scalar::Null)
                 })?;
             }
+        }
+        if self.overflow.slots.values().any(Vec::is_empty) {
+            return Err(INVALID);
         }
         for (&r, blob) in &self.overflow.blobs {
             if blob.owner.ok_or(INVALID)?.2 == Type::Text {
@@ -453,8 +490,8 @@ impl Heap {
 #[test]
 fn reference_requires_a_generation_ordinal_and_wide_length() {
     for generation in [0u64, 1] {
-        for ordinal in [0u8, 2, 3] {
-            for len in [0u16, 3072, 3073, 12288, 12289] {
+        for ordinal in [0u8, 2, 255] {
+            for len in [0u16, 11, 12, 3072, 3073, 12288, 12289] {
                 let mut encoded = vec![];
                 Reference {
                     generation,
@@ -465,7 +502,7 @@ fn reference_requires_a_generation_ordinal_and_wide_length() {
                 let mut input = encoded.as_slice();
                 assert_eq!(
                     Reference::read(&mut input).is_ok(),
-                    generation == 1 && ordinal < 3 && (3073..=12288).contains(&len)
+                    generation == 1 && ordinal < 255 && (12..=12288).contains(&len)
                 );
                 assert!(input.is_empty());
             }
