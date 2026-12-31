@@ -44,7 +44,7 @@ expressions allow 32 levels of nesting. Applications that need stronger isolatio
 
 Before creating a typed table or storing NULL, check the
 [upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
-`integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields inline.
+`integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields.
 Use one VALUES row per INSERT. Omitted columns default to NULL unless they use [identity](#sequences-and-identity).
 
 ```sql
@@ -104,8 +104,20 @@ name plus two bytes per column. A single int4 column keeps its original
 63-byte name limit. Each stored tuple has 3,956 bytes available, including
 one NULL bit per field rounded up to whole bytes, non-NULL fixed-width
 values and two length bytes for each non-NULL text, numeric or bytea value.
-Numeric payloads use the bytes of their decimal text. A single
-text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
+Numeric payloads use the bytes of their decimal text.
+
+[Upgrade all readers](upgrades.md#overflow-payloads) before storing text or
+bytea values larger than 3,072 bytes. New writes store those values as
+immutable chunks and count 11 reference bytes after the two length bytes.
+Smaller values remain inline. A row can reference up to 12 KiB of payloads
+and one redo batch can create up to 12 KiB. Each server keeps up to 8 MiB
+of payload bytes in memory outside the page cache. A write that cannot fit
+returns `54000`. Close old snapshots and update a small column to let a
+later write reclaim obsolete payloads. `SHOW vedb_heap` reports current
+`overflow_bytes`, payload fetches in `overflow_reads` and cumulative
+payload bytes in `overflow_written` since the last base restore.
+
+SELECT accepts up to
 32 output fields and 32 KiB plus twice the SQL length in variable-width
 output per row before wire formatting. Exceeding these limits raises `54000`.
 

@@ -606,3 +606,41 @@ fn purge_activation_waits_for_current_readers() {
         assert!(!member.compatible(&old));
     }
 }
+
+#[test]
+fn overflow_activation_waits_for_current_readers() {
+    let (mut sim, reply) = ready();
+    let mut writer = Session::default();
+    sim.sql(0, &mut writer, "create table t(v text)");
+    sim.tick();
+    let sql = format!("insert into t values('{}')", "x".repeat(5000));
+    let leader = &mut sim.members[0];
+    let command = leader
+        .node
+        .core
+        .decide(&writer, sql.as_str(), leader.node.voter.next_index())
+        .proposal
+        .unwrap();
+    let mut old = reply.clone();
+    old.mut_unknown_fields().remove(1018);
+    assert!(leader.compatible(&old));
+    assert!(!leader.catalog_ready(reply.term, &command));
+    assert!(leader.compatible(&reply));
+    assert!(leader.catalog_ready(reply.term, &command));
+    let mut append = Message::default();
+    append.mut_entries().push(raft::eraftpb::Entry {
+        data: command.into(),
+        ..Default::default()
+    });
+    assert_eq!(format::magic(&leader.advertise(append)), b"VEDM");
+    sim.sql(0, &mut writer, &sql);
+    sim.tick();
+    for member in &mut sim.members {
+        assert!(member.node.core.overflow_active);
+        assert_eq!(
+            format::magic(&member.advertise(Message::default())),
+            b"VEDM"
+        );
+        assert!(!member.compatible(&old));
+    }
+}

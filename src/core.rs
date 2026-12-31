@@ -13,6 +13,7 @@ mod collation;
 mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
+mod overflow;
 mod tuple;
 mod unique;
 mod update;
@@ -116,6 +117,7 @@ pub(crate) struct Core {
     pub(crate) savepoint_active: bool,
     pub(crate) collation_active: bool,
     pub(crate) purge_active: bool,
+    pub(crate) overflow_active: bool,
     pub(crate) purge_paused: bool,
     pub(crate) unique_active: bool,
     pub(crate) temporal_active: bool,
@@ -128,6 +130,7 @@ pub(crate) struct Core {
 
 #[derive(Default)]
 struct Heap {
+    overflow: overflow::Store,
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
     purge: purge::Retention,
@@ -217,7 +220,12 @@ impl Core {
         if lsn != self.applied + 1 {
             return Err("noncontiguous apply");
         }
-        let redo::Envelope { time, inner, leaf } = redo::split(data)?;
+        let redo::Envelope {
+            time,
+            inner,
+            leaf,
+            overflow,
+        } = redo::split(data)?;
         if time.is_some_and(|t| t < self.commit_floor()) {
             return Err("decreasing commit time");
         }
@@ -257,13 +265,15 @@ impl Core {
         let namespace = matches!(command, Command::Database(..));
         let catalog = marked || namespace || matches!(command, Command::Catalog(..));
         let source = leaf.map_or(secondary::Source::Derived, secondary::Source::Redo);
-        self.heap
-            .lock()
-            .unwrap()
-            .apply(lsn, command, beyond, source)?;
+        let active = overflow.is_some();
+        let mut heap = self.heap.lock().unwrap();
+        let change = heap.check_overflow(lsn, &command, overflow)?;
+        heap.apply(lsn, command, beyond, source)?;
         if beyond {
             return Ok(false);
         }
+        heap.install_overflow(change, lsn);
+        self.overflow_active |= active;
         if let Some(time) = time {
             self.last_time = time;
             self.fenced = redo::is_fence(data);
@@ -505,7 +515,7 @@ impl Heap {
             .or(current.pending_zone)
             .unwrap_or(current.zone);
         let result = sql::parse(&request.sql)
-            .and_then(|syntax| self.bind(current, &request, syntax, &mut values))
+            .and_then(|syntax| self.bind(current, &request, syntax, &mut values, index))
             .map(|statement| self.plan(core, current, statement, &request, index));
         let mut decision = result.unwrap_or_else(|error| {
             let mut session = Session {

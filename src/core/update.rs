@@ -19,6 +19,7 @@ pub(super) struct Versions {
 }
 
 pub(super) struct Write {
+    pub staged: overflow::Staged,
     pub keys: Vec<unique::Change>,
     pub delete: bool,
     pub homes: Vec<Home>,
@@ -117,6 +118,7 @@ impl Heap {
         request: &sql::Query,
         mut plan: sql::typed::Plan,
         delete: bool,
+        index: u64,
     ) -> Result<Write, Diagnostic> {
         let limit = || Diagnostic {
             code: "54000",
@@ -137,6 +139,7 @@ impl Heap {
         );
         page[9] = 0x80;
         let mut changes = Vec::new();
+        let mut staged = overflow::Staged::new(index);
         let constrained = unique::constraint(name(&page, 74).map_err(storage_error)?).is_some();
         let mut homes = Vec::new();
         let mut leaf = secondary::Leaf::default();
@@ -153,7 +156,18 @@ impl Heap {
                 return Ok(true);
             };
             let pin = heap.pages.pin(db, target, true).map_err(storage_error)?;
-            let row = tuple::read(&pin, i, &plan.output).map_err(storage_error)?;
+            let mut carry = Vec::new();
+            let row = tuple::decode(&pin, i, &plan.output, |col, ty, r| {
+                if plan.carries(col) {
+                    carry.push((col, r));
+                }
+                if plan.reads_for_update(col, request.probe) {
+                    heap.overflow.resolve(ty, r)
+                } else {
+                    Ok(sql::Scalar::Null)
+                }
+            })
+            .map_err(storage_error)?;
             if request.probe {
                 if !plan.matches(&row)? {
                     return Ok(true);
@@ -213,8 +227,18 @@ impl Heap {
                         position: 0,
                     });
                 }
-                let encoded = tuple::Encoded::new(&page, &plan.output, row)?;
+                let mark = staged.mark();
+                let encoded =
+                    match tuple::Encoded::encode(&page, &plan.output, row, &mut staged, &carry) {
+                        Ok(e) => e,
+                        Err(_) if !homes.is_empty() => {
+                            staged.rollback(mark);
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    };
                 if homes.len() == MAX_ROWS || !encoded.fits(&page) {
+                    staged.rollback(mark);
                     return Ok(false);
                 }
                 if constrained {
@@ -268,7 +292,9 @@ impl Heap {
                 }
             }
         }
+        self.overflow.admit(&staged)?;
         Ok(Write {
+            staged,
             keys: changes,
             delete,
             homes,

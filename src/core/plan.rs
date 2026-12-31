@@ -155,7 +155,7 @@ impl Heap {
             return success(session, result, None);
         }
         let failed = matches!(session, State::Failed(_));
-        let (id, mut page, key) = match statement {
+        let (id, mut page, key, staged) = match statement {
             Bound::Savepoint(action) => {
                 result.tag = match &action {
                     sql::Savepoint::Create(_) => "SAVEPOINT",
@@ -432,6 +432,7 @@ impl Heap {
             }
             Bound::Update(update::Write {
                 keys: _,
+                staged,
                 delete,
                 homes,
                 mut page,
@@ -466,9 +467,13 @@ impl Heap {
                 if core.index_active && !delete {
                     redo = redo::indexed(redo, leaf);
                 }
-                return success(session, result, Some(redo));
+                return success(
+                    session,
+                    result,
+                    Some(self.with_overflow(redo, staged, core.applied)),
+                );
             }
-            Bound::Insert(mut id, last, value) => {
+            Bound::Insert(mut id, last, value, staged) => {
                 let mut page = *last;
                 let key = value.key;
                 if !core.purge_paused
@@ -492,13 +497,17 @@ impl Heap {
                         data = redo::indexed(data, leaf);
                     }
                     result.tag = "INSERT 0 1".into();
-                    return success(session, result, Some(data));
+                    return success(
+                        session,
+                        result,
+                        Some(self.with_overflow(data, staged, core.applied)),
+                    );
                 }
                 if value.append(&mut page) {
                     id = self.pages.len();
                 }
                 result.tag = "INSERT 0 1".into();
-                (id, page, key)
+                (id, page, key, staged)
             }
         };
         page[..8].copy_from_slice(&index.to_le_bytes());
@@ -511,6 +520,10 @@ impl Heap {
             }
             redo = redo::indexed(redo, leaf);
         }
-        success(session, result, Some(redo))
+        success(
+            session,
+            result,
+            Some(self.with_overflow(redo, staged, core.applied)),
+        )
     }
 }

@@ -356,3 +356,17 @@ support. A single update, delete or insert can then activate the
 automatically. Older readers cannot process VEDL frames, the new redo or
 VEP1 checkpoints. After activation, roll forward with compatible binaries.
 Restoring the pre-upgrade backup to older binaries loses subsequent writes.
+
+## Overflow payloads
+
+Upgrade the recovery reader, all voters and any learners before enabling
+writes of text or bytea values over 3,072 bytes. Test recovery from an
+older base with the upgraded reader. Keep large writes disabled during
+leadership transfers until every voter is upgraded. An upgraded leader
+can return `0A000` while waiting for current-term reader acknowledgements.
+
+The last safe downgrade point precedes the first overflow proposal,
+including an insert or update that rolls back. After that point, use
+only [VEDM-compatible readers](adr/024-format-upgrades.md#vedm-overflow-payloads)
+for replication, restart and restore. Preserve the old chain and matching
+reader for earlier targets.

@@ -35,7 +35,9 @@ impl Point {
                 .pages
                 .pin(self.database, id, false)
                 .map_err(storage_error)?;
-            tuple::read(&page, slot, &self.fields).map_err(storage_error)?
+            heap.overflow
+                .row(&page, slot, &self.fields)
+                .map_err(storage_error)?
         };
         // An old key retained by the index may no longer match.
         self.plan.project(&row)
@@ -157,7 +159,10 @@ impl Scan {
                     ));
                 }
                 let (_, p) = pinned.as_ref().unwrap();
-                let row = tuple::read(p, slot, &self.fields).map_err(storage_error)?;
+                let row = heap
+                    .overflow
+                    .row(p, slot, &self.fields)
+                    .map_err(storage_error)?;
                 if batch {
                     buffer[written] = row;
                     written += 1;

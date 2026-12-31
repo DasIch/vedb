@@ -425,3 +425,31 @@ reference counts and retains the capability even after all tombstone
 pages have been replaced. Each replacement is an independent atomic
 step. Replaying a suffix resumes from the applied prefix without a
 separate durable queue.
+
+## VEDM overflow payloads
+
+Upgrade the recovery tools and all voters before writing large values.
+Field 1018 advertises reader (1) or protected (3) support. The leader
+checks current-term voter acknowledgements before the first overflow
+record. VEDM protects that append and subsequent traffic. The last safe
+downgrade is before that append, even if its transaction later aborts.
+The new reader can recover an older base through that position. Keep
+the upgraded PITR reader for the remainder of this history.
+
+Envelope 6 wraps the index envelope or ordinary page command inside the
+commit timestamp and checksum, when present. It carries a little-endian
+64-bit purge horizon, a byte count of new payloads and each payload as a
+16-bit length followed by its bytes. The reserved variable-width length
+65535 in a typed text or bytea field introduces a reference. It contains
+the creating log position (64 bits), zero-based ordinal (8 bits) and byte
+length (16 bits). A reference can be carried forward within one home and
+column. Application splits the new payload into immutable 1 KiB chunks.
+A later row write reclaims chunks once no live or rollback version
+requires them and fences conflicting follower readers.
+
+After activation VEO1 follows any VSI1 index and precedes any VEP1
+header. It stores a 64-bit count and each reference without the sentinel,
+followed by its payload. The remaining fields keep their prior encoding.
+A stale physical tuple may refer to a reclaimed payload only when
+discarded or superseded by a committed version. Restore rebuilds the
+slot references and checks owners before accepting reads.

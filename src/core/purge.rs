@@ -48,7 +48,7 @@ impl Heap {
         Ok(())
     }
 
-    fn oldest(&self) -> Option<u64> {
+    pub(super) fn oldest(&self) -> Option<u64> {
         self.snapshots
             .iter()
             .filter_map(Weak::upgrade)
@@ -267,7 +267,7 @@ impl Heap {
             if let Some(key) = key {
                 let page = self.pages.pin(db, home.0, true)?;
                 let fields = tuple::fields(name(&page, 74)?)?;
-                let row = tuple::read(&page, home.1, &fields)?;
+                let row = tuple::inline_fields(&page, home.1, &fields)?;
                 let original = secondary::column(&fields).and_then(|i| secondary::key(&row[i]));
                 retired.push((home, key, original == Some(key)));
             }
@@ -279,7 +279,7 @@ impl Heap {
         })
     }
 
-    fn fence(&mut self, at: u64) {
+    pub(super) fn fence(&mut self, at: u64) {
         if self.oldest().is_some_and(|p| p < at) {
             self.purge.conflicts += 1;
         }
@@ -295,6 +295,7 @@ impl Heap {
         }: Retired,
     ) {
         self.fence(at);
+        self.overflow.retire(id);
         self.purge.recycled += 1;
         let batch = self.updates.batches.remove(&id).unwrap();
         self.updates.slots -= batch.homes.len();
@@ -345,7 +346,7 @@ impl Heap {
             }
         }
         format!(
-            "{} horizon={} horizon_age={} oldest_reader={} oldest_writer={} frozen_selections={} retained_bytes={} reusable_bytes={} purge_backlog={} sampled_batches={sampled} total_batches={} recycled_batches={} reused_homes={} replay_delay_ms=0 replay_conflicts={}",
+            "{} horizon={} horizon_age={} oldest_reader={} oldest_writer={} frozen_selections={} retained_bytes={} reusable_bytes={} purge_backlog={} sampled_batches={sampled} total_batches={} recycled_batches={} reused_homes={} replay_delay_ms=0 replay_conflicts={} overflow_bytes={} overflow_reads={} overflow_written={}",
             self.pages.stats(),
             horizon,
             applied - horizon,
@@ -358,7 +359,10 @@ impl Heap {
             batches.len(),
             self.purge.recycled,
             self.purge.reused_homes,
-            self.purge.conflicts
+            self.purge.conflicts,
+            self.overflow.bytes,
+            self.overflow.reads.get(),
+            self.overflow.written
         )
     }
 }

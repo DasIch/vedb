@@ -152,7 +152,7 @@ impl Heap {
             return Ok(false);
         };
         let page = self.pages.pin(db, id, true).map_err(storage_error)?;
-        let row = tuple::read(&page, i, fields).map_err(storage_error)?;
+        let row = tuple::inline_fields(&page, i, fields).map_err(storage_error)?;
         Ok(secondary::key(&row[col]) == Some(key))
     }
 }

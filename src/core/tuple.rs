@@ -114,7 +114,17 @@ pub(super) struct Encoded {
 }
 
 impl Encoded {
+    #[cfg(test)]
     pub(super) fn new(page: &Page, fields: &[Field], row: Row) -> Result<Self, Diagnostic> {
+        Self::encode(page, fields, row, &mut overflow::Staged::new(1), &[])
+    }
+    pub(super) fn encode(
+        page: &Page,
+        fields: &[Field],
+        row: Row,
+        staged: &mut overflow::Staged,
+        carry: &[(usize, overflow::Reference)],
+    ) -> Result<Self, Diagnostic> {
         let key = secondary::column(fields).and_then(|i| secondary::key(&row[i]));
         if !typed(page)
             && let [Scalar::Integer(n)] = row.as_slice()
@@ -126,7 +136,12 @@ impl Encoded {
             });
         }
         let mut bytes = vec![0; fields.len().div_ceil(8)];
+        let mut wide = carry.iter().map(|(_, r)| r.len as usize).sum::<usize>();
         for (i, (field, v)) in fields.iter().zip(row).enumerate() {
+            if let Some((_, reference)) = carry.iter().find(|(col, _)| *col == i) {
+                reference.write(&mut bytes);
+                continue;
+            }
             if v == Scalar::Null {
                 bytes[i / 8] |= 1 << (i % 8);
                 continue;
@@ -136,6 +151,14 @@ impl Encoded {
             } else {
                 v.binary(field.ty)
             };
+            if matches!(field.ty, Type::Text | Type::Bytea) && data.len() > overflow::INLINE {
+                wide += data.len();
+                if wide > overflow::MAX_RECORD {
+                    return Err(overflow::limit());
+                }
+                staged.push(data)?.write(&mut bytes);
+                continue;
+            }
             let prefix = if field.ty.size() < 0 { 2 } else { 0 };
             if bytes.len() + data.len() + prefix > SIZE - slot(1) {
                 return Err(Diagnostic {
@@ -148,6 +171,9 @@ impl Encoded {
                 bytes.extend((data.len() as u16).to_le_bytes());
             }
             bytes.extend(data);
+        }
+        if bytes.len() > SIZE - slot(1) {
+            return Err(overflow::limit());
         }
         Ok(Self {
             key,
@@ -198,7 +224,17 @@ fn offset(page: &Page, n: usize) -> usize {
     }
 }
 
-pub(super) fn read(page: &Page, i: usize, fields: &[Field]) -> Result<Row, InvalidRedo> {
+// For page validation and integer index extraction only. Never project these rows.
+pub(super) fn inline_fields(page: &Page, i: usize, fields: &[Field]) -> Result<Row, InvalidRedo> {
+    decode(page, i, fields, |_, _, _| Ok(Scalar::Null))
+}
+
+pub(super) fn decode(
+    page: &Page,
+    i: usize,
+    fields: &[Field],
+    mut resolve: impl FnMut(usize, Type, overflow::Reference) -> Result<Scalar, InvalidRedo>,
+) -> Result<Row, InvalidRedo> {
     let invalid = "invalid heap slot";
     let at = offset(page, i + 1);
     let mut bytes = page.get(at..offset(page, i)).ok_or(invalid)?;
@@ -230,6 +266,14 @@ pub(super) fn read(page: &Page, i: usize, fields: &[Field]) -> Result<Row, Inval
         } else {
             field.ty.size() as usize
         };
+        if size == u16::MAX as usize && matches!(field.ty, Type::Text | Type::Bytea) {
+            row.push(resolve(
+                i,
+                field.ty,
+                overflow::Reference::read(&mut bytes)?,
+            )?);
+            continue;
+        }
         let (data, rest) = bytes.split_at_checked(size).ok_or(invalid)?;
         bytes = rest;
         row.push(match field.ty {
@@ -278,7 +322,7 @@ pub(super) fn validate(page: &Page, first: usize) -> Result<Vec<Option<i64>>, In
     let mut keys = Vec::new();
     for i in 0..count(page) {
         if typed(page) {
-            let row = read(page, i, &fields)?;
+            let row = inline_fields(page, i, &fields)?;
             if i >= first
                 && let Some(col) = column
             {

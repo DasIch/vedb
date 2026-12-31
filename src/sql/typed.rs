@@ -79,6 +79,38 @@ impl<'a> BindContext<'a> {
     }
 }
 
+impl Bound {
+    fn reads(&self, col: usize) -> bool {
+        match self {
+            Self::Slot(i) => *i == col,
+            Self::Binary(_, a, b) => a.reads(col) || b.reads(col),
+            Self::AsciiKey(a)
+            | Self::Negate(a, _)
+            | Self::Abs(a, _)
+            | Self::Cast(a, ..)
+            | Self::Is(a, ..)
+            | Self::Not(a) => a.reads(col),
+            _ => false,
+        }
+    }
+}
+
+impl Plan {
+    // UPDATE synthesizes identity projections for unassigned attributes.
+    pub(crate) fn carries(&self, col: usize) -> bool {
+        self.projection.get(col) == Some(&Bound::Slot(col))
+    }
+    pub(crate) fn reads_for_update(&self, col: usize, probe: bool) -> bool {
+        self.filter.as_ref().is_some_and(|e| e.reads(col))
+            || !probe
+                && self
+                    .projection
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| (i != col || !self.carries(col)) && e.reads(col))
+    }
+}
+
 impl Update {
     pub(crate) fn bind(
         self,

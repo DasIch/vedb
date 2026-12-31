@@ -22,7 +22,7 @@ pub(super) enum Bound {
     Scalar(sql::Value, String),
     Setting(&'static str, &'static str),
     Update(update::Write),
-    Insert(usize, buffer::Pin, tuple::Encoded),
+    Insert(usize, buffer::Pin, tuple::Encoded, overflow::Staged),
     Join(Box<join::Logical>),
     Point(
         Relation,
@@ -62,6 +62,7 @@ impl Heap {
         request: &sql::Query,
         syntax: sql::Syntax,
         values_state: &mut sequence::Values,
+        index: u64,
     ) -> Result<Bound, Diagnostic> {
         let query = &request.sql;
         let database = session.database;
@@ -274,7 +275,7 @@ impl Heap {
                         let mut probe = plan;
                         probe.output = fields;
                         let write =
-                            self.update(binding.relation, session, request, probe, false)?;
+                            self.update(binding.relation, session, request, probe, false, index)?;
                         return Ok(Bound::Probe(sql::Mode::RowShare, write.homes));
                     }
                     let Some(locked) = &request.candidates else {
@@ -335,18 +336,26 @@ impl Heap {
                     if let Some((state, _)) = collation::State::split(&binding.descriptor) {
                         state.compare(&mut plan)?;
                     }
-                    let write = self.update(binding.relation, session, request, plan, delete)?;
+                    let write =
+                        self.update(binding.relation, session, request, plan, delete, index)?;
                     if !request.probe && binding.descriptor.starts_with("!C") {
-                        let changes = write.homes.iter().enumerate().map(|(i, &home)| {
-                            let value = if delete {
-                                sql::Scalar::Null
-                            } else {
-                                tuple::read(&write.page, i, &fields)
+                        let changes = write
+                            .homes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &home)| {
+                                let value = if delete {
+                                    sql::Scalar::Null
+                                } else {
+                                    tuple::decode(&write.page, i, &fields, |_, ty, r| {
+                                        write.staged.resolve(&self.overflow, ty, r)
+                                    })
                                     .map_err(storage_error)?
                                     .remove(0)
-                            };
-                            Ok((Some(home), value))
-                        });
+                                };
+                                Ok((Some(home), value))
+                            })
+                            .collect::<Vec<_>>();
                         if let Some(wait) = self.text_write(&binding, session, request, changes)? {
                             return Ok(wait);
                         }
@@ -422,11 +431,13 @@ impl Heap {
                 {
                     return Ok(wait);
                 }
-                let bytes = tuple::Encoded::new(&last, &fields, row)?;
+                let mut staged = overflow::Staged::new(index);
+                let bytes = tuple::Encoded::encode(&last, &fields, row, &mut staged, &[])?;
+                self.overflow.admit(&staged)?;
                 if binding.descriptor.starts_with("!C") && !bytes.fits(&last) {
                     self.check_text_capacity(binding.relation)?;
                 }
-                Bound::Insert(id, last, bytes)
+                Bound::Insert(id, last, bytes, staged)
             }
             Statement::Database(t, create) => Bound::Database(self.namespaces.bind(
                 session,
