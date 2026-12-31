@@ -2184,3 +2184,51 @@ fn unlogged_rejoin_transfer_and_restart() {
         [1]
     );
 }
+
+#[test]
+fn unlogged_transfer_before_first_sql_fences_the_clean_image() {
+    for interrupt in [false, true] {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        let mut owner = Session::default();
+        for q in [
+            "create unlogged table stage(k int)",
+            "create table sink(k int)",
+            "insert into stage values(17)",
+            "insert into sink select * from stage",
+        ] {
+            sim.sql(0, &mut owner, q);
+        }
+        sim.tick();
+        let node = &sim.members[0].node;
+        let term = node.voter.leader_term().unwrap();
+        let mut image = Vec::new();
+        node.core.write_unlogged(&mut image, 1, term).unwrap();
+        for i in 0..3 {
+            sim.crash(i);
+        }
+        sim.cut = None;
+        let node = &sim.members[0].node;
+        node.core
+            .read_unlogged(image.as_slice(), 1, &node.temp_pool)
+            .unwrap();
+        assert_eq!(sim.elect(), 0);
+        assert_eq!(sim.members[0].node.voter.leader_term(), Some(term + 1));
+        assert_eq!(sim.members[0].ready_term, None);
+        if interrupt {
+            sim.cut = Some(1);
+            let mut rx = transfer(&mut sim, 0, 2);
+            for _ in 0..30 {
+                sim.tick();
+            }
+            assert!(rx.try_recv().unwrap().unwrap_err().contains("timed out"));
+            assert_eq!(sim.members[0].node.voter.leader_term(), Some(term + 1));
+        }
+        let mut fresh = Session::default();
+        assert_eq!(
+            sim.sql(0, &mut fresh, "select * from stage"),
+            if interrupt { vec![] } else { vec![17] }
+        );
+        assert_eq!(sim.sql(0, &mut fresh, "select * from sink"), [17]);
+    }
+}

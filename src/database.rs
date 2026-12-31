@@ -900,9 +900,18 @@ fn temporary_copy_probe_empty_source_and_explicit_abort() {
     db.execute("insert into src values(5)").unwrap();
     let (describe, _, _) = Query::prepare(copy, None).unwrap();
     assert!(db.execute(describe).unwrap().tag.is_empty());
-    let Some(crate::sql::Action::Update(_, probe)) = Query::from(copy).lock_action(false) else {
+    let Some(crate::sql::Action::Copy {
+        target,
+        source,
+        probe,
+    }) = Query::from(copy).lock_action(false)
+    else {
         panic!("missing copy probe")
     };
+    assert_eq!(target, "dest");
+    assert_eq!(source, "src");
+    assert!(db.default_session.private_relation(&source));
+    assert!(!db.default_session.private_relation("public.src"));
     assert_eq!(
         db.execute(probe).unwrap().row_mode(),
         crate::sql::Mode::RowExclusive

@@ -194,6 +194,15 @@ impl Session {
         self.temp.pool = Some(pool);
     }
 
+    pub fn private_relation(&self, name: &str) -> bool {
+        self.temp.has(name)
+            && self
+                .temp
+                .heap
+                .upgrade()
+                .is_some_and(|heap| self.temp.resolves(&heap.lock().unwrap(), self, name))
+    }
+
     /// The listener must never acquire shared relation or row locks for a
     /// private name, even when it shadows a permanent relation.
     pub fn private_statement(&self, request: &sql::Query) -> bool {

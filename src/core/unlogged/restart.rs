@@ -158,6 +158,14 @@ impl Core {
         Ok(())
     }
 
+    // A transfer can be accepted before the first SQL barrier after
+    // restart. Its timeout may leave this member in the same term.
+    pub(crate) fn fence_unlogged(&self) {
+        let mut heap = self.heap.lock().unwrap();
+        heap.clean_term = None;
+        heap.local_rows = Default::default();
+    }
+
     // In a cluster this runs behind the new leader's committed read
     // barrier. Only the immediately following term on this member can
     // establish that no intervening leader acquired authority.

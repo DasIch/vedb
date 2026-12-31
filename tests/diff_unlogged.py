@@ -81,3 +81,37 @@ def test_unlogged_restart_with_smaller_pool(request, tmp_path, monkeypatch):
     with server(tmp_path, clean=True) as conn:
         assert run(conn, "SELECT k FROM sink") == b"17"
         assert run(conn, "DROP TABLE stage") == b"DROP TABLE"
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_unlogged_copy_source_locks(request, extended):
+    if supervised(request):
+        return
+    for target in request.getfixturevalue("targets"):
+        with session(target) as ddl, session(target) as copier:
+            def check(conn, sql, expected):
+                assert run(conn, sql, extended) == expected, sql
+
+            check(ddl, "CREATE UNLOGGED TABLE stage(k int)", b"CREATE TABLE")
+            check(ddl, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(ddl, "CREATE TABLE sink(k int)", b"CREATE TABLE")
+            for conn in (ddl, copier):
+                check(conn, "SET lock_timeout='100ms'", b"SET")
+            copy = "INSERT INTO sink SELECT * FROM stage"
+            check(ddl, "BEGIN", b"BEGIN")
+            check(ddl, "LOCK TABLE stage IN ACCESS EXCLUSIVE MODE", b"LOCK TABLE")
+            check(copier, copy, b"55P03")
+            # A private shadow must never wait for the public table.
+            check(copier, "CREATE TEMP TABLE stage(k int)", b"CREATE TABLE")
+            check(copier, "INSERT INTO stage VALUES(2)", b"INSERT 0 1")
+            check(copier, copy, b"INSERT 0 1")
+            check(copier, "INSERT INTO sink SELECT * FROM public.stage", b"55P03")
+            check(copier, "DROP TABLE stage", b"DROP TABLE")
+            check(ddl, "ROLLBACK", b"ROLLBACK")
+            check(copier, "BEGIN", b"BEGIN")
+            check(copier, copy, b"INSERT 0 1")
+            check(ddl, "DROP TABLE stage", b"55P03")
+            check(copier, "COMMIT", b"COMMIT")
+            check(ddl, "DROP TABLE stage", b"DROP TABLE")
+            for value in (1, 2):
+                check(ddl, f"SELECT k FROM sink WHERE k={value}", str(value).encode())

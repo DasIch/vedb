@@ -189,3 +189,32 @@ fn unlogged_only_executed_writes_require_the_table_key() {
     db.execute("rollback").unwrap();
     assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2]);
 }
+
+#[test]
+fn unlogged_creation_during_destination_wait_cannot_redirect_a_private_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table sink(k int)").unwrap();
+    db.execute("create temp table stage(k int)").unwrap();
+    db.execute("insert into stage values(1)").unwrap();
+    db.execute("set search_path=public,pg_temp").unwrap();
+    let copy = Query::from("insert into sink select * from stage");
+    assert!(db.default_session.private_relation("stage"));
+    let admitted = copy.clone().with_private_source();
+    let mut peer = Session::default();
+    db.execute_in(&mut peer, "create unlogged table stage(k int)")
+        .unwrap();
+    db.execute_in(&mut peer, "insert into stage values(2)")
+        .unwrap();
+    assert!(!db.default_session.private_relation("stage"));
+    db.execute(admitted).unwrap();
+    assert_eq!(
+        db.execute("select * from sink").unwrap().collect_rows(),
+        [1]
+    );
+    db.execute(copy).unwrap();
+    assert_eq!(
+        db.execute("select * from sink").unwrap().collect_rows(),
+        [1, 2]
+    );
+}

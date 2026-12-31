@@ -167,7 +167,9 @@ impl Heap {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
             Statement::CopyFromTemp(target, cols, source) => {
-                let shared = if session.temp.resolves(self, session, &query[source.clone()]) {
+                let shared = if request.private_source
+                    || session.temp.resolves(self, session, &query[source.clone()])
+                {
                     None
                 } else {
                     let binding = lookup(self, source.clone(), Usage::Read)?;

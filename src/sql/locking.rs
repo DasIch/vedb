@@ -48,6 +48,11 @@ pub enum Action {
     Join(Vec<String>),
     Rewrite(String, Query),
     Update(String, Query),
+    Copy {
+        target: String,
+        source: String,
+        probe: Query,
+    },
     KeyShare(String, Query),
     Acquire(String, Mode, bool),
     Reserve(Option<String>, String),
@@ -127,7 +132,17 @@ impl Query {
                 ));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),
-            Update(t, ..) | CopyFromTemp(t, ..) => {
+            CopyFromTemp(t, _, s) => {
+                return Some(Action::Copy {
+                    target: key(t),
+                    source: key(s),
+                    probe: Self {
+                        probe: true,
+                        ..self.clone()
+                    },
+                });
+            }
+            Update(t, ..) => {
                 return Some(Action::Update(
                     key(t),
                     Self {
@@ -142,6 +157,12 @@ impl Query {
             _ => return None,
         };
         Some(Action::Acquire(key(table), mode, nowait))
+    }
+
+    /// Keep a private source private across waits for the destination.
+    pub fn with_private_source(mut self) -> Self {
+        self.private_source = true;
+        self
     }
 
     pub fn with_lock_grant(mut self) -> Self {
