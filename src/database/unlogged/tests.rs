@@ -301,3 +301,33 @@ fn unlogged_repeatable_read_merges_disjoint_changes_and_rechecks_constraints() {
     db.execute("commit").unwrap();
     assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [9, 1, 4, 5]);
 }
+
+#[test]
+fn unlogged_clean_restart_preserves_timestamp_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for q in [
+        "create unlogged table stage(k int)",
+        "insert into stage values(42)",
+        "create unlogged table times(lo timestamptz, hi timestamptz, ts timestamp)",
+        "insert into times values('0001-01-01 00:00:00+01', '9999-12-31 23:30-01', '2020-03-01 23:00:00.123456')",
+    ] {
+        db.execute(q).unwrap();
+    }
+    let scan = |db: &mut Database| {
+        let mut rows = [vec![]];
+        assert_eq!(
+            db.execute("select * from times")
+                .unwrap()
+                .pull_rows(&mut rows)
+                .unwrap(),
+            Some(1)
+        );
+        rows
+    };
+    let expected = scan(&mut db);
+    drop(db);
+    let mut db = Database::open(dir.path()).unwrap();
+    assert_eq!(scan(&mut db), expected);
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [42]);
+}

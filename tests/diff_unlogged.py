@@ -52,13 +52,21 @@ def test_unlogged_restart(request, tmp_path):
         for sql, tag in [
             ("CREATE UNLOGGED TABLE stage(k int)", b"CREATE TABLE"),
             ("CREATE TABLE sink(k int)", b"CREATE TABLE"),
+            ("CREATE UNLOGGED TABLE times(lo timestamptz, hi timestamptz)", b"CREATE TABLE"),
+            ("INSERT INTO times VALUES('0001-01-01 00:00:00+01', "
+             "'9999-12-31 23:30-01')", b"INSERT 0 1"),
             ("BEGIN", b"BEGIN"),
             ("INSERT INTO stage VALUES(1)", b"INSERT 0 1"),
             ("INSERT INTO sink SELECT * FROM stage", b"INSERT 0 1"),
             ("COMMIT", b"COMMIT"),
         ]:
             assert run(conn, sql) == tag
+        scans = ["SELECT lo FROM times", "SELECT hi FROM times"]
+        expected = [run(conn, sql) for sql in scans]
+        assert expected[0].startswith(b"0000-")
+        assert expected[1].startswith(b"+10000-")
     with server(tmp_path, clean=False) as conn:
+        assert [run(conn, sql) for sql in scans] == expected
         assert run(conn, "SELECT k FROM stage") == b"1"
         assert run(conn, "UPDATE stage SET k=2") == b"UPDATE 1"
     with server(tmp_path, clean=True) as conn:

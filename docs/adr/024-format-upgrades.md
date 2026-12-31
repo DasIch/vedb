@@ -560,8 +560,11 @@ guarantee.
 
 At orderly shutdown the primary writes a private VUL1 image with member
 ID (zero for standalone), term, applied index and table count. Each table
-records database ID, root, row count and nullable length-prefixed UTF-8
-fields in catalog order. Lengths use little-endian u32 with all bits set
+records database ID, root, row count and nullable length-prefixed
+fields in catalog order. Timestamp and timestamptz use signed big-endian
+microseconds since 2000-01-01 (UTC for timestamptz), preserving instants
+outside the SQL text parser’s year range. Other fields use UTF-8 text.
+Lengths use little-endian u32 with all bits set
 for NULL. Other integers use little-endian u64. A trailing CRC32 covers
 all preceding bytes. Consume the file once and sync the directory before
 admission. Accept only the same member and applied position, accounting

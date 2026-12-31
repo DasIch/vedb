@@ -34,13 +34,20 @@ impl Core {
                     write(&n.to_le_bytes())?;
                 }
                 for row in &table.rows {
-                    for value in row {
+                    for (value, field) in row.iter().zip(&table.fields) {
                         if *value == sql::Scalar::Null {
                             write(&u32::MAX.to_le_bytes())?;
                         } else {
-                            let text = value.text();
-                            write(&(text.len() as u32).to_le_bytes())?;
-                            write(text.as_bytes())?;
+                            // UTC conversion can move a valid local timestamp
+                            // outside the years accepted by the SQL parser.
+                            let bytes = match field.ty {
+                                sql::Type::Timestamp | sql::Type::Timestamptz => {
+                                    value.binary(field.ty)
+                                }
+                                _ => value.text().into_bytes(),
+                            };
+                            write(&(bytes.len() as u32).to_le_bytes())?;
+                            write(&bytes)?;
                         }
                     }
                 }
@@ -135,12 +142,17 @@ impl Core {
                         budget = budget.checked_sub(len as usize).ok_or_else(invalid)?;
                         let mut value = vec![0; len as usize];
                         take(&mut value)?;
-                        let text = String::from_utf8(value).map_err(io::Error::other)?;
-                        row.push(
-                            sql::Scalar::Text(text)
-                                .cast(field.ty, chrono_tz::UTC)
-                                .map_err(|_| invalid())?,
-                        );
+                        row.push(match field.ty {
+                            sql::Type::Timestamp | sql::Type::Timestamptz => {
+                                sql::Scalar::decode_timestamp(field.ty, &value)
+                                    .ok_or_else(invalid)?
+                            }
+                            _ => sql::Scalar::Text(
+                                String::from_utf8(value).map_err(io::Error::other)?,
+                            )
+                            .cast(field.ty, chrono_tz::UTC)
+                            .map_err(|_| invalid())?,
+                        });
                     }
                     table.versions.insert(1);
                     table.rows.push(row);
