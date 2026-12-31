@@ -125,7 +125,13 @@ pub(crate) enum Savepoint {
     Rollback(String),
 }
 
+pub(crate) enum Alter {
+    Add(String, i32),
+    Type(String, Type),
+}
+
 pub(crate) enum Statement {
+    Alter(Span, Alter),
     Savepoint(Savepoint),
     Metadata(Box<typed::Metadata>),
     View(View, typed::Select),
@@ -342,6 +348,48 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             if name(schema) && name(t) && name(new) =>
         {
             Statement::Rename(at(2).start..at(4).end, at(7))
+        }
+        ["alter", "table", t, tail @ ..]
+            if typed::identifier(t)
+                && matches!(tail, ["add" | "alter", ..] | [".", _, "add" | "alter", ..]) =>
+        {
+            let (table, tail) = match tail {
+                [".", name, tail @ ..] if typed::identifier(name) => (at(2).start..at(4).end, tail),
+                _ => (at(2), tail),
+            };
+            let op = match tail {
+                [
+                    "add",
+                    "column",
+                    c,
+                    "integer" | "int" | "int4",
+                    "default",
+                    value @ ..,
+                ]
+                | ["add", c, "integer" | "int" | "int4", "default", value @ ..]
+                    if typed::identifier(c)
+                        && matches!(value, [_] | ["-", _])
+                        && value.last().unwrap().bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    let start = at(tokens.len() - value.len()).start;
+                    Alter::Add(c.to_string(), int4(sql, start..span.end)?)
+                }
+                ["alter", "column", c, "type", ty] | ["alter", c, "type", ty]
+                    if typed::identifier(c) =>
+                {
+                    Alter::Type(
+                        c.to_string(),
+                        match *ty {
+                            "smallint" | "int2" => Type::Int2,
+                            "int" | "integer" | "int4" => Type::Int4,
+                            "bigint" | "int8" => Type::Int8,
+                            _ => return Err(unsupported(&span)),
+                        },
+                    )
+                }
+                _ => return Err(unsupported(&span)),
+            };
+            Statement::Alter(table, op)
         }
         ["grant" | "revoke" | "alter", ..] => {
             access::parse(sql, &tokens, &spans).ok_or_else(|| unsupported(&span))?

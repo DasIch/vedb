@@ -15,7 +15,7 @@ pub(super) fn split(text: &str) -> Option<(Constraint, &str)> {
 
 // Validated descriptors may have an identity envelope before the fields.
 pub(super) fn constraint(text: &str) -> Option<Constraint> {
-    let base = if text.starts_with("!@") {
+    let base = if text.starts_with("!@") || text.starts_with("!A") {
         text.split_once(';')?.1
     } else {
         text
@@ -124,10 +124,10 @@ impl Heap {
                     rechecks = rechecks.checked_sub(1).ok_or_else(limit)?;
                     // A listener grant alone cannot establish uniqueness.
                     // Embedded writers do not take listener locks.
-                    if self.pending_key(table.0, other, owner, fields, col, key)? {
+                    if self.pending_key(table.0, other, owner, col, key)? {
                         return Err(error("55P03", "key locked by another transaction"));
                     }
-                    if self.matches_key(table.0, other, owner, fields, col, key)? {
+                    if self.matches_key(table.0, other, owner, col, key)? {
                         return Err(duplicate());
                     }
                 }
@@ -141,18 +141,19 @@ impl Heap {
         db: DatabaseId,
         home: Home,
         owner: Option<u64>,
-        fields: &[sql::Field],
         col: usize,
         key: i64,
     ) -> Result<bool, Diagnostic> {
-        if !self.visible_insert(db, home, owner, u64::MAX, None) {
+        if !self.visible_insert(db, home, owner, u64::MAX, None, false) {
             return Ok(false);
         }
         let Some((id, i)) = self.version(home, owner, u64::MAX, u64::MAX) else {
             return Ok(false);
         };
         let page = self.pages.pin(db, id, true).map_err(storage_error)?;
-        let row = tuple::inline_fields(&page, i, fields).map_err(storage_error)?;
+        let physical =
+            tuple::fields(name(&page, 74).map_err(storage_error)?).map_err(storage_error)?;
+        let row = tuple::inline_fields(&page, i, &physical).map_err(storage_error)?;
         Ok(secondary::key(&row[col]) == Some(key))
     }
 }

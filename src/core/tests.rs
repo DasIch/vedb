@@ -1,3 +1,4 @@
+mod alter;
 mod collation;
 mod discovery;
 mod secondary;
@@ -2853,7 +2854,7 @@ fn schema_path_orders_identity_and_standalone_sequences_together() {
     }
     let query = "select t.v from east /* . */ . /* . */ t";
     assert!(
-        matches!(sql::Query::from(query).lock_action(false),Some(sql::Action::Acquire(name,_,_)) if name=="t")
+        matches!(sql::Query::from(query).lock_action(false),Some(sql::Action::Acquire(name,_,_)) if name=="east.t")
     );
     assert!(
         step(&mut core, &mut s, query)

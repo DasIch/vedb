@@ -485,3 +485,85 @@ fn recycling(count: usize) {
         assert_eq!(sim.members[leader].node.core.open_count(), 0);
     }
 }
+
+#[test]
+fn alter_rewrite_survives_leader_loss() {
+    for cut in CUTS {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        sim.members[0].node.clock = || 10;
+        let mut writer = Session::default();
+        sim.sql(
+            0,
+            &mut writer,
+            "create table t(k integer primary key,v text)",
+        );
+        for k in 0..3 {
+            sim.sql(
+                0,
+                &mut writer,
+                &format!("insert into t values({k},'{}')", "x".repeat(3000)),
+            );
+        }
+        let query = Query::from("alter table t alter column k type bigint");
+        let Some(Action::Rewrite(_, probe)) = query.lock_action(false) else {
+            panic!()
+        };
+        let mut batch = sim.execute(0, &mut writer, probe).unwrap();
+        assert_eq!(batch.update_homes().len(), 3);
+        batch = sim
+            .execute(0, &mut writer, query.clone().update_batch(batch))
+            .unwrap();
+        assert!(batch.has_update_candidates());
+        if !matches!(cut, Cut::Provisional) {
+            for _ in 0..2 {
+                if !batch.has_update_candidates() {
+                    break;
+                }
+                batch = sim
+                    .execute(0, &mut writer, query.clone().update_batch(batch))
+                    .unwrap();
+            }
+            assert!(!batch.has_update_candidates());
+            interrupt(&mut sim, &mut writer, cut);
+        }
+        sim.messages.clear();
+        sim.crash(0);
+        let successor = sim.elect();
+        let committed = matches!(cut, Cut::QuorumCommit | Cut::LostReply);
+        let expected = if committed {
+            crate::sql::Type::Int8
+        } else {
+            crate::sql::Type::Int4
+        };
+        let mut reader = Session::default();
+
+        for k in 0..3 {
+            let read = sim
+                .execute(
+                    successor,
+                    &mut reader,
+                    Query::from(&format!("select k from t where k={k}")),
+                )
+                .unwrap();
+            assert!(read.is_point());
+            assert_eq!(read.fields[0].ty, expected);
+            assert_eq!(read.collect_rows(), [k]);
+        }
+        assert_eq!(sim.members[successor].node.core.open_count(), 0);
+        assert_eq!(
+            sim.sql(successor, &mut reader, "select k from t"),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            sim.try_sql(
+                successor,
+                &mut reader,
+                "insert into t values(2,'duplicate')"
+            )
+            .unwrap_err()
+            .code,
+            "23505"
+        );
+    }
+}

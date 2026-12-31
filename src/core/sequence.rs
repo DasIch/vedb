@@ -51,7 +51,7 @@ pub(super) fn decode(text: &str) -> Result<(Vec<Field>, Sequence), InvalidRedo> 
         cache: number()?,
         identity,
     };
-    if parts.next().is_some() || base.starts_with("!@") {
+    if parts.next().is_some() || base.starts_with("!@") || base.starts_with("!A") {
         return Err(invalid);
     }
     let fields = tuple::fields(base)?;

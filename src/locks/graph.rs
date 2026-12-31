@@ -43,6 +43,7 @@ impl Key {
 // so unrelated rows on the same page never conflict.
 #[derive(Clone, Default)]
 pub(super) struct Grants {
+    private: BTreeSet<Key>,
     tables: BTreeMap<Key, Vec<Mode>>,
     rows: BTreeMap<(Scope, usize), RowGrants>,
 }
@@ -163,16 +164,35 @@ impl Graph {
             .any(|(id, key, _)| *id == owner && key.0 == scope)
     }
 
+    pub(super) fn record_private(&mut self, owner: Owner, scope: Scope, name: &str) {
+        if let Some(held) = self.held.get_mut(&owner)
+            && held.private.len() < 128
+        {
+            held.private.insert(Key::relation(scope, name.into()));
+        }
+    }
+
     pub fn acquire(&mut self, owner: Owner, key: &Key, mode: Mode) -> Outcome {
-        if let Some(held) = self.held.get(&owner) {
-            // The destination is private to this owner. An ordinary
-            // relation lock here would make lookups of a never-visible
-            // table wait. Any earlier DROP keeps its original grant.
-            if let Resource::Relation(name) = &key.1
-                && held.tables.contains_key(&Key::reservation(key.0, name))
+        // Only a successful CREATE or RENAME identifies a private destination.
+        // A basename reservation may refer to a different schema. Keep the
+        // conservative shared key for all other holders and waiters.
+        let shared;
+        let key = if let Resource::Relation(name) = &key.1
+            && let Some((_, base)) = name.split_once('.')
+        {
+            if self
+                .held
+                .get(&owner)
+                .is_some_and(|held| held.private.contains(key))
             {
                 return Outcome::Granted;
             }
+            shared = Key::relation(key.0, base.into());
+            &shared
+        } else {
+            key
+        };
+        if let Some(held) = self.held.get(&owner) {
             if let Resource::Row(page, slot) = key.1 {
                 if held
                     .row_mode(key.0, page, slot)

@@ -438,6 +438,13 @@ impl Heap {
         for id in 0..self.pages.len() {
             let db = self.pages.database(id);
             let page = self.pages.pin(db, id, true)?;
+            let segment = match self.updates.batches.get(&id) {
+                Some(batch) => batch.writer,
+                None => count(&page)
+                    .checked_sub(1)
+                    .and_then(|i| self.writers.get(&(db, id, i)).copied()),
+            };
+            self.check_layout(db, &page, segment)?;
             if !tuple::typed(&*page) {
                 continue;
             }

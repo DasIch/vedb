@@ -7,6 +7,7 @@ pub(super) const MARKER: u64 = u64::MAX - 1;
 
 #[derive(Default)]
 pub(super) struct Markers {
+    pub(super) discarded: BTreeMap<u64, (u64, u64)>,
     // An invalidated segment must never inherit the root's final outcome.
     owners: BTreeMap<u64, Option<u64>>,
     live: BTreeMap<u64, BTreeSet<u64>>,
@@ -59,6 +60,7 @@ impl Heap {
                 return Err("invalid savepoint boundary");
             };
             for id in live.split_off(&cut) {
+                self.markers.discarded.insert(id, (writer, lsn));
                 self.markers.owners.insert(id, None);
             }
         }

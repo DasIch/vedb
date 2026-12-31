@@ -18,6 +18,7 @@ pub(super) enum Bound {
     Rollback,
     Database(namespace::Change),
     Catalog(Change),
+    Rewrite(Change, Vec<update::Home>),
     Empty,
     Scalar(sql::Value, String),
     Setting(&'static str, &'static str),
@@ -28,6 +29,8 @@ pub(super) enum Bound {
         Relation,
         Option<update::Home>,
         Vec<sql::Field>,
+        Option<Vec<i64>>,
+        RewriteVisibility,
         sql::typed::Plan,
     ),
     Scan(
@@ -35,6 +38,8 @@ pub(super) enum Bound {
         usize,
         buffer::Pin,
         Vec<sql::Field>,
+        Option<Vec<i64>>,
+        RewriteVisibility,
         sql::typed::Plan,
     ),
     Metadata(Vec<sql::Field>, Vec<sql::Row>),
@@ -90,7 +95,13 @@ impl Heap {
                 .pages
                 .pin(database, id, matches!(usage, Usage::Read) && ids.len() > 1)
                 .map_err(storage_error)?;
-            Ok((id, ids.len(), last, binding))
+            Ok((
+                id,
+                ids.len(),
+                last,
+                self.rewrite_visibility(&binding, session),
+                binding,
+            ))
         };
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
@@ -127,6 +138,7 @@ impl Heap {
             | Statement::Access(..)
             | Statement::Drop(..)
             | Statement::Collation(..)
+            | Statement::Alter(..)
             | Statement::Rename(..)
             | Statement::Create(..)
             | Statement::Sequence(_, true)
@@ -136,6 +148,7 @@ impl Heap {
             {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
+            Statement::Alter(t, op) => return self.alter(session, request, &query[t], op, index),
             Statement::Collation(t, edit) => {
                 return self.edit_collation(session, request, &query[t], edit);
             }
@@ -210,11 +223,13 @@ impl Heap {
             ),
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
-                    let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;
+                    let (_, pages, last, visibility, binding) = resolve(span.clone(), Usage::Read)?;
                     if binding.descriptor.starts_with("!C") {
                         return Err(error("0A000", "joins on collated keys are unsupported"));
                     }
                     Ok(join::Source {
+                        defaults: binding.defaults(),
+                        visibility,
                         relation: binding.relation,
                         fields: tuple::fields(&binding.descriptor).map_err(storage_error)?,
                         pages,
@@ -274,14 +289,15 @@ impl Heap {
                         // the complete input tuple even for narrow projections.
                         let mut probe = plan;
                         probe.output = fields;
-                        let write =
-                            self.update(binding.relation, session, request, probe, false, index)?;
+                        let write = self.update(&binding, session, request, probe, false, index)?;
                         return Ok(Bound::Probe(sql::Mode::RowShare, write.homes));
                     }
                     let Some(locked) = &request.candidates else {
                         return Err(error("0A000", "KEY SHARE requires a row lock manager"));
                     };
-                    if let Some(snapshot) = &session.snapshot
+                    if let Some(snapshot) = self
+                        .rewrite_visibility(&binding, session)
+                        .pin(session.snapshot.as_deref())
                         && locked.as_slice().iter().any(|&home| {
                             self.version(home, owner, snapshot.frontier, u64::MAX)
                                 != self.version(home, owner, u64::MAX, u64::MAX)
@@ -300,17 +316,32 @@ impl Heap {
                     && let Some(key) = plan.point_key(column)
                     && let Some(home) = self.secondary.point(ids, key)
                 {
-                    Bound::Point(binding.relation, home, fields, plan)
+                    Bound::Point(
+                        binding.relation,
+                        home,
+                        fields,
+                        binding.defaults(),
+                        self.rewrite_visibility(&binding, session),
+                        plan,
+                    )
                 } else {
                     let last = self
                         .pages
                         .pin(database, *ids.last().unwrap(), ids.len() > 1)
                         .map_err(storage_error)?;
-                    Bound::Scan(binding.relation, ids.len(), last, fields, plan)
+                    Bound::Scan(
+                        binding.relation,
+                        ids.len(),
+                        last,
+                        fields,
+                        binding.defaults(),
+                        self.rewrite_visibility(&binding, session),
+                        plan,
+                    )
                 }
             }
             Statement::Update(t, update) => {
-                let (_, _, last, binding) = resolve(t, Usage::Update)?;
+                let (_, _, last, _, binding) = resolve(t, Usage::Update)?;
                 drop(last);
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let identity = self
@@ -336,8 +367,7 @@ impl Heap {
                     if let Some((state, _)) = collation::State::split(&binding.descriptor) {
                         state.compare(&mut plan)?;
                     }
-                    let write =
-                        self.update(binding.relation, session, request, plan, delete, index)?;
+                    let write = self.update(&binding, session, request, plan, delete, index)?;
                     if !request.probe && binding.descriptor.starts_with("!C") {
                         let changes = write
                             .homes
@@ -378,7 +408,7 @@ impl Heap {
                 }
             }
             Statement::Insert(t, cols, values) => {
-                let (id, _, last, binding) = resolve(t, Usage::Insert)?;
+                let (id, _, last, _, binding) = resolve(t, Usage::Insert)?;
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let seq = self.sequences.get(&binding.relation);
                 let identity = seq.and_then(|s| s.definition.identity);
@@ -387,6 +417,7 @@ impl Heap {
                     &fields,
                     cols,
                     values,
+                    binding.defaults().as_deref().unwrap_or_default(),
                     identity,
                 )?;
                 if generate && !matches!(request.phase, sql::Phase::Describe) {
@@ -432,6 +463,21 @@ impl Heap {
                     return Ok(wait);
                 }
                 let mut staged = overflow::Staged::new(index);
+                // Never append a wider tuple to an old (or rolled-back) layout.
+                let (id, last) = if name(&last, 74).map_err(storage_error)? != binding.descriptor
+                    && !binding.descriptor.starts_with("!C")
+                {
+                    (
+                        self.pages.len(),
+                        Arc::new(catalog::empty_page(
+                            index,
+                            name(&last, 10).map_err(storage_error)?,
+                            &binding.descriptor,
+                        )),
+                    )
+                } else {
+                    (id, last)
+                };
                 let bytes = tuple::Encoded::encode(&last, &fields, row, &mut staged, &[])?;
                 self.overflow.admit(&staged)?;
                 if binding.descriptor.starts_with("!C") && !bytes.fits(&last) {

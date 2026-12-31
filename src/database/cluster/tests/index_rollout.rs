@@ -392,6 +392,7 @@ fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     assert_eq!(leader.node.core.savepoint_active, feature == 1015);
     assert_eq!(leader.node.core.collation_active, feature == 1016);
     assert_eq!(leader.node.core.overflow_active, feature == 1018);
+    assert_eq!(leader.node.core.alter_active, feature == 1019);
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());
@@ -654,4 +655,33 @@ fn overflow_activation_waits_for_current_readers() {
         );
         assert!(!member.compatible(&old));
     }
+}
+
+#[test]
+fn alter_activation_discards_legacy_join() {
+    check_join_fence("alter table old add column k int default 7", 1019, b"VEDN");
+}
+
+#[test]
+fn alter_requires_current_reader_acks_before_catalog_change() {
+    let (mut sim, reply) = ready();
+    let mut session = Session::default();
+    sim.sql(0, &mut session, "create table t(k int)");
+    let mut legacy = reply.clone();
+    legacy.mut_unknown_fields().remove(1019);
+    let primary = &mut sim.members[0];
+    let change = "alter table t add v integer default 3";
+    let redo = primary
+        .node
+        .core
+        .decide(&session, change, primary.node.voter.next_index())
+        .proposal
+        .unwrap();
+    assert!(primary.compatible(&legacy));
+    assert!(!primary.catalog_ready(reply.term, &redo));
+    assert!(primary.compatible(&reply));
+    assert!(primary.catalog_ready(reply.term, &redo));
+    assert!(!primary.catalog_ready(reply.term + 1, &redo));
+    sim.sql(0, &mut session, change);
+    assert!(!sim.members[0].compatible(&legacy));
 }

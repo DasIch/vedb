@@ -45,7 +45,7 @@ expressions allow 32 levels of nesting. Applications that need stronger isolatio
 Before creating a typed table or storing NULL, check the
 [upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
 `integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields.
-Use one VALUES row per INSERT. Omitted columns default to NULL unless they use [identity](#sequences-and-identity).
+Use one VALUES row per INSERT. Omitted columns default to NULL unless they use [identity](#sequences-and-identity) or an [added constant default](#transactional-column-changes).
 
 ```sql
 CREATE TABLE sample (id bigint, label text, data bytea, active boolean);
@@ -361,6 +361,37 @@ A drop followed by a create assigns a fresh identity. Prepared statements
 resolve names again and reject incompatible result columns with `0A000`.
 Dropping tables does not reclaim their pages or earlier catalog versions.
 
+### Transactional column changes
+
+After [upgrading readers](upgrades.md#transactional-column-changes),
+a table owner or administrator can use both forms in a transaction.
+
+```sql
+ALTER TABLE samples ADD COLUMN scale integer DEFAULT -7;
+ALTER TABLE samples ALTER COLUMN value TYPE bigint;
+```
+
+ADD COLUMN stores a signed int4 literal in the catalog. Existing pages
+remain unchanged. Inserts use it for omitted columns and DEFAULT.
+An explicit NULL stays NULL. ALTER COLUMN TYPE between different
+smallint, integer and bigint widths physically rewrites visible rows
+in batches. Integer constraints and indexed lookups keep the same keys.
+A value outside the target range fails the statement with `22003`.
+
+A repeatable-read snapshot taken before another transaction commits a
+rewrite sees an empty table, plus any of its own subsequent inserts.
+When the transaction itself rewrites the table, it sees the rows copied
+under the exclusive lock. Its snapshot of other tables stays unchanged.
+Adding a constant default preserves visibility of existing rows.
+
+Both forms take ACCESS EXCLUSIVE until transaction end and honor
+`lock_timeout`. A rollback to a savepoint discards later changes and
+releases locks acquired after that savepoint. Both forms exclude identity
+and collated tables. Descriptors including defaults must fit 63 bytes.
+Rewrites use the listener's table lock and the update selection limits
+of 64 home pages and 4,096 visited slots. See the [PostgreSQL 18
+comparison](../tests/diff_alter.py) for wait and rollback schedules.
+
 ## Table privileges
 
 Configure [authenticated logins](server.md#table-privileges) first.
@@ -649,7 +680,11 @@ administrator can create tables in a user schema. Table privileges apply
 to reads. Both schema creation and path changes roll back with the transaction.
 Schema names can use 62 bytes. A qualified catalog key including the dot
 can use 63 bytes. Same-named tables in different schemas share a conservative
-table lock key. System views retain precedence for unqualified names.
+table lock key. The creator can access its uncommitted CREATE or RENAME
+destination without taking that shared lock when the name is qualified or
+the search path contains exactly one schema. With a longer search path,
+qualify the destination to avoid waiting on a same-named table.
+System views retain precedence for unqualified names.
 
 The [PG18 comparison](../tests/diff_search_path.py) covers integer and
 numeric `abs`, two-argument `round` and ambiguous `generate_series` calls.

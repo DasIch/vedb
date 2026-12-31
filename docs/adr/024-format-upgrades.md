@@ -461,3 +461,31 @@ the same sweep order and allocation decisions after restart.
 A stale physical tuple may refer to a reclaimed payload only when
 discarded or superseded by a committed version. Restore rebuilds the
 slot references and checks owners before accepting reads.
+
+## VEDN transactional column changes
+
+Field 1019 advertises reader (1) or protected (3) support for altered
+descriptors. The leader requires current-term acknowledgements from
+every voter before proposing the first such catalog record. VEDN protects
+the append and subsequent traffic. The activation survives rollback
+and recovery through catalog history. Follow the
+[upgrade steps](../upgrades.md#transactional-column-changes) before use.
+
+The 63-byte descriptor can carry a prefix `!A<defaults>;`. The list
+contains one signed decimal int4 per added trailing column, in order,
+separated by commas. An integer width change alone has an empty list.
+The suffix uses the existing field and integer constraint encoding.
+The root keeps the original descriptor. Every later page records its
+physical layout, including any columns already materialized. Each
+missing trailing field draws its value from the corresponding catalog
+default. The logical descriptor chosen during binding survives a
+suspended scan.
+
+Integer width changes reuse the existing writer, update images and
+outcome. Each page of replacement values targets the same homes with
+the same logical integer keys. The provisional catalog version and
+all replacement images share the writer's savepoint segment. Promotion
+discards an unfinished writer. A committed outcome makes the whole
+rewrite visible together. The [commit model](../../specs/commit/README.md)
+continues to abstract these provisional records as changes sharing a
+single outcome. No new acknowledgement or commit transition is needed.

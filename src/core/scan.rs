@@ -20,6 +20,7 @@ pub(crate) struct Point {
     pub(super) database: DatabaseId,
     pub(super) target: Option<update::Home>,
     pub(super) fields: Vec<sql::Field>,
+    pub(super) defaults: Option<Vec<i64>>,
     pub(super) plan: sql::typed::Plan,
 }
 
@@ -35,13 +36,19 @@ impl Point {
                 .pages
                 .pin(self.database, id, false)
                 .map_err(storage_error)?;
-            tuple::decode(&page, slot, &self.fields, |col, ty, r| {
-                if self.plan.reads_column(col) {
-                    heap.overflow.resolve(ty, r)
-                } else {
-                    Ok(sql::Scalar::Null)
-                }
-            })
+            alter::decode(
+                &page,
+                slot,
+                &self.fields,
+                self.defaults.as_deref(),
+                |col, ty, r| {
+                    if self.plan.reads_column(col) {
+                        heap.overflow.resolve(ty, r)
+                    } else {
+                        Ok(sql::Scalar::Null)
+                    }
+                },
+            )
             .map_err(storage_error)?
         };
         // An old key retained by the index may no longer match.
@@ -50,10 +57,12 @@ impl Point {
 }
 
 pub(crate) struct Scan {
+    pub(super) visibility: RewriteVisibility,
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) pin: Arc<u64>,
     pub(super) table: Relation,
     pub(super) fields: Vec<sql::Field>,
+    pub(super) defaults: Option<Vec<i64>>,
     pub(crate) plan: Option<sql::typed::Plan>,
     pub(super) pages: usize,
     pub(super) last_count: usize,
@@ -106,7 +115,16 @@ impl Scan {
                         }
                         return Some(slots);
                     }
-                    let range = plan.integer_range(secondary::column(&self.fields)?)?;
+                    let column = secondary::column(&self.fields)?;
+                    // Old rows may have no physical posting for a newly added key.
+                    if self
+                        .defaults
+                        .as_ref()
+                        .is_some_and(|d| column >= self.fields.len() - d.len())
+                    {
+                        return None;
+                    }
+                    let range = plan.integer_range(column)?;
                     heap.secondary.candidates(id, tail, range)
                 });
             }
@@ -138,9 +156,16 @@ impl Scan {
                 if self.candidates.as_ref().is_some_and(|slots| !slots[i]) {
                     continue;
                 }
-                let pin = self.snapshot.as_deref();
+                let pin = self.visibility.pin(self.snapshot.as_deref());
                 let frontier = pin.map_or(self.frontier, |s| s.frontier);
-                if !heap.visible_insert(database, (id, i), self.writer, frontier, pin) {
+                if !heap.visible_insert(
+                    database,
+                    (id, i),
+                    self.writer,
+                    frontier,
+                    pin,
+                    self.visibility == RewriteVisibility::OtherRewrite,
+                ) {
                     continue;
                 }
                 evaluated += 1;
@@ -164,13 +189,19 @@ impl Scan {
                     ));
                 }
                 let (_, p) = pinned.as_ref().unwrap();
-                let row = tuple::decode(p, slot, &self.fields, |col, ty, r| {
-                    if self.plan.as_ref().is_none_or(|p| p.reads_column(col)) {
-                        heap.overflow.resolve(ty, r)
-                    } else {
-                        Ok(sql::Scalar::Null)
-                    }
-                })
+                let row = alter::decode(
+                    p,
+                    slot,
+                    &self.fields,
+                    self.defaults.as_deref(),
+                    |col, ty, r| {
+                        if self.plan.as_ref().is_none_or(|p| p.reads_column(col)) {
+                            heap.overflow.resolve(ty, r)
+                        } else {
+                            Ok(sql::Scalar::Null)
+                        }
+                    },
+                )
                 .map_err(storage_error)?;
                 if batch {
                     buffer[written] = row;

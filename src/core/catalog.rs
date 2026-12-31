@@ -7,6 +7,8 @@ pub(crate) struct Relation(pub(super) DatabaseId, pub(super) usize);
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Binding {
+    // Rebuilt from catalog history, including after a rename or ADD.
+    pub rewrite_writer: Option<u64>,
     pub owner: Option<RoleId>,
     pub relation: Relation,
     pub version: u64,
@@ -90,7 +92,8 @@ impl Change {
         let valid_edit = match row.edit {
             None => {
                 row.before != row.after
-                    || (!row.before.is_empty() && row.descriptor.starts_with("!C"))
+                    || (!row.before.is_empty()
+                        && (row.descriptor.starts_with("!C") || row.descriptor.starts_with("!A")))
             }
             Some(Edit::Owner(_)) if row.before.is_empty() => !row.after.is_empty(),
             Some(_) => !row.before.is_empty() && row.before == row.after,
@@ -118,6 +121,7 @@ struct Version {
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    layouts: BTreeMap<Relation, Vec<Layout>>,
     names: BTreeMap<(DatabaseId, String), Vec<Version>>,
     // Physical names of original V1 pages are immutable, even when their
     // SQL name is dropped and reused. New allocations use #<root> instead.
@@ -127,6 +131,9 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn legacy_root(&self, db: DatabaseId, physical: &str) -> Option<usize> {
+        self.legacy.get(&(db, physical.into())).map(|t| t.1)
+    }
     pub(super) fn legacy_count(&self) -> usize {
         self.legacy.len()
     }
@@ -193,9 +200,12 @@ impl Heap {
                 .get(&(db, physical.into()))
                 .map_or(id, |rel| rel.1)
         };
+        if root == id && name(page, 74)?.starts_with("!A") {
+            return Err("invalid initial layout");
+        }
         if root != id {
             let original = self.pages.pin(db, root, true)?;
-            if original[10..HEADER] != page[10..HEADER] {
+            if !alter::compatible(&original, page)? {
                 return Err("inconsistent table descriptor");
             }
         }
@@ -228,6 +238,7 @@ impl Heap {
                     vec![Version {
                         writer: None,
                         row: Some(Binding {
+                            rewrite_writer: None,
                             owner: None,
                             relation: rel,
                             version: id as u64 + 1,
@@ -274,8 +285,12 @@ impl Heap {
                 b.relation != relation
                     || b.version != change.expected_version
                     || if change.before == change.after && change.edit.is_none() {
-                        writer.is_some()
-                            || !collation::transition(&b.descriptor, &change.descriptor)
+                        if change.descriptor.starts_with("!A") {
+                            !alter::transition(&b.descriptor, &change.descriptor, writer)
+                        } else {
+                            writer.is_some()
+                                || !collation::transition(&b.descriptor, &change.descriptor)
+                        }
                     } else {
                         b.descriptor != change.descriptor
                     }
@@ -283,9 +298,16 @@ impl Heap {
         {
             return Err("stale catalog change");
         }
-        let mut owner = self
-            .lookup(db, &change.before, writer)
-            .and_then(|b| b.owner);
+        let prior = self.lookup(db, &change.before, writer);
+        let mut owner = prior.and_then(|b| b.owner);
+        let mut rewrite_writer = prior.and_then(|b| b.rewrite_writer);
+        if let Some(b) = prior
+            && change.descriptor.starts_with("!A")
+            && b.descriptor != change.descriptor
+            && tuple::fields(&b.descriptor)?.len() == tuple::fields(&change.descriptor)?.len()
+        {
+            rewrite_writer = writer;
+        }
         if change.before != change.after
             && !change.after.is_empty()
             && self.lookup(db, &change.after, writer).is_some()
@@ -293,6 +315,9 @@ impl Heap {
             return Err("duplicate catalog name");
         }
         if change.before.is_empty() {
+            if change.descriptor.starts_with("!A") {
+                return Err("invalid initial layout");
+            }
             if change.descriptor.starts_with("!C") && !change.descriptor.starts_with("!C11") {
                 return Err("invalid initial collation");
             }
@@ -332,6 +357,20 @@ impl Heap {
                 owner = Some(role)
             }
         }
+        if change.before == change.after
+            && change.edit.is_none()
+            && change.descriptor.starts_with("!A")
+        {
+            self.catalog
+                .layouts
+                .entry(relation)
+                .or_default()
+                .push(Layout {
+                    lsn,
+                    segment: writer.map(|w| self.markers.segment(w)),
+                    descriptor: change.descriptor.clone(),
+                });
+        }
         let bytes = &mut self.catalog.records;
         bytes.extend(lsn.to_le_bytes());
         bytes.extend(writer.unwrap_or(0).to_le_bytes());
@@ -356,6 +395,7 @@ impl Heap {
                 .push(Version {
                     writer,
                     row: Some(Binding {
+                        rewrite_writer,
                         owner,
                         relation,
                         version: lsn,
@@ -659,5 +699,65 @@ impl Heap {
             rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }
         Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+}
+
+struct Layout {
+    lsn: u64,
+    segment: Option<u64>,
+    descriptor: String,
+}
+
+impl Heap {
+    // At restart pages precede catalog records, so repeat this check after
+    // restoring outcomes, savepoint cuts and the writer of each last append.
+    pub(super) fn check_layout(
+        &self,
+        db: DatabaseId,
+        page: &Page,
+        segment: Option<u64>,
+    ) -> Result<(), InvalidRedo> {
+        let descriptor = name(page, 74)?;
+        let physical = name(page, 10)?;
+        let invalid = "page layout does not match catalog history";
+        let root = if let Some(id) = physical.strip_prefix('#') {
+            id.parse::<usize>().map_err(|_| invalid)?
+        } else if let Some(id) = self.catalog.legacy_root(db, physical) {
+            id
+        } else {
+            return if descriptor.starts_with("!A") {
+                Err(invalid)
+            } else {
+                Ok(())
+            };
+        };
+        let lsn = redo::word(page);
+        let owner_at = |id: u64| match self.markers.discarded.get(&id) {
+            Some(&(writer, cut)) => (lsn < cut).then_some(writer),
+            None => self.markers.owner(id),
+        };
+        let writer = segment.and_then(owner_at);
+        let visible = |s| {
+            owner_at(s).is_some_and(|id| {
+                Some(id) == writer
+                    || matches!(self.outcomes.get(&id), Some(Outcome::Committed(at)) if *at < lsn)
+            })
+        };
+        let layout = self
+            .catalog
+            .layouts
+            .get(&Relation(db, root))
+            .and_then(|history| {
+                history
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.lsn < lsn && entry.segment.is_none_or(visible))
+            });
+        if layout.is_some_and(|v| v.descriptor != descriptor)
+            || layout.is_none() && descriptor.starts_with("!A")
+        {
+            return Err(invalid);
+        }
+        Ok(())
     }
 }

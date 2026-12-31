@@ -124,6 +124,14 @@ impl Plan {
 }
 
 impl Update {
+    pub(crate) fn rewrite() -> Self {
+        Self {
+            delete: false,
+            assignments: vec![],
+            filter: None,
+        }
+    }
+
     pub(crate) fn bind(
         self,
         context: BindContext<'_>,
@@ -1115,6 +1123,7 @@ pub(crate) fn insert(
     fields: &[Field],
     cols: Vec<Span>,
     exprs: Vec<Expr>,
+    defaults: &[i64],
     identity: Option<(usize, bool)>,
 ) -> Result<(Row, bool), Diagnostic> {
     let request = context.request;
@@ -1123,6 +1132,9 @@ pub(crate) fn insert(
     }
     let mut generate = identity.is_some();
     let mut row = vec![Scalar::Null; fields.len()];
+    for (field, &value) in row.iter_mut().rev().zip(defaults.iter().rev()) {
+        *field = Scalar::Integer(value);
+    }
     let mut seen = vec![false; fields.len()];
     for (pos, expr) in exprs.into_iter().enumerate() {
         let i = if cols.is_empty() {

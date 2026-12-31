@@ -3,6 +3,21 @@
 use super::*;
 use std::sync::Weak;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RewriteVisibility {
+    Original,
+    OwnRewrite,
+    OtherRewrite,
+}
+
+impl RewriteVisibility {
+    // Rewriting under AccessExclusive copies the latest committed rows plus
+    // own writes. Only this relation uses the command frontier afterwards.
+    pub(super) fn pin(self, pin: Option<&Snapshot>) -> Option<&Snapshot> {
+        pin.filter(|_| self != Self::OwnRewrite)
+    }
+}
+
 pub(super) struct Snapshot {
     heap: Weak<Mutex<Heap>>,
     pub frontier: u64,
@@ -72,6 +87,23 @@ impl Heap {
         });
     }
 
+    pub(super) fn rewrite_visibility(
+        &self,
+        binding: &Binding,
+        session: &Session,
+    ) -> RewriteVisibility {
+        let (Some(writer), Some(pin)) = (binding.rewrite_writer, session.snapshot.as_ref()) else {
+            return RewriteVisibility::Original;
+        };
+        if Some(writer) == session.state.writer() {
+            RewriteVisibility::OwnRewrite
+        } else if matches!(self.outcomes[&writer],Outcome::Committed(at) if at>pin.frontier) {
+            RewriteVisibility::OtherRewrite
+        } else {
+            RewriteVisibility::Original
+        }
+    }
+
     pub(super) fn visible_insert(
         &self,
         db: DatabaseId,
@@ -79,6 +111,7 @@ impl Heap {
         owner: Option<u64>,
         frontier: u64,
         pin: Option<&Snapshot>,
+        only_own: bool,
     ) -> bool {
         let (page, slot) = home;
         if let Some(&writer) = self.writers.get(&(db, page, slot)) {
@@ -86,12 +119,15 @@ impl Heap {
                 return false;
             };
             return owner == Some(writer)
-                || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
+                || !only_own
+                    && matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
         }
-        self.purge
-            .births
-            .get(&home)
-            .is_none_or(|&at| at <= frontier)
+        !only_own
+            && self
+                .purge
+                .births
+                .get(&home)
+                .is_none_or(|&at| at <= frontier)
             && pin.is_none_or(|s| s.includes(page, slot))
     }
 }

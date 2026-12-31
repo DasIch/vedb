@@ -50,6 +50,9 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
 }
 
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if let Some((list, base)) = alter::split(descriptor) {
+        return alter::fields(list, base);
+    }
     if let Some((_, base)) = collation::State::split(descriptor) {
         if !base.starts_with("!t") || base.contains(',') {
             return Err("invalid collated field");
@@ -57,7 +60,7 @@ pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
         return fields(base);
     }
     if let Some((_, base)) = unique::split(descriptor) {
-        if unique::split(base).is_some() || base.starts_with("!@") {
+        if unique::split(base).is_some() || base.starts_with("!@") || base.starts_with("!A") {
             return Err("invalid constrained descriptor");
         }
         let fields = fields(base)?;

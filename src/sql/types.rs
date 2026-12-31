@@ -49,7 +49,7 @@ impl Type {
     pub(super) fn numeric(self) -> bool {
         self.integer() || self == Self::Numeric
     }
-    pub(super) fn integer(self) -> bool {
+    pub(crate) fn integer(self) -> bool {
         matches!(self, Self::Int2 | Self::Int4 | Self::Int8)
     }
 

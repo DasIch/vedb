@@ -5,6 +5,7 @@ import select
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +17,8 @@ signal.signal(signal.SIGINT, signal.default_int_handler)
 HOST = "127.0.0.1"
 BIN = os.environ.get("VEDB_BIN", "target/debug/vedb")
 cut_transfer = threading.Event()
+hold_rewrite = threading.Event()
+rewrite_page = threading.Event()
 
 
 def listener():
@@ -67,6 +70,13 @@ def relay(index, proxy, target, isolated):
             kind, destination, origin = (next(message)[1] for _ in range(3))
             if cut_transfer.is_set() and kind == 14:
                 isolated.add(index)
+                continue
+            # Hold the last physical rewrite image before it reaches a quorum.
+            # The row payload also exists in an earlier insert, so require
+            # the changed page descriptor on the same append.
+            if (hold_rewrite.is_set() and kind == 3 and b"!A;!P!lk,tv" in data
+                    and b"z" * 3000 in data):
+                rewrite_page.set()
                 continue
             if hold_leave.is_set() and kind == 3 and any(
                     leaves_joint(entry) for tag, entry in message if tag == 7):
@@ -310,6 +320,37 @@ def checkpoint_with_open_writer(leader):
             writer.terminate()
 
 
+def interrupt_rewrite(leader):
+    endpoint = ports[leader]
+    create = "create table changing(k int primary key,v text)"
+    rows = [f"insert into changing values({k},'{ch * 3000}')" for k, ch in enumerate("xyz")]
+    sql(endpoint, create, *rows).check_returncode()
+    change = "alter table changing alter column k type bigint"
+    args = ["psql", "-d", "postgres", "-XAtq", "-v", "ON_ERROR_STOP=1",
+            "-h", HOST, "-p", str(endpoint), "-c", change]
+    hold_rewrite.set()
+    with subprocess.Popen(args, env=dict(os.environ, PGSSLMODE="disable", PGGSSENCMODE="disable"),
+                          stderr=subprocess.PIPE) as writer:
+        try:
+            assert rewrite_page.wait(5), "did not observe the last rewrite page"
+            kill(leader)
+            assert writer.wait(timeout=5) != 0
+        finally:
+            hold_rewrite.clear()
+            if writer.poll() is None:
+                writer.kill()
+    successor = primary(processes)
+    endpoint = ports[successor]
+    for k, ch in enumerate("xyz"):
+        assert sql(endpoint, f"select v from changing where k={k}").stdout == ch * 3000 + "\n"
+    assert sql(endpoint, "select k from changing").stdout == "0\n1\n2\n"
+    wide = "insert into changing values(2147483648,'wide')"
+    assert sql(endpoint, wide).returncode != 0
+    start(leader)
+    sql(endpoint, change, wide).check_returncode()
+    assert sql(endpoint, "select k from changing").stdout == "0\n1\n2\n2147483648\n"
+
+
 def replace_volume(leader):
     lost, stale = sorted(set(nodes) - {leader})
     volume = Path(root) / str(lost)
@@ -403,6 +444,9 @@ with tempfile.TemporaryDirectory() as root:
             threading.Thread(target=relay, args=(i, proxies[i-1], targets[i], isolated),
                              daemon=True).start()
             start(i, bootstrap=True)
+        if sys.argv[1:] == ["--rewrite"]:
+            interrupt_rewrite(primary(nodes))
+            raise SystemExit(0)
         leader = switchover(primary(nodes))
         if os.environ.get("VEDB_TEST_TRANSFER_ONLY"):
             raise SystemExit(0)
@@ -453,3 +497,8 @@ with tempfile.TemporaryDirectory() as root:
     finally:
         for i in list(processes):
             kill(i)
+
+# Bootstrap a separate cluster and relay network. A replacement learner
+# must replay the entire retained prefix, so the rewrite's large images
+# and interrupted leadership must not affect its catch-up deadline.
+os.execv(sys.executable, [sys.executable, __file__, "--rewrite"])

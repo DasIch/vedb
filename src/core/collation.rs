@@ -128,7 +128,7 @@ impl Heap {
                     {
                         return Err(busy());
                     }
-                    if !self.visible_insert(table.0, home, owner, u64::MAX, None) {
+                    if !self.visible_insert(table.0, home, owner, u64::MAX, None, false) {
                         continue;
                     }
                     let Some((target, at)) = self.version(home, owner, u64::MAX, u64::MAX) else {

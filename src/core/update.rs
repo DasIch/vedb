@@ -113,7 +113,7 @@ impl Heap {
 
     pub(super) fn update(
         &mut self,
-        table: Relation,
+        binding: &Binding,
         session: &Session,
         request: &sql::Query,
         mut plan: sql::typed::Plan,
@@ -129,14 +129,25 @@ impl Heap {
             },
             position: 0,
         };
+        let table = binding.relation;
+        let defaults = binding.defaults();
+        let visibility = self.rewrite_visibility(binding, session);
         let db = table.0;
         let owner = session.state.writer();
-        let pin = session.snapshot.as_deref();
+        let pin = visibility.pin(session.snapshot.as_deref());
         let frontier = pin.map_or(u64::MAX, |s| s.frontier);
         let mut page = Box::new([0; SIZE]);
         page[10..HEADER].copy_from_slice(
             &self.pages.pin(db, table.1, true).map_err(storage_error)?[10..HEADER],
         );
+        if defaults.is_some() {
+            let layout = catalog::empty_page(
+                index,
+                name(&page, 10).map_err(storage_error)?,
+                &binding.descriptor,
+            );
+            *page = layout;
+        }
         page[9] = 0x80;
         let mut changes = Vec::new();
         let mut staged = overflow::Staged::new(index);
@@ -149,7 +160,14 @@ impl Heap {
         // The listener packs row locks by home page.
         const MAX_VISITS: usize = 4096;
         let mut visit = |heap: &mut Self, home: Home| -> Result<bool, Diagnostic> {
-            if !heap.visible_insert(db, home, owner, frontier, pin) {
+            if !heap.visible_insert(
+                db,
+                home,
+                owner,
+                frontier,
+                pin,
+                visibility == RewriteVisibility::OtherRewrite,
+            ) {
                 return Ok(true);
             }
             let Some((target, i)) = heap.version(home, owner, frontier, u64::MAX) else {
@@ -157,7 +175,7 @@ impl Heap {
             };
             let pin = heap.pages.pin(db, target, true).map_err(storage_error)?;
             let mut carry = Vec::new();
-            let row = tuple::decode(&pin, i, &plan.output, |col, ty, r| {
+            let row = alter::decode(&pin, i, &plan.output, defaults.as_deref(), |col, ty, r| {
                 if plan.carries(col) {
                     carry.push((col, r));
                 }
@@ -227,6 +245,9 @@ impl Heap {
                         position: 0,
                     });
                 }
+                if defaults.is_some() {
+                    alter::check_widths(&plan.output, &row)?;
+                }
                 let mark = staged.mark();
                 let encoded =
                     match tuple::Encoded::encode(&page, &plan.output, row, &mut staged, &carry) {
@@ -245,7 +266,10 @@ impl Heap {
                     changes.push((Some(home), previous, Some(encoded.key)));
                 }
                 if let Some(key) = encoded.key
-                    && encoded.key != previous
+                    && (encoded.key != previous
+                        || defaults.as_ref().is_some_and(|d| {
+                            column.is_some_and(|i| i >= plan.output.len() - d.len())
+                        }))
                 {
                     leaf.push(homes.len(), key);
                 }
@@ -354,9 +378,23 @@ impl Heap {
             let anchor = self.pages.pin(db, home, true)?;
             if self.updates.batches.contains_key(&home)
                 || slot >= count(&anchor)
-                || anchor[10..HEADER] != page[10..HEADER]
+                || anchor[10..74] != page[10..74]
+                || reinsert && self.needs_append_writer(db, (home, slot), &anchor)
             {
                 return Err(invalid);
+            }
+            if anchor[74..HEADER] != page[74..HEADER] {
+                let physical = name(&anchor, 10)?;
+                let root = if let Some(id) = physical.strip_prefix('#') {
+                    id.parse::<usize>().map_err(|_| invalid)?
+                } else {
+                    self.catalog.legacy_root(db, physical).ok_or(invalid)?
+                };
+                drop(anchor);
+                let original = self.pages.pin(db, root, true)?;
+                if !alter::compatible(&original, page)? {
+                    return Err(invalid);
+                }
             }
         }
         if matches!(mode, catalog::Apply::Validate) {
@@ -427,7 +465,6 @@ impl Heap {
         db: DatabaseId,
         home: Home,
         owner: Option<u64>,
-        fields: &[sql::Field],
         col: usize,
         key: i64,
     ) -> Result<bool, Diagnostic> {
@@ -451,7 +488,7 @@ impl Heap {
                     .find(|w| self.open.contains(w))
             });
         if writer.is_some() && writer != owner {
-            return self.matches_key(db, home, writer, fields, col, key);
+            return self.matches_key(db, home, writer, col, key);
         }
         Ok(false)
     }

@@ -373,3 +373,18 @@ including an insert or update that rolls back. After that point, use
 only [VEDM-compatible readers](adr/024-format-upgrades.md#vedm-overflow-payloads)
 for replication, restart and restore. Preserve the old chain and matching
 reader for earlier targets.
+
+## Transactional column changes
+
+Before using ADD COLUMN with an integer default or ALTER COLUMN TYPE,
+upgrade every voter, learner, deployment image and recovery tool. Test
+the new recovery reader on a copy of the pre-upgrade base. A mixed
+cluster continues using the prior format for existing operations.
+The leader can report `0A000` until it receives all voter acknowledgements.
+
+The last safe downgrade precedes the first altered descriptor proposal,
+even for a transaction that rolls back. After that point use
+[VEDN-compatible binaries](adr/024-format-upgrades.md#vedn-transactional-column-changes)
+for replication, restart and restore. The same archive chain supports
+recovery from an older base through the transition with the new reader.
+Restoring the pre-upgrade backup to old binaries loses later commits.

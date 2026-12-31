@@ -46,6 +46,7 @@ impl Mode {
 
 pub enum Action {
     Join(Vec<String>),
+    Rewrite(String, Query),
     Update(String, Query),
     KeyShare(String, Query),
     Acquire(String, Mode, bool),
@@ -58,18 +59,25 @@ impl Query {
     /// through the ordinary statement gate after any wait.
     pub fn lock_action(&self, explicit_transaction: bool) -> Option<Action> {
         use Statement::*;
-        // Until lock admission resolves catalog identities, use the same
-        // conservative key for all spellings of a relation.
+        // Retain qualifiers for private destination checks. Reservations
+        // still serialize competing creators by basename.
         let key = |span: super::Span| {
-            crate::sql::relation_parts(&self.sql[span])
-                .1
-                .to_ascii_lowercase()
+            let (schema, name) = crate::sql::relation_parts(&self.sql[span]);
+            match schema {
+                Some(s) => format!("{s}.{name}").to_ascii_lowercase(),
+                None => name.to_ascii_lowercase(),
+            }
         };
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
             Schema(s) => return Some(Action::Reserve(None, format!(".{}", key(s)))),
-            Create(t, ..) => return Some(Action::Reserve(None, key(t))),
+            Create(t, ..) => {
+                return Some(Action::Reserve(
+                    None,
+                    super::relation_parts(&self.sql[t]).1.to_ascii_lowercase(),
+                ));
+            }
             Access(a) => (
                 a.table,
                 if matches!(a.operation, super::Operation::Owner) {
@@ -81,7 +89,16 @@ impl Query {
                 },
                 false,
             ),
-            Drop(t) | Collation(t, _) => (t, Mode::AccessExclusive, false),
+            Alter(t, super::Alter::Type(..)) => {
+                return Some(Action::Rewrite(
+                    key(t),
+                    Self {
+                        probe: true,
+                        ..self.clone()
+                    },
+                ));
+            }
+            Alter(t, _) | Drop(t) | Collation(t, _) => (t, Mode::AccessExclusive, false),
             Rename(t, new) => {
                 return Some(Action::Reserve(
                     Some(key(t)),

@@ -7,6 +7,7 @@ use std::{
 };
 
 mod access;
+mod alter;
 pub(crate) mod buffer;
 mod catalog;
 mod collation;
@@ -36,7 +37,7 @@ pub(crate) use scan::Rows;
 use scan::Scan;
 pub use session::Session;
 use session::State;
-use snapshot::Snapshot;
+use snapshot::{RewriteVisibility, Snapshot};
 
 type InvalidRedo = &'static str;
 
@@ -117,6 +118,7 @@ pub(crate) struct Core {
     pub(crate) savepoint_active: bool,
     pub(crate) collation_active: bool,
     pub(crate) purge_active: bool,
+    pub(crate) alter_active: bool,
     pub(crate) overflow_active: bool,
     pub(crate) purge_paused: bool,
     pub(crate) unique_active: bool,
@@ -255,6 +257,7 @@ impl Core {
         let numeric = command.numeric();
         let deleted = command.delete();
         let marked = matches!(command, Command::Mark(..));
+        let altered = command.alter();
         let collated = command.collation();
         let recycled = command.recycles();
         let constrained = command.unique();
@@ -268,6 +271,18 @@ impl Core {
         let active = overflow.is_some();
         let mut heap = self.heap.lock().unwrap();
         let change = heap.check_overflow(lsn, &command, overflow)?;
+        // Live commands carry the root writer. Checkpoints already store
+        // the append's segment, which may have since been rolled back.
+        let segment = |writer: Option<u64>| writer.map(|w| heap.markers.segment(w));
+        match &command {
+            Command::Update(db, _, page, writer, ..) => {
+                heap.check_layout(*db, page, segment(*writer))?
+            }
+            Command::Image(db, _, page, writer) => {
+                heap.check_layout(*db, (*page).try_into().unwrap(), segment(*writer))?
+            }
+            _ => (),
+        }
         heap.apply(lsn, command, beyond, source)?;
         if beyond {
             return Ok(false);
@@ -286,6 +301,7 @@ impl Core {
         self.update_active |= updated;
         self.delete_active |= deleted;
         self.savepoint_active |= marked;
+        self.alter_active |= altered;
         self.collation_active |= collated;
         self.purge_active |= recycled;
         self.unique_active |= constrained;
