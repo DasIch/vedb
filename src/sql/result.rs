@@ -3,6 +3,7 @@ use super::{Diagnostic, Field, Row, Scalar};
 use crate::core::Rows;
 
 pub struct ResultSet {
+    pub(crate) private_destination: Option<String>,
     pub(crate) row_mode: Option<super::Mode>,
     pub(crate) unique_keys: Vec<(usize, i64)>,
     pub(crate) update_count: usize,
@@ -21,6 +22,7 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
+            private_destination: None,
             row_mode: None,
             unique_keys: vec![],
             candidates: Default::default(),
@@ -35,6 +37,10 @@ impl ResultSet {
             tag: String::new(),
         }
     }
+    pub fn private_destination(&self) -> Option<&str> {
+        self.private_destination.as_deref()
+    }
+
     pub fn unique_keys(&self) -> &[(usize, i64)] {
         &self.unique_keys
     }

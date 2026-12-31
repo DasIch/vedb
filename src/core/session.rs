@@ -41,6 +41,18 @@ impl Session {
             .unwrap_or("public")
             .split(',')
     }
+    /// Only a single search-path entry uniquely qualifies an unqualified
+    /// lock request without a catalog lookup.
+    pub fn lock_relation(&self, name: String) -> String {
+        if name.contains('.') {
+            return name;
+        }
+        let mut path = self.path();
+        match (path.next(), path.next()) {
+            (Some(schema), None) => format!("{schema}.{name}"),
+            _ => name,
+        }
+    }
     pub fn lock_timeout(&self) -> u32 {
         self.local_timeout
             .or(self.pending_timeout)

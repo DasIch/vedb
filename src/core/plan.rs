@@ -440,6 +440,17 @@ impl Heap {
                 }
                 .into();
                 let writer = session.begin_write(index);
+                if writer.is_some()
+                    && change.after != change.before
+                    && !change.after.is_empty()
+                    && !change.after.starts_with('.')
+                {
+                    result.private_destination = Some(if change.after.contains('.') {
+                        change.after.clone()
+                    } else {
+                        format!("public.{}", change.after)
+                    });
+                }
                 // Old voters understand the original autocommit CREATE image
                 // until the first catalog operation switches the history.
                 let redo = if writer.is_none()

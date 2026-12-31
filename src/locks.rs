@@ -247,41 +247,33 @@ impl Locks {
         let mut update = None;
         let mut rewrite = false;
         if state.status() != b'E' {
+            let relation = |name| Key::relation(scope, state.lock_relation(name));
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
                 Some(Action::Join(tables)) => tables
                     .into_iter()
-                    .map(|name| Some((Key::relation(scope, name), Mode::AccessShare, false)))
+                    .map(|name| Some((relation(name), Mode::AccessShare, false)))
                     .collect::<Vec<_>>(),
                 Some(Action::KeyShare(table, probe)) => {
                     update = Some((probe, true));
-                    vec![Some((Key::relation(scope, table), Mode::RowShare, false))]
+                    vec![Some((relation(table), Mode::RowShare, false))]
                 }
                 Some(Action::Rewrite(table, probe)) => {
                     rewrite = true;
                     update = Some((probe, false));
-                    vec![Some((
-                        Key::relation(scope, table),
-                        Mode::AccessExclusive,
-                        false,
-                    ))]
+                    vec![Some((relation(table), Mode::AccessExclusive, false))]
                 }
                 Some(Action::Update(table, probe)) => {
                     update = Some((probe, false));
-                    vec![Some((
-                        Key::relation(scope, table),
-                        Mode::RowExclusive,
-                        false,
-                    ))]
+                    vec![Some((relation(table), Mode::RowExclusive, false))]
                 }
                 Some(Action::Acquire(table, mode, nowait)) => {
-                    vec![Some((Key::relation(scope, table), mode, nowait))]
+                    vec![Some((relation(table), mode, nowait))]
                 }
-                Some(Action::Reserve(source, target)) => [
-                    source.map(|name| Key::relation(scope, name)),
-                    Some(Key::reservation(scope, &target)),
-                ]
-                .map(|key| key.map(|k| (k, Mode::AccessExclusive, false)))
-                .into(),
+                Some(Action::Reserve(source, target)) => {
+                    [source.map(relation), Some(Key::reservation(scope, &target))]
+                        .map(|key| key.map(|k| (k, Mode::AccessExclusive, false)))
+                        .into()
+                }
                 Some(Action::Blockers(pid)) => {
                     inspect = Some(Owner(pid));
                     vec![]
@@ -423,6 +415,13 @@ impl Locks {
             self.release_failed(db, state).await?;
         }
         let mut set = result?;
+        if let Some(destination) = set.private_destination() {
+            self.manager
+                .graph
+                .lock()
+                .unwrap()
+                .record_private(self.owner, scope, destination);
+        }
         self.savepoint(state.savepoint_depth(), set.tag == "ROLLBACK");
         if let Some(pid) = inspect {
             let blockers = self.manager.graph.lock().unwrap().blockers(scope, pid);

@@ -1073,3 +1073,44 @@ async fn alter_waits_and_failed_rewrite_rewinds_only_the_savepoint() {
     .await
     .unwrap()
 }
+
+#[test]
+fn alter_private_destinations_preserve_shared_waits_and_rewind() {
+    use Mode::{AccessExclusive, AccessShare};
+    use Outcome::{Granted, Waiting};
+    let mut graph = Graph::default();
+    let scope = Scope(DatabaseId::default(), None);
+    let relation = |s: &str| Key::relation(scope, s.into());
+    let a = Owner(1);
+    let b = Owner(2);
+    assert_eq!(
+        graph.acquire(a, &Key::reservation(scope, "t"), AccessExclusive),
+        Granted
+    );
+    let before = graph.grants(a);
+    graph.record_private(a, scope, "other.t");
+    assert_eq!(
+        graph.acquire(b, &relation("public.t"), AccessShare),
+        Granted
+    );
+    assert_eq!(
+        graph.acquire(a, &relation("other.t"), AccessExclusive),
+        Granted
+    );
+    assert_eq!(
+        graph.acquire(a, &relation("public.t"), AccessExclusive),
+        Waiting
+    );
+    assert_eq!(graph.blockers(scope, a), [b].into());
+    graph.rewind(a, before);
+    assert_eq!(
+        graph.acquire(a, &relation("other.t"), AccessExclusive),
+        Waiting
+    );
+    graph.release(b);
+    assert_eq!(
+        graph.acquire(a, &relation("other.t"), AccessExclusive),
+        Granted
+    );
+    assert_eq!(graph.acquire(b, &relation("t"), AccessShare), Waiting);
+}

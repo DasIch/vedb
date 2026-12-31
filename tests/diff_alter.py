@@ -127,3 +127,31 @@ def test_rewrite_after_rollback_to_first_savepoint(targets, extended):
                 ("select v from t where k=1", b"-7"),
             ]:
                 assert run(conn, sql, extended) == tag
+
+
+def test_alter_same_name_reservation(targets, extended):
+    for target in targets:
+        with session(target) as ddl, session(target) as peer:
+            assert run(ddl, "create schema other") == b"CREATE SCHEMA"
+            for public, private in [("public", "other"), ("other", "public")]:
+                table = f"{public}.t"
+                assert run(ddl, f"create table {table}(k integer)") == b"CREATE TABLE"
+                for op in ("add v integer default 7", "alter k type smallint"):
+                    for first in ("reader", "ddl"):
+                        assert run(ddl, "begin") == b"BEGIN"
+                        assert run(ddl, f"create table {private}.t(k integer)") == b"CREATE TABLE"
+                        assert run(ddl, "set local lock_timeout='30ms'") == b"SET"
+                        assert run(peer, "begin") == b"BEGIN"
+                        assert run(peer, "set local lock_timeout='30ms'") == b"SET"
+                        select = f"select k from {table}"
+                        alter = f"alter table {table} {op}"
+                        if first == "reader":
+                            assert run(peer, select, extended) == b"SELECT 0"
+                            assert run(ddl, f"alter table {private}.t {op}", extended) == b"ALTER TABLE"
+                            assert run(ddl, alter, extended) == b"55P03"
+                        else:
+                            assert run(ddl, alter, extended) == b"ALTER TABLE"
+                            assert run(peer, select, extended) == b"55P03"
+                        assert run(ddl, "rollback") == b"ROLLBACK"
+                        assert run(peer, "rollback") == b"ROLLBACK"
+                assert run(ddl, f"drop table {table}") == b"DROP TABLE"

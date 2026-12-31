@@ -680,7 +680,11 @@ administrator can create tables in a user schema. Table privileges apply
 to reads. Both schema creation and path changes roll back with the transaction.
 Schema names can use 62 bytes. A qualified catalog key including the dot
 can use 63 bytes. Same-named tables in different schemas share a conservative
-table lock key. System views retain precedence for unqualified names.
+table lock key. The creator can access its uncommitted CREATE or RENAME
+destination without taking that shared lock when the name is qualified or
+the search path contains exactly one schema. With a longer search path,
+qualify the destination to avoid waiting on a same-named table.
+System views retain precedence for unqualified names.
 
 The [PG18 comparison](../tests/diff_search_path.py) covers integer and
 numeric `abs`, two-argument `round` and ambiguous `generate_series` calls.
