@@ -271,10 +271,15 @@ impl Core {
         let active = overflow.is_some();
         let mut heap = self.heap.lock().unwrap();
         let change = heap.check_overflow(lsn, &command, overflow)?;
+        // Live commands carry the root writer. Checkpoints already store
+        // the append's segment, which may have since been rolled back.
+        let segment = |writer: Option<u64>| writer.map(|w| heap.markers.segment(w));
         match &command {
-            Command::Update(db, _, page, writer, ..) => heap.check_layout(*db, page, *writer)?,
+            Command::Update(db, _, page, writer, ..) => {
+                heap.check_layout(*db, page, segment(*writer))?
+            }
             Command::Image(db, _, page, writer) => {
-                heap.check_layout(*db, (*page).try_into().unwrap(), *writer)?
+                heap.check_layout(*db, (*page).try_into().unwrap(), segment(*writer))?
             }
             _ => (),
         }

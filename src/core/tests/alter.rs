@@ -397,3 +397,37 @@ fn alter_own_rewrite_uses_new_rows_only_for_its_table() {
     c = restore(&c);
     assert_eq!(rows(&c, &s), [4]);
 }
+
+#[test]
+fn alter_after_rollback_uses_replacement_segment_for_append_and_update() {
+    for existing in [false, true] {
+        let mut c = Core::default();
+        let mut w = Session::default();
+        step(&mut c, &mut w, "create table t(k int)").unwrap();
+        if existing {
+            step(&mut c, &mut w, "insert into t values(0)").unwrap();
+        }
+        for sql in [
+            "begin",
+            "savepoint s",
+            "rollback to s",
+            "alter table t add v int default 7",
+        ] {
+            step(&mut c, &mut w, sql).unwrap();
+        }
+        let sql = if existing {
+            "update t set k=1"
+        } else {
+            "insert into t values(1)"
+        };
+        step(&mut c, &mut w, sql).unwrap();
+        step(&mut c, &mut w, "commit").unwrap();
+        c = restore(&c);
+        assert_eq!(
+            step(&mut c, &mut w, "select v from t where k=1")
+                .unwrap()
+                .collect_rows(),
+            [7]
+        );
+    }
+}

@@ -110,3 +110,20 @@ def test_own_rewrite_uses_current_rows(targets, extended):
             assert run(reader, "update t set k=4 where k=2") == b"UPDATE 1"
             assert run(reader, "commit") == b"COMMIT"
             assert run(writer, "select k from t") == b"4"
+
+
+def test_rewrite_after_rollback_to_first_savepoint(targets, extended):
+    for target in targets:
+        with session(target) as conn:
+            for sql, tag in [
+                ("create table t(k integer primary key)", b"CREATE TABLE"),
+                ("begin", b"BEGIN"),
+                ("savepoint s", b"SAVEPOINT"),
+                ("rollback to s", b"ROLLBACK"),
+                (ADD, b"ALTER TABLE"),
+                ("insert into t values(1)", b"INSERT 0 1"),
+                (REWRITE, b"ALTER TABLE"),
+                ("commit", b"COMMIT"),
+                ("select v from t where k=1", b"-7"),
+            ]:
+                assert run(conn, sql, extended) == tag
