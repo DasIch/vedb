@@ -379,3 +379,31 @@ fn purge_forgets_a_secondary_key_only_after_its_last_version() {
     assert!(!heap.purge.postings.contains_key(&posting));
     assert_eq!(heap.secondary.point(&[0], 1), Some(None));
 }
+
+#[test]
+fn checkpoint_restores_each_aborted_insert_reference_before_reuse() {
+    let (mut core, mut session) = make();
+    for sql in [
+        "begin",
+        "insert into t values(2)",
+        "insert into t values(3)",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    let writer = session.state.writer().unwrap();
+    step(&mut core, &mut session, "rollback").unwrap();
+    core = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
+    assert_eq!(core.heap.lock().unwrap().purge.refs[&writer], 2);
+    step(&mut core, &mut session, "insert into t values(4)").unwrap();
+    assert_eq!(rows(&core, &session), [1, 4]);
+    {
+        let heap = core.heap.lock().unwrap();
+        assert_eq!(heap.purge.refs[&writer], 1);
+        assert!(heap.outcomes.contains_key(&writer));
+    }
+    step(&mut core, &mut session, "insert into t values(5)").unwrap();
+    assert_eq!(rows(&core, &session), [1, 4, 5]);
+    let heap = core.heap.lock().unwrap();
+    assert!(!heap.purge.refs.contains_key(&writer));
+    assert!(!heap.outcomes.contains_key(&writer));
+}
