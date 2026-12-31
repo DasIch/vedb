@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run in a fresh volume, cgroup and process namespace per cell.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [[ ${VEDB_RESOURCES:-} != container ]]; then
+    exec ./scripts/with-resources container bash benchmarks/oltp/run "$@"
+fi
+engine=${VEDB_CONTAINER_ENGINE:-podman}
+if [[ -z ${OLTP_IMAGE:-} ]]; then
+    ./scripts/with-resources build "$engine" build \
+        --ignorefile tests/pressure.Dockerfile.dockerignore \
+        -f benchmarks/oltp/Containerfile -t vedb-oltp . >&2
+fi
+for name in vedb pg18 innodb rocksdb; do
+    for lane in primary narrow wide; do
+        ./scripts/with-resources timing "$engine" run --rm --network=none --cpus=1 --memory=1g --memory-swap=1g \
+            --entrypoint timeout -v /data -v "$PWD/benchmarks/oltp:/work:ro" \
+            "${OLTP_IMAGE:-vedb-oltp}" -k 5 1800 python -u /work/bench.py "$name" "$lane" "${1:-512}"
+    done
+done
