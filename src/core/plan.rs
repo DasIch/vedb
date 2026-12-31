@@ -514,7 +514,6 @@ impl Heap {
                 let mut page = *last;
                 let key = value.key;
                 if !core.purge_paused
-                    && id < self.pages.len()
                     && matches!(session, State::Idle)
                     && let Some(slot) = self.vacant_slot(database, id, &last)
                 {

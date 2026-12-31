@@ -615,3 +615,21 @@ fn alter_update_rejects_mismatched_anchor_and_layout() {
         );
     }
 }
+
+#[test]
+fn alter_private_destinations_require_a_transactional_new_name() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    for (sql, destination) in [
+        ("create table t(k int)", None),
+        ("begin", None),
+        ("create schema other", None),
+        ("create table other.t(k int)", Some("other.t")),
+        ("alter table t add v int default 7", None),
+        ("alter table t rename to u", Some("public.u")),
+        ("drop table u", None),
+    ] {
+        let reply = step(&mut c, &mut s, sql).unwrap();
+        assert_eq!(reply.private_destination(), destination, "{sql}");
+    }
+}
