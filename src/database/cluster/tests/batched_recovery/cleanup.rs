@@ -319,3 +319,55 @@ fn cancelled_barriers_preserve_other_writers() {
         );
     }
 }
+
+#[test]
+fn describe_cannot_spend_an_outcome_barrier() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    sim.sql(leader, &mut a, "create table t(v int)");
+    for tx in [&mut a, &mut b] {
+        sim.sql(leader, tx, "begin");
+        sim.sql(leader, tx, "insert into t values(1)");
+    }
+    sim.tick();
+    let node = &mut sim.members[leader].node;
+    let before = (node.voter.next_index(), node.journal.durable.len());
+    let limit = before.1 as u64 + crate::journal::cleanup_wal(2);
+    node.journal.limit = Some(limit);
+    for (tx, sql) in [(&mut a, "COMMIT"), (&mut b, "ROLLBACK")] {
+        assert_eq!(tx.status(), b'T');
+        for _ in 0..32 {
+            let describe = Query::prepare(sql, None).unwrap().0;
+            assert_eq!(
+                sim.execute(leader, tx, describe).err().unwrap().code,
+                "53100"
+            );
+            assert_eq!(tx.status(), b'E');
+            let node = &sim.members[leader].node;
+            assert_eq!(
+                (node.voter.next_index(), node.journal.durable.len()),
+                before
+            );
+            assert_eq!(node.core.open_count(), 2);
+        }
+    }
+    // Extended Execute of COMMIT on a failed block must still abort it.
+    let execute = Query::prepare("COMMIT", None).unwrap().0.bind(None);
+    assert_eq!(
+        sim.execute(leader, &mut a, execute).unwrap().tag,
+        "ROLLBACK"
+    );
+    let abort = b.failed_rollback().unwrap();
+    sim.execute(leader, &mut b, abort).unwrap();
+    drain(&mut sim);
+    let node = &sim.members[leader].node;
+    assert_eq!(node.core.open_count(), 0);
+    assert_eq!(node.voter.next_index(), before.0 + 2);
+    assert!(node.journal.durable.len() as u64 <= limit);
+    assert!(
+        sim.sql(leader, &mut Session::replica(), "select * from t")
+            .is_empty()
+    );
+}

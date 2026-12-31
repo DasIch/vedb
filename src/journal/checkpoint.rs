@@ -560,3 +560,23 @@ impl Journal {
         self.dir.sync_all()
     }
 }
+
+#[test]
+fn checkpoint_requires_both_staging_and_disk_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(dir.path(), &MemStorage::new()).unwrap();
+    let voter = Voter::new(1, vec![1]).unwrap();
+    let core = Core::default();
+    let exact = core.checkpoint_size() + METADATA;
+    for (budget, reserve) in [(exact - 1, 0), (exact, u64::MAX)] {
+        journal.checkpoints.budget = budget;
+        journal.reserve = reserve;
+        let error = journal
+            .publish(&core, &voter, |_| panic!("unexpected staging"))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "local checkpoint exceeds staging or disk budget"
+        );
+    }
+}

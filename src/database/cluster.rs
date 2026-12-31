@@ -151,7 +151,7 @@ impl<W: Wal> Replica<W> {
         // Read barriers also grow the retained log. Leave room for an
         // inherited prefix to be resolved, and for existing writers to exit.
         let recovering = self.ready_term != Some(term);
-        let finishing = session.finishing(&sql.sql);
+        let finishing = session.finishing(&sql);
         let protected = finishing || recovering && self.node.core.first_open().is_some();
         if !protected
             && !self
