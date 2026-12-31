@@ -124,6 +124,7 @@ impl Heap {
             | Statement::Database(..)
             | Statement::Access(..)
             | Statement::Drop(..)
+            | Statement::Collation(..)
             | Statement::Rename(..)
             | Statement::Create(..)
             | Statement::Sequence(_, true)
@@ -132,6 +133,9 @@ impl Heap {
                 if session.replica =>
             {
                 return Err(error("25006", "cannot write in a read-only transaction"));
+            }
+            Statement::Collation(t, edit) => {
+                return self.edit_collation(session, request, &query[t], edit);
             }
             Statement::Lock(table, mode, _) => {
                 if !matches!(request.phase, sql::Phase::Describe) {
@@ -205,6 +209,9 @@ impl Heap {
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
                     let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;
+                    if binding.descriptor.starts_with("!C") {
+                        return Err(error("0A000", "joins on collated keys are unsupported"));
+                    }
                     Ok(join::Source {
                         relation: binding.relation,
                         fields: tuple::fields(&binding.descriptor).map_err(storage_error)?,
@@ -246,10 +253,11 @@ impl Heap {
                 for field in &mut fields {
                     field.name = format!("{name}.{}", field.name);
                 }
-                let plan = select.bind(
+                let mut plan = select.bind(
                     sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &fields,
                 )?;
+                self.text_scan(&binding, session, &mut plan)?;
                 let ids = &self.tables[&binding.relation];
                 if unique::constraint(&binding.descriptor) == Some(sql::Constraint::Primary)
                     && let Some(column) = secondary::column(&fields)
@@ -274,7 +282,7 @@ impl Heap {
                     .get(&binding.relation)
                     .and_then(|s| s.definition.identity);
                 let delete = update.delete;
-                let plan = update.bind(
+                let mut plan = update.bind(
                     sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &fields,
                     identity,
@@ -282,7 +290,25 @@ impl Heap {
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
+                    if let Some((state, _)) = collation::State::split(&binding.descriptor) {
+                        state.compare(&mut plan)?;
+                    }
                     let write = self.update(binding.relation, session, request, plan, delete)?;
+                    if !request.probe && binding.descriptor.starts_with("!C") {
+                        let changes = write.homes.iter().enumerate().map(|(i, &home)| {
+                            let value = if delete {
+                                sql::Scalar::Null
+                            } else {
+                                tuple::read(&write.page, i, &fields)
+                                    .map_err(storage_error)?
+                                    .remove(0)
+                            };
+                            Ok((Some(home), value))
+                        });
+                        if let Some(wait) = self.text_write(&binding, session, request, changes)? {
+                            return Ok(wait);
+                        }
+                    }
                     if !request.probe
                         && let Some(kind) = unique::constraint(&binding.descriptor)
                         && let Some(wait) =
@@ -340,7 +366,17 @@ impl Heap {
                         return Ok(wait);
                     }
                 }
+                if !matches!(request.phase, sql::Phase::Describe)
+                    && binding.descriptor.starts_with("!C")
+                    && let Some(wait) =
+                        self.text_write(&binding, session, request, [Ok((None, row[0].clone()))])?
+                {
+                    return Ok(wait);
+                }
                 let bytes = tuple::Encoded::new(&last, &fields, row)?;
+                if binding.descriptor.starts_with("!C") && !bytes.fits(&last) {
+                    self.check_text_capacity(binding.relation)?;
+                }
                 Bound::Insert(id, last, bytes)
             }
             Statement::Database(t, create) => Bound::Database(self.namespaces.bind(

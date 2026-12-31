@@ -81,7 +81,7 @@ pub enum Kind {
     Update,
     Insert,
     Ddl,
-    Database,
+    AutocommitDdl,
     Savepoint,
     Begin,
     End,
@@ -126,7 +126,7 @@ impl Query {
             Statement::Empty => (Kind::Empty, None),
             Statement::Update(..) => (Kind::Update, None),
             Statement::Insert(..) => (Kind::Insert, None),
-            Statement::Database(..) => (Kind::Database, None),
+            Statement::Database(..) | Statement::Collation(..) => (Kind::AutocommitDdl, None),
             Statement::Schema(_)
             | Statement::Access(..)
             | Statement::Create(..)
@@ -199,6 +199,7 @@ impl Query {
                     | Statement::Access(..)
                     | Statement::Lock(..)
                     | Statement::Drop(..)
+                    | Statement::Collation(..)
                     | Statement::Rename(..)
             )
         })
@@ -228,6 +229,7 @@ impl Query {
             parse(&self.sql).ok()?.statement,
             Statement::Lock(..)
                 | Statement::Drop(..)
+                | Statement::Collation(..)
                 | Statement::Rename(..)
                 | Statement::Access(..)
         )

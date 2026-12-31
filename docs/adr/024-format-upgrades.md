@@ -377,3 +377,20 @@ command payload. Insert slot owners and update batches carry the group
 position where one exists. Recovery reconstructs ownership and rollback
 before serving rows. It retains invalidated groups so that physical page
 contents, slot addresses and index candidates stay stable.
+
+## Collated indexes
+
+Field 1016 advertises support for both immutable versions of
+`vedb_ascii`. Reader (1) and protected (3) follow the catalog protocol.
+VEDK protects the first append and subsequent traffic, including when
+savepoints are active. The initial typed
+page descriptor starts with `!C11` followed by the ordinary text descriptor.
+Only the catalog prefix changes. Its digits identify the active and
+validated versions respectively. Same-name catalog changes without an ACL
+edit are reserved for the transitions from 11 to 21 and from 21 to 11 or
+22. Replay retains the original relation and field.
+
+Checkpoints retain these catalog records, including aborted and dropped
+definitions. Data and outcome records invalidate the derived tree.
+Each reader builds it locally from visible versions using the rules in
+[the upgrade procedure](../upgrades.md#collated-indexes).

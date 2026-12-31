@@ -80,7 +80,7 @@ impl Query {
                 },
                 false,
             ),
-            Drop(t) => (t, Mode::AccessExclusive, false),
+            Drop(t) | Collation(t, _) => (t, Mode::AccessExclusive, false),
             Rename(t, new) => {
                 return Some(Action::Reserve(
                     Some(key(t)),

@@ -11,6 +11,7 @@ const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
 const SAVEPOINT: u32 = 1015;
+const COLLATION: u32 = 1016;
 const UNIQUE: u32 = 1014;
 const INDEX: u32 = 1013;
 const DELETE: u32 = 1012;
@@ -35,6 +36,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     savepoint_readers: [Option<(u64, u64)>; 3],
+    collation_readers: [Option<(u64, u64)>; 3],
     unique_readers: [Option<(u64, u64)>; 3],
     delete_readers: [Option<(u64, u64)>; 3],
     schema_readers: [Option<(u64, u64)>; 3],
@@ -103,7 +105,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, SAVEPOINT) == Some(PROTECTED) {
+    if catalog_support(msg, COLLATION) == Some(PROTECTED) {
+        b"VEDK"
+    } else if catalog_support(msg, SAVEPOINT) == Some(PROTECTED) {
         b"VEDJ"
     } else if catalog_support(msg, UNIQUE) == Some(PROTECTED) {
         b"VEDI"
@@ -170,6 +174,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Mark(..)) {
             return core.savepoint_active
                 || self.readers_ready(term, &self.rollout.savepoint_readers);
+        }
+        if cmd.collation()
+            && !core.collation_active
+            && !self.readers_ready(term, &self.rollout.collation_readers)
+        {
+            return false;
         }
         if cmd.unique()
             && !core.unique_active
@@ -286,6 +296,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(SAVEPOINT);
         msg.mut_unknown_fields()
             .add_varint(SAVEPOINT, if savepoint { PROTECTED } else { READER });
+        let collation = self.node.core.collation_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.collation()));
+        msg.mut_unknown_fields().remove(COLLATION);
+        msg.mut_unknown_fields()
+            .add_varint(COLLATION, if collation { PROTECTED } else { READER });
         let unique = self.node.core.unique_active
             || msg
                 .entries
@@ -383,6 +401,11 @@ impl<W: Wal> Replica<W> {
                 SAVEPOINT,
                 self.node.core.savepoint_active,
                 &mut self.rollout.savepoint_readers,
+            ),
+            (
+                COLLATION,
+                self.node.core.collation_active,
+                &mut self.rollout.collation_readers,
             ),
             (
                 UNIQUE,
