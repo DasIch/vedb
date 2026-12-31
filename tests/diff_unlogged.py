@@ -247,3 +247,20 @@ def test_unlogged_copy_first_key_wait(request, extended):
             check(c, "UPDATE stage SET k=3", b"UPDATE 1")
             check(b, copy, b"INSERT 0 1")
             check(b, "SELECT k FROM sink WHERE k=3", b"3")
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_unlogged_creation_namespace(request, extended):
+    if supervised(request):
+        return
+    for target in request.getfixturevalue("targets"):
+        with session(target) as writer, session(target) as peer:
+            def check(sql, expected, conn=writer):
+                assert run(conn, sql, extended) == expected, sql
+
+            check("SET search_path=pg_temp,public", b"SET")
+            check("CREATE UNLOGGED TABLE stage(k int)", b"42P16")
+            check("SELECT k FROM public.stage", b"42P01", peer)
+            check("CREATE UNLOGGED TABLE pg_temp.x(k int)", b"42P16")
+            check("CREATE UNLOGGED TABLE public.y(k int)", b"CREATE TABLE")
+            check("SELECT k FROM public.y", b"SELECT 0", peer)

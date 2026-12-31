@@ -130,17 +130,23 @@ impl Storage {
         stmt: &Statement,
     ) -> bool {
         match stmt {
-            Statement::Create(t, ..) => match sql::relation_parts(&query[t.clone()]).0 {
-                Some(schema) => schema.eq_ignore_ascii_case("pg_temp"),
-                None => {
-                    session.path().find(|&s| {
-                        matches!(s, "public" | "pg_temp")
-                            || heap
-                                .lookup(session.database, &format!(".{s}"), session.state.writer())
-                                .is_some()
-                    }) == Some("pg_temp")
+            Statement::Create(t, ..) | Statement::Unlogged(t, ..) => {
+                match sql::relation_parts(&query[t.clone()]).0 {
+                    Some(schema) => schema.eq_ignore_ascii_case("pg_temp"),
+                    None => {
+                        session.path().find(|&s| {
+                            matches!(s, "public" | "pg_temp")
+                                || heap
+                                    .lookup(
+                                        session.database,
+                                        &format!(".{s}"),
+                                        session.state.writer(),
+                                    )
+                                    .is_some()
+                        }) == Some("pg_temp")
+                    }
                 }
-            },
+            }
             Statement::Scan(Some(t), _)
             | Statement::Insert(t, ..)
             | Statement::Drop(t)

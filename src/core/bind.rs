@@ -246,6 +246,12 @@ impl Heap {
                 }
             }
             stmt @ Statement::Temporary(..) => return self.local(session, request, stmt),
+            Statement::Unlogged(..) if private => {
+                return Err(error(
+                    "42P16",
+                    "cannot create unlogged table in temporary schema",
+                ));
+            }
             Statement::Create(t, fields, seq, constraint) if private => {
                 if seq.is_some() || constraint == Some(sql::Constraint::Ascii) {
                     return Err(error(
