@@ -189,6 +189,7 @@ impl<W: Wal> Replica<W> {
     fn drive(&mut self, mut send: impl FnMut(Message)) -> io::Result<Option<Reply>> {
         loop {
             let was_active = self.node.core.activated;
+            let had_logical = self.node.core.logical_active;
             let had_index = self.node.core.index_active;
             let had_numeric = self.node.core.numeric_active;
             let had_namespace = self.node.core.namespace_active;
@@ -246,6 +247,7 @@ impl<W: Wal> Replica<W> {
                     .checkpoint(&self.node.core, &self.node.voter)?;
             }
             if !was_active && self.node.core.activated
+                || !had_logical && self.node.core.logical_active
                 || !had_index && self.node.core.index_active
                 || !had_catalog && self.node.core.catalog_active
                 || !had_numeric && self.node.core.numeric_active
@@ -580,6 +582,7 @@ impl Cluster {
         }
         replica.rollout.requested = reader.is_some();
         replica.rollout.index_requested = index_requested;
+        replica.rollout.logical_requested = format::logical_requested()?;
         replica.origin = index;
         let origin = core.applied;
         replica.node.core = core;
@@ -902,6 +905,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
             | b"VEDM"
             | b"VEDN"
             | b"VEDO"
+            | b"VEDP"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

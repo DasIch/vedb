@@ -1,94 +1,211 @@
-//! ADR 033 insert-only oracle for small, complete, uncompacted test histories.
-//! The fixture designates an ordinary committed read barrier out of band.
-//! No capture capability or new record type is implied by a read in production.
+//! Test decoder for a small retained, authoritative WAL prefix. Borrow fields
+//! from the log until commit. No replay of the heap or catalog is required.
 use super::*;
 use crate::voter::Voter;
 
+type Row = Vec<Option<Vec<u8>>>;
 #[derive(Debug, PartialEq)]
-pub(crate) struct Insert {
-    pub root: usize,
+pub(crate) struct Event {
+    pub db: u64,
+    pub root: u64,
     pub version: u64,
-    pub column: String,
-    pub value: i64,
+    pub descriptor: String,
+    pub old: Option<Row>,
+    pub new: Option<Row>,
 }
 
-// Rebuild catalog and marker history from the log alone. Read the appended
-// tuple directly from its record, never from a later image of the same page.
-pub(crate) fn inserts(
-    voter: &Voter,
-    activation: u64,
-    from: u64,
-) -> Result<Vec<Insert>, InvalidRedo> {
+const INVALID: &str = "invalid logical batch";
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8], InvalidRedo> {
+    let (data, rest) = input.split_at_checked(n).ok_or(INVALID)?;
+    *input = rest;
+    Ok(data)
+}
+
+fn emit(mut bytes: &[u8], output: &mut Vec<Event>) -> Result<(), InvalidRedo> {
+    let header = take(&mut bytes, 26)?;
+    let descriptor =
+        std::str::from_utf8(take(&mut bytes, header[25] as usize)?).map_err(|_| INVALID)?;
+    let width = tuple::fields(descriptor)?.len();
+    let [op @ (b'I' | b'U' | b'D'), n @ 1..=64] = *take(&mut bytes, 2)? else {
+        return Err(INVALID);
+    };
+    let mut row = || -> Result<Row, InvalidRedo> {
+        (0..width)
+            .map(|_| {
+                let n = u16::from_le_bytes(take(&mut bytes, 2)?.try_into().unwrap());
+                (n != u16::MAX)
+                    .then(|| take(&mut bytes, n as usize).map(<[u8]>::to_vec))
+                    .transpose()
+            })
+            .collect()
+    };
+    for _ in 0..n {
+        output.push(Event {
+            db: redo::word(&header[1..]),
+            root: redo::word(&header[9..]),
+            version: redo::word(&header[17..]),
+            descriptor: descriptor.to_owned(),
+            old: (op != b'I').then(&mut row).transpose()?,
+            new: (op != b'D').then(&mut row).transpose()?,
+        });
+    }
+    if !bytes.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+pub(crate) fn events(voter: &Voter, from: u64) -> Result<Vec<Event>, InvalidRedo> {
     let (end, log) = voter.persisted_log();
     let prefix = &log[..end];
-    if from < activation {
+    let start = prefix
+        .iter()
+        .position(|e| e.data.as_ref() == redo::ACTIVATE_LOGICAL)
+        .ok_or("missing committed barrier")?;
+    if from < prefix[start].index {
         return Err("before activation");
     }
-    if !prefix
-        .iter()
-        .any(|e| e.index == activation && e.context.as_ref() == b"read" && e.data.is_empty())
-    {
-        return Err("missing committed barrier");
-    }
-    let mut core = Core::default();
-    let mut pending = BTreeMap::<u64, Vec<(u64, Insert)>>::new();
+    let mut pending = BTreeMap::<u64, Vec<(u64, &[u8])>>::new();
     let mut output = vec![];
-    for entry in prefix {
+    for entry in &prefix[start + 1..] {
         let at = entry.index;
-        core.apply_committed(at, &entry.data)?;
-        if at <= activation {
-            if at == activation && core.open_count() != 0 {
-                return Err("writer spans activation");
+        let envelope = redo::split(&entry.data)?;
+        match redo::decode_inner(envelope.inner)? {
+            Command::Mark(id, cut) if cut != 0 => {
+                if let Some(changes) = pending.get_mut(&id) {
+                    changes.retain(|(lsn, _)| *lsn < cut);
+                }
             }
-            continue;
-        }
-        let heap = core.heap.lock().unwrap();
-        let (db, page, writer) = match redo::decode(&entry.data)? {
-            Command::Noop | Command::Mark(..) => continue,
-            Command::Image(db, _, bytes, writer) => {
-                (db, bytes.try_into().map_err(|_| "invalid page")?, writer)
-            }
-            // An autocommit insert can reuse a discarded home.
-            Command::Update(db, dest, page, None, _) if dest.reinsert => (db, page, None),
             Command::Outcome(id, commit) => {
                 let rows = pending.remove(&id).unwrap_or_default();
                 if commit && at >= from {
-                    for (segment, row) in rows {
-                        if heap.markers.owner(segment) == Some(id) {
-                            output.push(row);
-                        }
+                    for (_, input) in rows {
+                        emit(input, &mut output)?;
                     }
                 }
-                continue;
             }
-            _ => return Err("expected insert-only history"),
-        };
-        if db != DatabaseId::default() {
-            return Err("expected default database");
-        }
-        let last = count(page).checked_sub(1).ok_or("unexpected create")?;
-        let binding = heap
-            .lookup(db, name(page, 10)?, writer)
-            .ok_or("expected legacy table")?;
-        let fields = tuple::fields(&binding.descriptor)?;
-        let row = tuple::decode(page, last, &fields, |_, _, _| Err("unexpected overflow"))?;
-        let [sql::Scalar::Integer(value)] = row.as_slice() else {
-            return Err("expected one integer");
-        };
-        let insert = Insert {
-            root: binding.relation.1,
-            version: binding.version,
-            column: fields[0].name.clone(),
-            value: *value,
-        };
-        if let Some(id) = writer {
-            pending
-                .entry(id)
-                .or_default()
-                .push((heap.markers.segment(id), insert));
-        } else if at >= from {
-            output.push(insert);
+            Command::Update(_, _, _, writer, _) | Command::Image(_, _, _, writer) => {
+                if let Some(input) = envelope.logical {
+                    if let Some(id) = writer {
+                        pending.entry(id).or_default().push((at, input));
+                    } else if at >= from {
+                        emit(input, &mut output)?;
+                    }
+                }
+            }
+            _ => (),
         }
     }
     Ok(output)
+}
+
+impl Core {
+    pub(crate) fn logical_overflow_bytes(&self) -> usize {
+        self.heap.lock().unwrap().overflow.bytes
+    }
+}
+
+#[test]
+fn logical_capture_rejects_mismatched_images_and_epochs() {
+    let mut c = Core::default();
+    let s = Session::default();
+    let sql = "insert into t values(1)";
+    let create = c.decide(&s, "create table t(v int)", 1).proposal.unwrap();
+    c.apply_committed(1, &create).unwrap();
+    let base = c.checkpoint(u64::MAX).unwrap();
+    let mut legacy = Core::restore(1, &base).unwrap();
+    legacy.apply_committed(2, &[]).unwrap();
+    let plain = legacy.decide(&s, sql, 3).proposal.unwrap();
+    c.apply_committed(2, redo::ACTIVATE_LOGICAL).unwrap();
+    let input = c.decide(&s, sql, 3).proposal.unwrap();
+    assert!(legacy.apply_committed(3, &input).is_err());
+    assert!(c.apply_committed(3, &plain).is_err());
+    assert!(c.apply_committed(3, redo::ACTIVATE_LOGICAL).is_err());
+    for i in 0..input.len() - plain.len() {
+        let mut damaged = input.clone();
+        damaged[i] ^= 1;
+        assert!(c.apply_committed(3, &damaged).is_err(), "{i}");
+        assert_eq!(c.applied, 2);
+    }
+    c.apply_committed(3, &input).unwrap();
+    let restored = Core::restore(3, &c.checkpoint(c.checkpoint_size()).unwrap()).unwrap();
+    assert!(restored.logical_active);
+    assert_eq!(
+        restored
+            .decide(&s, "select v from t", 4)
+            .reply
+            .unwrap()
+            .collect_rows(),
+        [1]
+    );
+}
+
+#[test]
+fn logical_capture_replays_checked_and_indexed_records_from_old_base() {
+    let mut c = Core::default();
+    let s = Session::default();
+    let q = "create table t(v int)";
+    let ddl = c.decide(&s, q, 1).proposal.unwrap();
+    c.apply_committed(1, &ddl).unwrap();
+    let image = c.checkpoint(u64::MAX).unwrap();
+    let mut replay = Core::restore(1, &image).unwrap();
+    for activation in [redo::ACTIVATE, redo::ACTIVATE_INDEX, redo::ACTIVATE_LOGICAL] {
+        c.apply_committed(c.applied + 1, activation).unwrap();
+        replay
+            .apply_committed(replay.applied + 1, activation)
+            .unwrap();
+    }
+    for q in ["insert into t values(3)", "update t set v=7"] {
+        let data = c.decide(&s, q, c.applied + 1).proposal.unwrap();
+        let data = redo::stamp(data, c.commit_floor(), 25, true);
+        assert!(redo::logical(&data));
+        c.apply_committed(c.applied + 1, &data).unwrap();
+        replay.apply_committed(replay.applied + 1, &data).unwrap();
+    }
+    let bytes = replay.checkpoint(replay.checkpoint_size()).unwrap();
+    assert_eq!(bytes, c.checkpoint(u64::MAX).unwrap());
+    let restored = Core::restore(replay.applied, &bytes).unwrap();
+    assert!(restored.logical_active && restored.activated && restored.index_active);
+    assert_eq!(
+        restored
+            .decide(&s, "select v from t", 7)
+            .reply
+            .unwrap()
+            .collect_rows(),
+        [7]
+    );
+}
+
+#[test]
+fn logical_capture_refuses_oversize_batch_before_proposing() {
+    let mut c = Core::default();
+    let s = Session::default();
+    c.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
+    let q = format!("insert into t values(1,'{}')", "x".repeat(9000));
+    for q in ["create table t(k int,v text)", &q, &q, &q] {
+        let data = c.decide(&s, q, c.applied + 1).proposal.unwrap();
+        c.apply_committed(c.applied + 1, &data).unwrap();
+    }
+    let decision = c.decide(&s, "update t set k=2", c.applied + 1);
+    assert!(decision.proposal.is_none());
+    assert_eq!(decision.reply.err().unwrap().code, "54000");
+    assert_eq!(
+        c.decide(&s, "select k from t", c.applied + 1)
+            .reply
+            .unwrap()
+            .collect_rows(),
+        [1, 1, 1]
+    );
+}
+
+#[test]
+fn logical_capture_rejects_unknown_versions_and_excess_input() {
+    // Refuse malformed headers even when only inspecting a WAL command.
+    assert!(redo::decode(&[7, 1, 0, 2]).is_err());
+    let mut excess = vec![7, 1, 192, 1];
+    excess.resize(4 + 48 * 1024, 0);
+    assert!(redo::decode(&excess).is_err());
+    assert!(redo::decode(&[7, 1, 0]).is_err());
+    assert!(redo::decode(&[7, 1]).is_err());
 }

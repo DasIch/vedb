@@ -1,7 +1,7 @@
 //! A request is local policy. Only application of the committed record
 //! changes the write format. The same executable supplies the PITR tools.
 use super::*;
-use crate::core::redo::{ACTIVATE, ACTIVATE_INDEX};
+use crate::core::redo::{ACTIVATE, ACTIVATE_INDEX, ACTIVATE_LOGICAL};
 use raft::eraftpb::MessageType;
 
 const CAPABILITY: u32 = 1000; // optional VED4 protobuf extension
@@ -11,6 +11,7 @@ const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
 const SAVEPOINT: u32 = 1015;
+const LOGICAL: u32 = 1021;
 const PARTITION: u32 = 1020;
 const ALTER: u32 = 1019;
 const OVERFLOW: u32 = 1018;
@@ -32,6 +33,8 @@ const PROTECTED: u64 = 3;
 pub(super) struct Rollout {
     pub(super) requested: bool,
     pub(super) index_requested: bool,
+    pub(super) logical_requested: bool,
+    logical_acks: [Option<(u64, u64, u64)>; 3],
     index_acks: [Option<(u64, u64, u64)>; 3],
     // One acknowledgment per physical slot, scoped to the complete member
     // identity, leader term and exact pre-activation prefix.
@@ -94,6 +97,14 @@ pub(in crate::database) fn index_requested() -> io::Result<bool> {
     Ok(false)
 }
 
+pub(in crate::database) fn logical_requested() -> io::Result<bool> {
+    if let Some(reader) = std::env::var_os("VEDB_ACTIVATE_LOGICAL_READER") {
+        check_reader(reader.as_ref())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn capability(msg: &Message, feature: u32) -> Option<u64> {
     match msg.get_unknown_fields().get(feature)?.varint.as_slice() {
         [value @ (READER | REQUEST | PROTECTED)] => Some(*value),
@@ -113,7 +124,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, PARTITION) == Some(PROTECTED) {
+    if capability(msg, LOGICAL) == Some(PROTECTED) {
+        b"VEDP"
+    } else if catalog_support(msg, PARTITION) == Some(PROTECTED) {
         b"VEDO"
     } else if catalog_support(msg, ALTER) == Some(PROTECTED) {
         b"VEDN"
@@ -302,6 +315,20 @@ impl<W: Wal> Replica<W> {
         } else {
             READER
         };
+        let logical = if self.node.core.logical_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| e.data.as_ref() == ACTIVATE_LOGICAL || crate::core::redo::logical(&e.data))
+        {
+            PROTECTED
+        } else if self.rollout.logical_requested {
+            REQUEST
+        } else {
+            READER
+        };
+        msg.mut_unknown_fields().remove(LOGICAL);
+        msg.mut_unknown_fields().add_varint(LOGICAL, logical);
         let index = if self.node.core.index_active
             || msg
                 .entries
@@ -556,6 +583,12 @@ impl<W: Wal> Replica<W> {
         }
         for (field, active, requested, acks) in [
             (
+                LOGICAL,
+                self.node.core.logical_active,
+                self.rollout.logical_requested,
+                &mut self.rollout.logical_acks,
+            ),
+            (
                 CAPABILITY,
                 self.node.core.activated,
                 self.rollout.requested,
@@ -597,6 +630,11 @@ impl<W: Wal> Replica<W> {
             (ACTIVATE, &self.rollout.acknowledgments)
         } else if self.rollout.index_requested && !node.core.index_active {
             (ACTIVATE_INDEX, &self.rollout.index_acks)
+        } else if self.rollout.logical_requested
+            && !node.core.logical_active
+            && node.core.open_count() == 0
+        {
+            (ACTIVATE_LOGICAL, &self.rollout.logical_acks)
         } else {
             return Ok(false);
         };

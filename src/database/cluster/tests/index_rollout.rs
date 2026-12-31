@@ -89,9 +89,28 @@ fn secondary_activation_discards_legacy_join_during_proposal() {
 
 #[test]
 fn secondary_standalone_reserves_activation_once() {
+    standalone_activation(
+        "VEDB_ACTIVATE_INDEX_READER",
+        crate::core::redo::ACTIVATE_INDEX,
+        "secondary index format",
+        |c| c.index_active,
+    );
+}
+
+#[test]
+fn logical_capture_standalone_reserves_activation_once() {
+    standalone_activation(
+        "VEDB_ACTIVATE_LOGICAL_READER",
+        crate::core::redo::ACTIVATE_LOGICAL,
+        "logical capture",
+        |c| c.logical_active,
+    );
+}
+
+fn standalone_activation(setting: &str, command: &[u8], name: &str, active: fn(&Core) -> bool) {
     use crate::database::Database;
     let tmp = tempfile::tempdir().unwrap();
-    if let Ok(case) = std::env::var("VEDB_TEST_INDEX_BUDGET") {
+    if let Ok(case) = std::env::var("VEDB_TEST_ACTIVATION_BUDGET") {
         let open = || Database::open(tmp.path());
         if case == "short" {
             let error = open().err().unwrap();
@@ -99,14 +118,14 @@ fn secondary_standalone_reserves_activation_once() {
         } else {
             for _ in 0..2 {
                 let db = open().unwrap();
-                assert!(db.node.lock().unwrap().core.index_active);
+                assert!(active(&db.node.lock().unwrap().core));
             }
         }
         return;
     }
     // Measure the initial campaign barrier on a fresh journal.
     let db = Database::open(tmp.path()).unwrap();
-    assert!(!db.node.lock().unwrap().core.index_active);
+    assert!(!active(&db.node.lock().unwrap().core));
     drop(db);
     let used = std::fs::read_dir(tmp.path())
         .unwrap()
@@ -114,7 +133,7 @@ fn secondary_standalone_reserves_activation_once() {
         .filter(|f| f.path().extension().is_some_and(|ext| ext == "wal"))
         .map(|f| f.metadata().unwrap().len())
         .sum::<u64>();
-    let exact = used + OVERHEAD + crate::core::redo::ACTIVATE_INDEX.len() as u64;
+    let exact = used + OVERHEAD + command.len() as u64;
     let exe = std::env::current_exe().unwrap();
     for (case, limit) in [("short", exact - 1), ("exact", exact)] {
         use std::time::{Duration, Instant};
@@ -125,8 +144,8 @@ fn secondary_standalone_reserves_activation_once() {
                 "--exact",
                 std::thread::current().name().unwrap(),
             ])
-            .env("VEDB_TEST_INDEX_BUDGET", case)
-            .env("VEDB_ACTIVATE_INDEX_READER", &exe)
+            .env("VEDB_TEST_ACTIVATION_BUDGET", case)
+            .env(setting, &exe)
             .env("VEDB_WAL_BYTES", limit.to_string())
             .stderr(stderr.reopen().unwrap())
             .stdout(std::process::Stdio::null())
@@ -148,8 +167,7 @@ fn secondary_standalone_reserves_activation_once() {
         let log = std::fs::read_to_string(stderr.path()).unwrap();
         assert!(status.success(), "{case}: {log}");
         assert_eq!(
-            log.matches("applied secondary index format at index 2")
-                .count(),
+            log.matches(&format!("applied {name} at index 2")).count(),
             2 * usize::from(case == "exact"), // initial application and replay
             "{log}"
         );
