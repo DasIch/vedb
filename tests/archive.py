@@ -331,7 +331,6 @@ def spanning_backup(outcome, history):
                 inspect("archive-backup", "3", "8388608", error="missing segment 1")
                 inspect("archive-backup", "2", "1", "8388608", error="precedes base")
                 inspect(*backup[:-1], "140000", error="staging budget")  # source image
-                inspect(*backup[:-1], "500000", error="segment exceeds staging budget")
                 wal = s3("GET", prefix + "3.wal")
                 s3("DELETE", prefix + "3.wal")
                 inspect(*backup, error="missing segment 3")
@@ -374,7 +373,9 @@ def spanning_backup(outcome, history):
                 manifest = s3("GET", prefix + "3.manifest")
                 peak = int(inspect(*backup).split("peak_staging_bytes=")[1])
                 assert len(image) < peak <= int(backup[-1])
-                inspect(*backup[:-1], str(peak - 1), error="staging budget")
+                # This single-segment replay peaks at the WAL read. Leave
+                # room for checkpoint growth but one byte too little for WAL.
+                inspect(*backup[:-1], str(peak - 1), error="segment exceeds staging budget")
                 inspect(*backup[:-1], str(peak))
                 assert s3("GET", prefix + "3.manifest") == manifest
                 execute(outcome)

@@ -136,82 +136,73 @@ impl Encoded {
             });
         }
         let mut bytes = vec![0; fields.len().div_ceil(8)];
-        // Spill the largest remaining field first. Break ties in column order.
+        // Measure the actual serialized fields, including variable-length
+        // prefixes. A reference replaces a length prefix plus its payload
+        // with the same prefix width and eleven reference bytes.
+        let mut encoded = vec![Vec::new(); fields.len()];
         let mut spill = vec![false; fields.len()];
+        let mut candidates = Vec::new();
         let mut size = bytes.len();
-        let mut candidates = vec![];
-        for (i, (f, v)) in fields.iter().zip(&row).enumerate() {
-            if carry.iter().any(|(col, _)| *col == i) {
-                size += 13;
-                continue;
-            }
-            if v == &Scalar::Null {
-                continue;
-            }
-            let n = match v {
-                Scalar::Text(s) => s.len(),
-                Scalar::Bytea(b) => b.len(),
-                _ if f.ty.size() < 0 => v.text().len(),
-                _ => f.ty.size() as usize,
-            };
-            size += usize::from(f.ty.size() < 0) * 2;
-            if matches!(f.ty, Type::Text | Type::Bytea) && n > overflow::INLINE {
-                spill[i] = true;
-                size += 11;
+        for (i, (field, v)) in fields.iter().zip(row).enumerate() {
+            let part = &mut encoded[i];
+            if let Some((_, reference)) = carry.iter().find(|(col, _)| *col == i) {
+                reference.write(part);
+            } else if v == Scalar::Null {
+                bytes[i / 8] |= 1 << (i % 8);
             } else {
-                size += n;
-                if matches!(f.ty, Type::Text | Type::Bytea) && n > 11 {
-                    candidates.push((std::cmp::Reverse(n), i));
+                let data = if field.ty == Type::Numeric {
+                    v.text().into_bytes()
+                } else {
+                    v.binary(field.ty)
+                };
+                if field.ty.size().is_negative() {
+                    let len = u16::try_from(data.len()).map_err(|_| overflow::limit())?;
+                    part.extend(len.to_le_bytes());
                 }
+                if matches!(field.ty, Type::Text | Type::Bytea) {
+                    if data.len() > overflow::INLINE {
+                        spill[i] = true;
+                        size += 13;
+                        *part = data;
+                        continue;
+                    }
+                    if let Some(savings) =
+                        std::num::NonZeroUsize::new(data.len().saturating_sub(11))
+                    {
+                        candidates.push((std::cmp::Reverse(savings), i));
+                    }
+                }
+                part.extend(data);
             }
+            size += part.len();
         }
+        // Choose by savings, breaking ties in column order. Assign redo
+        // ordinals only after selection, in tuple decoding order.
         candidates.sort_unstable();
-        for (std::cmp::Reverse(n), i) in candidates {
-            if size <= SIZE - slot(1) {
-                break;
-            }
-            size -= n - 11;
+        let mut candidates = candidates.into_iter();
+        while size > SIZE - slot(1) {
+            let (std::cmp::Reverse(savings), i) = candidates.next().ok_or(Diagnostic {
+                code: "54000",
+                message: "row exceeds inline page capacity",
+                position: 0,
+            })?;
+            size -= savings.get();
             spill[i] = true;
+            encoded[i].drain(..2);
         }
         let mut wide = carry.iter().map(|(_, r)| r.len as usize).sum::<usize>();
-        for (i, (field, v)) in fields.iter().zip(row).enumerate() {
-            if let Some((_, reference)) = carry.iter().find(|(col, _)| *col == i) {
-                reference.write(&mut bytes);
-                continue;
-            }
-            if v == Scalar::Null {
-                bytes[i / 8] |= 1 << (i % 8);
-                continue;
-            }
-            let data = if field.ty == Type::Numeric {
-                v.text().into_bytes()
-            } else {
-                v.binary(field.ty)
-            };
-            if spill[i] {
-                wide += data.len();
+        for (part, external) in encoded.into_iter().zip(spill) {
+            if external {
+                wide += part.len();
                 if wide > overflow::MAX_RECORD {
                     return Err(overflow::limit());
                 }
-                staged.push(data)?.write(&mut bytes);
-                continue;
+                staged.push(part)?.write(&mut bytes);
+            } else {
+                bytes.extend(part);
             }
-            let prefix = if field.ty.size() < 0 { 2 } else { 0 };
-            if bytes.len() + data.len() + prefix > SIZE - slot(1) {
-                return Err(Diagnostic {
-                    code: "54000",
-                    message: "row exceeds inline page capacity",
-                    position: 0,
-                });
-            }
-            if field.ty.size() < 0 {
-                bytes.extend((data.len() as u16).to_le_bytes());
-            }
-            bytes.extend(data);
         }
-        if bytes.len() > SIZE - slot(1) {
-            return Err(overflow::limit());
-        }
+        debug_assert_eq!(size, bytes.len());
         Ok(Self {
             key,
             bytes,

@@ -397,3 +397,361 @@ fn overflow_delete_and_sweep_before_drop_releases_payloads() {
         );
     }
 }
+
+#[test]
+fn first_row_overflow_failure_reports_the_storage_limit_without_a_partial_batch() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(a text,b text)").unwrap();
+    let previous = "x".repeat(8192);
+    step(
+        &mut c,
+        &mut s,
+        &format!("insert into t values('{previous}',null)"),
+    )
+    .unwrap();
+    let before = c.checkpoint(u64::MAX).unwrap();
+    let err = step(
+        &mut c,
+        &mut s,
+        &format!("update t set b='{}'", "b".repeat(4097)),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        (err.code, err.message),
+        ("54000", "overflow storage limit exceeded")
+    );
+    assert_eq!(c.checkpoint(u64::MAX).unwrap(), before);
+    step(
+        &mut c,
+        &mut s,
+        &format!("update t set b='{}'", "b".repeat(4096)),
+    )
+    .unwrap();
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 12288);
+    assert_eq!(
+        value(&mut restore(&c), &mut s, "select a from t"),
+        Text(previous)
+    );
+}
+
+#[test]
+fn exact_tuple_capacity_includes_carried_references_numeric_and_fixed_fields() {
+    for extra in [0, 1] {
+        let mut c = Core::default();
+        let mut s = Session::default();
+        step(
+            &mut c,
+            &mut s,
+            "create table t(k int,n numeric,a text,b text,c text)",
+        )
+        .unwrap();
+        // Bitmap, int4, numeric, reference and two variable-width prefixes
+        // occupy 1 + 4 + 6 + 13 + 4 = 28 of 3956 bytes.
+        let a = "a".repeat(3073);
+        let b = "b".repeat(2000);
+        let tail = "c".repeat(1928 + extra);
+        step(
+            &mut c,
+            &mut s,
+            &format!("insert into t values(1,1234,'{a}','{b}','{tail}')"),
+        )
+        .unwrap();
+        let bytes = 3073 + extra * 2000;
+        assert_eq!(c.heap.lock().unwrap().overflow.bytes, bytes);
+        step(&mut c, &mut s, "update t set k=2").unwrap();
+        assert_eq!(c.heap.lock().unwrap().overflow.written, bytes as u64);
+        assert_eq!(
+            value(&mut restore(&c), &mut s, "select c from t"),
+            Text(tail)
+        );
+    }
+}
+
+#[test]
+fn overflow_envelope_charges_every_payload_and_rejects_tiny_values() {
+    for (lengths, valid) in [
+        (vec![11], false),
+        (vec![12], true),
+        (vec![12288], true),
+        (vec![4096, 4096, 4096], true),
+        (vec![4096, 4096, 4097], false),
+        (vec![12289], false),
+    ] {
+        let mut frame = vec![6];
+        frame.extend(1u64.to_le_bytes());
+        frame.push(lengths.len() as u8);
+        for n in lengths {
+            frame.extend((n as u16).to_le_bytes());
+            frame.resize(frame.len() + n, 0);
+        }
+        frame.extend(b"tail");
+        if valid {
+            let (envelope, rest) = overflow::split(&frame).unwrap();
+            assert!(envelope.is_some());
+            assert_eq!(rest, b"tail");
+        } else {
+            assert!(overflow::split(&frame).is_err());
+        }
+    }
+    let mut batch = overflow::Staged::new(1);
+    for _ in 0..255 {
+        batch.push(vec![1; 12]).unwrap();
+    }
+    assert!(batch.push(vec![1; 12]).is_err());
+}
+
+#[test]
+fn overflow_checkpoint_checks_creation_order_position_and_owner_slots() {
+    fn encoded(keys: &[(u64, u8)], owners: &[(u64, u64)]) -> Vec<u8> {
+        let mut data = (keys.len() as u64).to_le_bytes().to_vec();
+        for &(generation, ordinal) in keys {
+            data.extend(generation.to_le_bytes());
+            data.push(ordinal);
+            data.extend(12u16.to_le_bytes());
+            data.extend([1; 12]);
+        }
+        data.extend((owners.len() as u64).to_le_bytes());
+        data.extend([0; 16]);
+        for &(page, slot) in owners {
+            data.extend(page.to_le_bytes());
+            data.extend(slot.to_le_bytes());
+        }
+        data
+    }
+    for (keys, owners, valid) in [
+        (vec![(1, 0), (1, 1), (2, 0)], vec![(0, 1), (1, 0)], true),
+        (vec![(3, 0)], vec![(0, 1)], false),
+        (vec![(1, 0), (1, 0)], vec![(0, 1)], false),
+        (vec![(2, 0), (1, 0)], vec![(0, 1)], false),
+        (vec![(1, 0)], vec![(0, 1), (0, 1)], false),
+    ] {
+        let data = encoded(&keys, &owners);
+        let mut input = data.as_slice();
+        let store = overflow::Store::read(&mut input, 2);
+        assert_eq!(store.is_ok(), valid);
+        if valid {
+            assert!(input.is_empty());
+            let mut out = vec![];
+            store.unwrap().write(&mut out);
+            assert_eq!(&out[4..], data);
+        }
+    }
+}
+
+#[test]
+fn overflow_preflight_checks_only_eligible_page_commands_and_slot_bounds() {
+    let mut heap = Heap::default();
+    let envelope = [6, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(
+        heap.check_overflow(1, &Command::Noop, overflow::split(&envelope).unwrap().0)
+            .is_err()
+    );
+    // The full page validator checks descriptors for legacy and empty
+    // pages. This preflight only decodes populated typed images.
+    for (count, ok) in [
+        (0x8000u16, true),
+        (1319, true),
+        (1320, false),
+        (0x8001, false),
+    ] {
+        let mut page = [0; SIZE];
+        page[8..10].copy_from_slice(&count.to_le_bytes());
+        let cmd = Command::Image(DatabaseId::default(), 0, &page, None);
+        assert_eq!(heap.check_overflow(1, &cmd, None).is_ok(), ok);
+    }
+}
+
+#[test]
+fn overflow_replay_rejects_missing_envelope_wrong_owner_and_oversized_carried_row() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k int,a text,b text)").unwrap();
+    for k in 1..=2 {
+        step(
+            &mut c,
+            &mut s,
+            &format!("insert into t values({k},'{}',null)", "x".repeat(8192)),
+        )
+        .unwrap();
+    }
+    let at = c.applied + 1;
+    let q = format!("update t set b='{}' where k=1", "z".repeat(4096));
+    let bytes = c.decide(&s, q.as_str(), at).proposal.unwrap();
+    let mut oversized = bytes.clone();
+    oversized[10..12].copy_from_slice(&4097u16.to_le_bytes());
+    // One home follows the page and the final two tuple bytes are b's length.
+    let end = oversized.len() - 10;
+    oversized[end - 2..end].copy_from_slice(&4097u16.to_le_bytes());
+    oversized.insert(12, b'z');
+    assert!(c.apply_committed(at, &oversized).is_err());
+    let carried = c
+        .decide(&s, "update t set k=3 where k=1", at)
+        .proposal
+        .unwrap();
+    let (_, unwrapped) = overflow::split(&carried).unwrap();
+    assert!(c.apply_committed(at, unwrapped).is_err());
+    let mut wrong = carried.clone();
+    let end = wrong.len();
+    wrong[end - 2..].copy_from_slice(&1u16.to_le_bytes());
+    assert!(c.apply_committed(at, &wrong).is_err());
+    c.apply_committed(at, &bytes).unwrap();
+    assert_eq!(
+        value(&mut c, &mut s, "select b from t where k=1"),
+        Text("z".repeat(4096))
+    );
+}
+
+#[test]
+fn overflow_sweep_observes_committed_and_aborted_insert_owners() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(v text)").unwrap();
+    step(&mut c, &mut s, "create table helper(k int)").unwrap();
+    step(&mut c, &mut s, "insert into helper values(1)").unwrap();
+    for (outcome, v) in [("commit", "a"), ("rollback", "b")] {
+        step(&mut c, &mut s, "begin").unwrap();
+        step(
+            &mut c,
+            &mut s,
+            &format!("insert into t values('{}')", v.repeat(5000)),
+        )
+        .unwrap();
+        step(&mut c, &mut s, outcome).unwrap();
+    }
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 10000);
+    step(&mut c, &mut s, "update helper set k=2").unwrap();
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 5000);
+    assert_eq!(
+        value(&mut restore(&c), &mut s, "select v from t"),
+        Text("a".repeat(5000))
+    );
+}
+
+#[test]
+fn overflow_checkpoint_preserves_sweep_cursor_across_noop() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(v text)").unwrap();
+    let q = format!("insert into t values('{}')", "a".repeat(3073));
+    for _ in 0..129 {
+        step(&mut c, &mut s, &q).unwrap();
+    }
+    // Full sweeps wrap through slot 0. With 129 owners the window
+    // starts at slot 1 and stops just past slot 128.
+    let cursor = |c: &Core| {
+        let image = c.checkpoint(u64::MAX).unwrap();
+        let at = 12 + 129 * (11 + 3073) + 8;
+        (redo::word(&image[at..]), redo::word(&image[at + 8..]))
+    };
+    assert_eq!(cursor(&c), (0, 129));
+    c.apply_committed(c.applied + 1, &[]).unwrap();
+    assert_eq!(cursor(&c), (0, 129));
+}
+
+#[test]
+fn overflow_restore_rejects_a_well_formed_payload_exceeding_row_budget() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(a text,b text)").unwrap();
+    step(
+        &mut c,
+        &mut s,
+        &format!(
+            "insert into t values('{}','{}')",
+            "a".repeat(8192),
+            "b".repeat(4096)
+        ),
+    )
+    .unwrap();
+    let mut image = c.checkpoint(u64::MAX).unwrap();
+    // Increase both copies of the final field length and supply its extra
+    // byte. The two references are individually valid, together one over.
+    let end = image.len();
+    let length = 12 + 11 + 8192 + 9;
+    for offset in [length, end - 2] {
+        image[offset..offset + 2].copy_from_slice(&4097u16.to_le_bytes());
+    }
+    image.insert(length + 2, b'b');
+    assert!(Core::restore(c.applied, &image).is_err());
+}
+
+#[test]
+fn overflow_threshold_and_spill_savings_use_binary_lengths() {
+    for (a, b, tail, expected) in [
+        (3072, 0, 0, 0),
+        (3073, 0, 0, 3073),
+        // Replacing a saves 2489 bytes. A second spill is needed
+        // precisely when 1 + 6 + 11 + b + tail exceeds 3956.
+        (2500, 2000, 1938, 2500),
+        (2500, 2000, 1939, 4500),
+    ] {
+        let mut c = Core::default();
+        let mut s = Session::default();
+        step(&mut c, &mut s, "create table t(a bytea,b text,c text)").unwrap();
+        let q = format!(
+            "insert into t values('{}','{}','{}')",
+            "a".repeat(a),
+            "b".repeat(b),
+            "c".repeat(tail)
+        );
+        step(&mut c, &mut s, &q).unwrap();
+        assert_eq!(c.heap.lock().unwrap().overflow.bytes, expected);
+        assert_eq!(
+            value(&mut c, &mut s, "select a from t"),
+            Bytea(vec![b'a'; a])
+        );
+    }
+}
+
+#[test]
+fn overflow_append_skips_retired_references_in_existing_slots() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k int,v text)").unwrap();
+    step(
+        &mut c,
+        &mut s,
+        &format!("insert into t values(1,'{}')", "a".repeat(5000)),
+    )
+    .unwrap();
+    step(&mut c, &mut s, "update t set v='small'").unwrap();
+    step(&mut c, &mut s, "update t set k=2").unwrap();
+    assert_eq!(c.heap.lock().unwrap().overflow.bytes, 0);
+    // The full page image still contains the original slot, whose payload
+    // has already been reclaimed. Only the appended slot needs validation.
+    step(&mut c, &mut s, "insert into t values(3,'new')").unwrap();
+    assert_eq!(
+        c.heap.lock().unwrap().tables.values().next().unwrap().len(),
+        1
+    );
+    let mut c = restore(&c);
+    assert_eq!(
+        value(&mut c, &mut s, "select v from t where k=2"),
+        Text("small".into())
+    );
+    assert_eq!(
+        value(&mut c, &mut s, "select v from t where k=3"),
+        Text("new".into())
+    );
+}
+
+#[test]
+fn overflow_checkpoint_admits_exactly_eight_mib() {
+    // Same sequence of payloads in both images, except the last length.
+    let mut image = 1024u64.to_le_bytes().to_vec();
+    for generation in 1..=1024u64 {
+        image.extend(generation.to_le_bytes());
+        image.push(0);
+        image.extend(8192u16.to_le_bytes());
+        image.resize(image.len() + 8192, 0);
+    }
+    let last = image.len() - 8194;
+    image.extend([0; 24]);
+    let exact = overflow::Store::read(&mut image.as_slice(), 1024).unwrap();
+    assert_eq!(exact.bytes, 8 * 1024 * 1024);
+    image[last..last + 2].copy_from_slice(&8193u16.to_le_bytes());
+    image.push(0);
+    assert!(overflow::Store::read(&mut image.as_slice(), 1024).is_err());
+}

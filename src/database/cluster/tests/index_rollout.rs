@@ -342,6 +342,12 @@ fn collation_activation_discards_legacy_join() {
     );
 }
 
+#[test]
+fn overflow_activation_discards_legacy_join() {
+    let sql = format!("insert into old values('{}')", "x".repeat(5000));
+    check_join_fence(&sql, 1018, b"VEDM");
+}
+
 fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     let mut sim = Sim::new();
     assert_eq!(sim.elect(), 0);
@@ -385,6 +391,7 @@ fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     assert_eq!(leader.node.core.unique_active, feature == 1014);
     assert_eq!(leader.node.core.savepoint_active, feature == 1015);
     assert_eq!(leader.node.core.collation_active, feature == 1016);
+    assert_eq!(leader.node.core.overflow_active, feature == 1018);
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());
