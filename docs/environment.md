@@ -130,6 +130,26 @@ estimate the cost of the WAL recycling simulation. Tests can overlap,
 so subtracting elapsed times only estimates the critical path. These
 filters apply to the benchmark alone. Keep the full suite in CI.
 
+### Mutation build reuse
+
+Mutation shards restore the CI `test` job's Rust dependency cache read-only.
+The two jobs use the same debug profile. PRs without changes under
+`src/*.rs` skip the download and still run candidate discovery. A cache
+miss only affects build time.
+
+The cache action disables incremental compilation. The mutation command
+enables it again for the lifetime of the shard so successive mutants can
+reuse local compiler state. To isolate that effect, run the following
+comparison with the worktree tools on PATH.
+
+```sh
+PATH="$PWD/.venv/bin:$PATH" ./scripts/benchmark-build --build-only --repeat 5 --profile no-incremental --profile ci
+```
+
+At `1d07e94` on Apple Silicon with Rust 1.101.0, median warm rebuild time
+fell from 6.35 to 2.20 seconds. Cold builds took 50.08 and 50.86 seconds
+respectively. This measures a test probe edit, excluding test execution.
+
 ### Observed local costs
 
 A single trial on Apple Silicon at `cc94f50` with Rust 1.101.0, seed
@@ -145,6 +165,4 @@ Separate build-only trials with the same compiler and seed took
 62.00 seconds cold and 4.20 seconds after an edit with the CI profile
 and Rust's `ld64.lld` at `cc94f50`. The lean profile with the default
 linker at `ef5159f` (identical Rust sources and dependencies) took
-51.86 and 2.76 seconds. Background load varied between trials. Keep
-the current defaults until repeated comparisons isolate the effect of
-each change.
+51.86 and 2.76 seconds. Background load varied between those trials.
