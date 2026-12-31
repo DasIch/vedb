@@ -133,8 +133,8 @@ filters apply to the benchmark alone. Keep the full suite in CI.
 ### Mutation build reuse
 
 Mutation shards restore the CI `test` job's Rust dependency cache read-only.
-The two jobs use the same debug profile. PRs without changes under
-`src/*.rs` skip the download and still run candidate discovery. A cache
+The two jobs use the same debug profile. Jobs without an assigned
+[mutation shard](testing.md#ci-and-replay) skip the download after discovery. A cache
 miss only affects build time.
 
 The cache action disables incremental compilation. The mutation command

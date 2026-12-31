@@ -97,6 +97,46 @@ proc.wait()
         self.assertEqual(mutations.sample(names, 2), names[1:])
         self.assertCountEqual(mutations.sample(names, 6), names)
 
+    def test_matrix_assigns_each_active_shard_once(self):
+        for count, active in [(0, 0), (1, 1), (8, 1), (9, 2), (31, 4), (56, 7), (57, 8), (347, 8)]:
+            plan = [mutations.plan_shard(count, i, 8) for i in range(8)]
+            self.assertEqual([s for s in plan if s], [f"{i}/{active}" for i in range(active)])
+            if active < 8:
+                self.assertIsNone(plan[0])
+        with self.assertRaises(ValueError):
+            mutations.plan_shard(10, 8, 8)
+
+    @unittest.skipUnless(shutil.which("cargo-mutants"), "run by the mutation workflow")
+    def test_planned_shards_partition_real_candidates_before_cache_restore(self):
+        self.write("Cargo.toml", '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n')
+        self.write("src/main.rs", "fn main() {}\n")
+        self.write("tests/startup.rs", "#[test] fn starts() {}\n")
+        self.invoke("cargo", "generate-lockfile", "--offline")
+        shutil.copytree(ROOT / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        self.write("src/lib.rs", "".join(f"pub fn a{i}() -> bool {{ true }}\n" for i in range(17)))
+        self.commit("17 candidates")
+        output = self.root / "outputs"
+        self.env.update(CI="true", GITHUB_ACTIONS="true", GITHUB_OUTPUT=str(output),
+                        VEDB_MUTATION_BASE=self.base, CARGO_HOME=str(self.root / "empty"),
+                        CARGO_NET_OFFLINE="true")
+        runner = "./scripts/mutations"
+        def inventory(shard):
+            lines = self.invoke(runner, "--list", VEDB_MUTATION_SHARD=shard).splitlines()
+            return [line for line in lines if line.startswith("src/")]
+        all_names = inventory("")
+        self.assertEqual(len(all_names), 17)
+        selected = []
+        for index in range(4):
+            self.invoke(runner, "--plan-shard", str(index), "4")
+            shard = output.read_text().splitlines()[-1].removeprefix("shard=")
+            if shard == "idle":
+                report = json.loads((self.root / "mutants.out/report.json").read_text())
+                self.assertEqual((report["total"], report["selected"]), (17, []))
+            else:
+                selected.extend(inventory(shard))
+        self.assertEqual(selected, all_names)
+        self.invoke(runner, "--plan-shard", "0", "4", VEDB_MUTATION_SHARD="1/2", ok=False)
+
     def test_archived_faults(self):
         evidence = json.loads((ROOT / "tests/mutations-252.json").read_text())
         self.assertEqual(len(set(evidence["survivors"])), 50)

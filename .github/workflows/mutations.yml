@@ -31,7 +31,6 @@ jobs:
       HEGEL_SEED: ${{ github.run_id }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       VEDB_MUTATION_FILE: ${{ inputs.file }}
-      VEDB_MUTATION_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,19 +38,9 @@ jobs:
           persist-credentials: false
       - name: Resolve the tested merge parent
         if: github.event_name == 'pull_request'
-        id: scope
         run: |
           base=$(./scripts/pr-base "$PR_HEAD")
           echo "VEDB_MUTATION_BASE=$base" >> "$GITHUB_ENV"
-          if git diff --quiet "$base" -- 'src/*.rs'; then
-            echo "no_rust=true" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.scope.outputs.no_rust != 'true'
-        with:
-          # Reuse dependencies built by the test job. Only that job writes this cache.
-          shared-key: test
-          save-if: 'false'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
@@ -63,11 +52,26 @@ jobs:
         run: |
           files=(sequence snapshot scan)
           echo "VEDB_MUTATION_FILE=src/core/${files[$(( $(date -u +%s) / 86400 % 3 ))]}.rs" >> "$GITHUB_ENV"
+      - name: Assign candidates before restoring dependencies
+        id: plan
+        run: ./scripts/mutations --plan-shard ${{ matrix.shard }} ${{ strategy.job-total }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.plan.outputs.shard != 'idle'
+        with:
+          shared-key: test
+          save-if: 'false'
       - name: Run mutations
+        if: steps.plan.outputs.shard != 'idle'
+        env:
+          VEDB_MUTATION_SHARD: ${{ steps.plan.outputs.shard }}
         # rust-cache disables incremental compilation. Reuse local compiler
         # state across edits within this shard, including on a cache miss.
-        run: CARGO_INCREMENTAL=1 ./scripts/mutations
+        run: |
+          test -n "$VEDB_MUTATION_SHARD"
+          CARGO_INCREMENTAL=1 ./scripts/mutations
       - name: Report mutation results
+        env:
+          VEDB_MUTATION_SHARD: ${{ steps.plan.outputs.shard }}
         if: always()
         run: |
           {
