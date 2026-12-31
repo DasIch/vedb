@@ -128,10 +128,11 @@ impl Query {
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
             Statement::Update(..) => (Kind::Update, None),
-            Statement::Insert(..) => (Kind::Insert, None),
+            Statement::Insert(..) | Statement::CopyFromTemp(..) => (Kind::Insert, None),
             Statement::Database(..) | Statement::Collation(..) => (Kind::AutocommitDdl, None),
             Statement::Schema(_)
             | Statement::Access(..)
+            | Statement::Temporary(..)
             | Statement::Create(..)
             | Statement::Alter(..)
             | Statement::Rename(..)
@@ -201,6 +202,7 @@ impl Query {
             matches!(
                 s.statement,
                 Statement::Insert(..)
+                    | Statement::CopyFromTemp(..)
                     | Statement::Join(_)
                     | Statement::Update(..)
                     | Statement::Scan(Some(_), _)
@@ -222,6 +224,22 @@ impl Query {
     /// Resume under the same row locks and transaction. If a batch opens
     /// an implicit transaction the caller must finish it before replying.
     pub fn update_batch(mut self, previous: ResultSet) -> Self {
+        // A copy probe starts at zero. Every continuation after that must
+        // advance by one source row and leave another row in the table.
+        #[cfg(test)]
+        if let Some(offset) = self.update_count
+            && matches!(
+                parse(&self.sql).unwrap().statement,
+                Statement::CopyFromTemp(..)
+            )
+        {
+            assert!(previous.copy_more, "copy continued after the final row");
+            assert_eq!(previous.update_count, offset + 1, "copy did not advance");
+            assert!(
+                previous.update_count < 4096,
+                "copy exceeds temporary row limit"
+            );
+        }
         self.update_count = Some(previous.update_count);
         self.recheck(previous)
     }

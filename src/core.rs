@@ -15,6 +15,7 @@ mod namespace;
 use access::{Edit, Usage};
 mod checkpoint;
 mod overflow;
+mod temp;
 mod tuple;
 mod unique;
 mod update;
@@ -489,13 +490,15 @@ impl Heap {
                     lease: current.lease.clone(),
                     search_path: current.search_path.clone(),
                     values: current.values.clone(),
+                    temp: current.temp.clone(),
                     ..*current
                 },
                 reply: Err(error),
                 proposal: None,
             };
         }
-        if current.snapshot.as_ref().is_some_and(|s| s.expired(core))
+        if current.temp.expired(core, current.admission)
+            || current.snapshot.as_ref().is_some_and(|s| s.expired(core))
             || self.namespaces.expired(current.database)
             || current
                 .state
@@ -514,6 +517,7 @@ impl Heap {
                     pending_path: None,
 
                     values: current.values.clone(),
+                    temp: current.temp.expired_state(),
                     ..*current
                 },
                 reply: Err(Diagnostic {
@@ -542,6 +546,7 @@ impl Heap {
                 search_path: current.search_path.clone(),
                 pending_path: current.pending_path.clone(),
                 values: current.values.clone(),
+                temp: current.temp.clone(),
                 ..*current
             };
             session.fail();

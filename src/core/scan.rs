@@ -3,7 +3,7 @@ pub(crate) enum Rows {
     Empty,
     Metadata(std::vec::IntoIter<sql::Row>),
     View(
-        sql::View,
+        Option<sql::View>,
         Box<sql::typed::Plan>,
         std::vec::IntoIter<sql::Row>,
     ),

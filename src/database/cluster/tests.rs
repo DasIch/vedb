@@ -2025,3 +2025,107 @@ fn numeric_capability_is_separate_from_typed_tables() {
         [1]
     );
 }
+
+#[test]
+fn temporary_copy_survives_leader_loss_only_after_commit() {
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut owner = Session::default();
+        for sql in [
+            "create table published(k int primary key)",
+            "create temp table staging(k int)",
+            "insert into staging values(7)",
+            "begin",
+            "insert into published select * from staging",
+        ] {
+            sim.sql(leader, &mut owner, sql);
+        }
+        assert_eq!(sim.sql(leader, &mut owner, "select k from published"), [7]);
+        let mut replica = Session::replica();
+        for sql in [
+            "create temp table private(k int)",
+            "insert into published select * from staging",
+        ] {
+            assert_eq!(
+                sim.try_sql((leader + 1) % 3, &mut replica, sql)
+                    .unwrap_err()
+                    .code,
+                "25006"
+            );
+        }
+        if commit {
+            sim.sql(leader, &mut owner, "commit");
+        }
+        sim.crash(leader);
+        let successor = sim.elect();
+        let mut fresh = Session::default();
+        assert_eq!(
+            sim.sql(successor, &mut fresh, "select k from published"),
+            if commit { vec![7] } else { vec![] }
+        );
+        assert_eq!(
+            sim.try_sql(successor, &mut fresh, "select k from staging")
+                .unwrap_err()
+                .code,
+            "42P01"
+        );
+    }
+}
+
+#[test]
+fn asynchronous_temporary_copy_respects_transaction_ownership() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let cluster = Cluster {
+        _archive: None,
+        gate: Arc::default(),
+        events: Some(Arc::new(tx)),
+        address: "127.0.0.1:0".parse().unwrap(),
+        workers: vec![],
+    };
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    let mut run = |sql: &str, expected: &[&str]| {
+        let mut future = std::pin::pin!(cluster.execute_async(&mut session, sql));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for command in expected {
+            assert!(future.as_mut().poll(&mut cx).is_pending(), "{sql}");
+            let Event::Query(mut state, query, client) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(query.text(), *command);
+            let reply = sim.execute(leader, &mut state, query);
+            assert!(
+                client
+                    .reply
+                    .send(Ok(Decision {
+                        session: state,
+                        reply,
+                        proposal: None
+                    }))
+                    .is_ok()
+            );
+        }
+        let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) else {
+            panic!("extra command for {sql}")
+        };
+        result.unwrap()
+    };
+    let copy = "insert into published select * from staging";
+    for sql in [
+        "create table published(k int primary key)",
+        "create temp table staging(k int)",
+        "insert into staging values(7)",
+        "insert into staging values(8)",
+        "begin",
+    ] {
+        run(sql, &[sql]);
+    }
+    assert_eq!(run(copy, &[copy, copy]).tag, "INSERT 0 2");
+    run("rollback", &["rollback"]);
+    let scan = "select k from published order by k";
+    assert!(run(scan, &[scan]).collect_rows().is_empty());
+    assert_eq!(run(copy, &[copy, copy, "COMMIT"]).tag, "INSERT 0 2");
+    assert_eq!(run(scan, &[scan]).collect_rows(), [7, 8]);
+}

@@ -9,6 +9,10 @@ The arrows describe relationships, not execution order.
 classDiagram
     Session --> "1" Database : connects to
     Session --> "0..1" Transaction : has open
+    Session --> "0..*" TemporaryTable : owns privately
+    TemporaryTable --> ForegroundMemoryPool : reserves image storage from
+    Savepoint --> TemporaryTable : preserves local state of
+    TemporaryTable --> Relation : supplies rows for permanent inserts into
     Session --> Portal : binds
     Portal --> PreparedStatement : executes
     Portal --> ForegroundMemoryPool : reserves workspace from
@@ -80,9 +84,10 @@ classDiagram
 
 | Term | Meaning in VEDB |
 | --- | --- |
+| Temporary table | A session-private, in-memory table whose definition and rows roll back with SQL. Its ON COMMIT action preserves rows, deletes rows or drops the table. Permanent copies use the transaction’s ordinary writer. |
 | Session | SQL state for one connection, including the selected database, role, settings and transaction state. |
 | Database | Named SQL namespace selected at connection time. Several databases can share one replicated log. |
-| Foreground memory pool | Shared byte credits for SQL requests and workspaces on both listeners of a server process. A suspended portal retains its workspace credits. |
+| Foreground memory pool | Shared byte credits for temporary table images, SQL requests and workspaces on both listeners of a server process. A suspended portal retains its workspace credits. |
 | Spill disk pool | Shared byte credits for temporary sort and grouped count runs across both listeners of one server process. Each run holds its reservation until its file closes. |
 | Node memory budget | Optional limit used at startup to cap the foreground memory pool after reserving capacity for the engine, checkpoint staging, recovery and headroom. |
 | Prepared statement | SQL saved for reuse within a connection. |

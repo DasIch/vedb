@@ -7,6 +7,8 @@ pub struct ResultSet {
     pub(crate) row_mode: Option<super::Mode>,
     pub(crate) unique_keys: Vec<(usize, i64)>,
     pub(crate) update_count: usize,
+    pub(crate) temp_credit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(crate) copy_more: bool,
     pub(crate) candidates: super::Candidates,
     pub fields: Vec<Field>,
     /// Empty for unordered output. Keys refer to zero-based output slots.
@@ -27,6 +29,8 @@ impl ResultSet {
             unique_keys: vec![],
             candidates: Default::default(),
             update_count: 0,
+            temp_credit: None,
+            copy_more: false,
             fields: vec![],
             ordering: vec![],
             ordered: None,
@@ -46,7 +50,7 @@ impl ResultSet {
     }
 
     pub fn has_update_candidates(&self) -> bool {
-        !self.candidates.as_slice().is_empty()
+        self.copy_more || !self.candidates.as_slice().is_empty()
     }
 
     pub fn row_mode(&self) -> super::Mode {
@@ -117,7 +121,7 @@ impl ResultSet {
         &mut self,
         snapshot: impl FnOnce(super::View) -> Result<Vec<Row>, Diagnostic>,
     ) -> Result<(), Diagnostic> {
-        if let crate::core::Rows::View(view, _, rows) = &mut self.rows {
+        if let crate::core::Rows::View(Some(view), _, rows) = &mut self.rows {
             *rows = snapshot(*view)?.into_iter();
         }
         Ok(())

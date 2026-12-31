@@ -11,6 +11,7 @@ may fail before they run your first query.
 | --- | --- | --- |
 | Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields, filter rows and count by group | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py), [grouped counts](../tests/diff_group.py) |
+| [Temporary tables](#temporary-tables) | Private names, transactional rows, ON COMMIT actions and permanent copies | [Two sessions on PG18](../tests/diff_temp.py) |
 | Ordering | Sort by nullable columns and limit the result | [Ordering and portals](../tests/diff_order.py) |
 | Sequences | Noncycling sequences, cached allocation and integer identity defaults | [PG18 comparison](../tests/diff_sequences.py) |
 | Joins | Two heap inputs with one column equality and optional WHERE | [Both input orders](../tests/diff_joins.py) |
@@ -660,6 +661,45 @@ same-type join keys, and no WHERE or grouping. The planner charges one
 unit per estimated scalar copied into the sort and compares sorting that
 outer input with sorting the wider joined rows. LIMIT still counts joined
 rows. Other plans sort the result when ordering is required.
+
+## Temporary tables
+
+On the primary, use a temporary table for rows only your connection needs.
+
+```sql
+CREATE TABLE published (k integer PRIMARY KEY);
+BEGIN;
+CREATE TEMP TABLE staging (k integer) ON COMMIT DROP;
+INSERT INTO staging VALUES (1);
+INSERT INTO published SELECT * FROM staging;
+COMMIT;
+```
+
+By default, temporary tables shadow permanent tables for unqualified
+references. Listing `pg_temp` explicitly in `search_path` sets its priority.
+A plain CREATE TABLE makes a temporary table when `pg_temp` is the first
+existing schema in that path or when the table name uses that qualifier.
+Use `pg_temp.staging` for the private table and `public.staging` for a
+permanent table in public. Both the definition and the data participate
+in savepoint rollback. `ON COMMIT PRESERVE ROWS` is the default.
+`ON COMMIT DELETE ROWS` empties the table and `ON COMMIT DROP` removes
+it. Outside an explicit transaction, these actions take effect at the
+implicit commit, including the commit of CREATE itself.
+
+Each session can have 16 temporary tables. Each table image holds up to
+4096 rows and 256 KiB of scalar slots and variable data. Savepoints can
+retain older images. Each image and frozen scan reserves 1 MiB from the
+shared foreground pool before copying rows. If the pool cannot grant that
+reservation, the statement fails with `53300`. Release old savepoints or
+end the transaction to free retained history. A disconnect or restart
+discards the private data.
+Only committed copies into permanent tables survive a leadership change.
+
+Use single-table SELECT, INSERT VALUES, UPDATE, DELETE and DROP TABLE.
+A permanent destination can use an optional column list. The copy source
+must be `SELECT * FROM` one temporary table. Joins, ALTER TABLE, identity,
+collated keys and grants on temporary tables are unsupported. Temporary
+tables do not appear in the shared catalog.
 
 ## SQL schemas and search paths
 

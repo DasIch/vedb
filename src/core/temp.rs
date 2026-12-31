@@ -1,0 +1,435 @@
+//! Private tables have no page files, catalog records or redo. The proposed
+//! session holds the next image until the permanent decision is accepted.
+//! Savepoints retain the same immutable images as the statement planner.
+use super::*;
+use sql::{Constraint, OnCommit, Row, Scalar, typed::BindContext};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const IMAGE: u32 = 1024 * 1024;
+type Tables = Arc<BTreeMap<String, Arc<Table>>>;
+
+#[derive(Default, Clone)]
+pub(super) struct Storage {
+    pool: Option<Arc<Semaphore>>,
+    embedded: std::sync::Weak<Semaphore>,
+    pub(super) heap: std::sync::Weak<Mutex<Heap>>,
+    epoch: Option<(u64, u64)>,
+    committed: Tables,
+    current: Tables,
+    generation: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Table {
+    _credit: Arc<OwnedSemaphorePermit>,
+    pub fields: Vec<sql::Field>,
+    pub rows: Vec<Row>,
+    constraint: Option<Constraint>,
+    action: OnCommit,
+    generation: usize,
+}
+
+fn error(code: &'static str, message: &'static str) -> Diagnostic {
+    Diagnostic {
+        code,
+        message,
+        position: 1,
+    }
+}
+
+fn name(raw: &str) -> Option<String> {
+    let (schema, table) = sql::relation_parts(raw);
+    schema
+        .is_none_or(|s| s.eq_ignore_ascii_case("pg_temp"))
+        .then(|| table.to_ascii_lowercase())
+}
+
+impl Storage {
+    pub(super) fn rewind(&mut self, snapshot: &Self) {
+        // Keep relation generations unique across rollback and re-creation.
+        self.current = snapshot.current.clone();
+    }
+
+    pub(super) fn expired(&self, core: &Core, epoch: Option<(u64, u64)>) -> bool {
+        self.generation != 0
+            && (!self.heap.ptr_eq(&Arc::downgrade(&core.heap)) || self.epoch != epoch)
+    }
+
+    pub(super) fn source(&self, raw: &str) -> Result<&Table, Diagnostic> {
+        name(raw)
+            .and_then(|n| self.current.get(&n))
+            .map(AsRef::as_ref)
+            .ok_or_else(|| error("42P01", "unknown temporary table"))
+    }
+
+    pub(super) fn has(&self, raw: &str) -> bool {
+        !self.current.is_empty() && self.source(raw).is_ok()
+    }
+
+    pub(super) fn expired_state(&self) -> Box<Self> {
+        Box::new(Self {
+            pool: self.pool.clone(),
+            // The node attaches its own embedded pool on every request.
+            ..Self::default()
+        })
+    }
+
+    fn reserve(&self) -> Result<Arc<OwnedSemaphorePermit>, Diagnostic> {
+        let pool = self
+            .pool
+            .clone()
+            .or_else(|| self.embedded.upgrade())
+            .ok_or_else(|| error("53300", "temporary table pool unavailable"))?;
+        pool.try_acquire_many_owned(IMAGE)
+            .map(Arc::new)
+            .map_err(|_| error("53300", "temporary table memory exhausted"))
+    }
+
+    pub(super) fn resolves(&self, heap: &Heap, session: &Session, raw: &str) -> bool {
+        if !self.has(raw) {
+            return false;
+        }
+        if sql::relation_parts(raw).0.is_some() || !session.path().any(|s| s == "pg_temp") {
+            return true;
+        }
+        let table = raw.to_ascii_lowercase();
+        for schema in session.path() {
+            if schema == "pg_temp" {
+                return true;
+            }
+            let key = catalog::relation_key(schema, &table);
+            if heap
+                .lookup(session.database, &key, session.state.writer())
+                .is_some()
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(super) fn handles(
+        &self,
+        heap: &Heap,
+        session: &Session,
+        query: &str,
+        stmt: &Statement,
+    ) -> bool {
+        match stmt {
+            Statement::Create(t, ..) => match sql::relation_parts(&query[t.clone()]).0 {
+                Some(schema) => schema.eq_ignore_ascii_case("pg_temp"),
+                None => {
+                    session.path().find(|&s| {
+                        matches!(s, "public" | "pg_temp")
+                            || heap
+                                .lookup(session.database, &format!(".{s}"), session.state.writer())
+                                .is_some()
+                    }) == Some("pg_temp")
+                }
+            },
+            Statement::Scan(Some(t), _)
+            | Statement::Insert(t, ..)
+            | Statement::Drop(t)
+            | Statement::Update(t, _)
+            | Statement::Rename(t, _)
+            | Statement::Lock(t, ..)
+            | Statement::Alter(t, _)
+            | Statement::Collation(t, _) => self.resolves(heap, session, &query[t.clone()]),
+            Statement::Access(access) => self.resolves(heap, session, &query[access.table.clone()]),
+            Statement::Join(join) => join
+                .tables
+                .iter()
+                .any(|t| self.resolves(heap, session, &query[t.clone()])),
+            _ => false,
+        }
+    }
+
+    pub(super) fn finish(&mut self, commit: bool) {
+        if commit {
+            if self
+                .current
+                .values()
+                .any(|t| t.action != OnCommit::Preserve)
+            {
+                Arc::make_mut(&mut self.current).retain(|_, t| match t.action {
+                    OnCommit::Drop => false,
+                    OnCommit::Delete => {
+                        if !t.rows.is_empty() {
+                            *t = Arc::new(Table {
+                                fields: t.fields.clone(),
+                                constraint: t.constraint,
+                                action: t.action,
+                                generation: t.generation,
+                                rows: Vec::new(),
+                                _credit: t._credit.clone(),
+                            });
+                        }
+                        true
+                    }
+                    OnCommit::Preserve => true,
+                });
+            }
+            self.committed = self.current.clone();
+        } else {
+            self.current = self.committed.clone();
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn attach_embedded_pool(&mut self, pool: &Arc<Semaphore>) {
+        self.temp.embedded = Arc::downgrade(pool);
+    }
+
+    pub fn set_temp_pool(&mut self, pool: Arc<Semaphore>) {
+        self.temp.pool = Some(pool);
+    }
+
+    /// The listener must never acquire shared relation or row locks for a
+    /// private name, even when it shadows a permanent relation.
+    pub fn private_statement(&self, request: &sql::Query) -> bool {
+        (!self.temp.current.is_empty() || self.path().any(|s| s == "pg_temp"))
+            && sql::parse(request.text()).is_ok_and(|s| {
+                self.temp.heap.upgrade().is_some_and(|heap| {
+                    self.temp
+                        .handles(&heap.lock().unwrap(), self, request.text(), &s.statement)
+                })
+            })
+    }
+}
+
+fn charge(bytes: &mut usize, row: &[Scalar]) -> Result<(), Diagnostic> {
+    *bytes += std::mem::size_of_val(row) + row.iter().map(sql::typed::bytes).sum::<usize>();
+    if *bytes > 256 * 1024 {
+        return Err(error("54000", "temporary table budget exceeded"));
+    }
+    Ok(())
+}
+
+impl Table {
+    fn validate(&self) -> Result<(), Diagnostic> {
+        if self.rows.len() > 4096 {
+            return Err(error("54000", "too many temporary rows"));
+        }
+        let mut bytes = 0;
+        let mut keys = BTreeSet::new();
+        for row in &self.rows {
+            charge(&mut bytes, row)?;
+            if let Some(kind) = self.constraint {
+                let key = &row[secondary::column(&self.fields).unwrap()];
+                if *key == Scalar::Null {
+                    if kind == Constraint::Primary {
+                        return Err(error("23502", "null primary key"));
+                    }
+                } else if !keys.insert(key) {
+                    return Err(error("23505", "duplicate key"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Change {
+    result: ResultSet,
+    edit: Option<(String, Option<Table>)>,
+}
+
+impl Change {
+    pub(super) fn apply(
+        self,
+        core: &Core,
+        session: &mut Session,
+        request: &sql::Query,
+    ) -> ResultSet {
+        if !matches!(request.phase, sql::Phase::Describe)
+            && let Some((key, value)) = self.edit
+        {
+            let storage = &mut session.temp;
+            storage.heap = Arc::downgrade(&core.heap);
+            storage.epoch = session.admission;
+            let tables = Arc::make_mut(&mut storage.current);
+            if let Some(table) = value {
+                storage.generation = storage.generation.max(table.generation);
+                tables.insert(key, Arc::new(table));
+            } else {
+                tables.remove(&key);
+            }
+            if matches!(session.state, State::Idle) {
+                storage.finish(true);
+            }
+        }
+        self.result
+    }
+}
+
+impl Heap {
+    pub(super) fn local(
+        &self,
+        session: &Session,
+        request: &sql::Query,
+        stmt: Statement,
+    ) -> Result<Bound, Diagnostic> {
+        let sql = request.text();
+        let storage = &session.temp;
+        let schema = self.schema_lookup(session);
+        let context = BindContext::new(request, &schema);
+        let describe = matches!(request.phase, sql::Phase::Describe);
+        let mut result = ResultSet::empty();
+        let set = |t: sql::Span, table: Table| {
+            let key = name(&sql[t])
+                .ok_or_else(|| error("42P16", "temporary table requires a private schema"))?;
+            if !describe {
+                table.validate()?;
+            }
+            Ok::<_, Diagnostic>(Some((key, Some(table))))
+        };
+        let edit = match stmt {
+            Statement::Temporary(t, fields, constraint, action) => {
+                if storage.has(&sql[t.clone()]) {
+                    return Err(error("42P07", "table already exists"));
+                }
+                if storage.current.len() >= 16 {
+                    return Err(error("54000", "too many temporary tables"));
+                }
+                unique::descriptor(&fields, None, constraint)?;
+                result.tag = "CREATE TABLE".into();
+                set(
+                    t,
+                    Table {
+                        _credit: storage.reserve()?,
+                        fields,
+                        constraint,
+                        action,
+                        rows: vec![],
+                        generation: storage.generation + 1,
+                    },
+                )?
+            }
+            Statement::Drop(t) => {
+                result.tag = "DROP TABLE".into();
+                Some((name(&sql[t]).unwrap(), None))
+            }
+            Statement::Insert(t, cols, values) => {
+                let credit = storage.reserve()?;
+                let mut table = storage.source(&sql[t.clone()])?.clone();
+                table._credit = credit;
+                let (row, _) = sql::typed::insert(context, &table.fields, cols, values, &[], None)?;
+                table.rows.push(row);
+                result.tag = "INSERT 0 1".into();
+                set(t, table)?
+            }
+            Statement::Update(t, update) => {
+                let credit = storage.reserve()?;
+                let mut table = storage.source(&sql[t.clone()])?.clone();
+                table._credit = credit;
+                let delete = update.delete;
+                let (mut plan, _) = update.bind(context, &table.fields, None, None)?;
+                let mut affected = 0;
+                let mut bytes = 0;
+                if !describe {
+                    let key = table
+                        .constraint
+                        .and_then(|_| secondary::column(&table.fields));
+                    let mut keys = BTreeSet::new();
+                    if let Some(i) = key {
+                        keys.extend(table.rows.iter().map(|r| r[i].clone()));
+                    }
+                    for row in std::mem::take(&mut table.rows) {
+                        if !plan.matches(&row)? {
+                            table.rows.push(row);
+                            continue;
+                        }
+                        affected += 1;
+                        if !delete {
+                            let replacement = plan.project(&row)?.unwrap();
+                            charge(&mut bytes, &replacement)?;
+                            if let Some(i) = key {
+                                keys.remove(&row[i]);
+                                if replacement[i] != Scalar::Null
+                                    && !keys.insert(replacement[i].clone())
+                                {
+                                    return Err(error("23505", "duplicate key"));
+                                }
+                            }
+                            table.rows.push(replacement);
+                        }
+                    }
+                }
+                let verb = if delete { "DELETE" } else { "UPDATE" };
+                result.tag = format!("{verb} {affected}");
+                set(t, table)?
+            }
+            Statement::Scan(Some(t), select) => {
+                let table = storage.source(&sql[t.clone()])?;
+                let prefix = sql::relation_parts(&sql[t]).1;
+                let mut fields = table.fields.clone();
+                for f in &mut fields {
+                    f.name = format!("{prefix}.{}", f.name);
+                }
+                let plan = select.bind(context, &fields)?;
+                result
+                    .relations
+                    .push(Relation(session.database, usize::MAX - table.generation));
+                result.fields = plan.output.clone();
+                if !describe {
+                    result.tag = "SELECT".into();
+                    result.set_order(&plan, &[]);
+                    result.temp_credit = Some(storage.reserve()?);
+                    result.rows = Rows::View(None, Box::new(plan), table.rows.clone().into_iter());
+                }
+                None
+            }
+            _ => return Err(error("0A000", "unsupported temporary table operation")),
+        };
+        Ok(Bound::Local(Box::new(Change { result, edit })))
+    }
+}
+
+#[test]
+fn temporary_image_budget_includes_slots_and_variable_payloads() {
+    let mut bytes = 0;
+    let row = [Scalar::Text("x".repeat(1024)), Scalar::Bytea(vec![0; 128])];
+    charge(&mut bytes, &row).unwrap();
+    let used = std::mem::size_of_val(&row) + 1152;
+    assert_eq!(bytes, used);
+    let remaining = 262144 - used - std::mem::size_of::<Scalar>();
+    charge(&mut bytes, &[Scalar::Bytea(vec![0; remaining])]).unwrap();
+    assert_eq!(bytes, 262144);
+    assert_eq!(
+        charge(&mut bytes, &[Scalar::Null]).unwrap_err().code,
+        "54000"
+    );
+}
+
+#[test]
+fn temporary_row_limit_is_inclusive() {
+    let pool = Arc::new(Semaphore::new(IMAGE as usize));
+    let mut table = Table {
+        _credit: Arc::new(pool.try_acquire_many_owned(IMAGE).unwrap()),
+        fields: vec![sql::Field {
+            name: "v".into(),
+            ty: sql::Type::Int4,
+        }],
+        rows: vec![vec![Scalar::Integer(1)]; 4096],
+        constraint: None,
+        action: OnCommit::Preserve,
+        generation: 1,
+    };
+    table.validate().unwrap();
+    table.rows.push(vec![Scalar::Integer(2)]);
+    assert_eq!(table.validate().unwrap_err().code, "54000");
+}
+
+#[test]
+fn temporary_portal_ids_grow_down_from_the_top_of_the_relation_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = crate::Database::open(dir.path()).unwrap();
+    for generation in 1..=3 {
+        db.execute("create temp table t(v int)").unwrap();
+        let scan = db.execute("select v from t").unwrap();
+        assert_eq!(scan.relations[0].1, usize::MAX - generation);
+        db.execute("drop table t").unwrap();
+    }
+}

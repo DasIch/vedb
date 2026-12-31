@@ -69,6 +69,7 @@ impl Query {
             }
         };
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
+            Create(t, ..) if key(t.clone()).starts_with("pg_temp.") => return None,
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
             Schema(s) => return Some(Action::Reserve(None, format!(".{}", key(s)))),
@@ -118,7 +119,7 @@ impl Query {
                 ));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),
-            Update(t, ..) => {
+            Update(t, ..) | CopyFromTemp(t, ..) => {
                 return Some(Action::Update(
                     key(t),
                     Self {

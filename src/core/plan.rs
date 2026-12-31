@@ -8,6 +8,16 @@ impl Heap {
         request: &sql::Query,
         index: u64,
     ) -> Decision {
+        if let Bound::Copy(inner, len) = statement {
+            let mut next = self.plan(core, current, *inner, request, index);
+            if let Ok(rows) = &mut next.reply {
+                let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
+                rows.update_count = done;
+                rows.copy_more = done < len;
+                rows.tag = format!("INSERT 0 {done}");
+            }
+            return next;
+        }
         let database = current.database;
         let mut session = current.state;
         let last_commit = match statement {
@@ -21,7 +31,8 @@ impl Heap {
             && !matches!(request.phase, sql::Phase::Describe)
             && matches!(
                 statement,
-                Bound::Scalar(..)
+                Bound::Local(_)
+                    | Bound::Scalar(..)
                     | Bound::Single(..)
                     | Bound::Point(..)
                     | Bound::Scan(..)
@@ -46,6 +57,7 @@ impl Heap {
                         values: current.values.clone(),
                         search_path: current.search_path.clone(),
                         pending_path: current.pending_path.clone(),
+                        temp: current.temp.clone(),
                         ..*current
                     },
                     reply: Err(Diagnostic {
@@ -69,11 +81,17 @@ impl Heap {
                 pending_path: current.pending_path.clone(),
 
                 values: current.values.clone(),
+                temp: current.temp.clone(),
                 ..*current
             },
             reply: Ok(result),
             proposal,
         };
+        if let Bound::Local(change) = statement {
+            let mut next = success(session, ResultSet::empty(), None);
+            next.reply = Ok(change.apply(core, &mut next.session, request));
+            return next;
+        }
         let mut result = ResultSet::empty();
         let mut column = None;
         match &statement {
@@ -157,6 +175,7 @@ impl Heap {
         }
         let failed = matches!(session, State::Failed(_));
         let (id, mut page, key, staged) = match statement {
+            Bound::Local(_) | Bound::Copy(..) => unreachable!(),
             Bound::Savepoint(action) => {
                 result.tag = match &action {
                     sql::Savepoint::Create(_) => "SAVEPOINT",
@@ -200,6 +219,7 @@ impl Heap {
                 {
                     end.session.search_path = Some(path);
                 }
+                end.session.temp.finish(commit);
                 end.session.rewound = false;
                 end.session.savepoints = Default::default();
                 end.session.snapshot = None;
@@ -238,6 +258,7 @@ impl Heap {
                 result.tag = if path.is_some() { "SET" } else { "RESET" }.into();
                 let path = path.unwrap_or_else(|| "public".into());
                 let mut change = success(session, result, None);
+                change.session.temp.heap = Arc::downgrade(&core.heap);
                 if matches!(session, State::Idle) {
                     change.session.search_path = Some(path.into());
                 } else {
@@ -321,7 +342,7 @@ impl Heap {
             }
             Bound::View(view, plan) => {
                 result.tag = "SELECT".into();
-                result.rows = Rows::View(view, Box::new(plan), Vec::new().into_iter());
+                result.rows = Rows::View(Some(view), Box::new(plan), Vec::new().into_iter());
                 return success(session, result, None);
             }
             Bound::Single(plan) => {
@@ -511,6 +532,9 @@ impl Heap {
                 );
             }
             Bound::Insert(mut id, last, value, staged) => {
+                if request.update_count.is_some() && matches!(session, State::Idle) {
+                    session = State::Active(None);
+                }
                 let mut page = *last;
                 let key = value.key;
                 if !core.purge_paused

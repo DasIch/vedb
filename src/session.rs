@@ -49,6 +49,7 @@ pub(super) async fn session(
             state.authenticated(identity.role)
         };
     }
+    state.set_temp_pool(pool.clone());
     serve(conn, &db, &mut state, pool, locks, auth, user).await
 }
 
