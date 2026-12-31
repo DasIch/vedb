@@ -428,7 +428,10 @@ separate durable queue.
 
 ## VEDM overflow payloads
 
-Upgrade the recovery tools and all voters before writing large values.
+Upgrade the recovery tools and all voters before INSERT or UPDATE can
+spill text or bytea. This includes fields over 3,072 bytes and tuples
+over 3,956 bytes in total. Re-encoding an old inline field on a
+neighboring update can also activate overflow.
 Field 1018 advertises reader (1) or protected (3) support. The leader
 checks current-term voter acknowledgements before the first overflow
 record. VEDM protects that append and subsequent traffic. The last safe

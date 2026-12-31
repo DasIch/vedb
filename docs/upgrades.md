@@ -360,7 +360,10 @@ Restoring the pre-upgrade backup to older binaries loses subsequent writes.
 ## Overflow payloads
 
 Upgrade the recovery reader, all voters and any learners before enabling
-writes of text or bytea values over 3,072 bytes. Test recovery from an
+writes that can create overflow payloads. INSERT and UPDATE can activate
+the format when a text or bytea field exceeds 3,072 bytes or the combined
+tuple exceeds 3,956 bytes. Updating a neighboring column can re-encode
+an existing inline value into chunks. Test recovery from an
 older base with the upgraded reader. Keep large writes disabled during
 leadership transfers until every voter is upgraded. An upgraded leader
 can return `0A000` while waiting for current-term reader acknowledgements.

@@ -344,3 +344,56 @@ fn overflow_pinned_churn_sweeps_in_windows_and_resumes_at_capacity() {
     assert_eq!(c.heap.lock().unwrap().overflow.bytes, 4096);
     step(&mut c, &mut s, &q).unwrap();
 }
+
+#[test]
+fn overflow_sort_and_group_dependencies_use_input_slots() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k int,v text)").unwrap();
+    for (k, v) in [(1, "z"), (2, "a")] {
+        step(
+            &mut c,
+            &mut s,
+            &format!("insert into t values({k},'{}')", v.repeat(5000)),
+        )
+        .unwrap();
+    }
+    let mut query = |q: &str, reads| {
+        let rows = step(&mut c, &mut s, q).unwrap().collect_rows();
+        assert_eq!(c.heap.lock().unwrap().overflow.reads.get(), reads, "{q}");
+        rows
+    };
+    assert_eq!(query("select k from t group by k order by k", 0), [1, 2]);
+    assert_eq!(query("select k from t order by v", 2), [2, 1]);
+    assert_eq!(query("select count(v) from t group by k", 4), [1, 1]);
+    assert_eq!(query("select count(*) from t group by v", 6), [1, 1]);
+}
+
+#[test]
+fn overflow_delete_and_sweep_before_drop_releases_payloads() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table helper(k int)").unwrap();
+    step(&mut c, &mut s, "insert into helper values(0)").unwrap();
+    for cleanup in [true, false] {
+        step(&mut c, &mut s, "create table t(v text)").unwrap();
+        step(
+            &mut c,
+            &mut s,
+            &format!("insert into t values('{}')", "a".repeat(5000)),
+        )
+        .unwrap();
+        if cleanup {
+            step(&mut c, &mut s, "delete from t").unwrap();
+            step(&mut c, &mut s, "update helper set k=k+1").unwrap();
+            assert_eq!(c.heap.lock().unwrap().overflow.bytes, 0);
+        }
+        step(&mut c, &mut s, "drop table t").unwrap();
+        step(&mut c, &mut s, "update helper set k=k+1").unwrap();
+        c = restore(&c);
+        assert_eq!(
+            c.heap.lock().unwrap().overflow.bytes,
+            if cleanup { 0 } else { 5000 }
+        );
+    }
+}

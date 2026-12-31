@@ -55,3 +55,14 @@ def test_overflow_crash(tmp_path):
         assert run(writer, "update t set k=2") == b"UPDATE 1"
         assert stats(writer)["overflow_bytes"] == 6000
         assert run(writer, "select v from t") == new.encode()
+
+
+def test_unprojected_overflow_sort(targets, extended):
+    for target in targets:
+        with session(target) as conn:
+            assert run(conn, "create table t(k int,v text)", extended) == b"CREATE TABLE"
+            for k, v in [(1, "z"), (2, "a")]:
+                sql = f"insert into t values({k},'{v * 5000}')"
+                assert run(conn, sql, extended) == b"INSERT 0 1"
+            assert run(conn, "select k from t order by v", extended) == b"2"
+            assert run(conn, "select k from t order by v desc", extended) == b"1"

@@ -611,9 +611,13 @@ fn purge_activation_waits_for_current_readers() {
 fn overflow_activation_waits_for_current_readers() {
     let (mut sim, reply) = ready();
     let mut writer = Session::default();
-    sim.sql(0, &mut writer, "create table t(v text)");
+    sim.sql(0, &mut writer, "create table t(v text,b text)");
     sim.tick();
-    let sql = format!("insert into t values('{}')", "x".repeat(5000));
+    let sql = format!(
+        "insert into t values('{}','{}')",
+        "x".repeat(2500),
+        "y".repeat(2500)
+    );
     let leader = &mut sim.members[0];
     let command = leader
         .node

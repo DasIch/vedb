@@ -63,6 +63,10 @@ impl Plan {
 }
 
 impl Groups {
+    pub(super) fn reads(&self, col: usize) -> bool {
+        self.key == col || self.output.contains(&Output::Count(Some(col)))
+    }
+
     pub(super) fn new(key: usize) -> Box<Self> {
         Box::new(Self {
             key,
