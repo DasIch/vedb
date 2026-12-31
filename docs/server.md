@@ -231,7 +231,11 @@ Use `SHOW vedb_heap` to inspect the local policy and counters.
   `oldest_writer` identify blockers by position, with zero for none.
   `frozen_selections` counts handles to selections waiting for rechecks.
 - `retained_bytes` and `reusable_bytes` estimate storage in 4 KiB update
-  pages. `purge_backlog` counts eligible batches. A page may only be
+  pages. `purge_backlog` counts eligible batches. Each inspection covers up
+  to 512 batches and 1,024 home references. Compare `sampled_batches`
+  with `total_batches`. Unsampled pages count as retained, so reusable
+  space and backlog are lower bounds during large workloads.
+  A page may only be
   recycled within its database and after all of the new batch's homes.
 - `recycled_batches`, `reused_homes` and `replay_conflicts` count events
   since startup or checkpoint installation. The follower's

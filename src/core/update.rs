@@ -14,7 +14,7 @@ pub(super) struct Batch {
 pub(super) struct Versions {
     pub batches: BTreeMap<usize, Batch>,
     pub(super) deletions: BTreeSet<usize>,
-    pub(super) targets: BTreeMap<Home, Vec<(usize, usize)>>,
+    pub(super) targets: BTreeMap<Home, BTreeMap<u64, Home>>,
     pub slots: usize,
 }
 
@@ -89,21 +89,18 @@ impl Heap {
         command: u64,
     ) -> Option<Home> {
         if let Some(chain) = self.updates.targets.get(&home) {
-            for &(id, slot) in chain.iter().rev() {
+            for (&lsn, &(id, slot)) in chain.range(..=command).rev() {
                 let batch = &self.updates.batches[&id];
-                let lsn = self.pages.lsn(id);
-                if lsn <= command
-                    && match batch.writer {
-                        None => lsn <= frontier,
-                        Some(writer) => {
-                            let Some(writer) = self.markers.owner(writer) else {
-                                continue;
-                            };
-                            owner == Some(writer)
-                                || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
-                        }
+                if match batch.writer {
+                    None => lsn <= frontier,
+                    Some(writer) => {
+                        let Some(writer) = self.markers.owner(writer) else {
+                            continue;
+                        };
+                        owner == Some(writer)
+                            || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
                     }
-                {
+                } {
                     // A visible tombstone ends lookup. Falling through to an
                     // older version would resurrect the deleted row.
                     return (!self.updates.deletions.contains(&id)).then_some((id, slot));
@@ -178,8 +175,9 @@ impl Heap {
                 // Synchronous embedded calls have no asynchronous lock
                 // manager. Fail closed if a different writer owns this row.
                 if request.candidates.is_none()
+                    && !heap.open.is_empty()
                     && heap.updates.targets.get(&home).is_some_and(|chain| {
-                        chain.iter().any(|(id, _)| {
+                        chain.values().any(|(id, _)| {
                             heap.updates.batches[id]
                                 .writer
                                 .and_then(|id| heap.markers.owner(id))
@@ -376,11 +374,8 @@ impl Heap {
         }
         for (slot, &home) in batch.homes.iter().enumerate() {
             let chain = self.updates.targets.entry(home).or_default();
-            if matches!(mode, catalog::Apply::Restore) {
-                let at = chain.partition_point(|(p, _)| self.pages.lsn(*p) < lsn);
-                chain.insert(at, (id, slot));
-            } else {
-                chain.push((id, slot));
+            if chain.insert(lsn, (id, slot)).is_some() {
+                return Err("duplicate update generation");
             }
         }
         let mut batch = batch;
@@ -391,6 +386,9 @@ impl Heap {
             *self.purge.refs.entry(w).or_default() += 1;
         }
         self.updates.slots += batch.homes.len();
+        if matches!(mode, catalog::Apply::Redo) {
+            self.advance_sweep(db, id, reuse);
+        }
         self.updates.batches.insert(id, batch);
         Ok(())
     }
@@ -406,6 +404,9 @@ impl Heap {
         col: usize,
         key: i64,
     ) -> Result<bool, Diagnostic> {
+        if self.open.is_empty() {
+            return Ok(false);
+        }
         let writer = self
             .writers
             .get(&(db, home.0, home.1))
@@ -416,7 +417,7 @@ impl Heap {
                 self.updates
                     .targets
                     .get(&home)?
-                    .iter()
+                    .values()
                     .rev()
                     .filter_map(|(id, _)| self.updates.batches[id].writer)
                     .filter_map(|w| self.markers.owner(w))
@@ -433,7 +434,7 @@ impl Versions {
     pub(super) fn has_pending(&self, home: Home, pending: impl Fn(&u64) -> bool) -> bool {
         self.targets.get(&home).is_some_and(|chain| {
             chain
-                .iter()
+                .values()
                 .any(|(id, _)| self.batches[id].writer.as_ref().is_some_and(&pending))
         })
     }

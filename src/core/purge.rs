@@ -8,6 +8,7 @@ use std::sync::Weak;
 // checkpoint, even if its key disappears from the update history.
 pub(super) struct Retired {
     cutoff: u64,
+    generation: u64,
     keys: Vec<(update::Home, i64, bool)>,
 }
 
@@ -15,6 +16,7 @@ pub(super) struct Retired {
 pub(super) struct Retention {
     pub selections: Arc<()>,
     statements: Vec<Weak<u64>>,
+    cursors: BTreeMap<DatabaseId, usize>,
     pub floor: u64,
     pub births: BTreeMap<update::Home, u64>,
     pub refs: BTreeMap<u64, usize>,
@@ -80,7 +82,7 @@ impl Heap {
         }
         let mut cutoff = 0;
         for home in &old.homes {
-            let &(last, _) = self.updates.targets.get(home)?.last()?;
+            let (_, &(last, _)) = self.updates.targets.get(home)?.last_key_value()?;
             if last == id {
                 return None;
             }
@@ -96,7 +98,22 @@ impl Heap {
         Some(cutoff)
     }
 
-    // Sweep one window per applied position. A miss appends as before.
+    // Advance independently of heap growth. A miss must eventually move
+    // past a run of live pages even if every miss adds another page.
+    pub(super) fn advance_sweep(&mut self, db: DatabaseId, id: usize, reused: bool) {
+        let start = self.purge.cursors.entry(db).or_default();
+        *start = if reused {
+            id + 1
+        } else {
+            self.updates
+                .batches
+                .range(*start..)
+                .nth(15)
+                .map_or(0, |(&id, _)| id + 1)
+        };
+    }
+
+    // Sweep one window per applied update. A miss appends as before.
     // Re-deciding an uncommitted command must not advance any cursor.
     pub(super) fn replacement(
         &self,
@@ -108,7 +125,7 @@ impl Heap {
         let first = after + 1;
         let horizon = self.oldest().unwrap_or(applied);
         if first < n {
-            let start = first + applied as usize % (n - first);
+            let start = first.max(self.purge.cursors.get(&db).copied().unwrap_or_default());
             let batches = &self.updates.batches;
             for (&id, _) in batches
                 .range(start..)
@@ -131,11 +148,13 @@ impl Heap {
     }
 
     pub(super) fn vacant(&self, db: DatabaseId, home: update::Home) -> bool {
-        if self.updates.has_pending(home, |&w| {
-            self.markers
-                .owner(w)
-                .is_some_and(|w| self.open.contains(&w))
-        }) {
+        if !self.open.is_empty()
+            && self.updates.has_pending(home, |&w| {
+                self.markers
+                    .owner(w)
+                    .is_some_and(|w| self.open.contains(&w))
+            })
+        {
             return false;
         }
         if let Some(&segment) = self.writers.get(&(db, home.0, home.1)) {
@@ -220,6 +239,7 @@ impl Heap {
         }
         Ok(Retired {
             cutoff: at,
+            generation: self.pages.lsn(id),
             keys: retired,
         })
     }
@@ -230,7 +250,15 @@ impl Heap {
         }
         self.purge.floor = self.purge.floor.max(at);
     }
-    pub(super) fn retire(&mut self, id: usize, Retired { cutoff: at, keys }: Retired) {
+    pub(super) fn retire(
+        &mut self,
+        id: usize,
+        Retired {
+            cutoff: at,
+            generation,
+            keys,
+        }: Retired,
+    ) {
         self.fence(at);
         self.purge.recycled += 1;
         let batch = self.updates.batches.remove(&id).unwrap();
@@ -238,7 +266,7 @@ impl Heap {
         self.updates.deletions.remove(&id);
         for home in batch.homes {
             let chain = self.updates.targets.get_mut(&home).unwrap();
-            chain.retain(|&(page, _)| page != id);
+            chain.remove(&generation);
             if chain.is_empty() {
                 self.updates.targets.remove(&home);
             }
@@ -263,15 +291,26 @@ impl Heap {
         let oldest = self.oldest();
         let horizon = oldest.unwrap_or(applied);
         let batches = &self.updates.batches;
-        let reusable = batches
-            .keys()
-            .filter(|&&id| {
-                self.reclaim_at(self.pages.database(id), id, applied)
-                    .is_some_and(|at| at <= horizon)
-            })
-            .count();
+        // Cap diagnostic work under the heap lock. Unsampled pages count
+        // as retained so reported reusable capacity is a lower bound.
+        let mut sampled = 0;
+        let mut homes = 0;
+        let mut reusable = 0;
+        for (&id, batch) in batches.iter().take(512) {
+            homes += batch.homes.len();
+            if homes > 1024 {
+                break;
+            }
+            sampled += 1;
+            if self
+                .reclaim_at(self.pages.database(id), id, applied)
+                .is_some_and(|at| at <= horizon)
+            {
+                reusable += 1;
+            }
+        }
         format!(
-            "{} horizon={} horizon_age={} oldest_reader={} oldest_writer={} frozen_selections={} retained_bytes={} reusable_bytes={} purge_backlog={} recycled_batches={} reused_homes={} replay_delay_ms=0 replay_conflicts={}",
+            "{} horizon={} horizon_age={} oldest_reader={} oldest_writer={} frozen_selections={} retained_bytes={} reusable_bytes={} purge_backlog={} sampled_batches={sampled} total_batches={} recycled_batches={} reused_homes={} replay_delay_ms=0 replay_conflicts={}",
             self.pages.stats(),
             horizon,
             applied - horizon,
@@ -281,6 +320,7 @@ impl Heap {
             (batches.len() - reusable) * SIZE,
             reusable * SIZE,
             reusable,
+            batches.len(),
             self.purge.recycled,
             self.purge.reused_homes,
             self.purge.conflicts

@@ -183,3 +183,57 @@ fn purge_frozen_selection_never_rebinds_to_new_insert() {
     assert!(update.proposal.is_none());
     assert_eq!(rows(&c, &w), [1]);
 }
+
+#[test]
+fn purge_sweep_passes_cold_pages_during_growth() {
+    let mut c = Core::default();
+    let mut w = Session::default();
+    c.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    step(&mut c, &mut w, "create table t(k int,v int)").unwrap();
+    for i in 0..20 {
+        step(&mut c, &mut w, &format!("insert into t values({i},0)")).unwrap();
+    }
+    let held = step(&mut c, &mut w, "select k from t").unwrap();
+    let hot = "update t set v=v+1 where k=0";
+    for _ in 0..22 {
+        step(&mut c, &mut w, hot).unwrap();
+    }
+    for i in 1..20 {
+        step(&mut c, &mut w, &format!("update t set v=1 where k={i}")).unwrap();
+    }
+    assert_eq!(c.applied, 63);
+    assert_eq!(held.collect_rows(), (0..20).collect::<Vec<_>>());
+    let pages = c.heap.lock().unwrap().pages.len();
+    for _ in 0..8 {
+        step(&mut c, &mut w, hot).unwrap();
+    }
+    assert!(c.purge_active);
+    assert!(c.heap.lock().unwrap().pages.len() < pages + 8);
+    assert_eq!(
+        step(&mut c, &mut w, "select v from t where k=0")
+            .unwrap()
+            .collect_rows(),
+        [30]
+    );
+}
+
+#[test]
+fn purge_limits_diagnostics_and_retires_deep_history() {
+    let (mut c, mut w) = make();
+    let old = step(&mut c, &mut w, "select k from t").unwrap();
+    for _ in 0..2048 {
+        step(&mut c, &mut w, "update t set k=k+1").unwrap();
+    }
+    assert_eq!(old.collect_rows(), [1]);
+    let stats = step(&mut c, &mut w, "show vedb_heap")
+        .unwrap()
+        .text
+        .unwrap();
+    assert!(stats.contains("sampled_batches=512 total_batches=2049"));
+    let pages = c.heap.lock().unwrap().pages.len();
+    for _ in 0..2048 {
+        step(&mut c, &mut w, "update t set k=k+1").unwrap();
+    }
+    assert_eq!(pages, c.heap.lock().unwrap().pages.len());
+    assert_eq!(rows(&c, &w), [4097]);
+}

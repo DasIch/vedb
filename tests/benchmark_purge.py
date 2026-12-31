@@ -32,7 +32,9 @@ if __name__ == "__main__":
         assert run(writer, "UPDATE t SET k=2") == b"UPDATE 1"
         assert run(reader, "BEGIN ISOLATION LEVEL REPEATABLE READ") == b"BEGIN"
         assert run(reader, "SELECT k FROM t WHERE k=2") == b"2"
-        before = churn(writer, 256)
+        initial = churn(writer, 256)
+        before = churn(writer, 1024)
+        assert before["pages"] == initial["pages"] + 1024
         assert before["recycled_batches"] == 0
         assert run(reader, "SELECT k FROM t WHERE k=2") == b"2"
         assert run(reader, "SELECT k FROM t WHERE k+0=2") == b"2"
@@ -40,5 +42,5 @@ if __name__ == "__main__":
         after = churn(writer, 2048)
         assert after["pages"] == before["pages"]
         assert after["recycled_batches"] == 2048
-        assert run(reader, "SELECT k FROM t WHERE k=2306") == b"2306"
-        assert run(reader, "SELECT k FROM t WHERE k+0=2306") == b"2306"
+        assert run(reader, "SELECT k FROM t WHERE k=3330") == b"3330"
+        assert run(reader, "SELECT k FROM t WHERE k+0=3330") == b"3330"
