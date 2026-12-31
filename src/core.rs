@@ -271,6 +271,13 @@ impl Core {
         let active = overflow.is_some();
         let mut heap = self.heap.lock().unwrap();
         let change = heap.check_overflow(lsn, &command, overflow)?;
+        match &command {
+            Command::Update(db, _, page, writer, ..) => heap.check_layout(*db, page, *writer)?,
+            Command::Image(db, _, page, writer) => {
+                heap.check_layout(*db, (*page).try_into().unwrap(), *writer)?
+            }
+            _ => (),
+        }
         heap.apply(lsn, command, beyond, source)?;
         if beyond {
             return Ok(false);

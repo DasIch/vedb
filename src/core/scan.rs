@@ -57,6 +57,7 @@ impl Point {
 }
 
 pub(crate) struct Scan {
+    pub(super) only_own: bool,
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) pin: Arc<u64>,
     pub(super) table: Relation,
@@ -157,7 +158,14 @@ impl Scan {
                 }
                 let pin = self.snapshot.as_deref();
                 let frontier = pin.map_or(self.frontier, |s| s.frontier);
-                if !heap.visible_insert(database, (id, i), self.writer, frontier, pin) {
+                if !heap.visible_insert(
+                    database,
+                    (id, i),
+                    self.writer,
+                    frontier,
+                    pin,
+                    self.only_own,
+                ) {
                     continue;
                 }
                 evaluated += 1;

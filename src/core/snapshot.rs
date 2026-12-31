@@ -72,6 +72,13 @@ impl Heap {
         });
     }
 
+    // A rewritten relation has a new physical incarnation. A snapshot
+    // older than its commit sees only inserts by the current transaction.
+    pub(super) fn after_snapshot(&self, binding: &Binding, session: &Session) -> bool {
+        matches!((binding.rewrite_writer,session.snapshot.as_ref()),(Some(writer),Some(pin))
+            if matches!(self.outcomes[&writer],Outcome::Committed(at) if at>pin.frontier))
+    }
+
     pub(super) fn visible_insert(
         &self,
         db: DatabaseId,
@@ -79,6 +86,7 @@ impl Heap {
         owner: Option<u64>,
         frontier: u64,
         pin: Option<&Snapshot>,
+        only_own: bool,
     ) -> bool {
         let (page, slot) = home;
         if let Some(&writer) = self.writers.get(&(db, page, slot)) {
@@ -86,12 +94,15 @@ impl Heap {
                 return false;
             };
             return owner == Some(writer)
-                || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
+                || !only_own
+                    && matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
         }
-        self.purge
-            .births
-            .get(&home)
-            .is_none_or(|&at| at <= frontier)
+        !only_own
+            && self
+                .purge
+                .births
+                .get(&home)
+                .is_none_or(|&at| at <= frontier)
             && pin.is_none_or(|s| s.includes(page, slot))
     }
 }

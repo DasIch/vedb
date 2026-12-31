@@ -30,6 +30,7 @@ pub(super) enum Bound {
         Option<update::Home>,
         Vec<sql::Field>,
         Option<Vec<i64>>,
+        bool,
         sql::typed::Plan,
     ),
     Scan(
@@ -38,6 +39,7 @@ pub(super) enum Bound {
         buffer::Pin,
         Vec<sql::Field>,
         Option<Vec<i64>>,
+        bool,
         sql::typed::Plan,
     ),
     Metadata(Vec<sql::Field>, Vec<sql::Row>),
@@ -93,7 +95,13 @@ impl Heap {
                 .pages
                 .pin(database, id, matches!(usage, Usage::Read) && ids.len() > 1)
                 .map_err(storage_error)?;
-            Ok((id, ids.len(), last, binding))
+            Ok((
+                id,
+                ids.len(),
+                last,
+                self.after_snapshot(&binding, session),
+                binding,
+            ))
         };
         Ok(match syntax.statement {
             Statement::Commit => Bound::Commit,
@@ -215,12 +223,13 @@ impl Heap {
             ),
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
-                    let (_, pages, last, binding) = resolve(span.clone(), Usage::Read)?;
+                    let (_, pages, last, only_own, binding) = resolve(span.clone(), Usage::Read)?;
                     if binding.descriptor.starts_with("!C") {
                         return Err(error("0A000", "joins on collated keys are unsupported"));
                     }
                     Ok(join::Source {
                         defaults: binding.defaults(),
+                        only_own,
                         relation: binding.relation,
                         fields: tuple::fields(&binding.descriptor).map_err(storage_error)?,
                         pages,
@@ -305,7 +314,14 @@ impl Heap {
                     && let Some(key) = plan.point_key(column)
                     && let Some(home) = self.secondary.point(ids, key)
                 {
-                    Bound::Point(binding.relation, home, fields, binding.defaults(), plan)
+                    Bound::Point(
+                        binding.relation,
+                        home,
+                        fields,
+                        binding.defaults(),
+                        self.after_snapshot(&binding, session),
+                        plan,
+                    )
                 } else {
                     let last = self
                         .pages
@@ -317,12 +333,13 @@ impl Heap {
                         last,
                         fields,
                         binding.defaults(),
+                        self.after_snapshot(&binding, session),
                         plan,
                     )
                 }
             }
             Statement::Update(t, update) => {
-                let (_, _, last, binding) = resolve(t, Usage::Update)?;
+                let (_, _, last, _, binding) = resolve(t, Usage::Update)?;
                 drop(last);
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let identity = self
@@ -389,7 +406,7 @@ impl Heap {
                 }
             }
             Statement::Insert(t, cols, values) => {
-                let (id, _, last, binding) = resolve(t, Usage::Insert)?;
+                let (id, _, last, _, binding) = resolve(t, Usage::Insert)?;
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let seq = self.sequences.get(&binding.relation);
                 let identity = seq.and_then(|s| s.definition.identity);

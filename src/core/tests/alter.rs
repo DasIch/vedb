@@ -132,6 +132,7 @@ fn alter_rejects_malformed_transitions_and_unsupported_sql() {
         "!A;!A;v",
         "!P!A;v",
         "!A;!C11!tv",
+        "!A;!@1/1/1/1;k",
         "!A;!@0/1;v",
         "!A7;v",
         "!A7;!iv,tb",
@@ -190,5 +191,106 @@ fn alter_rejects_malformed_transitions_and_unsupported_sql() {
         .unwrap()
         .code,
         "25006"
+    );
+}
+
+#[test]
+fn alter_checks_layout_history_across_savepoint_and_restart() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k integer)").unwrap();
+    let physical = name(
+        &c.heap
+            .lock()
+            .unwrap()
+            .pages
+            .pin(DatabaseId(0), 0, false)
+            .unwrap(),
+        10,
+    )
+    .unwrap()
+    .to_string();
+    let image = |id, lsn, descriptor: &str| {
+        let mut page = catalog::empty_page(lsn, &physical, descriptor);
+        let fields = tuple::fields(descriptor).unwrap();
+        let row = vec![sql::Scalar::Integer(3); fields.len()];
+        assert!(
+            !tuple::Encoded::new(&page, &fields, row)
+                .unwrap()
+                .append(&mut page)
+        );
+        Command::Image(DatabaseId(0), id, &page, None).encode()
+    };
+    assert!(c.apply_committed(2, &image(1, 2, "!A;!lk")).is_err());
+    for sql in [
+        "begin",
+        "savepoint s",
+        "alter table t add v int default 7",
+        "insert into t values(3,3)",
+        "rollback to s",
+        "commit",
+    ] {
+        step(&mut c, &mut s, sql).unwrap();
+    }
+    c = restore(&c);
+    assert!(rows(&c, &s).is_empty());
+    let wrong = image(2, c.applied + 1, "!A7;!ik,iv");
+    assert!(c.apply_committed(c.applied + 1, &wrong).is_err());
+    let mut data = c.checkpoint(u64::MAX).unwrap();
+    let desc = b"!A7;!ik,iv";
+    let at = data.windows(desc.len()).rposition(|w| w == desc).unwrap();
+    data[at + 2] = b'8';
+    assert!(Core::restore(c.applied, &data).is_err());
+}
+
+#[test]
+fn alter_snapshot_predating_rewrite_sees_only_own_inserts() {
+    let mut c = Core::default();
+    let mut w = Session::default();
+    let mut r = Session::default();
+    for q in [
+        "create table t(k int primary key)",
+        "insert into t values(40000)",
+        "create table u(a integer)",
+        "insert into u values(40000)",
+    ] {
+        step(&mut c, &mut w, q).unwrap();
+    }
+    step(&mut c, &mut r, "begin isolation level repeatable read").unwrap();
+    step(&mut c, &mut r, "select a from u").unwrap();
+    step(&mut c, &mut w, "update t set k=1").unwrap();
+    let q = sql::Query::from("alter table t alter k type smallint");
+    let Some(sql::Action::Rewrite(_, probe)) = q.lock_action(false) else {
+        panic!()
+    };
+    let d = c.decide(&w, probe, c.applied + 1);
+    c.apply_committed(c.applied + 1, &d.proposal.unwrap())
+        .unwrap();
+    let d = c.decide(&d.session, q.update_batch(d.reply.unwrap()), c.applied + 1);
+    c.apply_committed(c.applied + 1, &d.proposal.unwrap())
+        .unwrap();
+    w = d.session;
+    step(&mut c, &mut w, "commit").unwrap();
+    step(&mut c, &mut w, "alter table t add v int default 1").unwrap();
+    for q in [
+        "select k from t",
+        "select k from t where k=40000",
+        "select t.k from t join u on t.k=u.a",
+    ] {
+        assert!(step(&mut c, &mut r, q).unwrap().collect_rows().is_empty());
+    }
+    step(&mut c, &mut r, "insert into t(k) values(2)").unwrap();
+    assert_eq!(
+        step(&mut c, &mut r, "select k from t")
+            .unwrap()
+            .collect_rows(),
+        [2]
+    );
+    step(&mut c, &mut r, "rollback").unwrap();
+    assert_eq!(
+        step(&mut c, &mut r, "select k from t")
+            .unwrap()
+            .collect_rows(),
+        [1]
     );
 }

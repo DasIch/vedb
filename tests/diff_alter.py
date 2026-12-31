@@ -64,3 +64,25 @@ def test_alter(targets, extended):
     for pg, vedb in zip(*(schedule(t, extended, i == 0)
                           for i, t in enumerate(targets)), strict=True):
         assert pg == vedb
+
+
+def test_rewrite_after_snapshot(targets, extended):
+    for target in targets:
+        with session(target) as reader, session(target) as writer:
+            for sql in ("create table t(k integer primary key)", "insert into t values(40000)",
+                        "create table u(a integer)", "insert into u values(40000)"):
+                assert run(writer, sql) in (b"CREATE TABLE", b"INSERT 0 1")
+            assert run(reader, "begin isolation level repeatable read") == b"BEGIN"
+            assert run(reader, "select a from u") == b"40000"
+            assert run(writer, "update t set k=1") == b"UPDATE 1"
+            assert run(writer, "alter table t alter k type smallint") == b"ALTER TABLE"
+            assert run(writer, ADD) == b"ALTER TABLE"
+            for query in (b"select * from t", b"select k from t where k=40000",
+                          b"select t.k from t join u on t.k=u.a"):
+                result = reader.exec_params(query, [], result_format=int(extended))
+                assert result.command_status == b"SELECT 0"
+                assert result.ftype(0) == 21
+            assert run(reader, "insert into t(k) values(2)") == b"INSERT 0 1"
+            assert run(reader, "select k from t") == b"2"
+            assert run(reader, "rollback") == b"ROLLBACK"
+            assert run(reader, "select k from t") == b"1"

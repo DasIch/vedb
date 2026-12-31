@@ -378,6 +378,10 @@ smallint, integer and bigint widths physically rewrites visible rows
 in batches. Integer constraints and indexed lookups keep the same keys.
 A value outside the target range fails the statement with `22003`.
 
+A repeatable-read snapshot taken before another transaction commits a
+rewrite sees an empty table, plus any of its own subsequent inserts.
+Adding a constant default preserves visibility of existing rows.
+
 Both forms take ACCESS EXCLUSIVE until transaction end and honor
 `lock_timeout`. A rollback to a savepoint discards later changes and
 releases locks acquired after that savepoint. Both forms exclude identity

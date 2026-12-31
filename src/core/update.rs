@@ -131,6 +131,7 @@ impl Heap {
         };
         let table = binding.relation;
         let defaults = binding.defaults();
+        let only_own = self.after_snapshot(binding, session);
         let db = table.0;
         let owner = session.state.writer();
         let pin = session.snapshot.as_deref();
@@ -159,7 +160,7 @@ impl Heap {
         // The listener packs row locks by home page.
         const MAX_VISITS: usize = 4096;
         let mut visit = |heap: &mut Self, home: Home| -> Result<bool, Diagnostic> {
-            if !heap.visible_insert(db, home, owner, frontier, pin) {
+            if !heap.visible_insert(db, home, owner, frontier, pin, only_own) {
                 return Ok(true);
             }
             let Some((target, i)) = heap.version(home, owner, frontier, u64::MAX) else {

@@ -144,7 +144,7 @@ impl Heap {
         col: usize,
         key: i64,
     ) -> Result<bool, Diagnostic> {
-        if !self.visible_insert(db, home, owner, u64::MAX, None) {
+        if !self.visible_insert(db, home, owner, u64::MAX, None, false) {
             return Ok(false);
         }
         let Some((id, i)) = self.version(home, owner, u64::MAX, u64::MAX) else {
