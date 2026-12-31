@@ -427,3 +427,14 @@ updates or deletes into smaller statements within the same transaction.
 4. Keep the same history and contiguous WAL. With the new reader, verify
    recovery from the retained base to a commit on each side of activation,
    then publish and restore a new base. See [the format decision](adr/024-format-upgrades.md#vedp-logical-capture).
+
+### Local capture cost
+
+Run `./scripts/with-resources timing ./scripts/with-sccache cargo test --lib logical_capture_cost -- --ignored --nocapture`
+to compare 1,000 durable autocommit key updates after 50 warmup updates
+on a fresh standalone database per mode. One debug build on macOS 27.0.1
+arm64 measured 4,175,851 WAL bytes and 11.033 ms p99 with capture off,
+then 4,240,853 bytes and 12.668 ms with capture on. The increment was
+65,002 bytes and 1.635 ms p99 in that run. The row had one int4 key and
+five bytes of text. Replication, wider rows and concurrent writers were
+outside this measurement.
