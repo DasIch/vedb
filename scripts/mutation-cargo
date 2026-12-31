@@ -33,6 +33,7 @@ FOCUS = {
     "src/core/unique.rs": ("unique",),
     "src/core/secondary": ("secondary",),
     "src/core/checkpoint.rs": ("checkpoint", "secondary", "recycling_smoke"),
+    "src/core/purge.rs": ("purge_", "pinned_replay"),
     "src/core/redo.rs": ("redo", "secondary", "recycling_smoke"),
     "src/core/join": ("join",),
     "src/sql/typed/group.rs": ("group",),

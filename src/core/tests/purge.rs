@@ -356,3 +356,26 @@ fn purge_diagnostics_stop_at_home_budget() {
             .contains("purge_backlog=256 sampled_batches=256 total_batches=258")
     );
 }
+
+#[test]
+fn purge_forgets_a_secondary_key_only_after_its_last_version() {
+    let (mut core, mut writer) = make();
+    let reader = step(&mut core, &mut writer, "select k from t").unwrap();
+    // Two versions of the same home contribute the same posting.
+    for value in [2, 1, 3] {
+        step(&mut core, &mut writer, &format!("update t set k={value}")).unwrap();
+    }
+    assert_eq!(reader.collect_rows(), [1]);
+    let db = writer.database;
+    let mut heap = core.heap.lock().unwrap();
+    let posting = ((0, 0), 1);
+    assert_eq!(heap.purge.postings[&posting], 2);
+    let first = heap.retire_keys(db, 1, core.applied).unwrap();
+    heap.retire(1, first);
+    assert_eq!(heap.purge.postings[&posting], 1);
+    assert!(heap.secondary.point(&[0], 1).unwrap().is_some());
+    let last = heap.retire_keys(db, 3, core.applied).unwrap();
+    heap.retire(3, last);
+    assert!(!heap.purge.postings.contains_key(&posting));
+    assert_eq!(heap.secondary.point(&[0], 1), Some(None));
+}
