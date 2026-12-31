@@ -372,6 +372,7 @@ fn purge_sweep_resumes_after_the_examined_window() {
         (0, None, 16),
         (31, None, 0),
         (0, Some(3), 4),
+        (0, Some(16), 16),
         (16, Some(2), 31),
         (0, Some(36), 16),
     ] {
