@@ -220,7 +220,9 @@ tuples to remove obsolete integer keys. Original home keys, overflow
 intervals and saturated global indexes retain conservative candidates.
 Catalog and savepoint records retain their outcome dependencies.
 Autocommit inserts can reuse vacant slots on the relation's tail page
-when all read pins and frozen selections have drained. Other writes append.
+when all read pins and frozen selections have drained. A vacancy probe
+checks at most 16 versions per home and 1,024 versions per page. When
+these limits prevent proving vacancy the insert appends instead.
 Recycling follows write demand and leaves allocated files at their high
 water mark. A long-lived reader or writer can still cause growth.
 

@@ -293,10 +293,11 @@ impl Heap {
             reuse,
             reinsert,
         } = destination;
+        let mut budget = Self::VACANCY_BUDGET;
         if reinsert
             && (matches!(mode, catalog::Apply::Restore)
                 || batch.homes.len() != 1
-                || !self.vacant(db, batch.homes[0]))
+                || !self.vacant(db, batch.homes[0], &mut budget))
         {
             return Err(invalid);
         }

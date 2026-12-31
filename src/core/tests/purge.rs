@@ -237,3 +237,30 @@ fn purge_limits_diagnostics_and_retires_deep_history() {
     assert_eq!(pages, c.heap.lock().unwrap().pages.len());
     assert_eq!(rows(&c, &w), [4097]);
 }
+
+#[test]
+fn purge_vacancy_probe_caps_work_for_aborted_suffix() {
+    let (mut c, mut w) = make();
+    step(&mut c, &mut w, "create table other(k int)").unwrap();
+    let held = step(&mut c, &mut w, "select k from t").unwrap();
+    step(&mut c, &mut w, "begin").unwrap();
+    for _ in 0..2048 {
+        step(&mut c, &mut w, "update t set k=k+1").unwrap();
+    }
+    step(&mut c, &mut w, "rollback").unwrap();
+    drop(held);
+    for (open, visits) in [(true, 0), (false, 16)] {
+        if open {
+            step(&mut c, &mut w, "begin").unwrap();
+            step(&mut c, &mut w, "insert into other values(7)").unwrap();
+        } else {
+            step(&mut c, &mut w, "rollback").unwrap();
+        }
+        let h = c.heap.lock().unwrap();
+        assert_eq!(h.updates.targets[&(0, 0)].len(), 2049);
+        let mut budget = Heap::VACANCY_BUDGET;
+        assert!(!h.vacant(DatabaseId::default(), (0, 0), &mut budget));
+        assert_eq!(Heap::VACANCY_BUDGET - budget, visits);
+    }
+    assert_eq!(rows(&c, &w), [1]);
+}

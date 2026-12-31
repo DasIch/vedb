@@ -128,60 +128,79 @@ impl Heap {
         let n = self.pages.len();
         let first = home.0 + 1;
         let horizon = self.oldest().unwrap_or(applied);
-        if first < n {
-            let start = first.max(self.purge.cursors.get(&db).copied().unwrap_or_default());
-            let batches = &self.updates.batches;
-            // Reserve one check for the immediately superseded version
-            // of a hot home. Passing a cold window need not grow the file.
-            let predecessor = self
-                .updates
-                .targets
-                .get(&home)
-                .and_then(|chain| chain.values().nth_back(1))
-                .map(|&(id, _)| id);
-            for id in batches
-                .range(start..)
-                .chain(batches.range(first..start))
-                .take(WINDOW)
-                .map(|(&id, _)| id)
-                .chain(predecessor)
+        let start = first.max(self.purge.cursors.get(&db).copied().unwrap_or_default());
+        let batches = &self.updates.batches;
+        // Reserve one check for the immediately superseded version
+        // of a hot home. Passing a cold window need not grow the file.
+        let predecessor = self
+            .updates
+            .targets
+            .get(&home)
+            .and_then(|chain| chain.values().nth_back(1))
+            .map(|&(id, _)| id);
+        for id in batches
+            .range(start..)
+            .chain(batches.range(first..start))
+            .take(WINDOW)
+            .map(|(&id, _)| id)
+            .chain(predecessor)
+        {
+            if self
+                .reclaim_at(db, id, applied)
+                .is_some_and(|at| at <= horizon)
             {
-                if self
-                    .reclaim_at(db, id, applied)
-                    .is_some_and(|at| at <= horizon)
-                {
-                    return redo::Destination {
-                        id,
-                        reuse: true,
-                        reinsert: false,
-                    };
-                }
+                return redo::Destination {
+                    id,
+                    reuse: true,
+                    reinsert: false,
+                };
             }
         }
         redo::Destination::append(n)
     }
 
-    pub(super) fn vacant(&self, db: DatabaseId, home: update::Home) -> bool {
-        if !self.open.is_empty()
-            && self.updates.has_pending(home, |&w| {
-                self.markers
-                    .owner(w)
-                    .is_some_and(|w| self.open.contains(&w))
-            })
-        {
+    pub(super) const VACANCY_BUDGET: usize = 1024;
+
+    // A long discarded suffix is not proof of vacancy. Keep the home
+    // reserved if the newest committed row or a pending writer could
+    // fall beyond the probe limit. Replay uses the same per-home rule.
+    pub(super) fn vacant(&self, db: DatabaseId, home: update::Home, budget: &mut usize) -> bool {
+        const LIMIT: usize = 16;
+        let discarded = if let Some(&segment) = self.writers.get(&(db, home.0, home.1)) {
+            match self.markers.owner(segment).map(|w| &self.outcomes[&w]) {
+                Some(Outcome::Open) => return false,
+                Some(Outcome::Committed(_)) => false,
+                _ => true,
+            }
+        } else {
+            false
+        };
+        let Some(chain) = self.updates.targets.get(&home) else {
+            return discarded;
+        };
+        let check_pending = !self.open.is_empty();
+        if check_pending && chain.len() > LIMIT {
             return false;
         }
-        if let Some(&segment) = self.writers.get(&(db, home.0, home.1)) {
-            let Some(w) = self.markers.owner(segment) else {
-                return true;
-            };
-            match self.outcomes[&w] {
-                Outcome::Open => return false,
-                Outcome::Aborted => return true,
-                Outcome::Committed(_) => {}
+        let mut deleted = None;
+        for &(page, _) in chain.values().rev().take(LIMIT) {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            if let Some(segment) = self.updates.batches[&page].writer {
+                match self.markers.owner(segment).map(|w| &self.outcomes[&w]) {
+                    Some(Outcome::Open) => return false,
+                    Some(Outcome::Committed(_)) => {}
+                    _ => continue,
+                }
+            }
+            deleted.get_or_insert_with(|| self.updates.deletions.contains(&page));
+            if !check_pending {
+                break;
             }
         }
-        self.version(home, None, u64::MAX, u64::MAX).is_none()
+        discarded || deleted == Some(true)
     }
 
     pub(super) fn vacant_slot(&self, db: DatabaseId, page: usize, n: usize) -> Option<usize> {
@@ -191,7 +210,8 @@ impl Heap {
         {
             return None;
         }
-        (0..n).find(|&slot| self.vacant(db, (page, slot)))
+        let mut budget = Self::VACANCY_BUDGET;
+        (0..n).find(|&slot| self.vacant(db, (page, slot), &mut budget))
     }
 
     pub(super) fn reinsert(&mut self, db: DatabaseId, home: update::Home, lsn: u64) {
