@@ -1913,6 +1913,7 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
 
 mod batched_recovery;
 mod index_rollout;
+mod logical_capture;
 mod pinned_replay;
 mod replacement;
 mod sequences;
