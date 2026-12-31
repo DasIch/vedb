@@ -242,3 +242,80 @@ fn follower_bounds_marker_and_sequence_before_ack() {
         assert!(tested, "no proposal for {sql}");
     }
 }
+
+#[test]
+fn cancelled_barriers_preserve_other_writers() {
+    for promote in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut a = Session::default();
+        let mut b = Session::default();
+        let mut reader = Session::default();
+        sim.sql(leader, &mut a, "create table t(v int)");
+        for session in [&mut a, &mut b, &mut reader] {
+            sim.sql(leader, session, "begin");
+        }
+        sim.sql(leader, &mut a, "insert into t values(1)");
+        sim.sql(leader, &mut b, "insert into t values(2)");
+        sim.tick();
+        let i = if promote {
+            sim.crash(leader);
+            sim.elect()
+        } else {
+            leader
+        };
+        let disk = &mut sim.members[i].node.journal;
+        let limit = disk.durable.len() as u64 + crate::journal::cleanup_wal(2);
+        disk.limit = Some(limit);
+        let before = sim.members[i].node.voter.next_index();
+        if promote {
+            sim.begin_query(i, &mut Session::default(), "select * from t");
+            for _ in 0..32 {
+                assert!(sim.members[i].cancel_barrier().is_none());
+            }
+            let mut cancelled = false;
+            for _ in 0..200 {
+                if let Some(reply) = sim.deliver() {
+                    assert_eq!(reply.unwrap().reply.err().unwrap().code, "57014");
+                    cancelled = true;
+                    break;
+                }
+            }
+            assert!(cancelled);
+            for _ in 0..32 {
+                assert_eq!(
+                    sim.try_sql(i, &mut Session::default(), "select * from t")
+                        .unwrap_err()
+                        .code,
+                    "53100"
+                );
+            }
+            assert_eq!(sim.members[i].node.voter.next_index(), before + 3);
+        } else {
+            for _ in 0..32 {
+                assert_eq!(
+                    sim.try_sql(i, &mut reader, "rollback").unwrap_err().code,
+                    "53100"
+                );
+            }
+            assert_eq!(sim.members[i].node.voter.next_index(), before);
+            sim.begin_query(i, &mut a, "commit");
+            let reply = sim.members[i].cancel_barrier().unwrap().unwrap();
+            assert_eq!(reply.reply.err().unwrap().code, "57014");
+            a = reply.session;
+            let rollback = a.failed_rollback().unwrap();
+            sim.execute(i, &mut a, rollback).unwrap();
+            assert_eq!(sim.members[i].node.voter.next_index(), before + 2);
+            assert_eq!(sim.members[i].node.core.open_count(), 1);
+            sim.sql(i, &mut b, "rollback");
+        }
+        drain(&mut sim);
+        let node = &sim.members[i].node;
+        assert_eq!(node.core.open_count(), 0);
+        assert!(node.journal.durable.len() as u64 <= limit);
+        assert!(
+            sim.sql(i, &mut Session::replica(), "select * from t")
+                .is_empty()
+        );
+    }
+}

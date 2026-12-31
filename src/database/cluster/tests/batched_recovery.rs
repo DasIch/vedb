@@ -1,5 +1,6 @@
 //! Exercise the listener's probe and continuation requests with disjoint
 //! row grants. A fresh replica connection checks each applied frontier.
+mod cleanup;
 use super::*;
 use crate::{
     core::redo::{Command, decode},
@@ -484,5 +485,3 @@ fn recycling(count: usize) {
         assert_eq!(sim.members[leader].node.core.open_count(), 0);
     }
 }
-
-mod cleanup;

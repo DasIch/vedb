@@ -469,7 +469,10 @@ hard states, two entries and a checksummed commit. Disk admission also
 allows for partially filled blocks. A checkpoint and its replayed suffix
 identify the remaining open writers. Each applied abort removes the
 lowest outstanding writer during promotion. The next leader resumes from
-that set after committing its barrier.
+that set after committing its barrier. Cancellation of the first SQL
+request waits for that cleanup. A failed writer can only abort, so its
+outcome provides quorum agreement without spending a second barrier.
+A read-only transaction has no protected outcome.
 
 The drill uses three real journals and a deterministic Raft network. It
 cancels a 16-page writer near its WAL limit, delays one voter, stalls the

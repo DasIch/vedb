@@ -138,7 +138,7 @@ impl Session {
     }
 
     pub(crate) fn finishing(&self, sql: &str) -> bool {
-        self.status() != b'I'
+        self.state.writer().is_some()
             && sql::parse(sql)
                 .is_ok_and(|s| matches!(s.statement, Statement::Commit | Statement::Rollback))
     }

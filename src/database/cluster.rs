@@ -41,6 +41,7 @@ struct Replica<W> {
 }
 
 struct Pending {
+    cancelled: bool,
     term: u64,
     target: u64,
     stage: Stage,
@@ -95,6 +96,12 @@ impl<W: Wal> Replica<W> {
         let Stage::Barrier(session, _) = &mut request.stage else {
             return None;
         };
+        // The first request owns recovery until the inherited prefix is
+        // resolved. Cancel its SQL, but keep the gate through cleanup.
+        if self.ready_term != Some(request.term) {
+            request.cancelled = true;
+            return None;
+        }
         let mut session = std::mem::take(session);
         self.pending = None;
         Some(Ok(Decision {
@@ -143,7 +150,9 @@ impl<W: Wal> Replica<W> {
         let target = self.node.voter.next_index();
         // Read barriers also grow the retained log. Leave room for an
         // inherited prefix to be resolved, and for existing writers to exit.
-        let protected = self.ready_term != Some(term) || session.finishing(&sql.sql);
+        let recovering = self.ready_term != Some(term);
+        let finishing = session.finishing(&sql.sql);
+        let protected = finishing || recovering && self.node.core.first_open().is_some();
         if !protected
             && !self
                 .node
@@ -157,8 +166,17 @@ impl<W: Wal> Replica<W> {
                 proposal: None,
             })));
         }
-        self.node.voter.barrier(protected)?;
+        // A cancelled COMMIT can already have spent the writer's barrier.
+        // Ending a failed writer can only propose an abort. Wait for any
+        // outstanding prefix and use the abort itself for quorum agreement.
+        let target = if !recovering && finishing && session.status() == b'E' {
+            target - 1
+        } else {
+            self.node.voter.barrier(protected)?;
+            target
+        };
         self.pending = Some(Pending {
+            cancelled: false,
             term,
             target,
             stage: Stage::Barrier(session, sql),
@@ -285,7 +303,7 @@ impl<W: Wal> Replica<W> {
             }
             match request.stage {
                 Stage::Apply(decision) => return Ok(Some(Ok(decision))),
-                Stage::Barrier(session, sql) | Stage::Reservation(session, sql) => {
+                Stage::Barrier(mut session, sql) | Stage::Reservation(mut session, sql) => {
                     if self.ready_term != Some(request.term) {
                         if let Some(writer) = self.node.core.first_open() {
                             self.node.voter.propose(outcome(writer, false))?;
@@ -295,6 +313,13 @@ impl<W: Wal> Replica<W> {
                         request.target = self.node.voter.next_index() - 1;
                         request.stage = Stage::Barrier(session, sql);
                     } else {
+                        if request.cancelled {
+                            return Ok(Some(Ok(Decision {
+                                reply: Err(session.cancel_statement()),
+                                session,
+                                proposal: None,
+                            })));
+                        }
                         // The barrier has applied the authoritative prefix. The
                         // request gate stays held through apply of this proposal.
                         // Reclamation is optional. During a rolling upgrade or
