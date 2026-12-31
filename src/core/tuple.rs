@@ -156,6 +156,17 @@ impl Encoded {
         })
     }
 
+    // Relocated values always use the typed representation. Legacy
+    // fixed-width int4 values need a one-byte, all-present NULL bitmap.
+    pub(super) fn relocated(mut self) -> Self {
+        if !self.typed {
+            self.typed = true;
+            self.bytes.reverse();
+            self.bytes.insert(0, 0);
+        }
+        self
+    }
+
     pub(super) fn fits(&self, page: &Page) -> bool {
         let n = count(page);
         self.typed == typed(page) && slot(n + 1) + self.bytes.len() <= offset(page, n)

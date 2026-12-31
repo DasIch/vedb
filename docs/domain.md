@@ -40,6 +40,10 @@ classDiagram
     RedoCommand --> IndexLeaf : may carry
     Checkpoint --> IndexLeaf : may contain
     Home --> RowVersion : tracks
+    Snapshot --> PurgeHorizon : limits
+    PurgeBatch --> PurgeHorizon : respects on the primary
+    PurgeBatch --> RowVersion : retires
+    RedoCommand --> PurgeBatch : may carry
     Snapshot --> RowVersion : bounds visibility of
     Writer --> ProvisionalChange : owns
     Outcome --> Writer : resolves
@@ -89,7 +93,9 @@ and [snapshot pins](../src/core/snapshot.rs).
 | --- | --- |
 | Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
-| Home | The original page and slot of an inserted row. Updates keep this address even when the new values live elsewhere. |
+| Home | The page and slot identifying a row. Updates keep this address. An insert can reuse a deleted or discarded home once readers and frozen selections release it. |
+| Purge horizon | The oldest applied position still needed by a local reader, or the current applied position when no reader holds a pin. Open writers separately protect their rollback history. |
+| Purge batch | A replicated step retiring an obsolete update page or assigning a vacant home to a new row along with a foreground write. |
 | Secondary index | A bounded, non-unique lookup on the first integer field of a relation. It retains candidate homes across key changes. Readers recheck each visible row version. |
 | Collation | Versioned comparison rules that define text equality and ordering. The catalog selects the active version for a collated field. |
 | Collated index | A bounded lookup from text comparison keys to visible homes. It can serve ranges and enforce uniqueness when its validated version matches the active collation. |

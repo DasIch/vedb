@@ -52,6 +52,17 @@ pub(super) fn column(fields: &[sql::Field]) -> Option<usize> {
 }
 
 impl Secondary {
+    pub(super) fn forget(&mut self, (id, slot): update::Home, key: i64) {
+        // At global saturation a later partition may have been omitted.
+        // Keep the full tree until checkpoint validation can distinguish it.
+        if self.entries < ENTRY_LIMIT
+            && let Some(partition) = self.pages.get_mut(&id)
+            && partition.keys.remove(&(key, slot))
+        {
+            self.entries -= 1;
+        }
+    }
+
     pub(super) fn append(&mut self, id: usize, first: usize, keys: Vec<Option<i64>>) {
         // New pages fall back to heap scans once the global budget is full.
         if first == 0

@@ -148,3 +148,71 @@ fn secondary_cursor_across_promotion() {
         assert_eq!(old.collect_rows(), [93, 94, 95]);
     }
 }
+
+#[test]
+fn purge_replays_across_lag_election_and_restart() {
+    let mut sim = Sim::new();
+    for member in &mut sim.members {
+        member.rollout.index_requested = true;
+    }
+    assert_eq!(sim.elect(), PRIMARY);
+    let mut w = Session::default();
+    for sql in [
+        "create table t(k int primary key)",
+        "insert into t values(0)",
+        "update t set k=1",
+    ] {
+        sim.sql(PRIMARY, &mut w, sql);
+    }
+    sim.tick();
+    let mut reader = Session::replica();
+    let mut old = sim
+        .execute(READER, &mut reader, "select k from t where k=1".into())
+        .unwrap();
+    let pause = tempfile::NamedTempFile::new().unwrap();
+    sim.members[READER].pause_file = Some(pause.path().into());
+    for _ in 0..20 {
+        sim.sql(PRIMARY, &mut w, "update t set k=k+1");
+    }
+    assert!(sim.members[PRIMARY].node.core.purge_active);
+    check(&mut sim, READER, &mut reader, &[1]);
+    sim.members[READER].pause_file = None;
+    sim.tick();
+    assert_eq!(old.pull_rows(&mut [vec![]]).unwrap_err().code, "40001");
+    check(&mut sim, READER, &mut reader, &[21]);
+    sim.begin_query(PRIMARY, &mut w, "update t set k=k+1");
+    // Crash after persisting the reuse proposal, before a second voter
+    // receives it. A new leader must retain the predecessor generation.
+    for _ in 0..200 {
+        if matches!(
+            sim.members[PRIMARY].pending.as_ref().unwrap().stage,
+            Stage::Apply(_)
+        ) {
+            break;
+        }
+        assert!(sim.deliver().is_none());
+    }
+    let pending = sim.members[PRIMARY].pending.as_ref().unwrap();
+    assert!(matches!(pending.stage, Stage::Apply(_)));
+    assert!(
+        sim.messages
+            .iter()
+            .flat_map(|m| &m.entries)
+            .any(|e| e.index == pending.target
+                && crate::core::redo::decode(&e.data).is_ok_and(|cmd| cmd.recycles()))
+    );
+    sim.crash(PRIMARY);
+    sim.messages.clear();
+    let next = sim.elect();
+    let mut fresh = Session::default();
+    check(&mut sim, next, &mut fresh, &[21]);
+    sim.sql(next, &mut fresh, "update t set k=k+1");
+    sim.cut = None;
+    for _ in 0..10 {
+        sim.tick();
+    }
+    for i in 0..3 {
+        check(&mut sim, i, &mut Session::replica(), &[22]);
+        assert!(sim.members[i].node.core.purge_active);
+    }
+}

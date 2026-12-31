@@ -1,5 +1,5 @@
-//! A home is a slot on an append-only insert page. Physical page numbers
-//! include the relation incarnation and never recycle (generation zero).
+//! A home is a slot on an append-only insert page. Home page numbers
+//! never recycle. Update pages have the page LSN as their generation.
 //! Keep the direct target and its undo history together, newest last.
 //! One immutable page plus its home list is one atomic Raft record.
 use super::*;
@@ -13,8 +13,8 @@ pub(super) struct Batch {
 #[derive(Default)]
 pub(super) struct Versions {
     pub batches: BTreeMap<usize, Batch>,
-    deletions: BTreeSet<usize>,
-    targets: BTreeMap<Home, Vec<(usize, usize)>>,
+    pub(super) deletions: BTreeSet<usize>,
+    pub(super) targets: BTreeMap<Home, Vec<(usize, usize)>>,
     pub slots: usize,
 }
 
@@ -63,7 +63,14 @@ impl Core {
         else {
             return None;
         };
-        let mut redo = Command::Update(db, id + 1, page, Some(writer), homes).encode();
+        let mut redo = Command::Update(
+            db,
+            redo::Destination::append(id.id + 1),
+            page,
+            Some(writer),
+            homes,
+        )
+        .encode();
         if let Some(leaf) = leaf {
             redo = redo::indexed(redo, leaf);
         }
@@ -277,14 +284,31 @@ impl Heap {
         &mut self,
         lsn: u64,
         db: DatabaseId,
-        (id, page): (usize, &Page),
+        (destination, page): (redo::Destination, &Page),
         batch: Batch,
         source: secondary::Source,
         mode: catalog::Apply,
     ) -> Result<(), InvalidRedo> {
         let invalid = "invalid update image";
-        if id != self.pages.len()
-            || page[..8] != lsn.to_le_bytes()
+        let redo::Destination {
+            id,
+            reuse,
+            reinsert,
+        } = destination;
+        if reinsert
+            && (matches!(mode, catalog::Apply::Restore)
+                || batch.homes.len() != 1
+                || !self.vacant(db, batch.homes[0]))
+        {
+            return Err(invalid);
+        }
+        if (if reuse {
+            matches!(mode, catalog::Apply::Restore)
+                || batch.homes.last().is_none_or(|h| h.0 >= id)
+                || self.reclaim_at(db, id, lsn.saturating_sub(1)).is_none()
+        } else {
+            id != self.pages.len()
+        }) || page[..8] != lsn.to_le_bytes()
             || !tuple::typed(page)
             || batch.homes.is_empty()
             || batch.homes.len() > MAX_ROWS
@@ -297,9 +321,10 @@ impl Heap {
         {
             return Err(invalid);
         }
-        let keys =
-            self.secondary
-                .validated(source, tuple::validate(page, 0)?, Some(&batch.homes), id)?;
+        let actual = tuple::validate(page, 0)?;
+        let keys = self
+            .secondary
+            .validated(source, actual.clone(), Some(&batch.homes), id)?;
         for &(home, slot) in &batch.homes {
             let anchor = self.pages.pin(db, home, true)?;
             if self.updates.batches.contains_key(&home)
@@ -321,7 +346,24 @@ impl Heap {
         {
             return Err("unknown update writer");
         }
+        let retired = if reuse {
+            Some(self.retire_keys(db, id, lsn - 1)?)
+        } else {
+            None
+        };
         self.pages.install(db, id, *page)?;
+        for (&home, key) in batch.homes.iter().zip(actual) {
+            if let Some(key) = key {
+                *self.purge.postings.entry((home, key)).or_default() += 1;
+            }
+        }
+        if let Some(retired) = retired {
+            self.retire(id, retired);
+        }
+        if reinsert {
+            self.reinsert(db, batch.homes[0], lsn);
+        }
+
         for (&home, key) in batch.homes.iter().zip(keys) {
             self.secondary.record(home, key);
         }
@@ -333,15 +375,20 @@ impl Heap {
             self.updates.deletions.insert(id);
         }
         for (slot, &home) in batch.homes.iter().enumerate() {
-            self.updates
-                .targets
-                .entry(home)
-                .or_default()
-                .push((id, slot));
+            let chain = self.updates.targets.entry(home).or_default();
+            if matches!(mode, catalog::Apply::Restore) {
+                let at = chain.partition_point(|(p, _)| self.pages.lsn(*p) < lsn);
+                chain.insert(at, (id, slot));
+            } else {
+                chain.push((id, slot));
+            }
         }
         let mut batch = batch;
         if matches!(mode, catalog::Apply::Redo) {
             batch.writer = batch.writer.map(|w| self.markers.segment(w));
+        }
+        if let Some(w) = batch.writer {
+            *self.purge.refs.entry(w).or_default() += 1;
         }
         self.updates.slots += batch.homes.len();
         self.updates.batches.insert(id, batch);

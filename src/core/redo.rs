@@ -16,6 +16,28 @@ const PENDING_UPDATE: u8 = 41;
 // empty typed page represents one tombstone for each listed home.
 const DELETE: u8 = 42;
 const PENDING_DELETE: u8 = 43;
+const REPLACE: u8 = 44;
+const REMOVE: u8 = 45;
+const REINSERT: u8 = 46;
+const RECYCLE_INSERT: u8 = 47;
+const PENDING_REPLACE: u8 = 49;
+const PENDING_REMOVE: u8 = 50;
+
+pub(crate) struct Destination {
+    pub id: usize,
+    pub reuse: bool,
+    pub reinsert: bool,
+}
+impl Destination {
+    pub(super) fn append(id: usize) -> Self {
+        Self {
+            id,
+            reuse: false,
+            reinsert: false,
+        }
+    }
+}
+
 const CATALOG: u8 = 32;
 const PENDING_CATALOG: u8 = 33;
 
@@ -29,7 +51,7 @@ pub(crate) enum Command<'a> {
     Outcome(u64, bool),
     Update(
         DatabaseId,
-        usize,
+        Destination,
         &'a super::Page,
         Option<u64>,
         Vec<super::update::Home>,
@@ -42,6 +64,9 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    pub(crate) fn recycles(&self) -> bool {
+        matches!(self, Self::Update(_,d,..) if d.reuse || d.reinsert)
+    }
     pub(crate) fn collation(&self) -> bool {
         matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!C"))
     }
@@ -149,16 +174,27 @@ impl Command<'_> {
             Self::Update(db, id, page, writer, homes) => {
                 let mut data = vec![
                     VERSION,
-                    match (super::count(page) == 0, writer.is_some()) {
-                        (true, true) => PENDING_DELETE,
-                        (true, false) => DELETE,
-                        (false, true) => PENDING_UPDATE,
-                        (false, false) => UPDATE,
+                    if id.reinsert {
+                        if id.reuse { RECYCLE_INSERT } else { REINSERT }
+                    } else if id.reuse {
+                        match (super::count(page) == 0, writer.is_some()) {
+                            (true, true) => PENDING_REMOVE,
+                            (true, false) => REMOVE,
+                            (false, true) => PENDING_REPLACE,
+                            (false, false) => REPLACE,
+                        }
+                    } else {
+                        match (super::count(page) == 0, writer.is_some()) {
+                            (true, true) => PENDING_DELETE,
+                            (true, false) => DELETE,
+                            (false, true) => PENDING_UPDATE,
+                            (false, false) => UPDATE,
+                        }
                     },
                     homes.len() as u8,
                 ];
                 data.extend(db.0.to_le_bytes());
-                data.extend((id as u64).to_le_bytes());
+                data.extend((id.id as u64).to_le_bytes());
                 data.extend(writer.unwrap_or_default().to_le_bytes());
                 data.extend(page);
                 for (id, slot) in homes {
@@ -200,7 +236,17 @@ pub(super) fn unwrap_index(
         let leaf = super::secondary::Leaf::read(&mut data)?;
         if !matches!(
             data,
-            [VERSION, AUTO | PROVISIONAL | UPDATE | PENDING_UPDATE, ..]
+            [
+                VERSION,
+                AUTO | PROVISIONAL
+                    | UPDATE
+                    | PENDING_UPDATE
+                    | REPLACE
+                    | REINSERT
+                    | RECYCLE_INSERT
+                    | PENDING_REPLACE,
+                ..
+            ]
         ) {
             return Err("invalid secondary index command");
         }
@@ -276,7 +322,16 @@ pub(super) fn split(data: &[u8]) -> Result<Envelope<'_>, InvalidRedo> {
                 inner,
                 [
                     VERSION,
-                    AUTO | COMMIT | CATALOG | DATABASE | UPDATE | DELETE | RESERVE,
+                    AUTO | COMMIT
+                        | CATALOG
+                        | DATABASE
+                        | UPDATE
+                        | DELETE
+                        | RESERVE
+                        | REPLACE
+                        | REMOVE
+                        | REINSERT
+                        | RECYCLE_INSERT,
                     ..
                 ]
             )
@@ -335,14 +390,21 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
         )),
         [
             VERSION,
-            op @ (UPDATE | PENDING_UPDATE | DELETE | PENDING_DELETE),
+            op @ (UPDATE | PENDING_UPDATE | DELETE | PENDING_DELETE | REPLACE | REMOVE | REINSERT
+            | PENDING_REPLACE | PENDING_REMOVE | RECYCLE_INSERT),
             n,
             body @ ..,
         ] if body.len() == 24 + SIZE + 10 * usize::from(*n) => {
             let writer = word(&body[16..]);
             let page = body[24..24 + SIZE].try_into().unwrap();
-            if (writer != 0) != matches!(*op, PENDING_UPDATE | PENDING_DELETE)
-                || (super::count(page) == 0) != matches!(*op, DELETE | PENDING_DELETE)
+            let id = usize::try_from(word(&body[8..])).map_err(|_| "invalid batch id")?;
+            if (writer != 0)
+                != matches!(
+                    *op,
+                    PENDING_UPDATE | PENDING_DELETE | PENDING_REPLACE | PENDING_REMOVE
+                )
+                || (super::count(page) == 0)
+                    != matches!(*op, DELETE | PENDING_DELETE | REMOVE | PENDING_REMOVE)
                 || *n == 0
                 || usize::from(*n) > super::update::MAX_ROWS
             {
@@ -361,7 +423,14 @@ pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
                 .collect();
             Ok(Command::Update(
                 DatabaseId(word(body)),
-                word(&body[8..]) as usize,
+                Destination {
+                    id,
+                    reuse: matches!(
+                        *op,
+                        REPLACE | REMOVE | RECYCLE_INSERT | PENDING_REPLACE | PENDING_REMOVE
+                    ),
+                    reinsert: matches!(*op, REINSERT | RECYCLE_INSERT),
+                },
                 page,
                 (writer != 0).then_some(writer),
                 homes,

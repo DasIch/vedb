@@ -16,6 +16,7 @@ pub(crate) enum Rows {
 
 pub(crate) struct Point {
     pub(super) heap: Arc<Mutex<Heap>>,
+    pub(super) pin: Arc<u64>,
     pub(super) database: DatabaseId,
     pub(super) target: Option<update::Home>,
     pub(super) fields: Vec<sql::Field>,
@@ -29,6 +30,7 @@ impl Point {
         };
         let row = {
             let mut heap = self.heap.lock().unwrap();
+            heap.check_pin(*self.pin)?;
             let page = heap
                 .pages
                 .pin(self.database, id, false)
@@ -42,6 +44,7 @@ impl Point {
 
 pub(crate) struct Scan {
     pub(super) heap: Arc<Mutex<Heap>>,
+    pub(super) pin: Arc<u64>,
     pub(super) table: Relation,
     pub(super) fields: Vec<sql::Field>,
     pub(crate) plan: Option<sql::typed::Plan>,
@@ -80,6 +83,7 @@ impl Scan {
         if self.page < self.pages {
             // Even a long run of invisible rows releases the lock between pages.
             let mut heap = self.heap.lock().unwrap();
+            heap.check_pin(*self.pin)?;
             let id = heap.tables[&self.table][self.page];
             let tail = (self.page + 1 == self.pages).then_some(self.last_count);
             if self.slot == 0 {

@@ -31,7 +31,7 @@ fn encoded_size(heap: &Heap) -> usize {
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
+        5 + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
 
     // One new partition header or up to 64 updates to separate homes.
     // Charge a full overflow interval and slot mask for each changed home.
@@ -40,6 +40,7 @@ impl Core {
 
     fn image_size(&self, heap: &Heap) -> usize {
         encoded_size(heap)
+            + usize::from(self.purge_active) * 5
             + usize::from(self.activated) * 4
             + if self.index_active {
                 heap.secondary.size()
@@ -65,6 +66,10 @@ impl Core {
         let mut bytes = Vec::with_capacity(size);
         if self.index_active {
             heap.secondary.write(&mut bytes);
+        }
+        if self.purge_active {
+            bytes.extend(b"VEP1");
+            bytes.push(u8::from(self.delete_active));
         }
         if !heap.updates.batches.is_empty() {
             bytes.extend(b"VECU");
@@ -98,7 +103,14 @@ impl Core {
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
             if let Some(batch) = heap.updates.batches.get(&id) {
                 bytes.extend(
-                    Command::Update(db, id, &page, batch.writer, batch.homes.clone()).encode(),
+                    Command::Update(
+                        db,
+                        redo::Destination::append(id),
+                        &page,
+                        batch.writer,
+                        batch.homes.clone(),
+                    )
+                    .encode(),
                 );
             } else {
                 bytes.extend(Command::Image(db, id as u64, &*page, None).encode());
@@ -141,6 +153,15 @@ impl Core {
             secondary::Secondary::read(&mut bytes).map_err(io::Error::other)?
         } else {
             secondary::Secondary::default()
+        };
+        let purge_active = bytes.starts_with(b"VEP1");
+        let (deleted, bytes) = if purge_active {
+            match &bytes[4..] {
+                [flag @ 0..=1, rest @ ..] => (*flag == 1, rest),
+                _ => return Err(invalid()),
+            }
+        } else {
+            (false, bytes)
         };
         let update_active = bytes.starts_with(b"VECU");
         let bytes = bytes.strip_prefix(b"VECU").unwrap_or(bytes);
@@ -188,7 +209,7 @@ impl Core {
         };
         let mut numeric_active = false;
         let mut temporal_active = false;
-        let mut delete_active = false;
+        let mut delete_active = deleted;
         let mut collation_active = false;
         let mut unique_active = false;
         let mut typed_active = false;
@@ -312,7 +333,8 @@ impl Core {
             .map_err(io::Error::other)?;
             catalog = rest;
         }
-        if update_active == heap.updates.batches.is_empty()
+        if purge_active && !update_active
+            || update_active == heap.updates.batches.is_empty()
             || heap
                 .updates
                 .batches
@@ -345,6 +367,7 @@ impl Core {
             let id = word(&mut input)? as usize;
             let slot = word(&mut input)? as usize;
             let writer = word(&mut input)?;
+            *heap.purge.refs.entry(writer).or_default() += 1;
             let db = *databases.get(id).ok_or_else(invalid)?;
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
             if heap.updates.batches.contains_key(&id)
@@ -372,6 +395,8 @@ impl Core {
             delete_active,
             savepoint_active,
             collation_active,
+            purge_active,
+            purge_paused: false,
             unique_active,
             temporal_active,
             typed_active,

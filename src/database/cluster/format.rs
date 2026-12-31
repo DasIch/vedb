@@ -11,6 +11,7 @@ const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
 const SAVEPOINT: u32 = 1015;
+const PURGE: u32 = 1017;
 const COLLATION: u32 = 1016;
 const UNIQUE: u32 = 1014;
 const INDEX: u32 = 1013;
@@ -36,6 +37,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     savepoint_readers: [Option<(u64, u64)>; 3],
+    purge_readers: [Option<(u64, u64)>; 3],
     collation_readers: [Option<(u64, u64)>; 3],
     unique_readers: [Option<(u64, u64)>; 3],
     delete_readers: [Option<(u64, u64)>; 3],
@@ -105,7 +107,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, COLLATION) == Some(PROTECTED) {
+    if catalog_support(msg, PURGE) == Some(PROTECTED) {
+        b"VEDL"
+    } else if catalog_support(msg, COLLATION) == Some(PROTECTED) {
         b"VEDK"
     } else if catalog_support(msg, SAVEPOINT) == Some(PROTECTED) {
         b"VEDJ"
@@ -175,6 +179,12 @@ impl<W: Wal> Replica<W> {
             return core.savepoint_active
                 || self.readers_ready(term, &self.rollout.savepoint_readers);
         }
+        if cmd.recycles()
+            && !core.purge_active
+            && !self.readers_ready(term, &self.rollout.purge_readers)
+        {
+            return false;
+        }
         if cmd.collation()
             && !core.collation_active
             && !self.readers_ready(term, &self.rollout.collation_readers)
@@ -231,6 +241,12 @@ impl<W: Wal> Replica<W> {
             && (!change.has_access()
                 || core.access_active
                 || self.readers_ready(term, &self.rollout.access_readers))
+    }
+    pub(super) fn purge_ready(&self, term: u64) -> bool {
+        self.node.core.purge_active
+            || (self.readers_ready(term, &self.rollout.purge_readers)
+                && self.readers_ready(term, &self.rollout.update_readers)
+                && self.readers_ready(term, &self.rollout.typed_readers))
     }
     fn readers_ready(&self, term: u64, readers: &[Option<(u64, u64)>; 3]) -> bool {
         let v = &self.node.voter;
@@ -296,6 +312,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(SAVEPOINT);
         msg.mut_unknown_fields()
             .add_varint(SAVEPOINT, if savepoint { PROTECTED } else { READER });
+        let purge = self.node.core.purge_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.recycles()));
+        msg.mut_unknown_fields().remove(PURGE);
+        msg.mut_unknown_fields()
+            .add_varint(PURGE, if purge { PROTECTED } else { READER });
         let collation = self.node.core.collation_active
             || msg
                 .entries
@@ -401,6 +425,11 @@ impl<W: Wal> Replica<W> {
                 SAVEPOINT,
                 self.node.core.savepoint_active,
                 &mut self.rollout.savepoint_readers,
+            ),
+            (
+                PURGE,
+                self.node.core.purge_active,
+                &mut self.rollout.purge_readers,
             ),
             (
                 COLLATION,

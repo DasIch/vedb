@@ -1,0 +1,289 @@
+//! Retire a complete update batch and install its replacement atomically.
+//! Only the proposer consults reader pins. Replay validates the durable
+//! dependencies again, and fences any older local snapshots before reuse.
+use super::*;
+use std::sync::Weak;
+
+// Keep the anchor posting while its original tuple is part of the
+// checkpoint, even if its key disappears from the update history.
+pub(super) struct Retired {
+    cutoff: u64,
+    keys: Vec<(update::Home, i64, bool)>,
+}
+
+#[derive(Default)]
+pub(super) struct Retention {
+    pub selections: Arc<()>,
+    statements: Vec<Weak<u64>>,
+    pub floor: u64,
+    pub births: BTreeMap<update::Home, u64>,
+    pub refs: BTreeMap<u64, usize>,
+    pub anchored: BTreeSet<u64>,
+    pub postings: BTreeMap<(update::Home, i64), usize>,
+    reused_homes: u64,
+    recycled: u64,
+    conflicts: u64,
+}
+
+impl Heap {
+    pub(super) fn statement_pin(&mut self, frontier: u64) -> Arc<u64> {
+        let pin = Arc::new(frontier);
+        self.purge.statements.retain(|p| p.strong_count() != 0);
+        self.purge.statements.push(Arc::downgrade(&pin));
+        pin
+    }
+
+    pub(super) fn check_pin(&self, frontier: u64) -> Result<(), Diagnostic> {
+        if frontier < self.purge.floor {
+            return Err(Diagnostic {
+                code: "40001",
+                message: "snapshot canceled by recovery conflict",
+                position: 0,
+            });
+        }
+        Ok(())
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        self.snapshots
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|p| p.frontier)
+            .chain(
+                self.purge
+                    .statements
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .map(|p| *p),
+            )
+            .filter(|&f| f >= self.purge.floor)
+            .min()
+    }
+
+    // Only the newest physical version can prove a predecessor obsolete.
+    // Open writers, including savepoint groups, retain the whole predecessor
+    // path until their outcome is durable.
+    pub(super) fn reclaim_at(&self, db: DatabaseId, id: usize, applied: u64) -> Option<u64> {
+        let old = self.updates.batches.get(&id)?;
+        if self.pages.database(id) != db {
+            return None;
+        }
+        if let Some(segment) = old.writer {
+            let Some(w) = self.markers.owner(segment) else {
+                return Some(applied);
+            };
+            match self.outcomes[&w] {
+                Outcome::Open => return None,
+                Outcome::Aborted => return Some(applied),
+                Outcome::Committed(_) => {}
+            }
+        }
+        let mut cutoff = 0;
+        for home in &old.homes {
+            let &(last, _) = self.updates.targets.get(home)?.last()?;
+            if last == id {
+                return None;
+            }
+            let at = match self.updates.batches[&last].writer {
+                None => self.pages.lsn(last),
+                Some(w) => match self.outcomes[&self.markers.owner(w)?] {
+                    Outcome::Committed(at) => at,
+                    _ => return None,
+                },
+            };
+            cutoff = cutoff.max(at);
+        }
+        Some(cutoff)
+    }
+
+    // Sweep one window per applied position. A miss appends as before.
+    // Re-deciding an uncommitted command must not advance any cursor.
+    pub(super) fn replacement(
+        &self,
+        db: DatabaseId,
+        after: usize,
+        applied: u64,
+    ) -> redo::Destination {
+        let n = self.pages.len();
+        let first = after + 1;
+        let horizon = self.oldest().unwrap_or(applied);
+        if first < n {
+            let start = first + applied as usize % (n - first);
+            let batches = &self.updates.batches;
+            for (&id, _) in batches
+                .range(start..)
+                .chain(batches.range(first..start))
+                .take(16)
+            {
+                if self
+                    .reclaim_at(db, id, applied)
+                    .is_some_and(|at| at <= horizon)
+                {
+                    return redo::Destination {
+                        id,
+                        reuse: true,
+                        reinsert: false,
+                    };
+                }
+            }
+        }
+        redo::Destination::append(n)
+    }
+
+    pub(super) fn vacant(&self, db: DatabaseId, home: update::Home) -> bool {
+        if self.updates.has_pending(home, |&w| {
+            self.markers
+                .owner(w)
+                .is_some_and(|w| self.open.contains(&w))
+        }) {
+            return false;
+        }
+        if let Some(&segment) = self.writers.get(&(db, home.0, home.1)) {
+            let Some(w) = self.markers.owner(segment) else {
+                return true;
+            };
+            match self.outcomes[&w] {
+                Outcome::Open => return false,
+                Outcome::Aborted => return true,
+                Outcome::Committed(_) => {}
+            }
+        }
+        self.version(home, None, u64::MAX, u64::MAX).is_none()
+    }
+
+    pub(super) fn vacant_slot(&self, db: DatabaseId, page: usize, n: usize) -> Option<usize> {
+        if Arc::strong_count(&self.purge.selections) > 1
+            || self.oldest().is_some()
+            || self.updates.deletions.is_empty() && self.writers.is_empty()
+        {
+            return None;
+        }
+        (0..n).find(|&slot| self.vacant(db, (page, slot)))
+    }
+
+    pub(super) fn reinsert(&mut self, db: DatabaseId, home: update::Home, lsn: u64) {
+        let owner = self.writers.remove(&(db, home.0, home.1));
+        let discarded = owner.is_some_and(|s| {
+            self.markers
+                .owner(s)
+                .is_none_or(|w| self.outcomes[&w] == Outcome::Aborted)
+        });
+        if let Some(w) = owner {
+            self.unref(w);
+        }
+        self.purge.reused_homes += 1;
+        // A discarded insert was invisible to every replica reader. A
+        // small local overlay can keep it invisible until that pin drains.
+        // Never keep unbounded per-reader history during replay.
+        let oldest = self.oldest().unwrap_or(lsn);
+        self.purge.births.retain(|_, at| *at > oldest);
+        if discarded && self.purge.births.len() < 128 {
+            if oldest < lsn {
+                self.purge.births.insert(home, lsn);
+            }
+        } else {
+            self.fence(lsn);
+            self.purge.births.clear();
+        }
+    }
+
+    fn unref(&mut self, w: u64) {
+        let refs = self.purge.refs.get_mut(&w).unwrap();
+        *refs -= 1;
+        if *refs == 0 {
+            self.purge.refs.remove(&w);
+            if !self.purge.anchored.contains(&w) {
+                self.outcomes.remove(&w);
+            }
+        }
+    }
+
+    pub(super) fn retire_keys(
+        &mut self,
+        db: DatabaseId,
+        id: usize,
+        applied: u64,
+    ) -> Result<Retired, InvalidRedo> {
+        let at = self
+            .reclaim_at(db, id, applied)
+            .ok_or("live update batch")?;
+        let keys = tuple::validate(&*self.pages.pin(db, id, true)?, 0)?;
+        let mut retired = Vec::new();
+        for (&home, key) in self.updates.batches[&id].homes.iter().zip(keys) {
+            if let Some(key) = key {
+                let page = self.pages.pin(db, home.0, true)?;
+                let fields = tuple::fields(name(&page, 74)?)?;
+                let row = tuple::read(&page, home.1, &fields)?;
+                let original = secondary::column(&fields).and_then(|i| secondary::key(&row[i]));
+                retired.push((home, key, original == Some(key)));
+            }
+        }
+        Ok(Retired {
+            cutoff: at,
+            keys: retired,
+        })
+    }
+
+    fn fence(&mut self, at: u64) {
+        if self.oldest().is_some_and(|p| p < at) {
+            self.purge.conflicts += 1;
+        }
+        self.purge.floor = self.purge.floor.max(at);
+    }
+    pub(super) fn retire(&mut self, id: usize, Retired { cutoff: at, keys }: Retired) {
+        self.fence(at);
+        self.purge.recycled += 1;
+        let batch = self.updates.batches.remove(&id).unwrap();
+        self.updates.slots -= batch.homes.len();
+        self.updates.deletions.remove(&id);
+        for home in batch.homes {
+            let chain = self.updates.targets.get_mut(&home).unwrap();
+            chain.retain(|&(page, _)| page != id);
+            if chain.is_empty() {
+                self.updates.targets.remove(&home);
+            }
+        }
+        if let Some(w) = batch.writer {
+            self.unref(w);
+        }
+        for (home, key, original) in keys {
+            let entry = (home, key);
+            let refs = self.purge.postings.get_mut(&entry).unwrap();
+            *refs -= 1;
+            if *refs == 0 {
+                self.purge.postings.remove(&entry);
+                if !original {
+                    self.secondary.forget(home, key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn retention_stats(&self, applied: u64) -> String {
+        let oldest = self.oldest();
+        let horizon = oldest.unwrap_or(applied);
+        let batches = &self.updates.batches;
+        let reusable = batches
+            .keys()
+            .filter(|&&id| {
+                self.reclaim_at(self.pages.database(id), id, applied)
+                    .is_some_and(|at| at <= horizon)
+            })
+            .count();
+        format!(
+            "{} horizon={} horizon_age={} oldest_reader={} oldest_writer={} frozen_selections={} retained_bytes={} reusable_bytes={} purge_backlog={} recycled_batches={} reused_homes={} replay_delay_ms=0 replay_conflicts={}",
+            self.pages.stats(),
+            horizon,
+            applied - horizon,
+            oldest.unwrap_or(0),
+            self.open.first().copied().unwrap_or(0),
+            Arc::strong_count(&self.purge.selections) - 1,
+            (batches.len() - reusable) * SIZE,
+            reusable * SIZE,
+            reusable,
+            self.purge.recycled,
+            self.purge.reused_homes,
+            self.purge.conflicts
+        )
+    }
+}

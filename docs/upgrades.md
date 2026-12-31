@@ -344,3 +344,15 @@ This release admits a single text column with the unique declaration
 shown above. Joins and version 2 grouping are unsupported. Writers share
 one exclusive key grant. The derived index scans up to 64 home pages and
 4096 slots including historical inserts. Keep the table within both limits.
+
+## Incremental reclamation
+
+Upgrade restore tools, archive readers, replacement images and every
+voter before sustained write churn. Keep the prior backup and verify a
+restore first. A standalone database can start recycling immediately.
+A cluster keeps appending during the upgrade until every voter advertises
+support. A single update, delete or insert can then activate the
+[reclamation format](adr/024-format-upgrades.md#incremental-reclamation)
+automatically. Older readers cannot process VEDL frames, the new redo or
+VEP1 checkpoints. After activation, roll forward with compatible binaries.
+Restoring the pre-upgrade backup to older binaries loses subsequent writes.

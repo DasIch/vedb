@@ -339,6 +339,7 @@ impl Heap {
         bytes.push(0);
         change.encode(bytes);
         bytes[offset] = (bytes.len() - offset - 1) as u8;
+        self.purge.anchored.extend(writer);
         let writer = writer.map(|w| self.markers.segment(w));
         if !change.before.is_empty() && change.before != change.after {
             self.catalog
