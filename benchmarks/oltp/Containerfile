@@ -1,0 +1,18 @@
+FROM docker.io/library/rust:bookworm AS build
+RUN apt-get update && apt-get install -y cmake protobuf-compiler
+WORKDIR /build
+ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=1
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --locked && rm -r src
+COPY src src
+RUN touch src/main.rs && cargo build --locked
+
+FROM docker.io/library/postgres:18-bookworm
+RUN apt-get update && apt-get install -y python3-venv mariadb-server && python3 -m venv /env
+ENV PATH="/env/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1
+RUN pip install 'psycopg[binary]>=3.2,<4' 'pymysql>=1.1,<2' rocksdict==0.3.29
+COPY --from=build /build/target/debug/vedb /usr/local/bin/
+RUN mkdir /data && chown postgres /data
+WORKDIR /data
+USER postgres
+ENTRYPOINT ["python","-u","/work/bench.py"]
