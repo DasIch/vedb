@@ -489,3 +489,24 @@ discards an unfinished writer. A committed outcome makes the whole
 rewrite visible together. The [commit model](../../specs/commit/README.md)
 continues to abstract these provisional records as changes sharing a
 single outcome. No new acknowledgement or commit transition is needed.
+
+## VEDO local range partitions
+
+Field 1020 advertises partition reader (1) or protected (3) support.
+Require all current-term voter acknowledgements before proposing the
+first partition descriptor. VEDO fences the activating append and later
+traffic. Rebuild activation from catalog history, including aborted
+transactions. Follow the [upgrade procedure](../upgrades.md#range-partitions).
+
+A parent prefixes the ordinary integer-keyed descriptor with `!R`.
+A child stores `!B<root>,<low>,<high>;<base>`, using the database-local
+decimal parent root, signed decimal bounds and the parent descriptor
+without its prefix. Recovery verifies matching parent layout, finite
+nonempty disjoint ranges and the 32-child limit. Both use the existing
+63-byte descriptor budget.
+
+The parent owns every home and historical index posting. A key change
+writes a replacement version under the same home. Its visible key
+determines interval membership, so a move inherits the existing writer
+outcome and the [commit model](../../specs/commit/README.md) needs no
+additional action. No checkpoint or archive side file is required.

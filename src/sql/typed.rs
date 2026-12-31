@@ -165,6 +165,7 @@ impl Update {
             .transpose()?;
         Ok((
             Plan {
+                partitions: None,
                 text_hits: None,
                 groups: None,
                 zone: request.zone,
@@ -812,6 +813,7 @@ fn charge_projection(remaining: &mut usize, value: &Scalar) -> Result<(), Diagno
 }
 
 pub(crate) struct Plan {
+    pub(crate) partitions: Option<(usize, Vec<std::ops::RangeInclusive<i64>>)>,
     pub(crate) text_hits: Option<Vec<(usize, usize)>>,
     groups: Option<Box<group::Groups>>,
     zone: chrono_tz::Tz,
@@ -907,6 +909,7 @@ impl Select {
             }
         }
         Ok(Plan {
+            partitions: None,
             text_hits: None,
             order,
             limit: self.limit,
@@ -941,6 +944,7 @@ impl Plan {
 
     pub(crate) fn parameter(value: Scalar, cast: bool) -> Self {
         Self {
+            partitions: None,
             text_hits: None,
             groups: None,
             zone: Default::default(),
@@ -989,6 +993,11 @@ impl Plan {
     }
 
     pub(crate) fn matches(&self, row: &[Scalar]) -> Result<bool, Diagnostic> {
+        if let Some((column, ranges)) = &self.partitions
+            && !matches!(&row[*column], Scalar::Integer(n) if ranges.iter().any(|r|r.contains(n)))
+        {
+            return Ok(false);
+        }
         Ok(match &self.filter {
             None => true,
             Some(filter) => filter.eval(row)? == Scalar::Bool(true),
@@ -996,7 +1005,11 @@ impl Plan {
     }
 
     pub(crate) fn can_order_input(&self) -> bool {
-        !self.order.is_empty() && self.limit != 0 && self.groups.is_none() && self.filter.is_none()
+        !self.order.is_empty()
+            && self.limit != 0
+            && self.groups.is_none()
+            && self.filter.is_none()
+            && self.partitions.is_none()
     }
 
     pub(crate) fn ordering(&self) -> Vec<SortKey> {

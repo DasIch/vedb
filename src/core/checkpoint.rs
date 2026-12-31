@@ -227,6 +227,7 @@ impl Core {
         let mut temporal_active = false;
         let mut delete_active = deleted;
         let mut collation_active = false;
+        let mut partition_active = false;
         let mut alter_active = false;
         let mut unique_active = false;
         let mut typed_active = false;
@@ -330,6 +331,7 @@ impl Core {
                 continue;
             }
             let row = Change::decode(body).map_err(io::Error::other)?;
+            partition_active |= partition::descriptor(&row.descriptor);
             alter_active |= row.descriptor.starts_with("!A");
             collation_active |= row.descriptor.starts_with("!C");
             unique_active |= unique::constraint(&row.descriptor).is_some();
@@ -417,6 +419,7 @@ impl Core {
             collation_active,
             purge_active,
             purge_paused: false,
+            partition_active,
             alter_active,
             overflow_active,
             unique_active,

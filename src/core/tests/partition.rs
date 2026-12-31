@@ -1,0 +1,167 @@
+use super::*;
+
+fn setup() -> (Core, Session) {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    c.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    for q in [
+        "create table t(k int primary key) partition by range(k)",
+        "create table a partition of t for values from (-10) to (0)",
+        "create table b partition of t for values from (0) to (10)",
+        "insert into t values(-1)",
+    ] {
+        step(&mut c, &mut s, q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    (c, s)
+}
+
+#[test]
+fn partition_move_recovers_one_visible_version_at_each_outcome() {
+    for commit in [false, true] {
+        let (mut c, mut s) = setup();
+        step(&mut c, &mut s, "begin").unwrap();
+        step(&mut c, &mut s, "update t set k=0 where k=-1").unwrap();
+        assert_eq!(rows(&c, &s), [0]);
+        assert_eq!(rows(&c, &Session::default()), [-1]);
+        let image = c.checkpoint(c.checkpoint_size()).unwrap();
+        let mut recovered = Core::restore(c.applied, &image).unwrap();
+        assert!(recovered.partition_active);
+        if commit {
+            let decision = c.decide(&s, "commit", c.applied + 1);
+            recovered
+                .apply_committed(c.applied + 1, &decision.proposal.unwrap())
+                .unwrap();
+        }
+        recovered.abort_open();
+        let mut reader = Session::default();
+        assert_eq!(rows(&recovered, &reader), [if commit { 0 } else { -1 }]);
+        for (table, expected) in [("a", (!commit).then_some(-1)), ("b", commit.then_some(0))] {
+            let result = step(
+                &mut recovered,
+                &mut reader,
+                &format!("select * from {table}"),
+            )
+            .unwrap()
+            .collect_rows();
+            assert_eq!(result, expected.as_slice());
+        }
+    }
+}
+
+#[test]
+fn partition_scan_has_only_overlapping_intervals() {
+    let (mut c, mut s) = setup();
+    step(&mut c, &mut s, "insert into t values(0)").unwrap();
+    for (predicate, expected) in [
+        ("k<0", std::iter::once(-10..=-1).collect()),
+        ("k>=0", std::iter::once(0..=9).collect()),
+        ("k>=10", vec![]),
+        ("k<=0", vec![-10..=-1, 0..=9]),
+    ] {
+        let result = step(
+            &mut c,
+            &mut s,
+            &format!("select k from t where {predicate}"),
+        )
+        .unwrap();
+        let Rows::Scan(mut scan) = result.rows else {
+            panic!("expected scan")
+        };
+        let mut output = [vec![]];
+        scan.pull_page(&mut output).unwrap();
+        let hits = scan
+            .candidates
+            .as_deref()
+            .expect("complete secondary index");
+        for (slot, key) in [-1, 0].into_iter().enumerate() {
+            assert_eq!(
+                hits.get(slot).copied().unwrap_or(false),
+                expected.iter().any(|r| r.contains(&key)),
+                "{predicate}"
+            );
+        }
+        assert_eq!(scan.plan.unwrap().partitions, Some((0, expected)));
+    }
+}
+
+#[test]
+fn partition_rollback_releases_range() {
+    let (mut c, mut s) = setup();
+    step(&mut c, &mut s, "begin").unwrap();
+    step(&mut c, &mut s, "savepoint p").unwrap();
+    let create = "create table d partition of t for values from (10) to (20)";
+    step(&mut c, &mut s, create).unwrap();
+    step(&mut c, &mut s, "insert into t values(10)").unwrap();
+    step(&mut c, &mut s, "rollback to p").unwrap();
+    step(&mut c, &mut s, "commit").unwrap();
+    assert_eq!(
+        step(&mut c, &mut s, "insert into t values(10)")
+            .err()
+            .unwrap()
+            .code,
+        "23514"
+    );
+    step(&mut c, &mut s, create).unwrap();
+    assert_eq!(rows(&c, &s), [-1]);
+}
+
+#[test]
+fn partition_catalog_validates_parents_bounds_and_capacity() {
+    let (mut c, mut s) = setup();
+    for invalid in [
+        "!B1,10,20;!Pk",
+        "!B0,10,20;!Pv",
+        "!B0,-1,1;!Pk",
+        "!B0,3,3;!Pk",
+        "!B0,3,4",
+    ] {
+        assert!(
+            c.heap
+                .lock()
+                .unwrap()
+                .validate_partition(s.database, None, invalid)
+                .is_err()
+        );
+    }
+    for i in 10..41 {
+        let q = format!(
+            "create table p{i} partition of t for values from ({i}) to ({})",
+            i + 1
+        );
+        let result = step(&mut c, &mut s, &q);
+        if i == 40 {
+            assert_eq!(result.err().unwrap().code, "54000");
+        } else {
+            result.unwrap();
+        }
+    }
+    let image = c.checkpoint(c.checkpoint_size()).unwrap();
+    c = Core::restore(c.applied, &image).unwrap();
+    step(&mut c, &mut s, "insert into t values(39)").unwrap();
+    assert_eq!(rows(&c, &s), [-1, 39]);
+}
+
+#[hegel::test]
+fn partition_routes_to_exactly_one_child(tc: TestCase) {
+    let key = tc.draw(gs::integers::<i8>());
+    let (mut c, mut s) = setup();
+    let result = step(&mut c, &mut s, &format!("update t set k={key}"));
+    if (-10..10).contains(&key) {
+        result.unwrap();
+    } else {
+        assert_eq!(result.err().unwrap().code, "23514");
+    }
+    let expected = if (-10..10).contains(&key) {
+        i32::from(key)
+    } else {
+        -1
+    };
+    for (name, visible) in [("a", expected < 0), ("b", expected >= 0)] {
+        assert_eq!(
+            step(&mut c, &mut s, &format!("select k from {name}"))
+                .unwrap()
+                .collect_rows(),
+            visible.then_some(expected).as_slice()
+        );
+    }
+}

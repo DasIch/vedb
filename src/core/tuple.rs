@@ -50,6 +50,9 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
 }
 
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if partition::descriptor(descriptor) {
+        return partition::fields(descriptor);
+    }
     if let Some((list, base)) = alter::split(descriptor) {
         return alter::fields(list, base);
     }

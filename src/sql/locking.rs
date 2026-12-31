@@ -72,7 +72,15 @@ impl Query {
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
             Schema(s) => return Some(Action::Reserve(None, format!(".{}", key(s)))),
-            Create(t, ..) => {
+            Partition(child, parent, ..) => {
+                return Some(Action::Reserve(
+                    Some(key(parent)),
+                    super::relation_parts(&self.sql[child])
+                        .1
+                        .to_ascii_lowercase(),
+                ));
+            }
+            Create(t, ..) | Range(t, ..) => {
                 return Some(Action::Reserve(
                     None,
                     super::relation_parts(&self.sql[t]).1.to_ascii_lowercase(),

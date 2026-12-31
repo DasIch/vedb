@@ -133,6 +133,8 @@ impl Query {
             Statement::Schema(_)
             | Statement::Access(..)
             | Statement::Create(..)
+            | Statement::Range(..)
+            | Statement::Partition(..)
             | Statement::Alter(..)
             | Statement::Rename(..)
             | Statement::Drop(..) => (Kind::Ddl, None),
@@ -209,6 +211,7 @@ impl Query {
                     | Statement::Drop(..)
                     | Statement::Collation(..)
                     | Statement::Alter(..)
+                    | Statement::Partition(..)
                     | Statement::Rename(..)
             )
         })

@@ -248,6 +248,7 @@ impl Heap {
                 if defaults.is_some() {
                     alter::check_widths(&plan.output, &row)?;
                 }
+                heap.route(session, binding, &plan.output, &row)?;
                 let mark = staged.mark();
                 let encoded =
                     match tuple::Encoded::encode(&page, &plan.output, row, &mut staged, &carry) {

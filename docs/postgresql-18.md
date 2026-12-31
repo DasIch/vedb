@@ -695,3 +695,30 @@ Qualifying these functions or cast types with a different schema disables
 lookup in `pg_catalog`. A missing schema reports `3F000`. An existing user
 schema reports `42883` for the function or `42704` for the type.
 Executing set-returning functions remains unsupported.
+
+## Local range partitions
+
+```sql
+CREATE TABLE events (k int PRIMARY KEY, payload text) PARTITION BY RANGE (k);
+CREATE TABLE early PARTITION OF events FOR VALUES FROM (-10) TO (0);
+CREATE TABLE late PARTITION OF events FOR VALUES FROM (0) TO (10);
+INSERT INTO events VALUES (-1, 'sample');
+UPDATE events SET k = 0 WHERE k = -1;
+SELECT k FROM late;
+```
+
+Use the first integer field as the sole partition key. A primary key or
+unique constraint must cover that field. Create up to 32 disjoint finite
+ranges per parent, within the existing 63-byte descriptor limit including
+the root and bounds. Each lower bound is inclusive and each upper bound
+exclusive. Gaps and NULL keys reject writes with `23514`. Create children
+under an exclusive parent lock. Write through the parent and select from
+the parent or an individual child. Direct child writes, child joins,
+identity, changes to partition layouts, rename and drop are unsupported.
+
+Single integer comparisons on the key select overlapping ranges at bind
+time. The scan probes those intervals in the shared secondary index and
+rechecks membership against the visible version. Incomplete index coverage
+requires a heap recheck. More complex predicates retain all ranges.
+The [PostgreSQL comparison](../tests/diff_partition.py) exercises both
+protocols. See [upgrade requirements](upgrades.md#range-partitions).
