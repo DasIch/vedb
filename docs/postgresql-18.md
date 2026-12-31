@@ -715,6 +715,8 @@ exclusive. Gaps and NULL keys reject writes with `23514`. Create children
 under an exclusive parent lock. Write through the parent and select from
 the parent or an individual child. Direct child writes, child joins,
 identity, changes to partition layouts, rename and drop are unsupported.
+Explicit `LOCK TABLE` on either the parent or a child returns `0A000`
+because the lock manager cannot cover both names with one grant.
 
 Single integer comparisons on the key select overlapping ranges at bind
 time. The scan probes those intervals in the shared secondary index and

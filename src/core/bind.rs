@@ -169,7 +169,15 @@ impl Heap {
                         ));
                     }
                 }
-                resolve(table, Usage::Lock(mode))?;
+                let (_, _, _, _, binding) = resolve(table, Usage::Lock(mode))?;
+                // Listener keys identify one spelling. An explicit lock must
+                // cover both parent-routed writes and direct child reads.
+                if partition::descriptor(&binding.descriptor) {
+                    return Err(error(
+                        "0A000",
+                        "explicit locks on partitioned tables and their children are unsupported",
+                    ));
+                }
                 Bound::Lock
             }
             Statement::Blockers(_) => {

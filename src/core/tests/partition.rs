@@ -195,3 +195,9 @@ fn partition_probes_skip_excluded_sibling_before_visit_limit() {
     step(&mut c, &mut s, "delete from t where k<0").unwrap();
     assert_eq!(rows(&c, &s).len(), 4098);
 }
+
+#[test]
+fn partition_decode_rejects_empty_interval() {
+    assert!(tuple::fields("!B0,3,3;!Pk").is_err());
+    assert!(tuple::fields("!B0,3,4;!Pk").is_ok());
+}
