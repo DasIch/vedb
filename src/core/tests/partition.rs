@@ -178,9 +178,19 @@ fn partition_probes_skip_excluded_sibling_before_visit_limit() {
     ] {
         step(&mut c, &mut s, q).unwrap();
     }
-    for _ in 0..4097 {
+    for _ in 0..4096 {
         step(&mut c, &mut s, "insert into t values(0)").unwrap();
     }
+    // A nonmatching key in the selected interval consumes one visit per
+    // candidate even though the row-lock result stays empty.
+    let probe = |core: &Core, session: &Session| {
+        let mut query = sql::Query::from("delete from t where k=1");
+        query.probe = true;
+        core.decide(session, query, core.applied + 1).reply
+    };
+    assert!(probe(&c, &s).unwrap().update_homes().is_empty());
+    step(&mut c, &mut s, "insert into t values(0)").unwrap();
+    assert_eq!(probe(&c, &s).err().unwrap().code, "54000");
     for sql in [
         "select k from t where k<0 for key share",
         "update t set k=-2 where k<0",
@@ -208,4 +218,105 @@ fn partition_decode_rejects_empty_interval_and_nested_layouts() {
     assert!(tuple::fields("!R!P!Rk").is_err());
     assert!(tuple::fields("!B0,3,3;!Pk").is_err());
     assert!(tuple::fields("!B0,3,4;!Pk").is_ok());
+}
+
+#[test]
+fn partition_definitions_check_key_and_each_bound() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    for sql in [
+        "create table t(k int,v int) partition by range(v)",
+        "create table t(k int generated always as identity) partition by range(k)",
+    ] {
+        assert_eq!(step(&mut c, &mut s, sql).err().unwrap().code, "0A000");
+    }
+    step(
+        &mut c,
+        &mut s,
+        "create table t(k smallint) partition by range(k)",
+    )
+    .unwrap();
+    for (low, high) in [(-32769, 0), (0, 32768)] {
+        let query = format!("create table bad partition of t for values from ({low}) to ({high})");
+        assert_eq!(step(&mut c, &mut s, &query).err().unwrap().code, "22003");
+    }
+    // Define the high interval first so the shared edge tests the new
+    // child's exclusive upper bound against an existing lower bound.
+    for sql in [
+        "create table b partition of t for values from (0) to (32767)",
+        "create table a partition of t for values from (-32768) to (0)",
+    ] {
+        step(&mut c, &mut s, sql).unwrap();
+    }
+}
+
+#[test]
+fn partition_creation_locks_qualified_parent_and_reserves_child_name() {
+    let ddl =
+        sql::Query::from("create table public.a partition of public.t for values from (0) to (1)");
+    for explicit in [false, true] {
+        let Some(sql::Action::Reserve(Some(parent), child)) = ddl.lock_action(explicit) else {
+            panic!("expected both locks")
+        };
+        assert_eq!(parent, "public.t");
+        assert_eq!(child, "a");
+    }
+}
+
+#[test]
+fn partition_rejects_unsupported_layouts_and_child_operations() {
+    let (mut c, mut s) = setup();
+    for (q, code) in [
+        ("create table t(k int)", "42P07"),
+        ("create table u(k int) partition by range(v)", "42703"),
+        (
+            "create table u(k int unique,v int) partition by range(v)",
+            "0A000",
+        ),
+        (
+            "create table d partition of t for values from (10) to (10)",
+            "42P17",
+        ),
+        (
+            "create table d partition of absent for values from (10) to (11)",
+            "42P01",
+        ),
+        (
+            "create table d partition of a for values from (10) to (11)",
+            "42P17",
+        ),
+        ("alter table t add v int default 0", "0A000"),
+        ("drop table a", "0A000"),
+        ("insert into a values(-2)", "0A000"),
+        ("update b set k=1", "0A000"),
+        ("select a.k from a join b on a.k=b.k", "0A000"),
+    ] {
+        assert_eq!(step(&mut c, &mut s, q).err().unwrap().code, code, "{q}");
+    }
+    for table in ["a", "t"] {
+        step(&mut c, &mut s, "begin").unwrap();
+        let q = sql::Query::from(&format!("lock table {table} in access exclusive mode"))
+            .with_lock_grant();
+        assert_eq!(
+            c.decide(&s, q, c.applied + 1).reply.err().unwrap().code,
+            "0A000"
+        );
+        step(&mut c, &mut s, "rollback").unwrap();
+    }
+}
+
+#[test]
+fn partition_parent_counts_descriptor_prefix_against_budget() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    for len in [61, 62] {
+        let key = "k".repeat(len);
+        let q = format!("create table t{len}({key} int) partition by range({key})");
+        let result = step(&mut c, &mut s, &q);
+        if len == 61 {
+            result.unwrap();
+        } else {
+            assert_eq!(result.err().unwrap().code, "54000");
+        }
+    }
 }

@@ -303,7 +303,7 @@ impl Heap {
             if pages > 64 {
                 return Err(limit());
             }
-            let mut visited = 0;
+            let mut visits_left = MAX_VISITS;
             for index in 0..pages {
                 let id = self.tables[&table][index];
                 let slots = partitions
@@ -317,10 +317,7 @@ impl Heap {
                     if slots.as_ref().is_some_and(|bits| !bits[slot]) {
                         continue;
                     }
-                    visited += 1;
-                    if visited > MAX_VISITS {
-                        return Err(limit());
-                    }
+                    visits_left = visits_left.checked_sub(1).ok_or_else(limit)?;
                     if !visit(self, (id, slot))? {
                         return Err(limit());
                     }
