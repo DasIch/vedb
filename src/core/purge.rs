@@ -361,3 +361,37 @@ impl Heap {
         )
     }
 }
+
+#[test]
+fn purge_sweep_resumes_after_the_examined_window() {
+    // When the hot predecessor lies outside the window, jumping to it
+    // can keep skipping the same cold pages forever. A hit inside the
+    // window must instead preserve every still-unexamined successor.
+    let db = DatabaseId::default();
+    for (start, reused, expected) in [
+        (0, None, 16),
+        (31, None, 0),
+        (0, Some(3), 4),
+        (16, Some(2), 31),
+        (0, Some(36), 16),
+    ] {
+        let mut h = Heap::default();
+        h.purge.cursors.insert(db, start);
+        for id in 1..=42 {
+            if Some(id) != reused {
+                h.updates.batches.insert(
+                    id,
+                    update::Batch {
+                        writer: None,
+                        homes: vec![(0, id)],
+                    },
+                );
+            }
+        }
+        h.advance_sweep(db, reused.unwrap_or(43), reused.is_some());
+        assert_eq!(
+            h.purge.cursors[&db], expected,
+            "start {start}, reused {reused:?}"
+        );
+    }
+}
