@@ -677,6 +677,8 @@ COMMIT;
 
 By default, temporary tables shadow permanent tables for unqualified
 references. Listing `pg_temp` explicitly in `search_path` sets its priority.
+A plain CREATE TABLE makes a temporary table when `pg_temp` is the first
+existing schema in that path or when the table name uses that qualifier.
 Use `pg_temp.staging` for the private table and `public.staging` for a
 permanent table in public. Both the definition and the data participate
 in savepoint rollback. `ON COMMIT PRESERVE ROWS` is the default.

@@ -13,7 +13,7 @@ type Tables = Arc<BTreeMap<String, Arc<Table>>>;
 pub(super) struct Storage {
     pool: Option<Arc<Semaphore>>,
     embedded: std::sync::Weak<Semaphore>,
-    heap: std::sync::Weak<Mutex<Heap>>,
+    pub(super) heap: std::sync::Weak<Mutex<Heap>>,
     epoch: Option<(u64, u64)>,
     committed: Tables,
     current: Tables,
@@ -117,6 +117,17 @@ impl Storage {
         stmt: &Statement,
     ) -> bool {
         match stmt {
+            Statement::Create(t, ..) => match sql::relation_parts(&query[t.clone()]).0 {
+                Some(schema) => schema.eq_ignore_ascii_case("pg_temp"),
+                None => {
+                    session.path().find(|&s| {
+                        matches!(s, "public" | "pg_temp")
+                            || heap
+                                .lookup(session.database, &format!(".{s}"), session.state.writer())
+                                .is_some()
+                    }) == Some("pg_temp")
+                }
+            },
             Statement::Scan(Some(t), _)
             | Statement::Insert(t, ..)
             | Statement::Drop(t)
@@ -178,7 +189,7 @@ impl Session {
     /// The listener must never acquire shared relation or row locks for a
     /// private name, even when it shadows a permanent relation.
     pub fn private_statement(&self, request: &sql::Query) -> bool {
-        !self.temp.current.is_empty()
+        (!self.temp.current.is_empty() || self.path().any(|s| s == "pg_temp"))
             && sql::parse(request.text()).is_ok_and(|s| {
                 self.temp.heap.upgrade().is_some_and(|heap| {
                     self.temp

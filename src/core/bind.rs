@@ -157,6 +157,12 @@ impl Heap {
             }
             Statement::CopyFromTemp(target, cols, source) => {
                 if !session.temp.resolves(self, session, &query[source.clone()]) {
+                    if self
+                        .resolve_relation(session, &query[source.clone()])
+                        .is_none()
+                    {
+                        return Err(sql::diagnostic(query, &source, "42P01", "unknown table"));
+                    }
                     return Err(error("0A000", "copy requires a temporary source"));
                 }
                 let table = session.temp.source(&query[source])?;
@@ -201,6 +207,19 @@ impl Heap {
                 }
             }
             stmt @ Statement::Temporary(..) => return self.local(session, request, stmt),
+            Statement::Create(t, fields, seq, constraint) if private => {
+                if seq.is_some() || constraint == Some(sql::Constraint::Ascii) {
+                    return Err(error(
+                        "0A000",
+                        "temporary identity and collated keys unsupported",
+                    ));
+                }
+                return self.local(
+                    session,
+                    request,
+                    Statement::Temporary(t, fields, constraint, sql::OnCommit::Preserve),
+                );
+            }
             stmt if private => {
                 return self.local(session, request, stmt);
             }

@@ -923,3 +923,74 @@ fn temporary_shadow_prevents_accidental_permanent_grants_and_joins() {
         assert_eq!(db.execute(sql).err().unwrap().code, "0A000", "{sql}");
     }
 }
+
+#[test]
+fn temporary_creation_follows_first_existing_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut peer = Session::default();
+    db.execute("create table dest(v int)").unwrap();
+    db.execute("set search_path=missing,pg_temp,public")
+        .unwrap();
+    assert!(
+        db.default_session
+            .private_statement(&Query::from("create table t(v int)"))
+    );
+    assert!(
+        Query::from("create table pg_temp.u(v int)")
+            .lock_action(false)
+            .is_none()
+    );
+    for sql in [
+        "create table seq(v int generated always as identity)",
+        "create table collated(v text collate vedb_ascii unique)",
+    ] {
+        assert_eq!(db.execute(sql).err().unwrap().code, "0A000");
+    }
+    db.execute("create table t(v int)").unwrap();
+    db.execute("insert into t values(7)").unwrap();
+    assert_eq!(
+        db.execute("select v from pg_temp.t")
+            .unwrap()
+            .collect_rows(),
+        [7]
+    );
+    let copy = "insert into dest select * from t";
+    assert_eq!(db.execute_in(&mut peer, copy).err().unwrap().code, "42P01");
+    assert_eq!(
+        db.execute_in(&mut peer, "select v from public.t")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+    db.execute("create temp table gone(v int) on commit drop")
+        .unwrap();
+    assert_eq!(
+        db.execute("insert into dest select * from gone")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+    db.execute("create table public.t(v int)").unwrap();
+    db.execute("set search_path=public,pg_temp").unwrap();
+    assert_eq!(db.execute(copy).err().unwrap().code, "0A000");
+    db.execute("create table pg_temp.u(v int)").unwrap();
+    assert_eq!(
+        db.execute_in(&mut peer, "select v from public.u")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+    db.execute("create schema app").unwrap();
+    db.execute("set search_path=app,pg_temp,public").unwrap();
+    db.execute("create table visible(v int)").unwrap();
+    assert!(
+        db.execute_in(&mut peer, "select v from app.visible")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+}
