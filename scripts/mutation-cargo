@@ -28,6 +28,8 @@ FOCUS = {
     "src/sql/typed.rs": ("primary_point", "key_share", "collation", "typed::tests"),
     "src/sql/typed/collation.rs": ("collation",),
     "src/sql/typed/parser": ("syntax", "key_share", "collation", "join_diagnostics"),
+    "src/core/overflow.rs": ("overflow_values::", "checkpoint_reserves_one_full_update"),
+    "src/core/tuple.rs": ("overflow_values::", "typed_", "tuple::"),
     "src/core/sequence.rs": ("sequence_replay_validates_ranges_and_checkpoint",),
     "src/sql/result.rs": ("unique_grant_round_trip",),
     "src/core/unique.rs": ("unique",),
@@ -47,6 +49,9 @@ FOCUS = {
     "src/journal": ("journal", "recycling_smoke"),
     "src/voter": ("voter::", "recycling_smoke"),
     "src/core.rs": ("secondary",),
+    # Prefer the module's unit tests to cluster simulations for new files.
+    "src/core/": ("core::",),
+    "src/sql/": ("sql::",),
 }
 MARKER = b"/* ~ changed by cargo-mutants ~ */"
 
@@ -75,6 +80,7 @@ def main():
         os.execv(cargo, args)
 
     tests = next((tests for prefix, tests in FOCUS.items() if path.startswith(prefix)), ())
+    skip = []
     if tests:
         print("VEDB_FOCUS", *tests, flush=True)
         result = subprocess.run([*args, "--", *tests], stdout=subprocess.PIPE)
@@ -82,12 +88,15 @@ def main():
         sys.stdout.flush()
         if result.returncode == 101 and b"test result: FAILED." in result.stdout:
             return 101
+        if result.returncode == 0:
+            # libtest ORs positive filters. Exclude exactly their union on
+            # the next pass, leaving the independent stress run intact.
+            skip = [arg for test in tests for arg in ("--skip", test)]
         print("VEDB_BROAD_FALLBACK", flush=True)
     if split:
-        # Run the short simulation with all ordinary tests. A survivor must
-        # still pass the original stress test. Use the same substring for
-        # inclusion and exclusion so these two invocations partition the suite.
-        result = subprocess.run([*args, "--", "--skip", STRESS])
+        # Run remaining ordinary tests before stress. Use the same stress
+        # filter for exclusion and inclusion so no tests fall between stages.
+        result = subprocess.run([*args, "--", "--skip", STRESS, *skip])
         if result.returncode:
             return result.returncode
         print("VEDB_STRESS_FALLBACK", flush=True)
