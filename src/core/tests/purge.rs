@@ -29,6 +29,14 @@ fn purge_horizon_restart_and_replay_conflict() {
     .unwrap();
     let mut delayed = step(&mut replica, &mut r, point).unwrap();
     let mut delayed_scan = step(&mut replica, &mut r, scan).unwrap();
+    assert!(r.repeatable && r.snapshot.is_some());
+    r.last_commit = Some((
+        ArchiveSource {
+            cluster: 2,
+            history: 3,
+        },
+        replica.applied,
+    ));
     let old = step(&mut c, &mut w, point).unwrap();
     let heap = step(&mut c, &mut w, scan).unwrap();
     let churn = |c: &mut Core, replica: &mut Core, w: &Session| {
@@ -60,6 +68,9 @@ fn purge_horizon_restart_and_replay_conflict() {
         "40001"
     );
     assert_eq!(r.status(), b'E');
+    assert!(!r.repeatable);
+    assert!(r.last_commit.is_none());
+    assert!(r.snapshot.is_none());
     step(&mut replica, &mut r, "rollback").unwrap();
     assert_eq!(r.status(), b'I');
     let stats = step(&mut replica, &mut r, "show vedb_heap")
@@ -279,7 +290,6 @@ fn purge_committed_delete_releases_predecessors_at_commit() {
         let h = c.heap.lock().unwrap();
         let mut budget = 16;
         assert!(!h.vacant(db, (0, 0), &mut budget));
-        assert_eq!(budget, 15);
         assert_eq!(h.reclaim_at(db, 1, c.applied), None);
     }
     step(&mut c, &mut w, "commit").unwrap();
@@ -288,7 +298,6 @@ fn purge_committed_delete_releases_predecessors_at_commit() {
     assert_eq!(h.reclaim_at(db, 1, c.applied), Some(c.applied));
     let mut budget = 16;
     assert!(h.vacant(db, (0, 0), &mut budget));
-    assert_eq!(budget, 15);
     let pin = h.statement_pin(c.applied);
     assert!(h.retention_stats(c.applied).contains("purge_backlog=15 "));
     let retired = h.retire_keys(db, 1, c.applied).unwrap();

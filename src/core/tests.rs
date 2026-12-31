@@ -3763,37 +3763,6 @@ fn savepoint_names_require_identifiers() {
 mod purge;
 
 #[test]
-fn purge_conflict_discards_transaction_and_commit_position() {
-    let mut core = Core::default();
-    let mut reader = Session::replica();
-    step(&mut core, &mut Session::default(), "create table t(v int)").unwrap();
-    step(
-        &mut core,
-        &mut reader,
-        "begin isolation level repeatable read",
-    )
-    .unwrap();
-    step(&mut core, &mut reader, "select * from t").unwrap();
-    assert!(reader.repeatable && reader.snapshot.is_some());
-    reader.last_commit = Some((
-        ArchiveSource {
-            cluster: 2,
-            history: 3,
-        },
-        core.applied,
-    ));
-    core.heap.lock().unwrap().purge.floor = core.applied + 1;
-    let err = step(&mut core, &mut reader, "select * from t")
-        .err()
-        .unwrap();
-    assert_eq!(err.code, "40001");
-    assert_eq!(reader.status(), b'E');
-    assert!(!reader.repeatable);
-    assert!(reader.last_commit.is_none());
-    assert!(reader.snapshot.is_none());
-}
-
-#[test]
 fn checkpoint_reserves_one_full_update_with_both_format_headers() {
     let page = [0; SIZE];
     let homes = (0..update::MAX_ROWS).map(|id| (id, 0)).collect();
@@ -3823,18 +3792,3 @@ fn checkpoint_reserves_one_full_update_with_both_format_headers() {
 }
 
 mod overflow_values;
-
-#[test]
-fn overflow_null_predicate_reads_the_referenced_payload() {
-    let mut core = Core::default();
-    let mut session = Session::default();
-    step(&mut core, &mut session, "create table t(k int,v text)").unwrap();
-    let insert = format!("insert into t values(1,'{}')", "a".repeat(5000));
-    step(&mut core, &mut session, &insert).unwrap();
-    step(&mut core, &mut session, "insert into t values(2,null)").unwrap();
-    for (predicate, expected) in [("is null", 2), ("is not null", 1)] {
-        let sql = format!("select k from t where v {predicate}");
-        let result = step(&mut core, &mut session, &sql).unwrap();
-        assert_eq!(result.collect_rows(), vec![expected]);
-    }
-}

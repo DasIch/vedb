@@ -96,6 +96,15 @@ fn overflow_rejects_malformed_records_before_installing_payloads() {
     step(&mut c, &mut s, "create table t(x text)").unwrap();
     let q = format!("insert into t values('{}')", "w".repeat(5000));
     let data = c.decide(&s, q.as_str(), 2).proposal.unwrap();
+    // A no-op cannot carry an overflow envelope.
+    assert!(
+        c.apply_committed(2, &[6, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .is_err()
+    );
+    let mut oversized = data.clone();
+    let page = oversized.len() - SIZE;
+    oversized[page + 8..page + 10].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert!(c.apply_committed(2, &oversized).is_err());
     for n in [1, 9, 10, 11, 12, 1000, data.len() - 1] {
         assert!(c.apply_committed(2, &data[..n]).is_err());
     }
@@ -346,7 +355,7 @@ fn overflow_pinned_churn_sweeps_in_windows_and_resumes_at_capacity() {
 }
 
 #[test]
-fn overflow_sort_and_group_dependencies_use_input_slots() {
+fn overflow_query_dependencies_use_input_slots() {
     let mut c = Core::default();
     let mut s = Session::default();
     step(&mut c, &mut s, "create table t(k int,v text)").unwrap();
@@ -367,6 +376,12 @@ fn overflow_sort_and_group_dependencies_use_input_slots() {
     assert_eq!(query("select k from t order by v", 2), [2, 1]);
     assert_eq!(query("select count(v) from t group by k", 4), [1, 1]);
     assert_eq!(query("select count(*) from t group by v", 6), [1, 1]);
+
+    step(&mut c, &mut s, "insert into t values(3,null)").unwrap();
+    for (predicate, expected) in [("is null", vec![3]), ("is not null", vec![1, 2])] {
+        let q = format!("select k from t where v {predicate} order by k");
+        assert_eq!(step(&mut c, &mut s, &q).unwrap().collect_rows(), expected);
+    }
 }
 
 #[test]
@@ -541,29 +556,6 @@ fn overflow_checkpoint_checks_creation_order_position_and_owner_slots() {
 }
 
 #[test]
-fn overflow_preflight_checks_only_eligible_page_commands_and_slot_bounds() {
-    let mut heap = Heap::default();
-    let envelope = [6, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert!(
-        heap.check_overflow(1, &Command::Noop, overflow::split(&envelope).unwrap().0)
-            .is_err()
-    );
-    // The full page validator checks descriptors for legacy and empty
-    // pages. This preflight only decodes populated typed images.
-    for (count, ok) in [
-        (0x8000u16, true),
-        (1319, true),
-        (1320, false),
-        (0x8001, false),
-    ] {
-        let mut page = [0; SIZE];
-        page[8..10].copy_from_slice(&count.to_le_bytes());
-        let cmd = Command::Image(DatabaseId::default(), 0, &page, None);
-        assert_eq!(heap.check_overflow(1, &cmd, None).is_ok(), ok);
-    }
-}
-
-#[test]
 fn overflow_replay_rejects_missing_envelope_wrong_owner_and_oversized_carried_row() {
     let mut c = Core::default();
     let mut s = Session::default();
@@ -638,16 +630,16 @@ fn overflow_checkpoint_preserves_sweep_cursor_across_noop() {
     for _ in 0..129 {
         step(&mut c, &mut s, &q).unwrap();
     }
-    // Full sweeps wrap through slot 0. With 129 owners the window
-    // starts at slot 1 and stops just past slot 128.
-    let cursor = |c: &Core| {
-        let image = c.checkpoint(u64::MAX).unwrap();
-        let at = 12 + 129 * (11 + 3073) + 8;
-        (redo::word(&image[at..]), redo::word(&image[at + 8..]))
+    // More than one sweep window makes an accidental advance observable.
+    let overflow_image = |c: &Core| {
+        let mut bytes = vec![];
+        c.heap.lock().unwrap().overflow.write(&mut bytes);
+        bytes
     };
-    assert_eq!(cursor(&c), (0, 129));
+    let before = overflow_image(&c);
+    let mut c = restore(&c);
     c.apply_committed(c.applied + 1, &[]).unwrap();
-    assert_eq!(cursor(&c), (0, 129));
+    assert_eq!(overflow_image(&c), before);
 }
 
 #[test]
