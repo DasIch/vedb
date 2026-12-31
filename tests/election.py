@@ -5,6 +5,7 @@ import select
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -443,6 +444,9 @@ with tempfile.TemporaryDirectory() as root:
             threading.Thread(target=relay, args=(i, proxies[i-1], targets[i], isolated),
                              daemon=True).start()
             start(i, bootstrap=True)
+        if sys.argv[1:] == ["--rewrite"]:
+            interrupt_rewrite(primary(nodes))
+            raise SystemExit(0)
         leader = switchover(primary(nodes))
         if os.environ.get("VEDB_TEST_TRANSFER_ONLY"):
             raise SystemExit(0)
@@ -489,8 +493,12 @@ with tempfile.TemporaryDirectory() as root:
             start(i)
         assert sql(ports[primary(nodes)], read).stdout == rows
         assert sql(ports[primary(nodes)], "select nextval('ticket_id_seq')").stdout == "11\n"
-        interrupt_rewrite(primary(nodes))
         replace_volume(primary(nodes))
     finally:
         for i in list(processes):
             kill(i)
+
+# Bootstrap a separate cluster and relay network. A replacement learner
+# must replay the entire retained prefix, so the rewrite's large images
+# and interrupted leadership must not affect its catch-up deadline.
+subprocess.run([sys.executable, __file__, "--rewrite"], check=True)
