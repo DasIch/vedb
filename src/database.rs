@@ -930,6 +930,15 @@ fn temporary_creation_follows_first_existing_schema() {
     let mut db = Database::open(dir.path()).unwrap();
     let mut peer = Session::default();
     db.execute("create table dest(v int)").unwrap();
+    db.execute("set search_path=pg_temp").unwrap();
+    assert!(
+        db.default_session
+            .private_statement(&Query::from("create table t(v int)"))
+    );
+    assert!(
+        !db.default_session
+            .private_statement(&Query::from("create table public.t(v int)"))
+    );
     db.execute("set search_path=missing,pg_temp,public")
         .unwrap();
     assert!(
