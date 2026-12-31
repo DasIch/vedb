@@ -37,7 +37,21 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve the tested merge parent
+        if: github.event_name == 'pull_request'
+        id: scope
+        run: |
+          base=$(./scripts/pr-base "$PR_HEAD")
+          echo "VEDB_MUTATION_BASE=$base" >> "$GITHUB_ENV"
+          if git diff --quiet "$base" -- 'src/*.rs'; then
+            echo "no_rust=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.scope.outputs.no_rust != 'true'
+        with:
+          # Reuse dependencies built by the test job. Only that job writes this cache.
+          shared-key: test
+          save-if: 'false'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
@@ -49,13 +63,10 @@ jobs:
         run: |
           files=(sequence snapshot scan)
           echo "VEDB_MUTATION_FILE=src/core/${files[$(( $(date -u +%s) / 86400 % 3 ))]}.rs" >> "$GITHUB_ENV"
-      - name: Run mutations against the tested merge parent
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            VEDB_MUTATION_BASE=$(./scripts/pr-base "$PR_HEAD")
-            export VEDB_MUTATION_BASE
-          fi
-          ./scripts/mutations
+      - name: Run mutations
+        # rust-cache disables incremental compilation. Reuse local compiler
+        # state across edits within this shard, including on a cache miss.
+        run: CARGO_INCREMENTAL=1 ./scripts/mutations
       - name: Report mutation results
         if: always()
         run: |
