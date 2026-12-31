@@ -73,3 +73,56 @@ build. This measures the current prototypes end to end.
   These statistics include aborted attempts. `moved` counts new-page
   updates. VEDB reports retained and reusable bytes and recycled batches
   through SHOW vedb_heap.
+
+## Local observation on 2026-12-31
+
+I ran `OLTP_IMAGE=vedb-oltp benchmarks/oltp/run 512` on VEDB
+`b4a0634` with Podman 6.2.1, Linux 7.2.11-300.fc45.aarch64 and XFS
+anonymous volumes. Image `d17bbe6c5bc3` reused a Rust dependency layer
+after a two-job cold build exceeded the VM's 2 GiB. Cargo built the
+current source with the locked dependencies. The launcher defaults to
+a single build job.
+
+Each cell covers 512 successive insert commits and two rounds of 512
+updates with 47 rollback attempts in the first round. This short,
+cache-resident trial measures checkpoint and compaction cycles. It
+does not estimate steady-state throughput for larger-than-memory data.
+The payloads are highly compressible. Treat differences in client costs,
+compression, compiler optimization and CPU throttling as confounders.
+
+The read column measures a 16-row range for primary and a secondary
+lookup otherwise. Timings are p99 microseconds, rounded to integers.
+Update columns describe key changes while the snapshot is held.
+The released column measures a subsequent update with the key fixed.
+
+| Engine | Shape | Inserts/s | Insert | Read | Fixed | Changed | Old read | Released | Final index bytes | Write amp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| vedb | primary | 1897 | 860 | 70536 | 2220 | – | 440 | 6484 | 8192 | 89.3 |
+| vedb | narrow | 2319 | 690 | 939 | 2116 | 5100 | 866 | 2497 | 8192 | 91.7 |
+| vedb | wide | 2010 | 1030 | 905 | 1910 | 5591 | 762 | 2896 | 8192 | 91.8 |
+| pg18 | primary | 5852 | 258 | 141 | 288 | – | 99 | 281 | 40960 | 35.2 |
+| pg18 | narrow | 5636 | 283 | 90 | 317 | 273 | 105 | 272 | 81920 | 35.6 |
+| pg18 | wide | 6122 | 237 | 119 | 260 | 300 | 96 | 279 | 81920 | 35.3 |
+| innodb | primary | 5408 | 477 | 217 | 765 | – | 159 | 557 | 0 | 15.5 |
+| innodb | narrow | 5473 | 423 | 165 | 676 | 718 | 138 | 549 | 16384 | 14.8 |
+| innodb | wide | 6201 | 413 | 121 | 712 | 761 | 176 | 505 | 16384 | 15.8 |
+| rocksdb | primary | 5050 | 328 | 40 | 354 | – | 19 | 308 | 0 | 21.8 |
+| rocksdb | narrow | 4443 | 336 | 38 | 345 | 377 | 26 | 337 | 5043 | 22.0 |
+| rocksdb | wide | 5049 | 299 | 25 | 336 | 356 | 28 | 281 | 5069 | 22.0 |
+
+All twelve cells passed the scan, lookup, rollback and old-view checks.
+In the narrow case PostgreSQL moved 558 of the first 559 attempted
+updates to another page and recorded one HOT update. After release,
+503 of the next 512 updates were HOT. The cumulative HOT rate was
+47.1%. Its sampled index pages changed by at least 73,728 then 32,768
+bytes. VEDB changed 8,192 bytes at each boundary, retained 2,289,664
+bytes while pinned and recycled 496 batches after release.
+
+**Revisit the prototype before ratifying the layout.** VEDB reused
+storage and kept its index small, yet wrote about 92 bytes per logical
+byte on secondary workloads. PG wrote about 35. Profile full checkpoint
+images and old-version traversal first, then repeat with optimized code,
+a larger working set and less compressible payloads. The 70.5 ms range
+tail also warrants tracing under an unthrottled CPU before attributing
+it to row placement. This trial alone cannot isolate the effect of
+clustering or justify replacing the heap.
