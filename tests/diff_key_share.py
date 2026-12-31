@@ -76,8 +76,11 @@ def test_key_share(request, extended):
     schedule(vedb, False, extended)
 
 
-def test_collated_key_share(targets, extended):
-    _, target = targets
+@pytest.mark.parametrize("extended", [False, True])
+def test_collated_key_share(request, extended):
+    if supervised(request):
+        return
+    _, target = request.getfixturevalue("targets")
     with session(target) as a, session(target) as b, session(target) as observer:
         def execute(sql):
             return run(a, sql, extended)
