@@ -276,7 +276,12 @@ fn charge(redo: &[u8], index: u64) -> Option<Charge> {
     Some(Charge::Growth(u64::from(writer == Some(index))))
 }
 
+fn embedded_pool() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(64 << 20))
+}
+
 struct Node<W> {
+    temp_pool: Arc<tokio::sync::Semaphore>,
     monitor: Option<Monitor>,
     archive_source: Option<crate::core::ArchiveSource>,
     clock: fn() -> u64,
@@ -299,6 +304,7 @@ impl<W: Wal> Node<W> {
         voter.campaign()?;
         let barrier = voter.next_index() - 1;
         let mut db = Self {
+            temp_pool: embedded_pool(),
             monitor: None,
             clock: utc_micros,
             voter,
@@ -436,6 +442,7 @@ impl<W: Wal> Node<W> {
         session: &mut Session,
         query: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
+        session.attach_embedded_pool(&self.temp_pool);
         let unavailable = |message| Diagnostic {
             code: "58030",
             message,
@@ -675,4 +682,46 @@ fn temporary_memory_tracks_savepoint_images_and_releases_after_rollback() {
     );
     drop(session);
     assert_eq!(pool.available_permits(), 3 << 20);
+}
+
+#[test]
+fn temporary_expiry_keeps_configured_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+    let mut session = Session::default();
+    session.set_temp_pool(pool.clone());
+    let create = "create temp table t(k int)";
+    db.execute_in(&mut session, create).unwrap();
+    drop(db);
+    let mut db = Database::open(dir.path()).unwrap();
+    assert_eq!(
+        db.execute_in(&mut session, create).err().unwrap().code,
+        "08003"
+    );
+    let held = pool.try_acquire_many(1 << 20).unwrap();
+    assert_eq!(
+        db.execute_in(&mut session, create).err().unwrap().code,
+        "53300"
+    );
+    drop(held);
+    db.execute_in(&mut session, create).unwrap();
+    assert_eq!(pool.available_permits(), 0);
+}
+
+#[test]
+fn temporary_embedded_budgets_are_independent() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut first = Database::open(a.path()).unwrap();
+    let mut second = Database::open(b.path()).unwrap();
+    let pool = first.node.lock().unwrap().temp_pool.clone();
+    let held = pool
+        .try_acquire_many(pool.available_permits() as u32)
+        .unwrap();
+    let create = "create temp table t(k int)";
+    assert_eq!(first.execute(create).err().unwrap().code, "53300");
+    second.execute(create).unwrap();
+    drop(held);
+    first.execute(create).unwrap();
 }

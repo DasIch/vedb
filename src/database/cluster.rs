@@ -67,6 +67,7 @@ impl<W: Wal> Replica<W> {
     fn recover(id: u64, store: MemStorage, mut journal: W) -> io::Result<Self> {
         Ok(Self {
             node: Node {
+                temp_pool: embedded_pool(),
                 monitor: None,
                 clock: super::utc_micros,
                 voter: Voter::recover(id, store, journal.resume())?,
@@ -112,6 +113,7 @@ impl<W: Wal> Replica<W> {
     }
 
     fn start(&mut self, mut session: Session, sql: Query) -> io::Result<Option<Reply>> {
+        session.attach_embedded_pool(&self.node.temp_pool);
         if self.node.voter.retired(self.node.voter.id()) {
             return Ok(Some(Err(fenced())));
         }

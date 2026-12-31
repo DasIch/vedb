@@ -517,7 +517,7 @@ impl Heap {
                     pending_path: None,
 
                     values: current.values.clone(),
-                    temp: Default::default(),
+                    temp: current.temp.expired_state(),
                     ..*current
                 },
                 reply: Err(Diagnostic {

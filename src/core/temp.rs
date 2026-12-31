@@ -12,6 +12,7 @@ type Tables = Arc<BTreeMap<String, Arc<Table>>>;
 #[derive(Default, Clone)]
 pub(super) struct Storage {
     pool: Option<Arc<Semaphore>>,
+    embedded: std::sync::Weak<Semaphore>,
     heap: std::sync::Weak<Mutex<Heap>>,
     epoch: Option<(u64, u64)>,
     committed: Tables,
@@ -66,13 +67,20 @@ impl Storage {
         !self.current.is_empty() && self.source(raw).is_ok()
     }
 
+    pub(super) fn expired_state(&self) -> Box<Self> {
+        Box::new(Self {
+            pool: self.pool.clone(),
+            embedded: self.embedded.clone(),
+            ..Self::default()
+        })
+    }
+
     fn reserve(&self) -> Result<Arc<OwnedSemaphorePermit>, Diagnostic> {
-        let pool = self.pool.clone().unwrap_or_else(|| {
-            static EMBEDDED: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
-            EMBEDDED
-                .get_or_init(|| Arc::new(Semaphore::new(64 << 20)))
-                .clone()
-        });
+        let pool = self
+            .pool
+            .clone()
+            .or_else(|| self.embedded.upgrade())
+            .ok_or_else(|| error("53300", "temporary table pool unavailable"))?;
         pool.try_acquire_many_owned(IMAGE)
             .map(Arc::new)
             .map_err(|_| error("53300", "temporary table memory exhausted"))
@@ -159,6 +167,10 @@ impl Storage {
 }
 
 impl Session {
+    pub(crate) fn attach_embedded_pool(&mut self, pool: &Arc<Semaphore>) {
+        self.temp.embedded = Arc::downgrade(pool);
+    }
+
     pub fn set_temp_pool(&mut self, pool: Arc<Semaphore>) {
         self.temp.pool = Some(pool);
     }
