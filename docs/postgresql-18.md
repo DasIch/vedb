@@ -380,6 +380,8 @@ A value outside the target range fails the statement with `22003`.
 
 A repeatable-read snapshot taken before another transaction commits a
 rewrite sees an empty table, plus any of its own subsequent inserts.
+When the transaction itself rewrites the table, it sees the rows copied
+under the exclusive lock. Its snapshot of other tables stays unchanged.
 Adding a constant default preserves visibility of existing rows.
 
 Both forms take ACCESS EXCLUSIVE until transaction end and honor

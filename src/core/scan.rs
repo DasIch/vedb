@@ -57,7 +57,7 @@ impl Point {
 }
 
 pub(crate) struct Scan {
-    pub(super) only_own: bool,
+    pub(super) visibility: RewriteVisibility,
     pub(super) heap: Arc<Mutex<Heap>>,
     pub(super) pin: Arc<u64>,
     pub(super) table: Relation,
@@ -156,7 +156,7 @@ impl Scan {
                 if self.candidates.as_ref().is_some_and(|slots| !slots[i]) {
                     continue;
                 }
-                let pin = self.snapshot.as_deref();
+                let pin = self.visibility.pin(self.snapshot.as_deref());
                 let frontier = pin.map_or(self.frontier, |s| s.frontier);
                 if !heap.visible_insert(
                     database,
@@ -164,7 +164,7 @@ impl Scan {
                     self.writer,
                     frontier,
                     pin,
-                    self.only_own,
+                    self.visibility == RewriteVisibility::OtherRewrite,
                 ) {
                     continue;
                 }

@@ -204,7 +204,21 @@ impl Heap {
         discarded || deleted == Some(true)
     }
 
-    pub(super) fn vacant_slot(&self, db: DatabaseId, page: usize, n: usize) -> Option<usize> {
+    // Checkpoint recovery validates the physical page at its last append
+    // LSN. Reusing the final slot erases that append's writer. Keep the
+    // slot until a later append if its layout was still provisional then.
+    pub(super) fn needs_append_writer(
+        &self,
+        db: DatabaseId,
+        home: update::Home,
+        page: &Page,
+    ) -> bool {
+        home.1 + 1 == count(page)
+            && self.writers.contains_key(&(db, home.0, home.1))
+            && self.check_layout(db, page, None).is_err()
+    }
+
+    pub(super) fn vacant_slot(&self, db: DatabaseId, page: usize, anchor: &Page) -> Option<usize> {
         if Arc::strong_count(&self.purge.selections) > 1
             || self.oldest().is_some()
             || self.updates.deletions.is_empty() && self.writers.is_empty()
@@ -212,7 +226,10 @@ impl Heap {
             return None;
         }
         let mut budget = Self::VACANCY_BUDGET;
-        (0..n).find(|&slot| self.vacant(db, (page, slot), &mut budget))
+        (0..count(anchor)).find(|&slot| {
+            self.vacant(db, (page, slot), &mut budget)
+                && !self.needs_append_writer(db, (page, slot), anchor)
+        })
     }
 
     pub(super) fn reinsert(&mut self, db: DatabaseId, home: update::Home, lsn: u64) {

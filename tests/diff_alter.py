@@ -86,3 +86,27 @@ def test_rewrite_after_snapshot(targets, extended):
             assert run(reader, "select k from t") == b"2"
             assert run(reader, "rollback") == b"ROLLBACK"
             assert run(reader, "select k from t") == b"1"
+
+
+def test_own_rewrite_uses_current_rows(targets, extended):
+    for target in targets:
+        with session(target) as reader, session(target) as writer:
+            for sql in ("create table t(k integer primary key)", "insert into t values(40000)",
+                        "create table u(a integer)", "insert into u values(2)"):
+                assert run(writer, sql) in (b"CREATE TABLE", b"INSERT 0 1")
+            assert run(reader, "begin isolation level repeatable read") == b"BEGIN"
+            assert run(reader, "select a from u") == b"2"
+            assert run(writer, "insert into u values(3)") == b"INSERT 0 1"
+            assert run(writer, "delete from t") == b"DELETE 1"
+            assert run(writer, "insert into t values(2)") == b"INSERT 0 1"
+            assert run(reader, "alter table t alter k type smallint") == b"ALTER TABLE"
+            for query in (b"select k from t", b"select k from t where k=2",
+                          b"select t.k from t join u on t.k=u.a"):
+                result = reader.exec_params(query, [], result_format=int(extended))
+                assert result.command_status == b"SELECT 1"
+                assert result.ftype(0) == 21
+                assert result.get_value(0, 0) == (b"\x00\x02" if extended else b"2")
+            assert run(reader, "select a from u where a=3") == b"SELECT 0"
+            assert run(reader, "update t set k=4 where k=2") == b"UPDATE 1"
+            assert run(reader, "commit") == b"COMMIT"
+            assert run(writer, "select k from t") == b"4"

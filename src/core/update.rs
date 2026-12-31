@@ -131,10 +131,10 @@ impl Heap {
         };
         let table = binding.relation;
         let defaults = binding.defaults();
-        let only_own = self.after_snapshot(binding, session);
+        let visibility = self.rewrite_visibility(binding, session);
         let db = table.0;
         let owner = session.state.writer();
-        let pin = session.snapshot.as_deref();
+        let pin = visibility.pin(session.snapshot.as_deref());
         let frontier = pin.map_or(u64::MAX, |s| s.frontier);
         let mut page = Box::new([0; SIZE]);
         page[10..HEADER].copy_from_slice(
@@ -160,7 +160,14 @@ impl Heap {
         // The listener packs row locks by home page.
         const MAX_VISITS: usize = 4096;
         let mut visit = |heap: &mut Self, home: Home| -> Result<bool, Diagnostic> {
-            if !heap.visible_insert(db, home, owner, frontier, pin, only_own) {
+            if !heap.visible_insert(
+                db,
+                home,
+                owner,
+                frontier,
+                pin,
+                visibility == RewriteVisibility::OtherRewrite,
+            ) {
                 return Ok(true);
             }
             let Some((target, i)) = heap.version(home, owner, frontier, u64::MAX) else {
@@ -372,6 +379,7 @@ impl Heap {
             if self.updates.batches.contains_key(&home)
                 || slot >= count(&anchor)
                 || anchor[10..74] != page[10..74]
+                || reinsert && self.needs_append_writer(db, (home, slot), &anchor)
             {
                 return Err(invalid);
             }

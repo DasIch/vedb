@@ -3,6 +3,21 @@
 use super::*;
 use std::sync::Weak;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RewriteVisibility {
+    Original,
+    OwnRewrite,
+    OtherRewrite,
+}
+
+impl RewriteVisibility {
+    // Rewriting under AccessExclusive copies the latest committed rows plus
+    // own writes. Only this relation uses the command frontier afterwards.
+    pub(super) fn pin(self, pin: Option<&Snapshot>) -> Option<&Snapshot> {
+        pin.filter(|_| self != Self::OwnRewrite)
+    }
+}
+
 pub(super) struct Snapshot {
     heap: Weak<Mutex<Heap>>,
     pub frontier: u64,
@@ -72,11 +87,21 @@ impl Heap {
         });
     }
 
-    // A rewritten relation has a new physical incarnation. A snapshot
-    // older than its commit sees only inserts by the current transaction.
-    pub(super) fn after_snapshot(&self, binding: &Binding, session: &Session) -> bool {
-        matches!((binding.rewrite_writer,session.snapshot.as_ref()),(Some(writer),Some(pin))
-            if matches!(self.outcomes[&writer],Outcome::Committed(at) if at>pin.frontier))
+    pub(super) fn rewrite_visibility(
+        &self,
+        binding: &Binding,
+        session: &Session,
+    ) -> RewriteVisibility {
+        let (Some(writer), Some(pin)) = (binding.rewrite_writer, session.snapshot.as_ref()) else {
+            return RewriteVisibility::Original;
+        };
+        if Some(writer) == session.state.writer() {
+            RewriteVisibility::OwnRewrite
+        } else if matches!(self.outcomes[&writer],Outcome::Committed(at) if at>pin.frontier) {
+            RewriteVisibility::OtherRewrite
+        } else {
+            RewriteVisibility::Original
+        }
     }
 
     pub(super) fn visible_insert(

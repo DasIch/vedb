@@ -294,3 +294,106 @@ fn alter_snapshot_predating_rewrite_sees_only_own_inserts() {
         [1]
     );
 }
+
+#[test]
+fn alter_reinsert_preserves_last_append_lineage_until_next_append() {
+    for indexed in [false, true] {
+        let mut c = Core::default();
+        if indexed {
+            c.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+        }
+        let mut s = Session::default();
+        for sql in [
+            "create table t(k int)",
+            "begin",
+            "alter table t add v int default 7",
+            "insert into t values(1)",
+            "commit",
+            "delete from t",
+            "insert into t values(2)",
+        ] {
+            step(&mut c, &mut s, sql).unwrap();
+        }
+        c = restore(&c);
+        assert_eq!(
+            step(&mut c, &mut s, "select k from t")
+                .unwrap()
+                .collect_rows(),
+            [2]
+        );
+        // The second append now owns the page LSN, freeing the old home.
+        step(&mut c, &mut s, "insert into t values(3)").unwrap();
+        assert!(
+            c.heap
+                .lock()
+                .unwrap()
+                .retention_stats(c.applied)
+                .contains("reused_homes=1 ")
+        );
+        c = restore(&c);
+        assert_eq!(
+            step(&mut c, &mut s, "select v from t where k=3")
+                .unwrap()
+                .collect_rows(),
+            [7]
+        );
+        assert_eq!(
+            step(&mut c, &mut s, "select k from t order by k")
+                .unwrap()
+                .collect_rows(),
+            [2, 3]
+        );
+    }
+}
+
+#[test]
+fn alter_own_rewrite_uses_new_rows_only_for_its_table() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    let mut writer = Session::default();
+    for q in [
+        "create table t(k integer primary key)",
+        "insert into t values(40000)",
+        "create table u(a integer)",
+        "insert into u values(2)",
+    ] {
+        step(&mut c, &mut writer, q).unwrap();
+    }
+    step(&mut c, &mut s, "begin isolation level repeatable read").unwrap();
+    step(&mut c, &mut s, "select a from u").unwrap();
+    for q in [
+        "insert into u values(3)",
+        "delete from t",
+        "insert into t values(2)",
+    ] {
+        step(&mut c, &mut writer, q).unwrap();
+    }
+    let q = sql::Query::from("alter table t alter k type smallint");
+    let Some(sql::Action::Rewrite(_, probe)) = q.lock_action(true) else {
+        panic!()
+    };
+    let d = c.decide(&s, probe, c.applied + 1);
+    c.apply_committed(c.applied + 1, &d.proposal.unwrap())
+        .unwrap();
+    let d = c.decide(&d.session, q.update_batch(d.reply.unwrap()), c.applied + 1);
+    c.apply_committed(c.applied + 1, &d.proposal.unwrap())
+        .unwrap();
+    s = d.session;
+    for q in [
+        "select k from t",
+        "select k from t where k=2",
+        "select t.k from t join u on t.k=u.a",
+        "select a from u",
+    ] {
+        assert_eq!(step(&mut c, &mut s, q).unwrap().collect_rows(), [2]);
+    }
+    assert_eq!(
+        step(&mut c, &mut s, "update t set k=4 where k=2")
+            .unwrap()
+            .tag,
+        "UPDATE 1"
+    );
+    step(&mut c, &mut s, "commit").unwrap();
+    c = restore(&c);
+    assert_eq!(rows(&c, &s), [4]);
+}

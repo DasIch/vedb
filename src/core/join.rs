@@ -6,7 +6,7 @@ mod search;
 pub(super) struct Source {
     pub relation: Relation,
     pub fields: Vec<sql::Field>,
-    pub only_own: bool,
+    pub visibility: RewriteVisibility,
     pub defaults: Option<Vec<i64>>,
     pub pages: usize,
     pub last_count: usize,
@@ -222,7 +222,7 @@ impl Logical {
                 table: source.relation,
                 fields: source.fields,
                 defaults: source.defaults,
-                only_own: source.only_own,
+                visibility: source.visibility,
                 pages: source.pages,
                 last_count: source.last_count,
                 plan: None,

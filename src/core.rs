@@ -37,7 +37,7 @@ pub(crate) use scan::Rows;
 use scan::Scan;
 pub use session::Session;
 use session::State;
-use snapshot::Snapshot;
+use snapshot::{RewriteVisibility, Snapshot};
 
 type InvalidRedo = &'static str;
 

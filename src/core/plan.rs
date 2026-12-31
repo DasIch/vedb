@@ -346,14 +346,23 @@ impl Heap {
                 result.rows = Rows::Join(Box::new(join));
                 return success(session, result, None);
             }
-            Bound::Point(_, home, fields, defaults, only_own, plan) => {
+            Bound::Point(_, home, fields, defaults, visibility, plan) => {
                 // Freeze the visible physical version under the same guard as
                 // the index probe. Later inserts cannot change this result.
-                let pin = snapshot.as_deref();
+                let pin = visibility.pin(snapshot.as_deref());
                 let frontier = pin.map_or(core.applied, |s| s.frontier);
                 let writer = session.writer();
                 let target = home
-                    .filter(|&h| self.visible_insert(database, h, writer, frontier, pin, only_own))
+                    .filter(|&h| {
+                        self.visible_insert(
+                            database,
+                            h,
+                            writer,
+                            frontier,
+                            pin,
+                            visibility == RewriteVisibility::OtherRewrite,
+                        )
+                    })
                     .and_then(|h| self.version(h, writer, frontier, core.applied));
                 result.rows = Rows::Point(Box::new(scan::Point {
                     heap: core.heap.clone(),
@@ -367,7 +376,7 @@ impl Heap {
                 result.tag = "SELECT".into();
                 return success(session, result, None);
             }
-            Bound::Scan(table, pages, last, fields, defaults, only_own, plan) => {
+            Bound::Scan(table, pages, last, fields, defaults, visibility, plan) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
                 result.rows = Rows::Scan(Box::new(Scan {
@@ -375,7 +384,7 @@ impl Heap {
                     table,
                     fields,
                     defaults,
-                    only_own,
+                    visibility,
                     plan: Some(plan),
                     pages,
                     last_count: count(&last),
@@ -496,7 +505,7 @@ impl Heap {
                 if !core.purge_paused
                     && id < self.pages.len()
                     && matches!(session, State::Idle)
-                    && let Some(slot) = self.vacant_slot(database, id, count(&last))
+                    && let Some(slot) = self.vacant_slot(database, id, &last)
                 {
                     page[HEADER..].fill(0);
                     page[8..10].copy_from_slice(&0x8000u16.to_le_bytes());

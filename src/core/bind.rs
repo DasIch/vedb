@@ -30,7 +30,7 @@ pub(super) enum Bound {
         Option<update::Home>,
         Vec<sql::Field>,
         Option<Vec<i64>>,
-        bool,
+        RewriteVisibility,
         sql::typed::Plan,
     ),
     Scan(
@@ -39,7 +39,7 @@ pub(super) enum Bound {
         buffer::Pin,
         Vec<sql::Field>,
         Option<Vec<i64>>,
-        bool,
+        RewriteVisibility,
         sql::typed::Plan,
     ),
     Metadata(Vec<sql::Field>, Vec<sql::Row>),
@@ -99,7 +99,7 @@ impl Heap {
                 id,
                 ids.len(),
                 last,
-                self.after_snapshot(&binding, session),
+                self.rewrite_visibility(&binding, session),
                 binding,
             ))
         };
@@ -223,13 +223,13 @@ impl Heap {
             ),
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
-                    let (_, pages, last, only_own, binding) = resolve(span.clone(), Usage::Read)?;
+                    let (_, pages, last, visibility, binding) = resolve(span.clone(), Usage::Read)?;
                     if binding.descriptor.starts_with("!C") {
                         return Err(error("0A000", "joins on collated keys are unsupported"));
                     }
                     Ok(join::Source {
                         defaults: binding.defaults(),
-                        only_own,
+                        visibility,
                         relation: binding.relation,
                         fields: tuple::fields(&binding.descriptor).map_err(storage_error)?,
                         pages,
@@ -295,7 +295,9 @@ impl Heap {
                     let Some(locked) = &request.candidates else {
                         return Err(error("0A000", "KEY SHARE requires a row lock manager"));
                     };
-                    if let Some(snapshot) = &session.snapshot
+                    if let Some(snapshot) = self
+                        .rewrite_visibility(&binding, session)
+                        .pin(session.snapshot.as_deref())
                         && locked.as_slice().iter().any(|&home| {
                             self.version(home, owner, snapshot.frontier, u64::MAX)
                                 != self.version(home, owner, u64::MAX, u64::MAX)
@@ -319,7 +321,7 @@ impl Heap {
                         home,
                         fields,
                         binding.defaults(),
-                        self.after_snapshot(&binding, session),
+                        self.rewrite_visibility(&binding, session),
                         plan,
                     )
                 } else {
@@ -333,7 +335,7 @@ impl Heap {
                         last,
                         fields,
                         binding.defaults(),
-                        self.after_snapshot(&binding, session),
+                        self.rewrite_visibility(&binding, session),
                         plan,
                     )
                 }
