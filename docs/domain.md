@@ -13,6 +13,14 @@ classDiagram
     TemporaryTable --> ForegroundMemoryPool : reserves image storage from
     Savepoint --> TemporaryTable : preserves local state of
     TemporaryTable --> Relation : supplies rows for permanent inserts into
+    UnloggedTable --> Relation : uses the catalog identity of
+    UnloggedTable --> LocalRowIdentity : tracks edits by
+    UnloggedTable --> LeadershipGeneration : fences local rows by
+    UnloggedTable --> ForegroundMemoryPool : reserves image storage from
+    Savepoint --> UnloggedTable : preserves private changes to
+    Snapshot --> UnloggedTable : pins committed images of
+    KeyLock --> UnloggedTable : serializes writers to
+    UnloggedTable --> Relation : supplies rows for permanent inserts into
     Session --> Portal : binds
     Portal --> PreparedStatement : executes
     Portal --> ForegroundMemoryPool : reserves workspace from
@@ -90,10 +98,13 @@ classDiagram
 
 | Term | Meaning in VEDB |
 | --- | --- |
+| Local row identity | A primary-local identifier that follows one unlogged row across updates and compaction. A clean restart can assign fresh identifiers because no readers survive it. |
+| Unlogged table | A relation with a replicated definition and primary-local rows shared by sessions. Local changes become visible with the transaction’s SQL outcome. Backups and replicas carry only its definition. |
+| Leadership generation | The leader term and its local admission generation. A transfer attempt advances the admission generation, fencing earlier sessions and local images even if the transfer fails. |
 | Temporary table | A session-private, in-memory table whose definition and rows roll back with SQL. Its ON COMMIT action preserves rows, deletes rows or drops the table. Permanent copies use the transaction’s ordinary writer. |
 | Session | SQL state for one connection, including the selected database, role, settings and transaction state. |
 | Database | Named SQL namespace selected at connection time. Several databases can share one replicated log. |
-| Foreground memory pool | Shared byte credits for temporary table images, SQL requests and workspaces on both listeners of a server process. A suspended portal retains its workspace credits. |
+| Foreground memory pool | Shared byte credits for temporary and unlogged table images, SQL requests and workspaces on both listeners of a server process. A suspended portal retains its workspace credits. |
 | Spill disk pool | Shared byte credits for temporary sort and grouped count runs across both listeners of one server process. Each run holds its reservation until its file closes. |
 | Node memory budget | Optional limit used at startup to cap the foreground memory pool after reserving capacity for the engine, checkpoint staging, recovery and headroom. |
 | Prepared statement | SQL saved for reuse within a connection. |

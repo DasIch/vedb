@@ -90,6 +90,25 @@ impl<W: Wal> Replica<W> {
         })
     }
 
+    // A leader can stop before its first SQL request. In that case the
+    // applied Raft election barrier must establish the new term before we
+    // can carry a clean image through another restart.
+    fn clean_unlogged_term(&self) -> Option<u64> {
+        if self.pending.is_some() || self.transfer.is_some() {
+            return None;
+        }
+        let voter = &self.node.voter;
+        let term = voter.leader_term()?;
+        if self.ready_term != Some(term) {
+            let applied = self.node.core.applied;
+            if applied + 1 != voter.next_index() || voter.term_at(applied).ok() != Some(term) {
+                return None;
+            }
+            self.node.core.resume_unlogged(term);
+        }
+        Some(term)
+    }
+
     // Once proposed, a write must run through apply or fencing. Before
     // proposal, abandoning a read barrier leaves only a harmless no-op.
     fn cancel_barrier(&mut self) -> Option<Reply> {
@@ -199,6 +218,7 @@ impl<W: Wal> Replica<W> {
             let had_update = self.node.core.update_active;
             let had_delete = self.node.core.delete_active;
             let had_savepoint = self.node.core.savepoint_active;
+            let had_unlogged = self.node.core.unlogged_active;
             let had_partition = self.node.core.partition_active;
             let had_alter = self.node.core.alter_active;
             let had_overflow = self.node.core.overflow_active;
@@ -257,6 +277,7 @@ impl<W: Wal> Replica<W> {
                 || !had_update && self.node.core.update_active
                 || !had_delete && self.node.core.delete_active
                 || !had_savepoint && self.node.core.savepoint_active
+                || !had_unlogged && self.node.core.unlogged_active
                 || !had_partition && self.node.core.partition_active
                 || !had_alter && self.node.core.alter_active
                 || !had_overflow && self.node.core.overflow_active
@@ -315,12 +336,16 @@ impl<W: Wal> Replica<W> {
                 return Ok(None);
             }
             match request.stage {
-                Stage::Apply(decision) => return Ok(Some(Ok(decision))),
+                Stage::Apply(mut decision) => {
+                    self.node.core.publish_local(&mut decision.session);
+                    return Ok(Some(Ok(decision)));
+                }
                 Stage::Barrier(mut session, sql) | Stage::Reservation(mut session, sql) => {
                     if self.ready_term != Some(request.term) {
                         if let Some(writer) = self.node.core.first_open() {
                             self.node.voter.propose(outcome(writer, false))?;
                         } else {
+                            self.node.core.resume_unlogged(request.term);
                             self.ready_term = Some(request.term);
                         }
                         request.target = self.node.voter.next_index() - 1;
@@ -341,6 +366,7 @@ impl<W: Wal> Replica<W> {
                         let mut decision = self.node.decide(&session, sql.clone());
                         decision.session.term = request.term;
                         let Some(redo) = decision.proposal.take() else {
+                            self.node.core.publish_local(&mut decision.session);
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
@@ -589,6 +615,10 @@ impl Cluster {
         // Replay committed membership before accepting packets or ticking.
         replica.drive(|_| {})?;
         replica.node.core.sync_heap(SyncPoint::EndOfRecovery)?;
+        replica
+            .node
+            .core
+            .load_unlogged(&replica.node.journal, id, &replica.node.temp_pool)?;
         if replica.joining() {
             eprintln!(
                 "Member {id} waiting for surviving Raft quorum to authorize replacement and catch-up"
@@ -857,7 +887,16 @@ impl Replica<Journal> {
                         self.start(session, sql)?
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => return Ok(()),
+                    Err(_) => {
+                        if let Some(term) = self.clean_unlogged_term() {
+                            self.node.core.save_unlogged(
+                                &self.node.journal,
+                                self.node.voter.id(),
+                                term,
+                            )?;
+                        }
+                        return Ok(());
+                    }
                 }
             };
             if client
@@ -904,6 +943,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
             | b"VEDL"
             | b"VEDM"
             | b"VEDN"
+            | b"VEDQ"
             | b"VEDO"
             | b"VEDP"
     ) {

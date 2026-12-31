@@ -56,6 +56,7 @@ impl<W: Wal> Replica<W> {
         // barrier and abort inherited writers before admitting SQL again.
         v.barrier(false)?;
         self.generation += 1;
+        self.node.core.fence_unlogged();
         self.ready_term = None;
         self.transfer = Some(Transfer {
             term: v.leader_term().unwrap(),

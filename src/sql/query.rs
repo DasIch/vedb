@@ -6,27 +6,68 @@ use std::sync::Arc;
 // tail on every proposal.
 #[derive(Clone, Default)]
 pub(crate) struct Candidates {
-    homes: Option<Arc<[(usize, usize)]>>,
+    selection: Selection,
     pub(crate) pin: Option<Arc<()>>,
     start: usize,
 }
 
+// Local row identities never enter the physical row-lock namespace.
+#[derive(Clone, Default)]
+enum Selection {
+    #[default]
+    Empty,
+    Homes(Arc<[(usize, usize)]>),
+    Local(Arc<[usize]>),
+    Copy(Arc<crate::core::CopySource>),
+}
+
 impl Candidates {
+    pub(crate) fn copy(source: Arc<crate::core::CopySource>) -> Self {
+        Self {
+            selection: Selection::Copy(source),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn copy_source(&self) -> Option<&Arc<crate::core::CopySource>> {
+        match &self.selection {
+            Selection::Copy(source) => Some(source),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn local(ids: Vec<usize>) -> Self {
+        Self {
+            selection: Selection::Local(ids.into()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn local_ids(&self) -> Option<&[usize]> {
+        match &self.selection {
+            Selection::Local(ids) => Some(ids),
+            _ => None,
+        }
+    }
+
     pub fn new(homes: Vec<(usize, usize)>) -> Self {
         Self {
-            homes: Some(homes.into()),
+            selection: Selection::Homes(homes.into()),
             pin: None,
             start: 0,
         }
     }
 
     pub fn as_slice(&self) -> &[(usize, usize)] {
-        &self.homes.as_deref().unwrap_or_default()[self.start..]
+        match &self.selection {
+            Selection::Homes(homes) => &homes[self.start..],
+            _ => &[],
+        }
     }
 
     pub fn skip(&self, n: usize) -> Self {
         Self {
-            homes: self.homes.clone(),
+            selection: self.selection.clone(),
             pin: self.pin.clone(),
             start: self.start + n,
         }
@@ -46,6 +87,7 @@ pub struct Query {
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
     pub(crate) granted: bool,
+    pub(crate) private_source: bool,
     pub(crate) infer_insert: bool,
     pub(crate) phase: Phase,
 }
@@ -65,6 +107,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             zone: Default::default(),
             unique_keys: Default::default(),
             granted: false,
+            private_source: false,
             text_value: None,
             probe: false,
             update_count: None,
@@ -132,6 +175,7 @@ impl Query {
             Statement::Database(..) | Statement::Collation(..) => (Kind::AutocommitDdl, None),
             Statement::Schema(_)
             | Statement::Access(..)
+            | Statement::Unlogged(..)
             | Statement::Temporary(..)
             | Statement::Create(..)
             | Statement::Range(..)
@@ -164,6 +208,7 @@ impl Query {
                 unique_keys: Default::default(),
                 zone: Default::default(),
                 granted: false,
+                private_source: false,
                 text_value: None,
                 probe: false,
                 update_count: None,
@@ -290,6 +335,7 @@ impl Query {
             unique_keys: Default::default(),
             zone: Default::default(),
             granted: false,
+            private_source: false,
             text_value: None,
             probe: false,
             update_count: None,

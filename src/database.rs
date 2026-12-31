@@ -33,6 +33,14 @@ impl Drop for Database {
                 eprintln!("time fence worker panicked");
             }
         }
+        if !std::thread::panicking()
+            && let Ok(node) = self.node.lock()
+            && !node.failed
+            && let Some(term) = node.voter.leader_term()
+            && let Err(error) = node.core.save_unlogged(&node.journal, 0, term)
+        {
+            eprintln!("discarding unlogged contents: {error}");
+        }
     }
 }
 
@@ -49,7 +57,16 @@ impl Database {
         journal.recycle.attach(archive.as_ref());
         let core = journal.restore(heap_file::open(path)?, None)?;
         let origin = core.applied;
-        let mut recovered = Node::recover(store, journal, core)?;
+        let mut recovered = Node::recover_prefix(store, journal, core)?;
+        // Validate the clean position immediately after the campaign barrier.
+        // Aborting inherited writers appends new records beyond that position.
+        recovered
+            .core
+            .load_unlogged(&recovered.journal, 0, &recovered.temp_pool)?;
+        recovered
+            .core
+            .resume_unlogged(recovered.voter.leader_term().unwrap_or_default());
+        recovered.abort_unfinished()?;
         if index_requested && !recovered.core.index_active {
             let command = crate::core::redo::ACTIVATE_INDEX;
             if !recovered.journal.permits(
@@ -291,7 +308,7 @@ fn charge(redo: &[u8], index: u64) -> Option<Charge> {
 }
 
 fn embedded_pool() -> Arc<tokio::sync::Semaphore> {
-    Arc::new(tokio::sync::Semaphore::new(64 << 20))
+    crate::config::foreground_pool()
 }
 
 struct Node<W> {
@@ -306,10 +323,16 @@ struct Node<W> {
 }
 
 impl<W: Wal> Node<W> {
+    #[cfg(test)]
     fn recover(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
-        let mut node = Self::campaign(store, journal, core)?;
-        node.core.sync_heap(SyncPoint::EndOfRecovery)?;
+        let mut node = Self::recover_prefix(store, journal, core)?;
         node.abort_unfinished()?;
+        Ok(node)
+    }
+
+    fn recover_prefix(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
+        let node = Self::campaign(store, journal, core)?;
+        node.core.sync_heap(SyncPoint::EndOfRecovery)?;
         Ok(node)
     }
 
@@ -496,6 +519,7 @@ impl<W: Wal> Node<W> {
                 }
             }
             *session = decision.session;
+            self.core.publish_local(session);
             return decision.reply;
         }
     }
@@ -885,9 +909,18 @@ fn temporary_copy_probe_empty_source_and_explicit_abort() {
     db.execute("insert into src values(5)").unwrap();
     let (describe, _, _) = Query::prepare(copy, None).unwrap();
     assert!(db.execute(describe).unwrap().tag.is_empty());
-    let Some(crate::sql::Action::Update(_, probe)) = Query::from(copy).lock_action(false) else {
+    let Some(crate::sql::Action::Copy {
+        target,
+        source,
+        probe,
+    }) = Query::from(copy).lock_action(false)
+    else {
         panic!("missing copy probe")
     };
+    assert_eq!(target, "dest");
+    assert_eq!(source, "src");
+    assert!(db.default_session.private_relation(&source));
+    assert!(!db.default_session.private_relation("public.src"));
     assert_eq!(
         db.execute(probe).unwrap().row_mode(),
         crate::sql::Mode::RowExclusive
@@ -1027,3 +1060,5 @@ fn temporary_creation_follows_first_existing_schema() {
             .is_empty()
     );
 }
+
+mod unlogged;

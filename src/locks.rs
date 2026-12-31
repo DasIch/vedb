@@ -262,6 +262,24 @@ impl Locks {
                     update = Some((probe, false));
                     vec![Some((relation(table), Mode::AccessExclusive, false))]
                 }
+                Some(Action::Copy {
+                    target,
+                    source,
+                    mut probe,
+                }) => {
+                    let source_lock = if state.private_relation(&source) {
+                        query = query.with_private_source();
+                        probe = probe.with_private_source();
+                        None
+                    } else {
+                        Some((relation(source), Mode::AccessShare, false))
+                    };
+                    update = Some((probe, false));
+                    vec![
+                        Some((relation(target), Mode::RowExclusive, false)),
+                        source_lock,
+                    ]
+                }
                 Some(Action::Update(table, probe)) => {
                     update = Some((probe, false));
                     vec![Some((relation(table), Mode::RowExclusive, false))]

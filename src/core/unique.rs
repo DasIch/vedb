@@ -15,7 +15,10 @@ pub(super) fn split(text: &str) -> Option<(Constraint, &str)> {
 
 // Validated descriptors may have an identity envelope before the fields.
 pub(super) fn constraint(text: &str) -> Option<Constraint> {
-    let text = text.strip_prefix("!R").unwrap_or(text);
+    let text = text
+        .strip_prefix("!R")
+        .or_else(|| text.strip_prefix("!L"))
+        .unwrap_or(text);
     let base = if text.starts_with("!@") || text.starts_with("!A") {
         text.split_once(';')?.1
     } else {

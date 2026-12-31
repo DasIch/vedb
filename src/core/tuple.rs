@@ -51,13 +51,23 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
 
 // Reader activation depends on partition metadata being outermost.
 pub(super) fn nested_fields(base: &str) -> Result<Vec<Field>, InvalidRedo> {
-    if partition::descriptor(base) {
+    if partition::descriptor(base) || base.starts_with("!L") {
         return Err("nested partition descriptor");
     }
     fields(base)
 }
 
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if let Some(base) = descriptor.strip_prefix("!L") {
+        let plain = unique::split(base).map_or(base, |(_, b)| b);
+        if ["!@", "!C", "!A", "!L", "!R", "!B"]
+            .iter()
+            .any(|prefix| plain.starts_with(prefix))
+        {
+            return Err("invalid unlogged descriptor");
+        }
+        return fields(base);
+    }
     if partition::descriptor(descriptor) {
         return partition::fields(descriptor);
     }

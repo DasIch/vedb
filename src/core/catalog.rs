@@ -758,6 +758,9 @@ impl Heap {
         segment: Option<u64>,
     ) -> Result<(), InvalidRedo> {
         let descriptor = name(page, 74)?;
+        if descriptor.starts_with("!L") && count(page) != 0 {
+            return Err("unlogged rows in shared storage");
+        }
         let physical = name(page, 10)?;
         let invalid = "page layout does not match catalog history";
         let root = if let Some(id) = physical.strip_prefix('#') {

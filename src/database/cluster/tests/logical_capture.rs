@@ -278,3 +278,25 @@ fn logical_capture_keeps_each_copied_row_and_every_home_after_alter() {
         assert_ne!(changes[i].version, changes[i + 2].version);
     }
 }
+
+#[test]
+fn logical_capture_excludes_unlogged_rows() {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let mut s = Session::default();
+    sim.sql(0, &mut s, "create table t(v int)");
+    let start = barrier(&mut sim, &mut s);
+    for q in [
+        "create unlogged table stage(v int)",
+        "begin",
+        "insert into stage values(6)",
+        "savepoint s",
+        "insert into stage values(7)",
+        "rollback to s",
+        "insert into t select * from stage",
+        "commit",
+    ] {
+        sim.sql(0, &mut s, q);
+    }
+    assert_eq!(events(&sim.members[0].node.voter, start).unwrap(), [row(6)]);
+}

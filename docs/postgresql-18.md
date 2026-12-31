@@ -11,6 +11,7 @@ may fail before they run your first query.
 | --- | --- | --- |
 | Connection | Protocol 3.0, one database per connection, optional [TLS and SCRAM](server.md) | [Startup](../tests/election.py), [login](../tests/auth.rs) |
 | Tables | Create, rename and drop tables, insert one row, project nullable fields, filter rows and count by group | [Catalog visibility](../tests/diff_catalog.py), [typed results](../tests/diff_typed.py), [grouped counts](../tests/diff_group.py) |
+| [Unlogged tables](#unlogged-tables) | Shared staging, savepoints and permanent copies | [Visibility and restart](../tests/diff_unlogged.py) |
 | [Temporary tables](#temporary-tables) | Private names, transactional rows, ON COMMIT actions and permanent copies | [Two sessions on PG18](../tests/diff_temp.py) |
 | Ordering | Sort by nullable columns and limit the result | [Ordering and portals](../tests/diff_order.py) |
 | Sequences | Noncycling sequences, cached allocation and integer identity defaults | [PG18 comparison](../tests/diff_sequences.py) |
@@ -697,7 +698,7 @@ Only committed copies into permanent tables survive a leadership change.
 
 Use single-table SELECT, INSERT VALUES, UPDATE, DELETE and DROP TABLE.
 A permanent destination can use an optional column list. The copy source
-must be `SELECT * FROM` one temporary table. Joins, ALTER TABLE, identity,
+must be `SELECT * FROM` one temporary or unlogged table. Joins, ALTER TABLE, identity,
 collated keys and grants on temporary tables are unsupported. Temporary
 tables do not appear in the shared catalog.
 
@@ -764,3 +765,42 @@ rechecks membership against the visible version. Incomplete index coverage
 requires a heap recheck. More complex predicates retain all ranges.
 The [PostgreSQL comparison](../tests/diff_partition.py) exercises both
 protocols. See [upgrade requirements](upgrades.md#range-partitions).
+
+## Unlogged tables
+
+Use a shared staging table when another session on the primary needs to
+read committed rows. [Upgrade all readers](upgrades.md#unlogged-tables)
+first. Treat the staging contents as disposable.
+
+```sql
+CREATE UNLOGGED TABLE stage(k int PRIMARY KEY);
+CREATE TABLE published(k int PRIMARY KEY);
+BEGIN;
+INSERT INTO stage VALUES(1);
+INSERT INTO published SELECT * FROM stage;
+COMMIT;
+```
+
+The two inserts become visible together. Savepoints and rollback cover
+both kinds of table. A permanent copy survives promotion. Replicas reject
+reads of unlogged tables with `0A000`. A crash, leadership change, transfer
+attempt or backup restore leaves the table empty. Stop a quiescent server
+with SIGINT for an orderly restart. Only the same primary with verified
+continuity can recover the local image. Refill staging after any reset.
+
+Each image has the [temporary table](#temporary-tables) limits of 4096
+rows and 256 KiB. Each version reserves 1 MiB from the foreground pool.
+Restart discards all saved images if restoring them would leave less
+than 256 KiB for SQL requests. Repeatable Read snapshots retain the
+visible versions. Writers serialize per table. A waiting UPDATE or DELETE
+rechecks only rows selected before waiting. Repeatable Read merges disjoint
+edits at commit. A conflicting change to a selected row can return
+`40001`. Retry the transaction. Single-table scans, updates, deletes and
+integer uniqueness checks operate in memory. Joins, key-share reads,
+ALTER, identity, collated constraints and partitioning are unsupported.
+
+Compare explicit single-row transactions with logged staging using
+`./scripts/with-resources timing python tests/unlogged_staging.py` after
+building the debug server. The script measures standalone WAL segment
+growth after DDL, COMMIT latency and total transaction latency over 256
+inserts. Cluster read barriers incur additional WAL traffic.

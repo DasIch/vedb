@@ -192,7 +192,7 @@ impl Scalar {
         }
     }
 
-    pub(super) fn cast(self, ty: Type, zone: chrono_tz::Tz) -> Result<Self, Diagnostic> {
+    pub(crate) fn cast(self, ty: Type, zone: chrono_tz::Tz) -> Result<Self, Diagnostic> {
         let overflow = || error("22003", "integer out of range");
         Ok(match (self, ty) {
             (Self::Timestamp(t), Type::Timestamptz) => {

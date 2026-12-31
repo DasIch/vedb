@@ -17,8 +17,10 @@ use access::{Edit, Usage};
 mod checkpoint;
 mod overflow;
 mod temp;
+pub(crate) use temp::CopySource;
 mod tuple;
 mod unique;
+mod unlogged;
 mod update;
 pub(crate) use catalog::Relation;
 use catalog::{Binding, Catalog, Change};
@@ -122,6 +124,7 @@ pub(crate) struct Core {
     pub(crate) savepoint_active: bool,
     pub(crate) collation_active: bool,
     pub(crate) purge_active: bool,
+    pub(crate) unlogged_active: bool,
     pub(crate) partition_active: bool,
     pub(crate) alter_active: bool,
     pub(crate) overflow_active: bool,
@@ -137,6 +140,9 @@ pub(crate) struct Core {
 
 #[derive(Default)]
 struct Heap {
+    local_rows: unlogged::Images,
+    clean_term: Option<u64>,
+    sweep_local: bool,
     overflow: overflow::Store,
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
@@ -263,6 +269,9 @@ impl Core {
         let numeric = command.numeric();
         let deleted = command.delete();
         let marked = matches!(command, Command::Mark(..));
+        let unlogged = command.unlogged();
+        let sweep_local =
+            unlogged || matches!(command, Command::Outcome(_, true) | Command::Database(_));
         let partitioned = command.partition();
         let altered = command.alter();
         let collated = command.collation();
@@ -308,6 +317,7 @@ impl Core {
         if beyond {
             return Ok(false);
         }
+        heap.sweep_local |= sweep_local && !heap.local_rows.is_empty();
         heap.install_overflow(change, lsn);
         self.overflow_active |= active;
         if let Some(time) = time {
@@ -322,6 +332,7 @@ impl Core {
         self.update_active |= updated;
         self.delete_active |= deleted;
         self.savepoint_active |= marked;
+        self.unlogged_active |= unlogged;
         self.partition_active |= partitioned;
         self.alter_active |= altered;
         self.collation_active |= collated;

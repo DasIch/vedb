@@ -69,7 +69,8 @@ pub(super) fn transition(old: &str, new: &str, writer: Option<u64>) -> bool {
     let Some((list, _)) = split(new) else {
         return false;
     };
-    if partition::descriptor(old)
+    if old.starts_with("!L")
+        || partition::descriptor(old)
         || old.starts_with("!@")
         || old.starts_with("!C")
         || unique::constraint(old) != unique::constraint(new)
@@ -176,8 +177,11 @@ impl Heap {
             return Ok(Bound::Empty);
         }
         let binding = binding.clone();
-        if partition::descriptor(&binding.descriptor) {
-            return Err(error("0A000", "cannot alter partitioned layouts"));
+        if binding.descriptor.starts_with("!L") || partition::descriptor(&binding.descriptor) {
+            return Err(error(
+                "0A000",
+                "cannot alter partitioned or unlogged layouts",
+            ));
         }
         if binding.descriptor.starts_with("!@") || binding.descriptor.starts_with("!C") {
             return Err(error(

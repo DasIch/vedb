@@ -8,13 +8,22 @@ impl Heap {
         request: &sql::Query,
         index: u64,
     ) -> Decision {
-        if let Bound::Copy(inner, len) = statement {
+        if let Bound::Copy(inner, len, shared) = statement {
             let mut next = self.plan(core, current, *inner, request, index);
             if let Ok(rows) = &mut next.reply {
-                let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
-                rows.update_count = done;
-                rows.copy_more = done < len;
-                rows.tag = format!("INSERT 0 {done}");
+                if !request.probe {
+                    let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
+                    rows.update_count = done;
+                    rows.copy_more = done < len;
+                    rows.tag = format!("INSERT 0 {done}");
+                }
+                next.session.temp.copying = Default::default();
+                if (request.probe || rows.copy_more)
+                    && let Some(source) = shared
+                {
+                    next.session.temp.copying = Arc::downgrade(&source);
+                    rows.candidates = sql::Candidates::copy(source);
+                }
             }
             return next;
         }
@@ -22,7 +31,7 @@ impl Heap {
         let mut session = current.state;
         let last_commit = match statement {
             _ if matches!(request.phase, sql::Phase::Describe) => current.last_commit,
-            Bound::Begin(_) | Bound::Commit | Bound::Rollback => None,
+            Bound::Begin(_) | Bound::Commit(_) | Bound::Rollback => None,
             _ => current.last_commit,
         };
         let mut snapshot = current.snapshot.clone();
@@ -41,6 +50,7 @@ impl Heap {
                     | Bound::Insert(..)
                     | Bound::Update(..)
                     | Bound::Probe(..)
+                    | Bound::Keys(_)
                     | Bound::Reserve(..)
                     | Bound::Rewrite(..)
                     | Bound::Catalog(..)
@@ -198,8 +208,8 @@ impl Heap {
                 }
                 return decision;
             }
-            Bound::Commit | Bound::Rollback => {
-                let commit = !failed && matches!(statement, Bound::Commit);
+            Bound::Commit(_) | Bound::Rollback => {
+                let commit = !failed && matches!(statement, Bound::Commit(_));
                 let proposal = session.writer().map(|id| outcome(id, commit));
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
                 let state = if failed && matches!(request.phase, sql::Phase::AbortFailed) {
@@ -218,6 +228,9 @@ impl Heap {
                     && commit
                 {
                     end.session.search_path = Some(path);
+                }
+                if let Bound::Commit(images) = statement {
+                    end.session.temp.shared = images;
                 }
                 end.session.temp.finish(commit);
                 end.session.rewound = false;
