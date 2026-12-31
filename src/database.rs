@@ -57,13 +57,16 @@ impl Database {
         journal.recycle.attach(archive.as_ref());
         let core = journal.restore(heap_file::open(path)?, None)?;
         let origin = core.applied;
-        let mut recovered = Node::recover(store, journal, core)?;
+        let mut recovered = Node::recover_prefix(store, journal, core)?;
+        // Validate the clean position immediately after the campaign barrier.
+        // Aborting inherited writers appends new records beyond that position.
         recovered
             .core
             .load_unlogged(&recovered.journal, 0, &recovered.temp_pool)?;
         recovered
             .core
             .resume_unlogged(recovered.voter.leader_term().unwrap_or_default());
+        recovered.abort_unfinished()?;
         if index_requested && !recovered.core.index_active {
             let command = crate::core::redo::ACTIVATE_INDEX;
             if !recovered.journal.permits(
@@ -320,10 +323,16 @@ struct Node<W> {
 }
 
 impl<W: Wal> Node<W> {
+    #[cfg(test)]
     fn recover(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
-        let mut node = Self::campaign(store, journal, core)?;
-        node.core.sync_heap(SyncPoint::EndOfRecovery)?;
+        let mut node = Self::recover_prefix(store, journal, core)?;
         node.abort_unfinished()?;
+        Ok(node)
+    }
+
+    fn recover_prefix(store: MemStorage, journal: W, core: Core) -> io::Result<Self> {
+        let node = Self::campaign(store, journal, core)?;
+        node.core.sync_heap(SyncPoint::EndOfRecovery)?;
         Ok(node)
     }
 

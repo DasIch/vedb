@@ -35,12 +35,17 @@ fn unlogged_clean_restart_and_backup_restore() {
     }
     db.execute("begin").unwrap();
     db.execute("delete from stage").unwrap();
+    db.execute("insert into sink values(3)").unwrap();
     drop(db);
     let marker = dir.path().join("unlogged.clean");
     assert!(marker.exists());
     let mut db = Database::open(dir.path()).unwrap();
     assert!(!marker.exists());
     assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [1, 2]);
+    assert_eq!(
+        db.execute("select * from sink").unwrap().collect_rows(),
+        [1, 2]
+    );
     assert_eq!(
         db.execute("insert into stage values(2)")
             .err()
