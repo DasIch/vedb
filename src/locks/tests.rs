@@ -1036,7 +1036,8 @@ async fn alter_waits_and_failed_rewrite_rewinds_only_the_savepoint() {
         assert_eq!(a.query("set local lock_timeout='50ms'").await, "SET");
         assert_eq!(b.query("begin").await, "BEGIN");
         assert_eq!(b.query("select k from public.t").await, "SELECT 0");
-        for (table, tag) in [("other.t", "ALTER TABLE"), ("public.t", "55P03")] {
+        assert_eq!(a.query("set search_path = other").await, "SET");
+        for (table, tag) in [("t", "ALTER TABLE"), ("public.t", "55P03")] {
             assert_eq!(
                 a.query(&format!("alter table {table} add x int default 7"))
                     .await,
