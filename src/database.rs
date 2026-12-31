@@ -725,3 +725,201 @@ fn temporary_embedded_budgets_are_independent() {
     drop(held);
     first.execute(create).unwrap();
 }
+
+#[test]
+fn temporary_constraints_paths_and_end_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for sql in [
+        "create table t(v int)",
+        "insert into t values(99)",
+        "begin",
+        "create temporary table t(v int primary key) on commit preserve rows",
+        "create temp table u(v int unique) on commit delete rows",
+        "create temp table gone(v int) on commit drop",
+        "insert into t values(1)",
+        "insert into t values(2)",
+        "insert into u values(null)",
+        "insert into u values(null)",
+        "insert into u values(8)",
+        "update u set v=null where v=8",
+        "set search_path=public,pg_temp",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    assert_eq!(db.execute("select v from t").unwrap().collect_rows(), [99]);
+    assert_eq!(
+        db.execute("select v from pg_temp.t order by v")
+            .unwrap()
+            .collect_rows(),
+        [1, 2]
+    );
+    assert_eq!(
+        db.execute("select v from u where v=8")
+            .unwrap()
+            .collect_rows(),
+        Vec::<i32>::new()
+    );
+    db.execute("set search_path=pg_temp,public").unwrap();
+    assert_eq!(
+        db.execute("select v from t order by v")
+            .unwrap()
+            .collect_rows(),
+        [1, 2]
+    );
+    db.execute("commit").unwrap();
+    assert!(
+        db.execute("select v from u")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    assert_eq!(
+        db.execute("select v from gone").err().unwrap().code,
+        "42P01"
+    );
+    for (sql, code) in [
+        ("insert into t values(null)", "23502"),
+        ("update t set v=v+1", "23505"),
+        ("insert into t select * from t", "0A000"),
+        ("insert into public.t select * from public.t", "0A000"),
+        (
+            "create temp table seq(v int generated always as identity)",
+            "0A000",
+        ),
+        (
+            "create temp table c(v text collate vedb_ascii unique)",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(db.execute(sql).err().unwrap().code, code, "{sql}");
+    }
+    assert_eq!(
+        db.execute("update t set v=4 where v=2").unwrap().tag,
+        "UPDATE 1"
+    );
+    assert_eq!(
+        db.execute("select v from t order by v")
+            .unwrap()
+            .collect_rows(),
+        [1, 4]
+    );
+    assert_eq!(
+        db.execute("delete from t where v=1").unwrap().tag,
+        "DELETE 1"
+    );
+    assert_eq!(db.execute("select v from t").unwrap().collect_rows(), [4]);
+    db.execute("begin").unwrap();
+    db.execute("savepoint s").unwrap();
+    let scan = db.execute("select v from t").unwrap();
+    db.execute("drop table t").unwrap();
+    db.execute("create temp table t(v int)").unwrap();
+    let replaced = db.execute("select v from t").unwrap();
+    assert!(!scan.same_relation(&replaced));
+    db.execute("rollback to s").unwrap();
+    assert!(scan.same_relation(&db.execute("select v from t").unwrap()));
+    db.execute("commit").unwrap();
+}
+
+#[test]
+fn temporary_table_count_and_epoch_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut session = Session::default();
+    session.admission = Some((1, 1));
+    for i in 0..16 {
+        db.execute_in(&mut session, &format!("create temp table t{i}(v int)"))
+            .unwrap();
+    }
+    assert_eq!(
+        db.execute_in(&mut session, "create temp table extra(v int)")
+            .err()
+            .unwrap()
+            .code,
+        "54000"
+    );
+    db.execute_in(&mut session, "drop table t0").unwrap();
+    db.execute_in(&mut session, "create temp table extra(v int)")
+        .unwrap();
+    session.admission = Some((1, 2));
+    let sql = "select v from extra";
+    assert_eq!(
+        db.execute_in(&mut session, sql).err().unwrap().code,
+        "08003"
+    );
+    assert_eq!(
+        db.execute_in(&mut session, sql).err().unwrap().code,
+        "42P01"
+    );
+}
+
+#[test]
+fn temporary_copy_probe_empty_source_and_explicit_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create table dest(v int primary key)").unwrap();
+    db.execute("create temp table src(v int)").unwrap();
+    let copy = "insert into dest select * from src";
+    assert_eq!(db.execute(copy).unwrap().tag, "INSERT 0 0");
+    db.execute("insert into src values(5)").unwrap();
+    let (describe, _, _) = Query::prepare(copy, None).unwrap();
+    assert!(db.execute(describe).unwrap().tag.is_empty());
+    let Some(crate::sql::Action::Update(_, probe)) = Query::from(copy).lock_action(false) else {
+        panic!("missing copy probe")
+    };
+    assert_eq!(
+        db.execute(probe).unwrap().row_mode(),
+        crate::sql::Mode::RowExclusive
+    );
+    assert!(
+        db.execute("select v from dest")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    db.execute("begin").unwrap();
+    assert_eq!(db.execute(copy).unwrap().tag, "INSERT 0 1");
+    db.execute("rollback").unwrap();
+    assert!(
+        db.execute("select v from dest")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+}
+
+#[test]
+fn temporary_shadow_prevents_accidental_permanent_grants_and_joins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for sql in [
+        "create table t(v int)",
+        "create table peer(v int)",
+        "create temp table t(v int) on commit delete rows",
+        "begin",
+        "set search_path=missing,pg_temp,public",
+        "insert into t values(3)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    assert_eq!(db.execute("select v from t").unwrap().collect_rows(), [3]);
+    db.execute("commit").unwrap();
+    assert!(
+        db.execute("select v from t")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    assert!(
+        db.execute("select v from public.t")
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    for sql in [
+        "grant select on t to public",
+        "select t.v from peer join t on t.v=peer.v",
+    ] {
+        assert_eq!(db.execute(sql).err().unwrap().code, "0A000", "{sql}");
+    }
+}

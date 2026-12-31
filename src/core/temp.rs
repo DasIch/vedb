@@ -70,7 +70,7 @@ impl Storage {
     pub(super) fn expired_state(&self) -> Box<Self> {
         Box::new(Self {
             pool: self.pool.clone(),
-            embedded: self.embedded.clone(),
+            // The node attaches its own embedded pool on every request.
             ..Self::default()
         })
     }
@@ -373,5 +373,52 @@ impl Heap {
             _ => return Err(error("0A000", "unsupported temporary table operation")),
         };
         Ok(Bound::Local(Box::new(Change { result, edit })))
+    }
+}
+
+#[test]
+fn temporary_image_budget_includes_slots_and_variable_payloads() {
+    let mut bytes = 0;
+    let row = [Scalar::Text("x".repeat(1024)), Scalar::Bytea(vec![0; 128])];
+    charge(&mut bytes, &row).unwrap();
+    let used = std::mem::size_of_val(&row) + 1152;
+    assert_eq!(bytes, used);
+    let remaining = 262144 - used - std::mem::size_of::<Scalar>();
+    charge(&mut bytes, &[Scalar::Bytea(vec![0; remaining])]).unwrap();
+    assert_eq!(bytes, 262144);
+    assert_eq!(
+        charge(&mut bytes, &[Scalar::Null]).unwrap_err().code,
+        "54000"
+    );
+}
+
+#[test]
+fn temporary_row_limit_is_inclusive() {
+    let pool = Arc::new(Semaphore::new(IMAGE as usize));
+    let mut table = Table {
+        _credit: Arc::new(pool.try_acquire_many_owned(IMAGE).unwrap()),
+        fields: vec![sql::Field {
+            name: "v".into(),
+            ty: sql::Type::Int4,
+        }],
+        rows: vec![vec![Scalar::Integer(1)]; 4096],
+        constraint: None,
+        action: OnCommit::Preserve,
+        generation: 1,
+    };
+    table.validate().unwrap();
+    table.rows.push(vec![Scalar::Integer(2)]);
+    assert_eq!(table.validate().unwrap_err().code, "54000");
+}
+
+#[test]
+fn temporary_portal_ids_grow_down_from_the_top_of_the_relation_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = crate::Database::open(dir.path()).unwrap();
+    for generation in 1..=3 {
+        db.execute("create temp table t(v int)").unwrap();
+        let scan = db.execute("select v from t").unwrap();
+        assert_eq!(scan.relations[0].1, usize::MAX - generation);
+        db.execute("drop table t").unwrap();
     }
 }
