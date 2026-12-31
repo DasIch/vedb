@@ -501,4 +501,4 @@ with tempfile.TemporaryDirectory() as root:
 # Bootstrap a separate cluster and relay network. A replacement learner
 # must replay the entire retained prefix, so the rewrite's large images
 # and interrupted leadership must not affect its catch-up deadline.
-subprocess.run([sys.executable, __file__, "--rewrite"], check=True)
+os.execv(sys.executable, [sys.executable, __file__, "--rewrite"])
