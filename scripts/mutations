@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exhaustive mutation gate, focused working-tree checks and exact CI replay."""
+"""Advisory mutation campaigns, focused working-tree checks and exact CI replay."""
 import argparse
 import collections
 import fcntl

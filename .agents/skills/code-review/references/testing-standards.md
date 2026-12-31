@@ -30,11 +30,10 @@ A test exercising the line provides a starting point for this check.
 
 Prefer an independent oracle, then an observable invariant, then a targeted
 boundary example. Check internal details directly when the mechanism itself
-is required. For each survivor distinguish a product defect, missing test,
-or equivalent behavior. For equivalence explain why all reachable inputs
-give the same observable result and seek independent review. Simplify the
-code where possible. Any narrow exclusion needs its own reviewed rationale.
-Classification alone never waives CI.
+is required. For related survivors, identify the reachable regression and
+the invariant a new assertion would protect. A test that fails only on
+injected code demonstrates regression protection. Confirm a defect against
+the unmodified implementation.
 
 ## Select evidence by change
 

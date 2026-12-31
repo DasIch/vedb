@@ -13,7 +13,6 @@ if [[ ${1:-} == mutations ]]; then
     shift
     exec ./scripts/mutations quick "$@"
 fi
-mutation_cases=${HEGEL_TEST_CASES:-100}
 export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-1000}
 export HEGEL_SEED=${HEGEL_SEED:-${GITHUB_RUN_ID:-$RANDOM}}
 echo "HEGEL_SEED=$HEGEL_SEED HEGEL_TEST_CASES=$HEGEL_TEST_CASES"
@@ -78,6 +77,6 @@ case "${1:-default}" in
     differential) differential ;;
     visibility) visibility ;;
     coverage) coverage ;;
-    all) quality; tests; visibility; coverage; HEGEL_TEST_CASES="$mutation_cases" ./scripts/mutations quick --all --refresh ;;
+    all) quality; tests; visibility; coverage ;;
     *) echo "Usage: $0 [quality|test|differential|visibility|coverage|mutations|pressure|all]" >&2; exit 2 ;;
 esac

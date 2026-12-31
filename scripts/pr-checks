@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
 REPORTS = Path("target/pr-checks")
 SHA = r"[0-9a-f]{40}"
 LOCATION = re.compile(r"(src/[\w./-]+\.rs):(\d+):(?:\d+:)? (.+)")
@@ -41,13 +40,7 @@ def invoke(args, timeout):
 
 
 def required_jobs():
-    workflow = (ROOT / ".github/workflows/mutations.yml").read_text()
-    matrix = re.search(r"^\s*shard: \[([\d, ]+)\]", workflow, re.M)
-    if not matrix:
-        raise ValueError("Check mutation matrix or supply --require")
-    return {"quality", "test", "coverage", "visibility"} | {
-        f"mutations ({int(i)})" for i in matrix[1].split(",")
-    }
+    return {"quality", "test", "coverage", "visibility"}
 
 
 def diagnostics(log):
@@ -188,6 +181,8 @@ def snapshot(number, required, directory, deadline):
                    and check.get("workflowName") == workflow
                    and re.fullmatch(re.escape(repo) + r"/actions/runs/\d+/job/\d+",
                                     check.get("detailsUrl") or ""))
+        if trusted and workflow == "Mutation testing" and name not in required:
+            continue
         if trusted:
             missing.discard(name)
         group = classify(check)

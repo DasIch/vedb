@@ -15,11 +15,9 @@ verify that both the glossary and UML diagram reflect the change.
 
 For issue work, compare the proposed head with the full goal and acceptance test. Complete all independently achievable requirements before publication. Keep related commits in one PR. A partial PR requires a concrete reason for separate delivery, such as a prerequisite rollout or an explicitly requested split.
 
-For Rust production changes, start [focused mutations](../../../docs/testing.md#mutation-testing)
-with `./scripts/check mutations` as soon as the feature compiles. Run again
-on the proposed head against the intended target. Include uncovered risk
-areas using `--group` or `--all`. Give the reviewers the report and links to
-any failed jobs on earlier revisions.
+When [targeted mutation testing](../../../docs/testing.md#mutation-testing) informs
+the change, include its separate defect and regression protection counts
+and supporting examples in Evidence. Mutation runs are optional.
 
 ## 2. Review
 

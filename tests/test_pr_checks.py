@@ -107,9 +107,9 @@ def test_watch_retries_missing_logs(monkeypatch, capsys):
 
 def test_incremental_reports_preserve_all_faults_and_metadata(monkeypatch, capsys, tmp_path):
     checks.job_details.cache_clear()
-    # Shard 1 still running when shard 0's log becomes available.
+    # Quality still running when shard 0's log becomes available.
     first = run(conclusion="FAILURE") | dict(name="mutations (0)", workflowName="Mutation testing", startedAt="2026-12-30T15:00:00Z")
-    second = run("IN_PROGRESS", "") | dict(name="mutations (1)")
+    second = run("IN_PROGRESS", "")
     jobs = iter([pr("a" * 40, first, second), pr("a" * 40, first, run())])
     calls = []
 
@@ -132,7 +132,7 @@ def test_incremental_reports_preserve_all_faults_and_metadata(monkeypatch, capsy
     monkeypatch.setattr(checks, "gh", gh)
     path = tmp_path / "20.json"
     monkeypatch.setattr(checks.time, "sleep", lambda _: path.read_text())
-    assert checks.monitor([3], True, directory=tmp_path) == 1
+    assert checks.monitor([3], True, {"mutations (0)"}, directory=tmp_path) == 1
     assert calls == [("api", "--allow-escape-sequences", "repos/{owner}/{repo}/actions/jobs/20/logs")]
     initial, final = [json.loads(line)[0] for line in capsys.readouterr().out.splitlines()]
     assert initial["failed"] == final["failed"]
@@ -162,7 +162,7 @@ def test_incremental_reports_preserve_all_faults_and_metadata(monkeypatch, capsy
 
 def test_required_matrix_and_missing_jobs(monkeypatch, capsys):
     required = checks.required_jobs()
-    assert {"quality", "test", "coverage", "visibility", "mutations (0)"} <= required
+    assert required == {"quality", "test", "coverage", "visibility"}
     monkeypatch.setattr(checks, "gh", lambda *args, deadline: pr("abc", run()))
     assert checks.monitor([3], False, required) == 8
     assert json.loads(capsys.readouterr().out)[0]["missing"] == sorted(required - {"quality"})
@@ -170,6 +170,15 @@ def test_required_matrix_and_missing_jobs(monkeypatch, capsys):
     assert checks.monitor([3], True, required, timeout=0) == 8
     monkeypatch.setattr(checks, "gh", lambda *args, deadline: pr("a", run(conclusion="SKIPPED")))
     assert checks.monitor([3], False, {"quality"}) == 1
+
+
+def test_advisory_shards_do_not_delay_or_fail_verification(monkeypatch):
+    required = checks.required_jobs()
+    routine = [run() | {"name": name} for name in required]
+    shards = [check | {"name": f"mutations ({i})", "workflowName": "Mutation testing"}
+              for i, check in enumerate([run("IN_PROGRESS", ""), run(conclusion="FAILURE")])]
+    monkeypatch.setattr(checks, "gh", lambda *args, deadline: pr("abc", *routine, *shards))
+    assert checks.monitor([3], False, required) == 0
 
 
 def test_collect_successful_shard_and_fallback(monkeypatch, tmp_path):
@@ -185,7 +194,7 @@ def test_collect_successful_shard_and_fallback(monkeypatch, tmp_path):
         return prefix + "d" * 40 + "\n" + prefix + "1 mutant tested in 3s: 1 caught"
 
     monkeypatch.setattr(checks, "gh", gh)
-    assert checks.monitor([3], False, directory=tmp_path) == 0
+    assert checks.monitor([3], False, {"mutations (0)"}, directory=tmp_path) == 0
     result = json.loads((tmp_path / "20.json").read_text())
     assert result["merge"] == "d" * 40 and result["outcomes"] == {"caught": 1}
     assert result["first_failure_at"] is None

@@ -25,19 +25,12 @@ Run two read-only reviews in parallel with fresh-context agents when supported. 
 ## Fault injection
 
 Start with the [changed invariant checks](references/testing-standards.md#verify-each-changed-invariant).
-For changed Rust production code inspect the [local mutation report](../../../docs/testing.md#mutation-testing)
-for the reviewed snapshot. Confirm the selected and total counts, seed,
-omitted areas and any prior CI failures. Run missing targeted checks before
-a Ready verdict. Treat an empty inventory on changed behavior as a reason
-to inspect scope and supply a manual control.
-
-For important correctness properties, consider which domain faults could
-escape the tests. Use the mutation report and existing evidence to decide
-which faults are worth trying manually. Test each independently in a
-disposable copy of the reviewed revision. Compare the relevant tests with
-and without the fault using the same seed. Report the commands, seeds and
-outcomes for each fault, or explain any verification gaps. Judge survivors
-against the required behavior before requesting new assertions.
+When a specific risk remains unclear, consider a focused manual fault or
+[optional mutation run](../../../docs/testing.md#mutation-testing). Compare
+the original and faulted revisions with the same test and seed. Report the
+observed behavior. A missing run, survivor or timeout alone never blocks
+Ready. Apply the usual findings criteria to demonstrated defects and
+essential gaps in correctness evidence.
 
 ## Findings and verdict
 

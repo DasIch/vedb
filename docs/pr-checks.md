@@ -8,10 +8,10 @@ Run from the repository root with an authenticated GitHub CLI.
 ```
 
 The watcher prints a JSON array on each change and tracks the PR head across
-pushes. It expects quality, test, visibility, coverage and every shard in the
-[mutation workflow](../.github/workflows/mutations.yml). Only GitHub Actions
-jobs in the PR repository count toward these requirements. Routine jobs must
-belong to `CI` and shards to `Mutation testing`. Missing jobs stay pending. A skipped or neutral required job fails verification. For a historical
+pushes. It expects quality, test, visibility and coverage from the PR
+repository's GitHub Actions `CI` workflow. It ignores advisory mutation
+shards unless explicitly requested with `--require 'mutations (0)'` or
+another shard name from the `Mutation testing` workflow. Missing jobs stay pending. A skipped or neutral required job fails verification. For a historical
 workflow use one `--require NAME` per expected job to replace the current list.
 
 | Exit | Meaning |
@@ -29,7 +29,7 @@ or repeat the command once logs are available.
 
 ## Replay a failure
 
-Each completed mutation job gets a structured report at
+Each explicitly requested historical mutation job gets a structured report at
 `target/pr-checks/JOB.json`. Use `--reports PATH` on all commands to keep
 reports across worktrees and Cargo cleanups. The watcher requests each
 finished job directly while siblings run. It keeps mutation names and

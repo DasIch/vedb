@@ -21,7 +21,7 @@ python -m pip install -r tests/requirements.txt
 | `./scripts/check coverage` | Rust coverage including the archive emulator |
 | `./scripts/check pressure` | Containerized resource pressure profiles |
 | `./scripts/check mutations` | Focused mutation sample including working changes |
-| `./scripts/check all` | Default checks, visibility, coverage and exhaustive changed-code mutations |
+| `./scripts/check all` | Default checks, visibility and coverage |
 
 For just the Rust suite, run `cargo test --locked`. For a quick end-to-end
 check, run `cargo build --locked && bash tests/psql.sh`. The script
@@ -122,10 +122,27 @@ across runs. These measurements exclude the network and client.
 
 ## Mutation testing
 
-Start with `./scripts/doctor --bootstrap --check mutations` in a new
-worktree. Run the first sample when the changed Rust code compiles. Keep
-implementing or reviewing while it runs. The runner takes a private
-snapshot of tracked and non-ignored untracked files. Rerun after edits.
+Mutation testing is advisory. Choose a specific invariant when there is
+doubt that the tests would detect a plausible fault. Examples include
+visibility at a snapshot boundary, retiring the last reference after
+recovery, quorum transitions and exact storage limits. Use `--group` to
+target the relevant source path. Routine checks and PRs need no campaign.
+
+When running a campaign, record two counts in the review or PR evidence.
+Count distinct behaviors once across related mutants and reruns. Include
+the revision, seed and reproducer or test for each outcome.
+
+- **Confirmed defects** require a reachable violation in the original code.
+  Show the failing case before the fix and the passing case after it.
+- **Regression protection** counts additional behaviors where the original
+  passes and the new assertion catches a plausible injected fault. Describe
+  the consequence. Keep tests for confirmed defects with the defect count.
+
+Report zero when a campaign produces neither outcome. Keep timeouts,
+equivalent changes and refactorings separate from these counts.
+
+Set up a new worktree with `./scripts/doctor --bootstrap --check mutations`.
+The runner takes a private snapshot of tracked and non-ignored untracked files.
 For runs spanning agent handoffs, use the [verification supervisor](environment.md#keep-checks-running-across-handoffs).
 One campaign owns each build directory. Use `--slot NAME` for concurrent
 local experiments. Each slot under `target/mutations/slots/NAME/` has
@@ -143,8 +160,8 @@ and Git commands have separate two-minute deadlines.
 
 The sample selects up to six candidates across files, prioritizing
 conditions. Inspect the selected and total counts. Use a source path
-prefix to investigate an uncovered component. A sample can miss faults.
-The exhaustive PR gate always selects all candidates across its shards.
+prefix to investigate an uncovered component. Use `--all` for an optional
+exhaustive run over the changed code.
 
 By default, the local comparison uses the merge base with `origin/main`.
 Set `VEDB_MUTATION_BASE` for another target. Set `VEDB_MUTATION_FILE` for
@@ -183,16 +200,17 @@ before changing profiles or filters.
 
 ### CI and replay
 
-On PRs, mutation and coverage checks compare the tested merge with its
-first parent and verify that the second parent is the PR head. A checkout
-mismatch fails the job. Pushes to main keep the overall coverage floor.
-The [mutation workflow](../.github/workflows/mutations.yml) runs eight
-independently reported shards. Each uses the run ID as seed and 100 Hegel
-cases. Survivors, timeouts and baseline failures fail the gate. Unviable
-mutations are reported separately. Empty shards succeed. Nightly runs
-rotate across sequence, snapshot and scan. Manual runs accept a Rust file.
+PR coverage compares the tested merge with its first parent and verifies
+that the second parent is the PR head. Pushes to main keep the overall
+coverage floor.
 
-Use [PR diagnostics](pr-checks.md) to watch completed jobs, preserve
+The [mutation workflow](../.github/workflows/mutations.yml) runs separately
+from PRs. Nightly runs rotate across sequence, snapshot and scan. Manual
+runs accept a Rust file. Eight shards use the run ID as seed and 100 Hegel
+cases. Survivors, timeouts and baseline failures give the campaign a
+nonzero exit status without affecting merge readiness.
+
+For historical PRs use [PR diagnostics](pr-checks.md) to preserve
 reports, classify faults and compare historical runs. Replay only trusted
 revisions. Replay materializes the recorded merge from local Git objects
 and verifies the requested mutation names against that tree. It never

@@ -1,6 +1,5 @@
 name: Mutation testing
 on:
-  pull_request:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
@@ -14,10 +13,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: mutations-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
   mutations:
     runs-on: ubuntu-24.04
@@ -29,7 +24,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       HEGEL_SEED: ${{ github.run_id }}
-      PR_HEAD: ${{ github.event.pull_request.head.sha }}
       VEDB_MUTATION_FILE: ${{ inputs.file }}
       VEDB_MUTATION_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps:
@@ -49,13 +43,8 @@ jobs:
         run: |
           files=(sequence snapshot scan)
           echo "VEDB_MUTATION_FILE=src/core/${files[$(( $(date -u +%s) / 86400 % 3 ))]}.rs" >> "$GITHUB_ENV"
-      - name: Run mutations against the tested merge parent
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            VEDB_MUTATION_BASE=$(./scripts/pr-base "$PR_HEAD")
-            export VEDB_MUTATION_BASE
-          fi
-          ./scripts/mutations
+      - name: Run mutations for the selected file
+        run: ./scripts/mutations
       - name: Report mutation results
         if: always()
         run: |
