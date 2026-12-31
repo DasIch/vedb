@@ -348,6 +348,71 @@ fn secondary_rejects_bad_leaves_before_installing_heap_or_index() {
 }
 
 #[test]
+fn purge_replay_rejects_live_targets_and_recycling_in_a_checkpoint() {
+    for reinsert in [false, true] {
+        let mut core = Core::default();
+        let mut s = Session::default();
+        for sql in [
+            "create table t(k int)",
+            "insert into t values(0)",
+            "insert into t values(1)",
+        ] {
+            step(&mut core, &mut s, sql).unwrap();
+        }
+        let sql = if reinsert {
+            step(&mut core, &mut s, "delete from t where k=0").unwrap();
+            "insert into t values(4)"
+        } else {
+            step(&mut core, &mut s, "update t set k=2 where k=0").unwrap();
+            step(&mut core, &mut s, "update t set k=3 where k=2").unwrap();
+            "update t set k=4 where k=3"
+        };
+        let lsn = core.applied + 1;
+        let bytes = core.decide(&s, sql, lsn).proposal.unwrap();
+        let Command::Update(db, mut dest, page, writer, mut homes) = redo::decode(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((dest.reuse, dest.reinsert), (!reinsert, reinsert));
+        let check = |dest, homes, mode| {
+            core.heap.lock().unwrap().apply_update(
+                lsn,
+                db,
+                (dest, page),
+                update::Batch { writer, homes },
+                crate::core::secondary::Source::Derived,
+                mode,
+            )
+        };
+        // A valid recycling record depends on the preceding log history.
+        // A checkpoint reconstructs the stored pages without replacing any.
+        check(
+            redo::Destination { ..dest },
+            homes.clone(),
+            catalog::Apply::Validate,
+        )
+        .unwrap();
+        assert_eq!(
+            check(
+                redo::Destination { ..dest },
+                homes.clone(),
+                catalog::Apply::Restore
+            ),
+            Err("invalid update image")
+        );
+        if reinsert {
+            homes[0].1 = 1; // The second row is still visible.
+        } else {
+            dest.id += 1; // The next page is the latest version.
+        }
+        assert_eq!(
+            check(dest, homes, catalog::Apply::Validate),
+            Err("invalid update image")
+        );
+    }
+}
+
+#[test]
 fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
     let mut core = Core::default();
     let mut writer = Session::default();
@@ -362,6 +427,17 @@ fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
     }
     core.apply_committed(core.applied + 1, redo::ACTIVATE_INDEX)
         .unwrap();
+    // Leave an eligible obsolete page in front of the pipeline. Every
+    // batch must still append, including the first and the final one.
+    for value in ["mid", "old"] {
+        step(
+            &mut core,
+            &mut writer,
+            &format!("update t set v='{value}' where k=0"),
+        )
+        .unwrap();
+    }
+    let before = core.heap.lock().unwrap().pages.len();
     let query = sql::Query::from(&format!("update t set k=k+10,v='{}'", "x".repeat(3000)));
     let Some(sql::Action::Update(_, probe)) = query.lock_action(false) else {
         panic!()
@@ -379,6 +455,8 @@ fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
     core.apply_committed(first + 1, &d.proposal.unwrap())
         .unwrap();
     core.apply_committed(first + 2, &bytes).unwrap();
+    assert_eq!(core.heap.lock().unwrap().pages.len(), before + 3);
+    assert!(!core.purge_active);
     step(&mut core, &mut last.session, "commit").unwrap();
     assert_eq!(
         step(&mut core, &mut writer, "select k from t where k>=10")

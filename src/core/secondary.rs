@@ -265,6 +265,10 @@ fn secondary_global_capacity_keeps_indexed_homes() {
     assert_eq!(index.candidates(3, Some(1), 4..=4).unwrap(), [true]);
     index.append(100, 0, vec![Some(4)]);
     assert!(index.candidates(100, None, 4..=4).is_none());
+    // An omitted partition makes the global saturation marker sticky.
+    index.forget((0, 0), 0);
+    assert_eq!(index.entries, ENTRY_LIMIT);
+    assert_eq!(index.candidates(0, None, 0..=0).unwrap(), [true]);
 }
 
 #[test]
