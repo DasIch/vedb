@@ -933,6 +933,9 @@ fn temporary_creation_follows_first_existing_schema() {
     db.execute("set search_path=missing,pg_temp,public")
         .unwrap();
     assert!(
+        matches!(Query::from("create table public.t(v int)").lock_action(false),Some(crate::sql::Action::Reserve(None, name)) if name=="t")
+    );
+    assert!(
         db.default_session
             .private_statement(&Query::from("create table t(v int)"))
     );

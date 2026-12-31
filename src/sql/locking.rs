@@ -69,13 +69,10 @@ impl Query {
             }
         };
         let (table, mode, nowait) = match parse(&self.sql).ok()?.statement {
+            Create(t, ..) if key(t.clone()).starts_with("pg_temp.") => return None,
             // Reserve a new spelling separately. Another session looking
             // up an uncommitted CREATE or rename target sees undefined_table.
             Schema(s) => return Some(Action::Reserve(None, format!(".{}", key(s)))),
-            Create(t, ..) if matches!(super::relation_parts(&self.sql[t.clone()]).0,Some(s) if s.eq_ignore_ascii_case("pg_temp")) =>
-            {
-                return None;
-            }
             Create(t, ..) => {
                 return Some(Action::Reserve(
                     None,
