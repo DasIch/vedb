@@ -126,7 +126,8 @@ impl Heap {
         applied: u64,
     ) -> redo::Destination {
         let n = self.pages.len();
-        let first = home.0 + 1;
+        // The home page itself cannot be an update batch.
+        let first = home.0;
         let horizon = self.oldest().unwrap_or(applied);
         let start = first.max(self.purge.cursors.get(&db).copied().unwrap_or_default());
         let batches = &self.updates.batches;

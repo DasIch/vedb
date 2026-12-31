@@ -264,3 +264,95 @@ fn purge_vacancy_probe_caps_work_for_aborted_suffix() {
     }
     assert_eq!(rows(&c, &w), [1]);
 }
+
+#[test]
+fn purge_committed_delete_releases_predecessors_at_commit() {
+    let (mut c, mut w) = make();
+    let db = DatabaseId::default();
+    let held = step(&mut c, &mut w, "select k from t").unwrap();
+    for _ in 0..14 {
+        step(&mut c, &mut w, "update t set k=k+1").unwrap();
+    }
+    step(&mut c, &mut w, "begin").unwrap();
+    step(&mut c, &mut w, "delete from t").unwrap();
+    {
+        let h = c.heap.lock().unwrap();
+        let mut budget = 16;
+        assert!(!h.vacant(db, (0, 0), &mut budget));
+        assert_eq!(budget, 15);
+        assert_eq!(h.reclaim_at(db, 1, c.applied), None);
+    }
+    step(&mut c, &mut w, "commit").unwrap();
+    assert_eq!(held.collect_rows(), [1]);
+    let mut h = c.heap.lock().unwrap();
+    assert_eq!(h.reclaim_at(db, 1, c.applied), Some(c.applied));
+    let mut budget = 16;
+    assert!(h.vacant(db, (0, 0), &mut budget));
+    assert_eq!(budget, 15);
+    let pin = h.statement_pin(c.applied);
+    assert!(h.retention_stats(c.applied).contains("purge_backlog=15 "));
+    let retired = h.retire_keys(db, 1, c.applied).unwrap();
+    h.retire(1, retired);
+    assert!(
+        h.retention_stats(c.applied)
+            .contains("recycled_batches=1 reused_homes=0 replay_delay_ms=0 replay_conflicts=0")
+    );
+    h.check_pin(*pin).unwrap();
+}
+
+#[test]
+fn purge_replay_caps_discarded_insert_births_and_drains_at_equality() {
+    let db = DatabaseId::default();
+    let mut h = Heap::default();
+    let discarded = |h: &mut Heap, slot, at| {
+        h.writers.insert((db, 0, slot), 1);
+        h.outcomes.insert(1, Outcome::Aborted);
+        h.purge.refs.insert(1, 1);
+        h.reinsert(db, (0, slot), at);
+    };
+    discarded(&mut h, 0, 2);
+    assert!(h.purge.births.is_empty());
+    let reader = h.statement_pin(2);
+    discarded(&mut h, 1, 3);
+    assert_eq!(h.purge.births[&(0, 1)], 3);
+    drop(reader);
+    let reader = h.statement_pin(3);
+    for slot in 2..130 {
+        discarded(&mut h, slot, slot as u64 + 2);
+    }
+    assert_eq!(h.purge.births.len(), 128);
+    assert!(!h.purge.births.contains_key(&(0, 1)));
+    h.check_pin(*reader).unwrap();
+    discarded(&mut h, 130, 132);
+    assert!(h.purge.births.is_empty());
+    assert!(h.check_pin(*reader).is_err());
+    assert!(h.retention_stats(132).contains("reused_homes=131 "));
+    let reader = h.statement_pin(132);
+    h.reinsert(db, (0, 0), 133);
+    assert!(h.check_pin(*reader).is_err());
+}
+
+#[test]
+fn purge_diagnostics_stop_at_home_budget() {
+    let mut c = Core::default();
+    let mut w = Session::default();
+    c.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    step(&mut c, &mut w, "create table t(k int)").unwrap();
+    for _ in 0..4 {
+        step(&mut c, &mut w, "insert into t values(0)").unwrap();
+    }
+    let held = step(&mut c, &mut w, "select k from t").unwrap();
+    for _ in 0..258 {
+        step(&mut c, &mut w, "update t set k=k+1").unwrap();
+    }
+    let h = c.heap.lock().unwrap();
+    assert!(
+        h.retention_stats(c.applied)
+            .contains("purge_backlog=0 sampled_batches=256 total_batches=258")
+    );
+    drop(held);
+    assert!(
+        h.retention_stats(c.applied)
+            .contains("purge_backlog=256 sampled_batches=256 total_batches=258")
+    );
+}
