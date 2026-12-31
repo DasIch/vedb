@@ -633,3 +633,45 @@ fn alter_private_destinations_require_a_transactional_new_name() {
         assert_eq!(reply.private_destination(), destination, "{sql}");
     }
 }
+
+#[test]
+fn alter_rejects_invalid_names_and_default_expressions_before_binding() {
+    let c = Core::default();
+    let s = Session::default();
+    for q in [
+        "alter table public._bad add v int default 1",
+        "alter table t add 7 int default 1",
+        "alter table t alter 7 type integer",
+        "alter table t add v int default",
+        "alter table t add v int default abc",
+    ] {
+        assert_eq!(c.decide(&s, q, 1).reply.err().unwrap().code, "0A000", "{q}");
+    }
+    assert_eq!(
+        c.decide(&s, "alter table t alter k type int4", 1)
+            .reply
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+}
+
+#[test]
+fn alter_rejects_update_with_an_unpublished_but_compatible_layout() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k int)").unwrap();
+    step(&mut c, &mut s, "insert into t values(1)").unwrap();
+    let db = DatabaseId(0);
+    let anchor = *c.heap.lock().unwrap().pages.pin(db, 0, false).unwrap();
+    let mut page = catalog::empty_page(3, name(&anchor, 10).unwrap(), "!A;!lk");
+    let fields = tuple::fields("!A;!lk").unwrap();
+    let row = vec![sql::Scalar::Integer(1)];
+    tuple::Encoded::new(&page, &fields, row)
+        .unwrap()
+        .append(&mut page);
+    let image =
+        Command::Update(db, redo::Destination::append(1), &page, None, vec![(0, 0)]).encode();
+    assert!(c.apply_committed(3, &image).is_err());
+}
