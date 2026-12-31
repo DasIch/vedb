@@ -124,6 +124,9 @@ impl Scan {
                     {
                         return None;
                     }
+                    if let Some((_, ranges)) = &plan.partitions {
+                        return heap.secondary.interval_candidates(id, tail, ranges);
+                    }
                     let range = plan.integer_range(column)?;
                     heap.secondary.candidates(id, tail, range)
                 });

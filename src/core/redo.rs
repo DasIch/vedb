@@ -67,6 +67,9 @@ impl Command<'_> {
     pub(crate) fn recycles(&self) -> bool {
         matches!(self, Self::Update(_,d,..) if d.reuse || d.reinsert)
     }
+    pub(crate) fn partition(&self) -> bool {
+        matches!(self, Self::Catalog(c,_) if super::partition::descriptor(&c.descriptor))
+    }
     pub(crate) fn alter(&self) -> bool {
         matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!A"))
     }
@@ -105,6 +108,7 @@ impl Command<'_> {
         let descriptor = descriptor
             .split_once(';')
             .map_or(descriptor, |(_, fields)| fields);
+        let descriptor = descriptor.strip_prefix("!R").unwrap_or(descriptor);
         let descriptor = super::unique::split(descriptor).map_or(descriptor, |(_, base)| base);
         descriptor
             .strip_prefix('!')

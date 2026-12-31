@@ -12,6 +12,7 @@ pub(crate) mod buffer;
 mod catalog;
 mod collation;
 mod namespace;
+mod partition;
 use access::{Edit, Usage};
 mod checkpoint;
 mod overflow;
@@ -119,6 +120,7 @@ pub(crate) struct Core {
     pub(crate) savepoint_active: bool,
     pub(crate) collation_active: bool,
     pub(crate) purge_active: bool,
+    pub(crate) partition_active: bool,
     pub(crate) alter_active: bool,
     pub(crate) overflow_active: bool,
     pub(crate) purge_paused: bool,
@@ -258,6 +260,7 @@ impl Core {
         let numeric = command.numeric();
         let deleted = command.delete();
         let marked = matches!(command, Command::Mark(..));
+        let partitioned = command.partition();
         let altered = command.alter();
         let collated = command.collation();
         let recycled = command.recycles();
@@ -302,6 +305,7 @@ impl Core {
         self.update_active |= updated;
         self.delete_active |= deleted;
         self.savepoint_active |= marked;
+        self.partition_active |= partitioned;
         self.alter_active |= altered;
         self.collation_active |= collated;
         self.purge_active |= recycled;

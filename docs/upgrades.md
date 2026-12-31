@@ -388,3 +388,16 @@ even for a transaction that rolls back. After that point use
 for replication, restart and restore. The same archive chain supports
 recovery from an older base through the transition with the new reader.
 Restoring the pre-upgrade backup to old binaries loses later commits.
+
+## Range partitions
+
+Upgrade every voter, learner and restore tool before using partitioned
+DDL. Verify recovery from a pre-upgrade base first. Ordinary tables keep
+the existing format. Partitioned DDL may return `0A000` until every
+voter has acknowledged support in the current term.
+
+The last safe downgrade precedes the first partition descriptor proposal,
+even if the transaction aborts. Use [VEDO readers](adr/024-format-upgrades.md#vedo-local-range-partitions)
+for restart, replication and recovery through that point. Keep the
+pre-upgrade base and matching tools for earlier targets. Returning to
+that base discards subsequent commits.

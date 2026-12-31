@@ -162,6 +162,8 @@ pub(crate) enum Statement {
     Begin(bool),
     Commit,
     Rollback,
+    Partition(Span, Span, i64, i64),
+    Range(Span, Vec<Field>, Option<Constraint>),
     Create(Span, Vec<Field>, Option<Sequence>, Option<Constraint>),
     Sequence(String, bool),
     Rename(Span, Span),

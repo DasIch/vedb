@@ -361,3 +361,41 @@ fn update_relocation_repairs_torn_target_from_open_checkpoint_and_suffix() {
         }
     }
 }
+
+#[test]
+fn partition_pending_child_fences_embedded_writers() {
+    for commit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        let mut a = Session::default();
+        let mut b = Session::default();
+        for q in [
+            "create table t(k int) partition by range(k)",
+            "begin",
+            "create table a partition of t for values from (0) to (10)",
+        ] {
+            db.execute_in(&mut a, q).unwrap();
+        }
+        let create = "create table b partition of t for values from (0) to (10)";
+        assert_eq!(db.execute_in(&mut b, create).err().unwrap().code, "55P03");
+        db.execute_in(&mut a, if commit { "commit" } else { "rollback" })
+            .unwrap();
+        if commit {
+            assert_eq!(db.execute_in(&mut b, create).err().unwrap().code, "42P17");
+        } else {
+            db.execute_in(&mut b, create).unwrap();
+        }
+        db.execute_in(&mut b, "insert into t values(3)").unwrap();
+        publish(&db, None).unwrap();
+        drop(db);
+        let mut db = Database::open(dir.path()).unwrap();
+        for (name, exists) in [("a", commit), ("b", !commit)] {
+            let result = db.execute(&format!("select k from {name}"));
+            if exists {
+                assert_eq!(result.unwrap().collect_rows(), [3]);
+            } else {
+                assert_eq!(result.err().unwrap().code, "42P01");
+            }
+        }
+    }
+}

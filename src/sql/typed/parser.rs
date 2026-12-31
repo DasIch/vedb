@@ -795,65 +795,105 @@ pub(crate) fn parse(
             }
             p.require("table")?;
             let t = p.relation()?;
-            p.require("(")?;
-            let mut seq = None;
-            let mut constraint = None;
-            let mut col = 0;
-            let fields = p.list(|p| {
-                if matches!(p.peek(), "true" | "false" | "null") {
-                    return Err(p.syntax());
+            if p.take("partition") {
+                p.require("of")?;
+                let parent = p.relation()?;
+                for word in ["for", "values", "from", "("] {
+                    p.require(word)?;
                 }
-                let name = sql[p.ident()?].to_ascii_lowercase();
-                let ty = p.ty()?;
-                if p.take("generated") {
-                    if seq.is_some() {
-                        return Err(error("0A000", "only one identity column supported"));
-                    }
-                    let always = p.take("always");
-                    if !always {
-                        p.require("by")?;
-                        p.require("default")?;
-                    }
-                    p.require("as")?;
-                    p.require("identity")?;
-                    seq = Some(p.sequence(ty, Some((col, always)))?);
+                let low = p.number()?;
+                for word in [")", "to", "("] {
+                    p.require(word)?;
                 }
-                let kind = if p.take("collate") {
-                    p.require("vedb_ascii")?;
-                    p.require("unique")?;
-                    Some(crate::sql::Constraint::Ascii)
-                } else if p.take("primary") {
-                    p.require("key")?;
-                    Some(crate::sql::Constraint::Primary)
-                } else if p.take("unique") {
-                    Some(crate::sql::Constraint::Unique)
+                let high = p.number()?;
+                p.require(")")?;
+                Statement::Partition(t, parent, low, high)
+            } else {
+                p.require("(")?;
+                let mut seq = None;
+                let mut constraint = None;
+                let mut col = 0;
+                let fields = p.list(|p| {
+                    if matches!(p.peek(), "true" | "false" | "null") {
+                        return Err(p.syntax());
+                    }
+                    let name = sql[p.ident()?].to_ascii_lowercase();
+                    let ty = p.ty()?;
+                    if p.take("generated") {
+                        if seq.is_some() {
+                            return Err(error("0A000", "only one identity column supported"));
+                        }
+                        let always = p.take("always");
+                        if !always {
+                            p.require("by")?;
+                            p.require("default")?;
+                        }
+                        p.require("as")?;
+                        p.require("identity")?;
+                        seq = Some(p.sequence(ty, Some((col, always)))?);
+                    }
+                    let kind = if p.take("collate") {
+                        p.require("vedb_ascii")?;
+                        p.require("unique")?;
+                        Some(crate::sql::Constraint::Ascii)
+                    } else if p.take("primary") {
+                        p.require("key")?;
+                        Some(crate::sql::Constraint::Primary)
+                    } else if p.take("unique") {
+                        Some(crate::sql::Constraint::Unique)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        if constraint.is_some() {
+                            return Err(error("0A000", "only one indexed constraint supported"));
+                        }
+                        constraint = Some((col, kind));
+                    }
+                    col += 1;
+                    Ok(Field { name, ty })
+                })?;
+                p.require(")")?;
+                let first = fields
+                    .iter()
+                    .position(|f| matches!(f.ty, Type::Int2 | Type::Int4 | Type::Int8));
+                if matches!(constraint, Some((_, crate::sql::Constraint::Ascii))) {
+                    if fields.len() != 1 || fields[0].ty != Type::Text || seq.is_some() {
+                        return Err(error("0A000", "vedb_ascii requires one text column"));
+                    }
+                } else if constraint.is_some_and(|(i, _)| Some(i) != first) {
+                    return Err(error(
+                        "0A000",
+                        "constraint requires the first integer column",
+                    ));
+                }
+                if p.take("partition") {
+                    for word in ["by", "range", "("] {
+                        p.require(word)?;
+                    }
+                    let key = p.ident()?;
+                    p.require(")")?;
+                    let key = fields
+                        .iter()
+                        .position(|f| f.name.eq_ignore_ascii_case(&sql[key.clone()]))
+                        .ok_or_else(|| error("42703", "unknown partition key"))?;
+                    if constraint.is_some_and(|(col, _)| col != key) {
+                        return Err(error(
+                            "0A000",
+                            "unique constraint must include the partition key",
+                        ));
+                    }
+                    if Some(key) != first || seq.is_some() {
+                        return Err(error(
+                            "0A000",
+                            "range partitioning requires the first integer and no identity",
+                        ));
+                    }
+                    Statement::Range(t, fields, constraint.map(|(_, k)| k))
                 } else {
-                    None
-                };
-                if let Some(kind) = kind {
-                    if constraint.is_some() {
-                        return Err(error("0A000", "only one indexed constraint supported"));
-                    }
-                    constraint = Some((col, kind));
+                    Statement::Create(t, fields, seq, constraint.map(|(_, kind)| kind))
                 }
-                col += 1;
-                Ok(Field { name, ty })
-            })?;
-            p.require(")")?;
-            let first = fields
-                .iter()
-                .position(|f| matches!(f.ty, Type::Int2 | Type::Int4 | Type::Int8));
-            if matches!(constraint, Some((_, crate::sql::Constraint::Ascii))) {
-                if fields.len() != 1 || fields[0].ty != Type::Text || seq.is_some() {
-                    return Err(error("0A000", "vedb_ascii requires one text column"));
-                }
-            } else if constraint.is_some_and(|(i, _)| Some(i) != first) {
-                return Err(error(
-                    "0A000",
-                    "constraint requires the first integer column",
-                ));
             }
-            Statement::Create(t, fields, seq, constraint.map(|(_, kind)| kind))
         }
         "update" | "delete" => {
             let delete = words[0] == "delete";

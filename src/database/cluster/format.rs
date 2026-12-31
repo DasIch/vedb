@@ -11,6 +11,7 @@ const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
 const SAVEPOINT: u32 = 1015;
+const PARTITION: u32 = 1020;
 const ALTER: u32 = 1019;
 const OVERFLOW: u32 = 1018;
 const PURGE: u32 = 1017;
@@ -39,6 +40,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     savepoint_readers: [Option<(u64, u64)>; 3],
+    partition_readers: [Option<(u64, u64)>; 3],
     alter_readers: [Option<(u64, u64)>; 3],
     overflow_readers: [Option<(u64, u64)>; 3],
     purge_readers: [Option<(u64, u64)>; 3],
@@ -111,7 +113,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, ALTER) == Some(PROTECTED) {
+    if catalog_support(msg, PARTITION) == Some(PROTECTED) {
+        b"VEDO"
+    } else if catalog_support(msg, ALTER) == Some(PROTECTED) {
         b"VEDN"
     } else if catalog_support(msg, OVERFLOW) == Some(PROTECTED) {
         b"VEDM"
@@ -186,6 +190,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Mark(..)) {
             return core.savepoint_active
                 || self.readers_ready(term, &self.rollout.savepoint_readers);
+        }
+        if cmd.partition()
+            && !core.partition_active
+            && !self.readers_ready(term, &self.rollout.partition_readers)
+        {
+            return false;
         }
         if cmd.alter()
             && !core.alter_active
@@ -332,6 +342,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(SAVEPOINT);
         msg.mut_unknown_fields()
             .add_varint(SAVEPOINT, if savepoint { PROTECTED } else { READER });
+        let partition = self.node.core.partition_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.partition()));
+        msg.mut_unknown_fields().remove(PARTITION);
+        msg.mut_unknown_fields()
+            .add_varint(PARTITION, if partition { PROTECTED } else { READER });
         let alter = self.node.core.alter_active
             || msg
                 .entries
@@ -461,6 +479,11 @@ impl<W: Wal> Replica<W> {
                 SAVEPOINT,
                 self.node.core.savepoint_active,
                 &mut self.rollout.savepoint_readers,
+            ),
+            (
+                PARTITION,
+                self.node.core.partition_active,
+                &mut self.rollout.partition_readers,
             ),
             (
                 ALTER,

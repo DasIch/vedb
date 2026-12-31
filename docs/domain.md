@@ -30,6 +30,8 @@ classDiagram
     Catalog --> ColumnDefault : supplies missing trailing values from
     TableRewrite --> Relation : replaces visible rows in
     TableRewrite --> Writer : publishes through
+    Relation --> "0..32" RangePartition : routes versions to
+    RangePartition --> Relation : has a catalog identity in
     Relation --> Home : contains
     Relation --> SecondaryIndex : supports integer lookups through
     Transaction --> RowLock : holds
@@ -109,6 +111,7 @@ and [snapshot pins](../src/core/snapshot.rs).
 | Column default | A constant stored in a catalog version for an added column. It supplies the value for older rows and for inserts that omit the column or specify DEFAULT. |
 | Table rewrite | A physical replacement of a relation's visible rows under a new column layout. One writer publishes the replacement versions and catalog change together, preserving homes and integer keys. |
 | Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
+| Range partition | A named child relation covering a lower-inclusive, upper-exclusive interval of its parent’s first integer column. A visible row version belongs to the interval containing its key. Its home stays in the parent heap across key changes. |
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
 | Home | The page and slot identifying a row. Updates keep this address. An insert can reuse a deleted or discarded home once readers and frozen selections release it. |
 | Purge horizon | The oldest applied position still needed by a local reader, or the current applied position when no reader holds a pin. Open writers separately protect their rollback history. |

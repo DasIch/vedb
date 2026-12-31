@@ -30,7 +30,7 @@ fn values(text: &str) -> Result<Vec<i64>, InvalidRedo> {
         .collect()
 }
 
-fn fits(ty: Type, n: i64) -> bool {
+pub(super) fn fits(ty: Type, n: i64) -> bool {
     match ty {
         Type::Int2 => i16::try_from(n).is_ok(),
         Type::Int4 => i32::try_from(n).is_ok(),
@@ -44,7 +44,7 @@ pub(super) fn fields(defaults: &str, base: &str) -> Result<Vec<Field>, InvalidRe
     if base.starts_with("!A") || base.starts_with("!@") || base.starts_with("!C") {
         return Err("invalid altered descriptor");
     }
-    let fields = tuple::fields(base)?;
+    let fields = tuple::nested_fields(base)?;
     if defaults.len() >= fields.len()
         || fields
             .iter()
@@ -69,7 +69,8 @@ pub(super) fn transition(old: &str, new: &str, writer: Option<u64>) -> bool {
     let Some((list, _)) = split(new) else {
         return false;
     };
-    if old.starts_with("!@")
+    if partition::descriptor(old)
+        || old.starts_with("!@")
         || old.starts_with("!C")
         || unique::constraint(old) != unique::constraint(new)
     {
@@ -175,6 +176,9 @@ impl Heap {
             return Ok(Bound::Empty);
         }
         let binding = binding.clone();
+        if partition::descriptor(&binding.descriptor) {
+            return Err(error("0A000", "cannot alter partitioned layouts"));
+        }
         if binding.descriptor.starts_with("!@") || binding.descriptor.starts_with("!C") {
             return Err(error(
                 "0A000",

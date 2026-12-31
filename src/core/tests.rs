@@ -1,6 +1,7 @@
 mod alter;
 mod collation;
 mod discovery;
+mod partition;
 mod secondary;
 use super::*;
 use crate::test_limits::query_steps;

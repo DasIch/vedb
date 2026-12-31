@@ -567,3 +567,44 @@ fn alter_rewrite_survives_leader_loss() {
         );
     }
 }
+
+#[test]
+fn partition_move_survives_leader_loss() {
+    for cut in CUTS {
+        let mut sim = Sim::new();
+        assert_eq!(sim.elect(), 0);
+        sim.members[0].node.clock = || 10;
+        let mut writer = Session::default();
+        for sql in [
+            "create table t(k int primary key) partition by range(k)",
+            "create table a partition of t for values from (-10) to (0)",
+            "create table b partition of t for values from (0) to (10)",
+            "insert into t values(-1)",
+            "begin",
+            "update t set k=0 where k=-1",
+        ] {
+            sim.sql(0, &mut writer, sql);
+        }
+        if !matches!(cut, Cut::Provisional) {
+            interrupt(&mut sim, &mut writer, cut);
+        }
+        sim.messages.clear();
+        sim.crash(0);
+        let successor = sim.elect();
+        let committed = matches!(cut, Cut::QuorumCommit | Cut::LostReply);
+        let mut reader = Session::default();
+        assert_eq!(
+            sim.sql(successor, &mut reader, "select k from t"),
+            [if committed { 0 } else { -1 }]
+        );
+        assert_eq!(
+            sim.sql(successor, &mut reader, "select k from a"),
+            (!committed).then_some(-1).as_slice()
+        );
+        assert_eq!(
+            sim.sql(successor, &mut reader, "select k from b"),
+            committed.then_some(0).as_slice()
+        );
+        assert_eq!(sim.members[successor].node.core.open_count(), 0);
+    }
+}

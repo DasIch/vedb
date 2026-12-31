@@ -148,6 +148,8 @@ impl Heap {
             | Statement::Temporary(..)
             | Statement::CopyFromTemp(..)
             | Statement::Create(..)
+            | Statement::Range(..)
+            | Statement::Partition(..)
             | Statement::Sequence(_, true)
             | Statement::Update(..)
             | Statement::Insert(..)
@@ -242,7 +244,15 @@ impl Heap {
                         ));
                     }
                 }
-                resolve(table, Usage::Lock(mode))?;
+                let (_, _, _, _, binding) = resolve(table, Usage::Lock(mode))?;
+                // Listener keys identify one spelling. An explicit lock must
+                // cover both parent-routed writes and direct child reads.
+                if partition::descriptor(&binding.descriptor) {
+                    return Err(error(
+                        "0A000",
+                        "explicit locks on partitioned tables and their children are unsupported",
+                    ));
+                }
                 Bound::Lock
             }
             Statement::Blockers(_) => {
@@ -299,6 +309,12 @@ impl Heap {
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
                     let (_, pages, last, visibility, binding) = resolve(span.clone(), Usage::Read)?;
+                    if binding.descriptor.starts_with("!B") {
+                        return Err(error(
+                            "0A000",
+                            "joins on individual partitions are unsupported",
+                        ));
+                    }
                     if binding.descriptor.starts_with("!C") {
                         return Err(error("0A000", "joins on collated keys are unsupported"));
                     }
@@ -348,6 +364,7 @@ impl Heap {
                 }
                 let usage = if locking { Usage::Update } else { Usage::Read };
                 let binding = lookup(self, t, usage)?;
+                let (binding, bound) = self.partition_binding(session, &binding)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.
                 for field in &mut fields {
@@ -357,6 +374,7 @@ impl Heap {
                     sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &fields,
                 )?;
+                self.prune(session, &binding, bound, &fields, &mut plan);
                 self.text_scan(&binding, session, &mut plan)?;
                 if locking && !matches!(request.phase, sql::Phase::Describe) {
                     if request.probe {
@@ -386,6 +404,7 @@ impl Heap {
                 }
                 let ids = &self.tables[&binding.relation];
                 if !locking
+                    && plan.partitions.is_none()
                     && unique::constraint(&binding.descriptor) == Some(sql::Constraint::Primary)
                     && let Some(column) = secondary::column(&fields)
                     && let Some(key) = plan.point_key(column)
@@ -417,6 +436,9 @@ impl Heap {
             }
             Statement::Update(t, update) => {
                 let (_, _, last, _, binding) = resolve(t, Usage::Update)?;
+                if binding.descriptor.starts_with("!B") {
+                    return Err(error("0A000", "update through the partitioned parent"));
+                }
                 drop(last);
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let identity = self
@@ -436,6 +458,7 @@ impl Heap {
                     identity,
                     key_column,
                 )?;
+                self.prune(session, &binding, None, &fields, &mut plan);
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
                 } else {
@@ -484,6 +507,9 @@ impl Heap {
             }
             Statement::Insert(t, cols, values) => {
                 let (id, _, last, _, binding) = resolve(t, Usage::Insert)?;
+                if binding.descriptor.starts_with("!B") {
+                    return Err(error("0A000", "insert through the partitioned parent"));
+                }
                 let fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 let seq = self.sequences.get(&binding.relation);
                 let identity = seq.and_then(|s| s.definition.identity);
@@ -513,6 +539,9 @@ impl Heap {
                         return Ok(Bound::Reserve(binding.relation, first, last));
                     };
                     row[identity.unwrap().0] = sql::Scalar::Integer(value);
+                }
+                if !matches!(request.phase, sql::Phase::Describe) {
+                    self.route(session, &binding, &fields, &row)?;
                 }
                 if !matches!(request.phase, sql::Phase::Describe)
                     && let Some(kind) = unique::constraint(&binding.descriptor)
@@ -586,10 +615,27 @@ impl Heap {
                     descriptor: "schema".into(),
                 })
             }
-            Statement::Create(t, c, seq, constraint) => {
+            Statement::Partition(ref t, ..)
+            | Statement::Range(ref t, ..)
+            | Statement::Create(ref t, ..) => {
                 let after = self.creation_key(session, &query[t.clone()])?;
                 if self.lookup(database, &after, owner).is_some() {
-                    return Err(sql::diagnostic(query, &t, "42P07", "table already exists"));
+                    return Err(sql::diagnostic(query, t, "42P07", "table already exists"));
+                }
+                let descriptor = match syntax.statement {
+                    Statement::Create(_, c, seq, constraint) => {
+                        unique::descriptor(&c, seq, constraint)?
+                    }
+                    Statement::Range(_, c, constraint) => {
+                        format!("!R{}", unique::descriptor(&c, None, constraint)?)
+                    }
+                    Statement::Partition(_, parent, low, high) => {
+                        self.partition_layout(session, &query[parent], low, high)?
+                    }
+                    _ => unreachable!(),
+                };
+                if descriptor.len() > 63 {
+                    return Err(error("54000", "partition descriptor exceeds 63 bytes"));
                 }
                 Bound::Catalog(Change {
                     relation: Relation(database, self.pages.len()),
@@ -597,7 +643,7 @@ impl Heap {
                     expected_version: 0,
                     before: String::new(),
                     after,
-                    descriptor: unique::descriptor(&c, seq, constraint)?,
+                    descriptor,
                 })
             }
             Statement::Access(access) => {
@@ -626,6 +672,9 @@ impl Heap {
                     return Err(error("42809", "not a table"));
                 }
                 binding.check_owner(session)?;
+                if partition::descriptor(&binding.descriptor) {
+                    return Err(error("0A000", "cannot drop or rename partitioned layouts"));
+                }
                 let mut after = String::new();
                 if let Statement::Rename(_, new) = syntax.statement {
                     after = query[new.clone()].to_ascii_lowercase();

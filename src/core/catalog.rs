@@ -164,6 +164,43 @@ impl Heap {
             .as_ref()
     }
 
+    pub(super) fn visible_bindings(
+        &self,
+        db: DatabaseId,
+        writer: Option<u64>,
+    ) -> impl Iterator<Item = &Binding> {
+        self.catalog
+            .names
+            .iter()
+            .filter(move |((database, _), _)| *database == db)
+            .filter_map(move |(_, versions)| {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|v| self.visible_version(v.writer, writer))?
+                    .row
+                    .as_ref()
+            })
+    }
+
+    pub(super) fn pending_bindings(
+        &self,
+        db: DatabaseId,
+        viewer: Option<u64>,
+    ) -> impl Iterator<Item = &Binding> {
+        self.catalog
+            .names
+            .iter()
+            .filter(move |((database, _), _)| *database == db)
+            .flat_map(|(_, versions)| versions)
+            .filter(move |v| {
+                v.writer
+                    .and_then(|segment| self.markers.owner(segment))
+                    .is_some_and(|id| Some(id) != viewer && self.open.contains(&id))
+            })
+            .filter_map(|v| v.row.as_ref())
+    }
+
     pub(super) fn pending_catalog(&self, db: DatabaseId, name: &str) -> bool {
         self.catalog
             .names
@@ -315,6 +352,9 @@ impl Heap {
             return Err("duplicate catalog name");
         }
         if change.before.is_empty() {
+            if change.descriptor.starts_with("!B") {
+                self.validate_partition(db, writer, &change.descriptor)?;
+            }
             if change.descriptor.starts_with("!A") {
                 return Err("invalid initial layout");
             }
