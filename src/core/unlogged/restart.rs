@@ -119,6 +119,7 @@ impl Core {
                     constraint: unique::constraint(&binding.descriptor),
                     action: sql::OnCommit::Preserve,
                     generation: 1,
+                    versions: Default::default(),
                 };
                 let mut budget = 512 * 1024usize;
                 for _ in 0..rows {
@@ -141,6 +142,7 @@ impl Core {
                                 .map_err(|_| invalid())?,
                         );
                     }
+                    table.versions.insert(1);
                     table.rows.push(row);
                 }
                 table.validate().map_err(|_| invalid())?;

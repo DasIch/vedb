@@ -27,6 +27,7 @@ pub(super) struct Table {
     pub(super) _credit: Arc<OwnedSemaphorePermit>,
     pub fields: Vec<sql::Field>,
     pub rows: Vec<Row>,
+    pub(super) versions: unlogged::Versions,
     pub(super) constraint: Option<Constraint>,
     pub(super) action: OnCommit,
     pub(super) generation: usize,
@@ -170,6 +171,7 @@ impl Storage {
                                 action: t.action,
                                 generation: t.generation,
                                 rows: Vec::new(),
+                                versions: Default::default(),
                                 _credit: t._credit.clone(),
                             });
                         }
@@ -226,6 +228,9 @@ fn charge(bytes: &mut usize, row: &[Scalar]) -> Result<(), Diagnostic> {
 
 impl Table {
     pub(super) fn validate(&self) -> Result<(), Diagnostic> {
+        self.validate_image(true)
+    }
+    pub(super) fn validate_image(&self, check_keys: bool) -> Result<(), Diagnostic> {
         if self.rows.len() > 4096 {
             return Err(error("54000", "too many local rows"));
         }
@@ -233,7 +238,7 @@ impl Table {
         let mut keys = BTreeSet::new();
         for row in &self.rows {
             charge(&mut bytes, row)?;
-            if let Some(kind) = self.constraint {
+            if let Some(kind) = self.constraint.filter(|_| check_keys) {
                 let key = &row[secondary::column(&self.fields).unwrap()];
                 if *key == Scalar::Null {
                     if kind == Constraint::Primary {
@@ -250,7 +255,7 @@ impl Table {
 
 pub(super) struct Change {
     result: ResultSet,
-    shared: Option<Relation>,
+    shared: Option<(Relation, Arc<Table>)>,
     edit: Option<(String, Option<Table>)>,
 }
 
@@ -267,8 +272,8 @@ impl Change {
             let storage = &mut session.temp;
             storage.heap = Arc::downgrade(&core.heap);
             storage.epoch = session.admission;
-            if let Some(id) = self.shared {
-                storage.shared.stage(id, value.unwrap());
+            if let Some((id, base)) = self.shared {
+                storage.shared.stage(id, base, value.unwrap());
                 return self.result;
             }
             let tables = Arc::make_mut(&mut storage.current);
@@ -314,9 +319,9 @@ impl Heap {
             None => storage.source(&sql[t]),
         };
         let set = |t: sql::Span, table: Table| {
-            if shared.is_some() {
+            if let Some((id, base)) = &shared {
                 if !describe {
-                    table.validate()?;
+                    storage.shared.check(self, storage, *id, base, &table)?;
                 }
                 return Ok(Some((String::new(), Some(table))));
             }
@@ -345,6 +350,7 @@ impl Heap {
                         constraint,
                         action,
                         rows: vec![],
+                        versions: Default::default(),
                         generation: storage.generation + 1,
                     },
                 )?
@@ -358,16 +364,34 @@ impl Heap {
                 let mut table = source(t.clone())?.clone();
                 table._credit = credit;
                 let (row, _) = sql::typed::insert(context, &table.fields, cols, values, &[], None)?;
+                if shared.is_some() {
+                    table.versions.insert(table.generation + 1);
+                }
                 table.rows.push(row);
                 result.tag = "INSERT 0 1".into();
                 set(t, table)?
             }
             Statement::Update(t, update) => {
-                let credit = storage.reserve()?;
-                let mut table = source(t.clone())?.clone();
-                table._credit = credit;
+                let original = source(t.clone())?;
                 let delete = update.delete;
-                let (mut plan, _) = update.bind(context, &table.fields, None, None)?;
+                let (mut plan, _) = update.bind(context, &original.fields, None, None)?;
+                if request.probe && shared.is_some() {
+                    let mut selected = Vec::new();
+                    for (i, row) in original.rows.iter().enumerate() {
+                        if plan.matches(row)? {
+                            selected.push(original.versions.rows[i].id);
+                        }
+                    }
+                    result.candidates = sql::Candidates::local(selected);
+                    return Ok(Bound::Local(Box::new(Change {
+                        result,
+                        edit: None,
+                        shared: None,
+                    })));
+                }
+                let credit = storage.reserve()?;
+                let mut table = original.clone();
+                table._credit = credit;
                 let mut affected = 0;
                 let mut bytes = 0;
                 if !describe {
@@ -376,11 +400,23 @@ impl Heap {
                         .and_then(|_| secondary::column(&table.fields));
                     let mut keys = BTreeSet::new();
                     if let Some(i) = key {
-                        keys.extend(table.rows.iter().map(|r| r[i].clone()));
+                        if let Some((id, source)) = &shared {
+                            let latest = storage.shared.key_source(self, storage, *id, source)?;
+                            keys.extend(latest.rows.iter().map(|r| r[i].clone()));
+                        } else {
+                            keys.extend(table.rows.iter().map(|r| r[i].clone()));
+                        }
                     }
-                    for row in std::mem::take(&mut table.rows) {
-                        if !plan.matches(&row)? {
+                    table.versions.rows.clear();
+                    let selection = request.candidates.as_ref().and_then(|c| c.local_ids());
+                    for (position, row) in std::mem::take(&mut table.rows).into_iter().enumerate() {
+                        let stamp = shared.as_ref().map(|_| original.versions.rows[position]);
+                        let excluded = stamp
+                            .zip(selection)
+                            .is_some_and(|(s, ids)| ids.binary_search(&s.id).is_err());
+                        if excluded || !plan.matches(&row)? {
                             table.rows.push(row);
+                            table.versions.rows.extend(stamp);
                             continue;
                         }
                         affected += 1;
@@ -395,13 +431,21 @@ impl Heap {
                                     return Err(error("23505", "duplicate key"));
                                 }
                             }
+                            if let Some(mut stamp) = stamp {
+                                stamp.revision = table.generation + 1;
+                                table.versions.rows.push(stamp);
+                            }
                             table.rows.push(replacement);
                         }
                     }
                 }
                 let verb = if delete { "DELETE" } else { "UPDATE" };
                 result.tag = format!("{verb} {affected}");
-                set(t, table)?
+                if affected == 0 && shared.is_some() {
+                    None
+                } else {
+                    set(t, table)?
+                }
             }
             Statement::Scan(Some(t), select) => {
                 let table = source(t.clone())?;
@@ -429,7 +473,7 @@ impl Heap {
         Ok(Bound::Local(Box::new(Change {
             result,
             edit,
-            shared: shared.map(|(id, _)| id),
+            shared,
         })))
     }
 }
@@ -460,6 +504,7 @@ fn temporary_row_limit_is_inclusive() {
             ty: sql::Type::Int4,
         }],
         rows: vec![vec![Scalar::Integer(1)]; 4096],
+        versions: Default::default(),
         constraint: None,
         action: OnCommit::Preserve,
         generation: 1,

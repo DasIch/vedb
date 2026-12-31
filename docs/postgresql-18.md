@@ -792,8 +792,9 @@ Each image has the [temporary table](#temporary-tables) limits of 4096
 rows and 256 KiB. Each version reserves 1 MiB from the foreground pool.
 Restart discards all saved images if restoring them would leave less
 than 256 KiB for SQL requests. Repeatable Read snapshots retain the
-visible versions. Writers serialize
-per table. A stale snapshot or conflicting embedded write can return
+visible versions. Writers serialize per table. A waiting UPDATE or DELETE
+rechecks only rows selected before waiting. Repeatable Read merges disjoint
+edits at commit. A conflicting change to a selected row can return
 `40001`. Retry the transaction. Single-table scans, updates, deletes and
 integer uniqueness checks operate in memory. Joins, key-share reads,
 ALTER, identity, collated constraints and partitioning are unsupported.

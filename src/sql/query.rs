@@ -6,27 +6,53 @@ use std::sync::Arc;
 // tail on every proposal.
 #[derive(Clone, Default)]
 pub(crate) struct Candidates {
-    homes: Option<Arc<[(usize, usize)]>>,
+    selection: Selection,
     pub(crate) pin: Option<Arc<()>>,
     start: usize,
 }
 
+// Local row identities never enter the physical row-lock namespace.
+#[derive(Clone, Default)]
+enum Selection {
+    #[default]
+    Empty,
+    Homes(Arc<[(usize, usize)]>),
+    Local(Arc<[usize]>),
+}
+
 impl Candidates {
+    pub(crate) fn local(ids: Vec<usize>) -> Self {
+        Self {
+            selection: Selection::Local(ids.into()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn local_ids(&self) -> Option<&[usize]> {
+        match &self.selection {
+            Selection::Local(ids) => Some(ids),
+            _ => None,
+        }
+    }
+
     pub fn new(homes: Vec<(usize, usize)>) -> Self {
         Self {
-            homes: Some(homes.into()),
+            selection: Selection::Homes(homes.into()),
             pin: None,
             start: 0,
         }
     }
 
     pub fn as_slice(&self) -> &[(usize, usize)] {
-        &self.homes.as_deref().unwrap_or_default()[self.start..]
+        match &self.selection {
+            Selection::Homes(homes) => &homes[self.start..],
+            _ => &[],
+        }
     }
 
     pub fn skip(&self, n: usize) -> Self {
         Self {
-            homes: self.homes.clone(),
+            selection: self.selection.clone(),
             pin: self.pin.clone(),
             start: self.start + n,
         }

@@ -1,7 +1,7 @@
 """Cross-session staging with a permanent destination on PG18 and VEDB."""
 import pytest
 
-from sessions import run, session
+from sessions import finish, run, send, session, wait_for
 from ssi_watchdog import supervised
 
 
@@ -115,3 +115,74 @@ def test_unlogged_copy_source_locks(request, extended):
             check(ddl, "DROP TABLE stage", b"DROP TABLE")
             for value in (1, 2):
                 check(ddl, f"SELECT k FROM sink WHERE k={value}", str(value).encode())
+
+
+def keys(conn, extended):
+    query = b"SELECT k FROM stage ORDER BY k"
+    result = conn.exec_params(query, []) if extended else conn.exec_(query)
+    assert not result.error_message, result.error_message
+    return [int(result.get_value(i, 0)) for i in range(result.ntuples)]
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_unlogged_snapshot_and_waiters(request, extended):
+    if supervised(request):
+        return
+    pg, vedb = request.getfixturevalue("targets")
+    for target in (pg, vedb):
+        with session(target) as a, session(target) as b, session(target) as observer:
+            def check(conn, sql, expected):
+                assert run(conn, sql, extended) == expected, sql
+
+            begin_rr = "BEGIN ISOLATION LEVEL REPEATABLE READ"
+            check(a, "CREATE UNLOGGED TABLE stage(k int)", b"CREATE TABLE")
+            check(a, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(a, "INSERT INTO stage VALUES(4)", b"INSERT 0 1")
+            check(a, begin_rr, b"BEGIN")
+            assert keys(a, extended) == [1, 4]
+            check(b, "UPDATE stage SET k=2 WHERE k=1", b"UPDATE 1")
+            check(b, "INSERT INTO stage VALUES(8)", b"INSERT 0 1")
+            check(a, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(a, "UPDATE stage SET k=5 WHERE k=4", b"UPDATE 1")
+            assert keys(a, extended) == [1, 1, 5]
+            check(a, "COMMIT", b"COMMIT")
+            assert keys(observer, extended) == [1, 2, 5, 8]
+
+            check(a, begin_rr, b"BEGIN")
+            assert keys(a, extended) == [1, 2, 5, 8]
+            check(b, "UPDATE stage SET k=2 WHERE k=2", b"UPDATE 1")
+            check(a, "DELETE FROM stage WHERE k=2", b"40001")
+            check(a, "ROLLBACK", b"ROLLBACK")
+
+            for statement, tag, expected in [
+                ("DELETE FROM stage", b"DELETE 1", [3]),
+                ("UPDATE stage SET k=k+10", b"UPDATE 1", [3, 12]),
+                ("UPDATE stage SET k=4 WHERE k=1", b"UPDATE 0", [2, 3]),
+            ]:
+                assert run(a, "DELETE FROM stage", extended).startswith(b"DELETE ")
+                check(a, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+                check(a, "BEGIN", b"BEGIN")
+                check(a, "UPDATE stage SET k=2", b"UPDATE 1")
+                check(a, "INSERT INTO stage VALUES(3)", b"INSERT 0 1")
+                send(b, statement, extended)
+                wait_for(observer, b, a, target == pg)
+                check(a, "COMMIT", b"COMMIT")
+                assert finish(b) == tag
+                assert keys(observer, extended) == expected
+
+            check(a, "DROP TABLE stage", b"DROP TABLE")
+            check(a, "CREATE UNLOGGED TABLE stage(k int PRIMARY KEY)", b"CREATE TABLE")
+            check(a, begin_rr, b"BEGIN")
+            assert keys(a, extended) == []
+            check(b, "INSERT INTO stage VALUES(7)", b"INSERT 0 1")
+            check(a, "INSERT INTO stage VALUES(7)", b"23505")
+            check(a, "ROLLBACK", b"ROLLBACK")
+            assert keys(observer, extended) == [7]
+            check(a, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(a, begin_rr, b"BEGIN")
+            assert keys(a, extended) == [1, 7]
+            check(b, "UPDATE stage SET k=8 WHERE k=7", b"UPDATE 1")
+            check(a, "UPDATE stage SET k=7 WHERE k=1", b"UPDATE 1")
+            assert keys(a, extended) == [7, 7]
+            check(a, "COMMIT", b"COMMIT")
+            assert keys(observer, extended) == [7, 8]

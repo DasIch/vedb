@@ -23,7 +23,7 @@ impl Heap {
         let mut session = current.state;
         let last_commit = match statement {
             _ if matches!(request.phase, sql::Phase::Describe) => current.last_commit,
-            Bound::Begin(_) | Bound::Commit | Bound::Rollback => None,
+            Bound::Begin(_) | Bound::Commit(_) | Bound::Rollback => None,
             _ => current.last_commit,
         };
         let mut snapshot = current.snapshot.clone();
@@ -199,8 +199,8 @@ impl Heap {
                 }
                 return decision;
             }
-            Bound::Commit | Bound::Rollback => {
-                let commit = !failed && matches!(statement, Bound::Commit);
+            Bound::Commit(_) | Bound::Rollback => {
+                let commit = !failed && matches!(statement, Bound::Commit(_));
                 let proposal = session.writer().map(|id| outcome(id, commit));
                 result.tag = if commit { "COMMIT" } else { "ROLLBACK" }.into();
                 let state = if failed && matches!(request.phase, sql::Phase::AbortFailed) {
@@ -219,6 +219,9 @@ impl Heap {
                     && commit
                 {
                     end.session.search_path = Some(path);
+                }
+                if let Bound::Commit(images) = statement {
+                    end.session.temp.shared = images;
                 }
                 end.session.temp.finish(commit);
                 end.session.rewound = false;

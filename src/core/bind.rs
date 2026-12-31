@@ -16,7 +16,7 @@ pub(super) enum Bound {
     LastCommit,
     Begin(bool),
     Savepoint(sql::Savepoint),
-    Commit,
+    Commit(unlogged::Pending),
     Rollback,
     Database(namespace::Change),
     Catalog(Change),
@@ -112,12 +112,13 @@ impl Heap {
             ))
         };
         Ok(match syntax.statement {
-            Statement::Commit => {
+            Statement::Commit => Bound::Commit(
                 if session.status() == b'T' && !matches!(request.phase, sql::Phase::Describe) {
-                    session.temp.shared.validate(self)?;
-                }
-                Bound::Commit
-            }
+                    session.temp.shared.prepare(self, &session.temp)?
+                } else {
+                    Default::default()
+                },
+            ),
             Statement::Rollback => Bound::Rollback,
             Statement::Savepoint(action) => {
                 if !matches!(request.phase, sql::Phase::Describe) {

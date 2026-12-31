@@ -84,6 +84,12 @@ fn unlogged_writer_conflict_and_savepoint() {
     );
     db.execute_in(&mut peer, "insert into stage values(2)")
         .unwrap();
+    db.execute("commit").unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2, 1]);
+    db.execute("begin").unwrap();
+    db.execute("update stage set k=4 where k=1").unwrap();
+    db.execute_in(&mut peer, "delete from stage where k=1")
+        .unwrap();
     assert_eq!(db.execute("commit").err().unwrap().code, "40001");
     db.execute("rollback").unwrap();
     assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2]);
@@ -185,9 +191,10 @@ fn unlogged_only_executed_writes_require_the_table_key() {
     db.execute_in(&mut Session::default(), "update stage set k=2")
         .unwrap();
     assert_eq!(db.execute(scan).unwrap().collect_rows(), [1]);
-    assert_eq!(db.execute(insert).err().unwrap().code, "40001");
-    db.execute("rollback").unwrap();
-    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2]);
+    db.execute(insert).unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [1, 1]);
+    db.execute("commit").unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2, 1]);
 }
 
 #[test]
@@ -217,4 +224,80 @@ fn unlogged_creation_during_destination_wait_cannot_redirect_a_private_copy() {
         db.execute("select * from sink").unwrap().collect_rows(),
         [1, 2]
     );
+}
+
+#[test]
+fn unlogged_rechecks_only_matching_identities_after_compaction() {
+    for (sql, tag, expected) in [
+        ("delete from stage", "DELETE 1", vec![3]),
+        ("update stage set k=k+10", "UPDATE 1", vec![12, 3]),
+        ("delete from stage where k=1", "DELETE 0", vec![2, 3]),
+        ("update stage set k=4 where k=2", "UPDATE 0", vec![2, 3]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute("create unlogged table stage(k int)").unwrap();
+        db.execute("insert into stage values(0)").unwrap();
+        db.execute("insert into stage values(1)").unwrap();
+        let query = Query::from(sql);
+        let Some(crate::sql::Action::Update(_, probe)) = query.lock_action(false) else {
+            panic!()
+        };
+        let mut waiter = Session::default();
+        let selection = db.execute_in(&mut waiter, probe).unwrap();
+        for change in [
+            "begin",
+            "delete from stage where k=0",
+            "update stage set k=2",
+            "insert into stage values(3)",
+            "commit",
+        ] {
+            db.execute(change).unwrap();
+        }
+        let result = db
+            .execute_in(&mut waiter, query.update_batch(selection))
+            .unwrap();
+        assert_eq!(result.tag, tag);
+        assert_eq!(db.execute(SCAN).unwrap().collect_rows(), expected);
+    }
+}
+
+#[test]
+fn unlogged_repeatable_read_merges_disjoint_changes_and_rechecks_constraints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut peer = Session::default();
+    for q in [
+        "create unlogged table stage(k int primary key)",
+        "insert into stage values(1)",
+        "insert into stage values(2)",
+        "insert into stage values(3)",
+        "begin isolation level repeatable read",
+    ] {
+        db.execute(q).unwrap();
+    }
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [1, 2, 3]);
+    db.execute_in(&mut peer, "update stage set k=9 where k=1")
+        .unwrap();
+    db.execute_in(&mut peer, "insert into stage values(4)")
+        .unwrap();
+    db.execute("savepoint s").unwrap();
+    for (query, state) in [
+        ("insert into stage values(4)", "23505"),
+        ("delete from stage where k=1", "40001"),
+        ("update stage set k=7 where k=1", "40001"),
+    ] {
+        assert_eq!(db.execute(query).err().unwrap().code, state);
+        db.execute("rollback to s").unwrap();
+    }
+    db.execute("delete from stage where k=2").unwrap();
+    db.execute("update stage set k=1 where k=3").unwrap();
+    db.execute("insert into stage values(5)").unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [1, 1, 5]);
+    assert_eq!(
+        db.execute_in(&mut peer, SCAN).unwrap().collect_rows(),
+        [9, 2, 3, 4]
+    );
+    db.execute("commit").unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [9, 1, 4, 5]);
 }

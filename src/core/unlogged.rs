@@ -6,31 +6,169 @@ use temp::Table;
 
 pub(super) type Images = Arc<BTreeMap<Relation, Arc<Table>>>;
 
+// IDs survive updates and compaction. A clean restart can assign fresh
+// IDs because no session or statement selection survives a restart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    pub id: usize,
+    pub revision: usize,
+}
 #[derive(Clone, Default)]
-pub(super) struct Pending(Images);
+pub(super) struct Versions {
+    pub rows: Vec<Stamp>,
+    next: usize,
+}
+impl Versions {
+    pub(super) fn insert(&mut self, revision: usize) {
+        self.rows.push(Stamp {
+            id: self.next,
+            revision,
+        });
+        self.next += 1;
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Pending {
+    base: Images,
+    edited: Images,
+}
 
 fn stale() -> Diagnostic {
     Diagnostic {
         code: "40001",
-        message: "concurrent unlogged table change",
+        message: "concurrent unlogged row change",
         position: 1,
     }
 }
+
 impl Pending {
-    pub(super) fn stage(&mut self, id: Relation, table: Table) {
-        Arc::make_mut(&mut self.0).insert(id, Arc::new(table));
+    pub(super) fn stage(&mut self, id: Relation, base: Arc<Table>, table: Table) {
+        Arc::make_mut(&mut self.base).entry(id).or_insert(base);
+        Arc::make_mut(&mut self.edited).insert(id, Arc::new(table));
     }
     pub(super) fn empty(&self) -> bool {
-        self.0.is_empty()
+        self.edited.is_empty()
     }
-    pub(super) fn validate(&self, heap: &Heap) -> Result<(), Diagnostic> {
-        for (id, table) in self.0.iter() {
-            if table.generation != heap.local_rows.get(id).map_or(0, |t| t.generation) {
-                return Err(stale());
+
+    // Key checks see concurrent commits, even when the writer's
+    // Repeatable Read snapshot still contains a key that has been freed.
+    pub(super) fn key_source(
+        &self,
+        heap: &Heap,
+        storage: &temp::Storage,
+        id: Relation,
+        source: &Arc<Table>,
+    ) -> Result<Arc<Table>, Diagnostic> {
+        let Some(current) = heap
+            .local_rows
+            .get(&id)
+            .filter(|t| t.generation != source.generation)
+        else {
+            return Ok(source.clone());
+        };
+        if let Some(base) = self.base.get(&id) {
+            return merge(storage, base, source, current).map(Arc::new);
+        }
+        Ok(current.clone())
+    }
+    // Repeatable Read keeps the original snapshot plus own writes. Validate
+    // the publication image separately, including keys outside that snapshot.
+    pub(super) fn check(
+        &self,
+        heap: &Heap,
+        storage: &temp::Storage,
+        id: Relation,
+        source: &Table,
+        edited: &Table,
+    ) -> Result<(), Diagnostic> {
+        let base = self.base.get(&id).map_or(source, AsRef::as_ref);
+        if let Some(current) = heap
+            .local_rows
+            .get(&id)
+            .filter(|t| t.generation != base.generation)
+        {
+            edited.validate_image(false)?;
+            merge(storage, base, edited, current)?;
+            Ok(())
+        } else {
+            edited.validate()
+        }
+    }
+
+    // Build the complete image before proposing the permanent outcome.
+    // The listener's writer lock prevents later changes. Embedded sessions
+    // can interleave until COMMIT and therefore recheck against current here.
+    pub(super) fn prepare(&self, heap: &Heap, storage: &temp::Storage) -> Result<Self, Diagnostic> {
+        let mut prepared = self.clone();
+        for (id, edited) in self.edited.iter() {
+            let base = &self.base[id];
+            if let Some(current) = heap
+                .local_rows
+                .get(id)
+                .filter(|t| t.generation != base.generation)
+            {
+                let merged = merge(storage, base, edited, current)?;
+                Arc::make_mut(&mut prepared.edited).insert(*id, Arc::new(merged));
             }
         }
-        Ok(())
+        Ok(prepared)
     }
+}
+
+// Compare stable identities, not values. Even an update which restores
+// the previous value creates a new revision and conflicts with a stale edit.
+fn merge(
+    storage: &temp::Storage,
+    base: &Table,
+    edited: &Table,
+    current: &Table,
+) -> Result<Table, Diagnostic> {
+    let credit = storage.reserve()?;
+    let mut result = current.clone();
+    result._credit = credit;
+    let revision = current.generation + 1;
+    let locate = |table: &Table, id| {
+        table
+            .versions
+            .rows
+            .binary_search_by_key(&id, |stamp| stamp.id)
+            .ok()
+    };
+    let mut deleted = vec![false; current.rows.len()];
+    for stamp in &base.versions.rows {
+        let change = locate(edited, stamp.id);
+        if change.is_some_and(|i| edited.versions.rows[i] == *stamp) {
+            continue;
+        }
+        let index = locate(current, stamp.id)
+            .filter(|&i| current.versions.rows[i] == *stamp)
+            .ok_or_else(stale)?;
+        if let Some(i) = change {
+            result.rows[index] = edited.rows[i].clone();
+            result.versions.rows[index].revision = revision;
+        } else {
+            deleted[index] = true;
+        }
+    }
+    if deleted.contains(&true) {
+        let keep = || {
+            let mut positions = deleted.iter();
+            move || !*positions.next().expect("one marker per row")
+        };
+        let mut keep_row = keep();
+        let mut keep_stamp = keep();
+        result.rows.retain(|_| keep_row());
+        result.versions.rows.retain(|_| keep_stamp());
+    }
+    for (stamp, row) in edited.versions.rows.iter().zip(&edited.rows) {
+        if stamp.id >= base.versions.next {
+            result.versions.insert(revision);
+            result.rows.push(row.clone());
+        }
+    }
+    result.validate()?;
+    Ok(result)
 }
 
 impl Heap {
@@ -44,7 +182,13 @@ impl Heap {
             .snapshot
             .as_ref()
             .map_or(&self.local_rows, |snap| &snap.local_rows);
-        if let Some(table) = session.temp.shared.0.get(&id).or_else(|| images.get(&id)) {
+        if let Some(table) = session
+            .temp
+            .shared
+            .edited
+            .get(&id)
+            .or_else(|| images.get(&id))
+        {
             return Ok(table.clone());
         }
         Ok(Arc::new(Table {
@@ -54,6 +198,7 @@ impl Heap {
             action: sql::OnCommit::Preserve,
             rows: vec![],
             generation: 0,
+            versions: Default::default(),
         }))
     }
     pub(super) fn shared_image(
@@ -64,9 +209,6 @@ impl Heap {
         stmt: Statement,
     ) -> Result<Bound, Diagnostic> {
         let id = binding.relation;
-        if request.probe {
-            return Ok(Bound::Probe(sql::Mode::RowExclusive, vec![]));
-        }
         let write =
             !matches!(stmt, Statement::Scan(..)) && !matches!(request.phase, sql::Phase::Describe);
         // The listener's key lock space is relation-scoped. No physical
@@ -75,9 +217,6 @@ impl Heap {
             return Ok(Bound::Keys(vec![(id.1, 0)]));
         }
         let source = self.shared_source(session, binding)?;
-        if write && source.generation != self.local_rows.get(&id).map_or(0, |t| t.generation) {
-            return Err(stale());
-        }
         self.local_image(session, request, stmt, Some((id, source)))
     }
 }
@@ -94,7 +233,7 @@ impl Core {
         let pending_was_empty = pending.empty();
         if !pending_was_empty {
             let images = Arc::make_mut(&mut heap.local_rows);
-            for (id, mut table) in Arc::unwrap_or_clone(pending.0) {
+            for (id, mut table) in Arc::unwrap_or_clone(pending.edited) {
                 Arc::make_mut(&mut table).generation += 1;
                 images.insert(id, table);
             }
