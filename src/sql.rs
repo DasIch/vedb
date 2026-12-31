@@ -139,6 +139,7 @@ pub(crate) enum OnCommit {
 }
 
 pub(crate) enum Statement {
+    Unlogged(Span, Vec<Field>, Option<Constraint>),
     Temporary(Span, Vec<Field>, Option<Constraint>, OnCommit),
     CopyFromTemp(Span, Vec<Span>, Span),
     Alter(Span, Alter),
@@ -337,7 +338,11 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["explain", "analyze", "select", ..]
         | ["update", ..]
         | ["delete", ..]
-        | ["create", "table" | "sequence" | "temp" | "temporary", ..]
+        | [
+            "create",
+            "table" | "sequence" | "unlogged" | "temp" | "temporary",
+            ..,
+        ]
         | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
         [
             "alter",

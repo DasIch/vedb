@@ -1,7 +1,7 @@
 mod archive;
 pub use archive::{backup, inspect_archive, inspect_from, restore, restore_time};
 mod config;
-pub use config::{configure_spill, foreground_bytes};
+pub use config::{configure_foreground, configure_spill, foreground_bytes, foreground_pool};
 mod core;
 mod database;
 mod journal;

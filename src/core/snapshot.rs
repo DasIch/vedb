@@ -21,6 +21,7 @@ impl RewriteVisibility {
 pub(super) struct Snapshot {
     heap: Weak<Mutex<Heap>>,
     pub frontier: u64,
+    pub(super) local_rows: unlogged::Images,
     pages: usize,
     bounds: Mutex<Vec<u16>>,
 }
@@ -64,6 +65,7 @@ impl Heap {
         let pin = Arc::new(Snapshot {
             heap: Arc::downgrade(&core.heap),
             frontier: core.applied,
+            local_rows: self.local_rows.clone(),
             pages,
             bounds: Mutex::new(bounds),
         });

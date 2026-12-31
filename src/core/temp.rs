@@ -6,7 +6,7 @@ use sql::{Constraint, OnCommit, Row, Scalar, typed::BindContext};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-const IMAGE: u32 = 1024 * 1024;
+pub(super) const IMAGE: u32 = 1024 * 1024;
 type Tables = Arc<BTreeMap<String, Arc<Table>>>;
 
 #[derive(Default, Clone)]
@@ -17,17 +17,19 @@ pub(super) struct Storage {
     epoch: Option<(u64, u64)>,
     committed: Tables,
     current: Tables,
+    pub(super) shared: unlogged::Pending,
+    pub(super) copying: Option<(Relation, Arc<Table>)>,
     generation: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct Table {
-    _credit: Arc<OwnedSemaphorePermit>,
+    pub(super) _credit: Arc<OwnedSemaphorePermit>,
     pub fields: Vec<sql::Field>,
     pub rows: Vec<Row>,
-    constraint: Option<Constraint>,
-    action: OnCommit,
-    generation: usize,
+    pub(super) constraint: Option<Constraint>,
+    pub(super) action: OnCommit,
+    pub(super) generation: usize,
 }
 
 fn error(code: &'static str, message: &'static str) -> Diagnostic {
@@ -49,10 +51,12 @@ impl Storage {
     pub(super) fn rewind(&mut self, snapshot: &Self) {
         // Keep relation generations unique across rollback and re-creation.
         self.current = snapshot.current.clone();
+        self.shared = snapshot.shared.clone();
+        self.copying = None;
     }
 
     pub(super) fn expired(&self, core: &Core, epoch: Option<(u64, u64)>) -> bool {
-        self.generation != 0
+        (self.generation != 0 || !self.shared.empty())
             && (!self.heap.ptr_eq(&Arc::downgrade(&core.heap)) || self.epoch != epoch)
     }
 
@@ -75,15 +79,15 @@ impl Storage {
         })
     }
 
-    fn reserve(&self) -> Result<Arc<OwnedSemaphorePermit>, Diagnostic> {
+    pub(super) fn reserve(&self) -> Result<Arc<OwnedSemaphorePermit>, Diagnostic> {
         let pool = self
             .pool
             .clone()
             .or_else(|| self.embedded.upgrade())
-            .ok_or_else(|| error("53300", "temporary table pool unavailable"))?;
+            .ok_or_else(|| error("53300", "local table pool unavailable"))?;
         pool.try_acquire_many_owned(IMAGE)
             .map(Arc::new)
-            .map_err(|_| error("53300", "temporary table memory exhausted"))
+            .map_err(|_| error("53300", "local table memory exhausted"))
     }
 
     pub(super) fn resolves(&self, heap: &Heap, session: &Session, raw: &str) -> bool {
@@ -146,6 +150,10 @@ impl Storage {
     }
 
     pub(super) fn finish(&mut self, commit: bool) {
+        self.copying = None;
+        if !commit {
+            self.shared = Default::default();
+        }
         if commit {
             if self
                 .current
@@ -202,15 +210,15 @@ impl Session {
 fn charge(bytes: &mut usize, row: &[Scalar]) -> Result<(), Diagnostic> {
     *bytes += std::mem::size_of_val(row) + row.iter().map(sql::typed::bytes).sum::<usize>();
     if *bytes > 256 * 1024 {
-        return Err(error("54000", "temporary table budget exceeded"));
+        return Err(error("54000", "local table budget exceeded"));
     }
     Ok(())
 }
 
 impl Table {
-    fn validate(&self) -> Result<(), Diagnostic> {
+    pub(super) fn validate(&self) -> Result<(), Diagnostic> {
         if self.rows.len() > 4096 {
-            return Err(error("54000", "too many temporary rows"));
+            return Err(error("54000", "too many local rows"));
         }
         let mut bytes = 0;
         let mut keys = BTreeSet::new();
@@ -233,6 +241,7 @@ impl Table {
 
 pub(super) struct Change {
     result: ResultSet,
+    shared: Option<Relation>,
     edit: Option<(String, Option<Table>)>,
 }
 
@@ -249,6 +258,10 @@ impl Change {
             let storage = &mut session.temp;
             storage.heap = Arc::downgrade(&core.heap);
             storage.epoch = session.admission;
+            if let Some(id) = self.shared {
+                storage.shared.stage(id, value.unwrap());
+                return self.result;
+            }
             let tables = Arc::make_mut(&mut storage.current);
             if let Some(table) = value {
                 storage.generation = storage.generation.max(table.generation);
@@ -271,13 +284,33 @@ impl Heap {
         request: &sql::Query,
         stmt: Statement,
     ) -> Result<Bound, Diagnostic> {
+        self.local_image(session, request, stmt, None)
+    }
+
+    pub(super) fn local_image(
+        &self,
+        session: &Session,
+        request: &sql::Query,
+        stmt: Statement,
+        shared: Option<(Relation, Arc<Table>)>,
+    ) -> Result<Bound, Diagnostic> {
         let sql = request.text();
         let storage = &session.temp;
         let schema = self.schema_lookup(session);
         let context = BindContext::new(request, &schema);
         let describe = matches!(request.phase, sql::Phase::Describe);
         let mut result = ResultSet::empty();
+        let source = |t: sql::Span| match &shared {
+            Some((_, table)) => Ok(table.as_ref()),
+            None => storage.source(&sql[t]),
+        };
         let set = |t: sql::Span, table: Table| {
+            if shared.is_some() {
+                if !describe {
+                    table.validate()?;
+                }
+                return Ok(Some((String::new(), Some(table))));
+            }
             let key = name(&sql[t])
                 .ok_or_else(|| error("42P16", "temporary table requires a private schema"))?;
             if !describe {
@@ -313,7 +346,7 @@ impl Heap {
             }
             Statement::Insert(t, cols, values) => {
                 let credit = storage.reserve()?;
-                let mut table = storage.source(&sql[t.clone()])?.clone();
+                let mut table = source(t.clone())?.clone();
                 table._credit = credit;
                 let (row, _) = sql::typed::insert(context, &table.fields, cols, values, &[], None)?;
                 table.rows.push(row);
@@ -322,7 +355,7 @@ impl Heap {
             }
             Statement::Update(t, update) => {
                 let credit = storage.reserve()?;
-                let mut table = storage.source(&sql[t.clone()])?.clone();
+                let mut table = source(t.clone())?.clone();
                 table._credit = credit;
                 let delete = update.delete;
                 let (mut plan, _) = update.bind(context, &table.fields, None, None)?;
@@ -362,16 +395,17 @@ impl Heap {
                 set(t, table)?
             }
             Statement::Scan(Some(t), select) => {
-                let table = storage.source(&sql[t.clone()])?;
+                let table = source(t.clone())?;
                 let prefix = sql::relation_parts(&sql[t]).1;
                 let mut fields = table.fields.clone();
                 for f in &mut fields {
                     f.name = format!("{prefix}.{}", f.name);
                 }
                 let plan = select.bind(context, &fields)?;
-                result
-                    .relations
-                    .push(Relation(session.database, usize::MAX - table.generation));
+                result.relations.push(shared.as_ref().map_or_else(
+                    || Relation(session.database, usize::MAX - table.generation),
+                    |(id, _)| *id,
+                ));
                 result.fields = plan.output.clone();
                 if !describe {
                     result.tag = "SELECT".into();
@@ -383,7 +417,11 @@ impl Heap {
             }
             _ => return Err(error("0A000", "unsupported temporary table operation")),
         };
-        Ok(Bound::Local(Box::new(Change { result, edit })))
+        Ok(Bound::Local(Box::new(Change {
+            result,
+            edit,
+            shared: shared.map(|(id, _)| id),
+        })))
     }
 }
 

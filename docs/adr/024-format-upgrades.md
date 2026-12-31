@@ -541,3 +541,30 @@ entry. A decoder follows the writer's savepoint cuts and emits only at
 commit. Decoding needs the retained authoritative entries starting at
 the barrier. A later checkpoint restores capture mode but cannot replace
 discarded decoder history.
+
+## VEDQ unlogged tables
+
+Field 1022 advertises reader (1) or protected (3) support. Require all
+voters to acknowledge support in the current term. VEDQ protects the
+first append of a catalog descriptor prefixed with `!L` and subsequent
+traffic. The suffix uses the existing plain or integer constraint
+encoding. Reconstruct activation from catalog history, including aborted
+DDL. Follow the [upgrade procedure](../upgrades.md#unlogged-tables).
+
+The catalog root remains empty. No local row, savepoint image or key set
+enters shared redo or checkpoint data. The SQL gate publishes private
+images after applying any permanent outcome and before admitting the next
+statement. The [commit model](../../specs/commit/README.md) still covers
+permanent writes. Local images reset on failover, outside its durability
+guarantee.
+
+At orderly shutdown the primary writes a private VUL1 image with member
+ID (zero for standalone), term, applied index and table count. Each table
+records database ID, root, row count and nullable length-prefixed UTF-8
+fields in catalog order. Lengths use little-endian u32 with all bits set
+for NULL. Other integers use little-endian u64. A trailing CRC32 covers
+all preceding bytes. Consume the file once and sync the directory before
+admission. Accept only the same member and applied position, accounting
+for the standalone campaign barrier, and only the immediately following
+leader term. Fail closed to empty local tables when continuity, checksum
+or memory admission fails.

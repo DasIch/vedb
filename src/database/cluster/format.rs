@@ -12,6 +12,7 @@ const NAMESPACE: u32 = 1005;
 const SCHEMA: u32 = 1011;
 const SAVEPOINT: u32 = 1015;
 const LOGICAL: u32 = 1021;
+const UNLOGGED: u32 = 1022;
 const PARTITION: u32 = 1020;
 const ALTER: u32 = 1019;
 const OVERFLOW: u32 = 1018;
@@ -43,6 +44,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     savepoint_readers: [Option<(u64, u64)>; 3],
+    unlogged_readers: [Option<(u64, u64)>; 3],
     partition_readers: [Option<(u64, u64)>; 3],
     alter_readers: [Option<(u64, u64)>; 3],
     overflow_readers: [Option<(u64, u64)>; 3],
@@ -124,7 +126,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if capability(msg, LOGICAL) == Some(PROTECTED) {
+    if catalog_support(msg, UNLOGGED) == Some(PROTECTED) {
+        b"VEDQ"
+    } else if capability(msg, LOGICAL) == Some(PROTECTED) {
         b"VEDP"
     } else if catalog_support(msg, PARTITION) == Some(PROTECTED) {
         b"VEDO"
@@ -203,6 +207,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Mark(..)) {
             return core.savepoint_active
                 || self.readers_ready(term, &self.rollout.savepoint_readers);
+        }
+        if cmd.unlogged()
+            && !core.unlogged_active
+            && !self.readers_ready(term, &self.rollout.unlogged_readers)
+        {
+            return false;
         }
         if cmd.partition()
             && !core.partition_active
@@ -369,6 +379,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(SAVEPOINT);
         msg.mut_unknown_fields()
             .add_varint(SAVEPOINT, if savepoint { PROTECTED } else { READER });
+        let unlogged = self.node.core.unlogged_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| decode(&e.data).is_ok_and(|cmd| cmd.unlogged()));
+        msg.mut_unknown_fields().remove(UNLOGGED);
+        msg.mut_unknown_fields()
+            .add_varint(UNLOGGED, if unlogged { PROTECTED } else { READER });
         let partition = self.node.core.partition_active
             || msg
                 .entries
@@ -506,6 +524,11 @@ impl<W: Wal> Replica<W> {
                 SAVEPOINT,
                 self.node.core.savepoint_active,
                 &mut self.rollout.savepoint_readers,
+            ),
+            (
+                UNLOGGED,
+                self.node.core.unlogged_active,
+                &mut self.rollout.unlogged_readers,
             ),
             (
                 PARTITION,

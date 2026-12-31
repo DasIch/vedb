@@ -827,3 +827,26 @@ fn partition_reader_fences_follow_transfer_and_restore() {
         }
     }
 }
+
+#[test]
+fn unlogged_activation_discards_legacy_join() {
+    check_join_fence("create unlogged table stage(k int)", 1022, b"VEDQ");
+    let (mut sim, response) = ready();
+    let mut legacy = response.clone();
+    legacy.mut_unknown_fields().remove(1022);
+    let primary = &mut sim.members[0];
+    let redo = primary
+        .node
+        .core
+        .decide(
+            &Session::default(),
+            "create unlogged table stage(k int)",
+            primary.node.voter.next_index(),
+        )
+        .proposal
+        .unwrap();
+    assert!(primary.compatible(&legacy));
+    assert!(!primary.catalog_ready(response.term, &redo));
+    assert!(primary.compatible(&response));
+    assert!(primary.catalog_ready(response.term, &redo));
+}

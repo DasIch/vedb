@@ -8,12 +8,13 @@ impl Heap {
         request: &sql::Query,
         index: u64,
     ) -> Decision {
-        if let Bound::Copy(inner, len) = statement {
+        if let Bound::Copy(inner, len, shared) = statement {
             let mut next = self.plan(core, current, *inner, request, index);
             if let Ok(rows) = &mut next.reply {
                 let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
                 rows.update_count = done;
                 rows.copy_more = done < len;
+                next.session.temp.copying = if rows.copy_more { shared } else { None };
                 rows.tag = format!("INSERT 0 {done}");
             }
             return next;

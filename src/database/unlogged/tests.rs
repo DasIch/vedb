@@ -1,0 +1,127 @@
+use super::*;
+
+const SCAN: &str = "select k from stage";
+
+#[test]
+fn unlogged_clean_restart_and_backup_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for q in [
+        "create unlogged table stage(k int primary key)",
+        "insert into stage values(1)",
+        "insert into stage values(2)",
+        "create table sink(k int)",
+        "insert into sink select * from stage",
+    ] {
+        db.execute(q).unwrap();
+    }
+    {
+        let node = db.node.lock().unwrap();
+        let core = &node.core;
+        let base = core.checkpoint(core.checkpoint_size()).unwrap();
+        let restored = Core::restore(core.applied, &base).unwrap();
+        assert!(restored.unlogged_active);
+        let mut session = Session::default();
+        session.attach_embedded_pool(&node.temp_pool);
+        let rows = |q: &str| {
+            restored
+                .decide(&session, q, core.applied + 1)
+                .reply
+                .unwrap()
+                .collect_rows()
+        };
+        assert!(rows(SCAN).is_empty());
+        assert_eq!(rows("select * from sink"), [1, 2]);
+    }
+    db.execute("begin").unwrap();
+    db.execute("delete from stage").unwrap();
+    drop(db);
+    let marker = dir.path().join("unlogged.clean");
+    assert!(marker.exists());
+    let mut db = Database::open(dir.path()).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [1, 2]);
+    assert_eq!(
+        db.execute("insert into stage values(2)")
+            .err()
+            .unwrap()
+            .code,
+        "23505"
+    );
+    drop(db);
+    let mut bytes = std::fs::read(&marker).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&marker, bytes).unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    assert!(db.execute(SCAN).unwrap().collect_rows().is_empty());
+    assert_eq!(
+        db.execute("select * from sink").unwrap().collect_rows(),
+        [1, 2]
+    );
+}
+
+#[test]
+fn unlogged_writer_conflict_and_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut peer = Session::default();
+    for q in [
+        "create unlogged table stage(k int)",
+        "begin",
+        "insert into stage values(1)",
+        "savepoint s",
+        "delete from stage",
+        "rollback to s",
+    ] {
+        db.execute(q).unwrap();
+    }
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [1]);
+    assert!(
+        db.execute_in(&mut peer, SCAN)
+            .unwrap()
+            .collect_rows()
+            .is_empty()
+    );
+    db.execute_in(&mut peer, "insert into stage values(2)")
+        .unwrap();
+    assert_eq!(db.execute("commit").err().unwrap().code, "40001");
+    db.execute("rollback").unwrap();
+    assert_eq!(db.execute(SCAN).unwrap().collect_rows(), [2]);
+    db.execute("drop table stage").unwrap();
+    db.execute("create unlogged table stage(k int)").unwrap();
+    assert!(db.execute(SCAN).unwrap().collect_rows().is_empty());
+}
+
+#[test]
+fn unlogged_requires_same_member_position_and_next_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create unlogged table stage(k int)").unwrap();
+    db.execute("insert into stage values(17)").unwrap();
+    let node = db.node.lock().unwrap();
+    let core = &node.core;
+    let mut image = vec![];
+    core.write_unlogged(&mut image, 2, 7).unwrap();
+    let load = |member: u64| core.read_unlogged(image.as_slice(), member, &node.temp_pool);
+    assert!(load(1).is_err());
+    assert!(load(0).is_err());
+    load(2).unwrap();
+    core.resume_unlogged(8);
+    assert_eq!(core.local_table_count(), 1);
+    core.resume_unlogged(8);
+    assert_eq!(core.local_table_count(), 0);
+    load(2).unwrap();
+    core.resume_unlogged(9);
+    assert_eq!(core.local_table_count(), 0);
+    let mut newer = Core::restore(
+        core.applied,
+        &core.checkpoint(core.checkpoint_size()).unwrap(),
+    )
+    .unwrap();
+    newer.apply_committed(core.applied + 1, &[]).unwrap();
+    assert!(
+        newer
+            .read_unlogged(image.as_slice(), 2, &node.temp_pool)
+            .is_err()
+    );
+}

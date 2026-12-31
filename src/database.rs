@@ -33,6 +33,14 @@ impl Drop for Database {
                 eprintln!("time fence worker panicked");
             }
         }
+        if !std::thread::panicking()
+            && let Ok(node) = self.node.lock()
+            && !node.failed
+            && let Some(term) = node.voter.leader_term()
+            && let Err(error) = node.core.save_unlogged(&node.journal, 0, term)
+        {
+            eprintln!("discarding unlogged contents: {error}");
+        }
     }
 }
 
@@ -50,6 +58,12 @@ impl Database {
         let core = journal.restore(heap_file::open(path)?, None)?;
         let origin = core.applied;
         let mut recovered = Node::recover(store, journal, core)?;
+        recovered
+            .core
+            .load_unlogged(&recovered.journal, 0, &recovered.temp_pool)?;
+        recovered
+            .core
+            .resume_unlogged(recovered.voter.leader_term().unwrap_or_default());
         if index_requested && !recovered.core.index_active {
             let command = crate::core::redo::ACTIVATE_INDEX;
             if !recovered.journal.permits(
@@ -291,7 +305,7 @@ fn charge(redo: &[u8], index: u64) -> Option<Charge> {
 }
 
 fn embedded_pool() -> Arc<tokio::sync::Semaphore> {
-    Arc::new(tokio::sync::Semaphore::new(64 << 20))
+    crate::config::foreground_pool()
 }
 
 struct Node<W> {
@@ -496,6 +510,7 @@ impl<W: Wal> Node<W> {
                 }
             }
             *session = decision.session;
+            self.core.publish_local(session);
             return decision.reply;
         }
     }
@@ -1027,3 +1042,5 @@ fn temporary_creation_follows_first_existing_schema() {
             .is_empty()
     );
 }
+
+mod unlogged;

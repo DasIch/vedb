@@ -3,6 +3,25 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
 const DEFAULT_SPILL: usize = 64 << 20;
+static FOREGROUND: OnceLock<Arc<Semaphore>> = OnceLock::new();
+/// Reserve clean-restart images and SQL workspaces from the same pool.
+pub fn configure_foreground() -> io::Result<()> {
+    let bytes = foreground_bytes()?;
+    if bytes > Semaphore::MAX_PERMITS {
+        return Err(io::Error::other("foreground budget too large"));
+    }
+    FOREGROUND
+        .set(Arc::new(Semaphore::new(bytes)))
+        .map_err(|_| io::Error::other("foreground pool already initialized"))
+}
+
+pub fn foreground_pool() -> Arc<Semaphore> {
+    FOREGROUND
+        .get()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(Semaphore::new(64 << 20)))
+}
+
 static SPILL: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 /// Install the shared temporary file budget before opening either listener.

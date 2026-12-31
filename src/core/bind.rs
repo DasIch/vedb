@@ -1,7 +1,7 @@
 use super::*;
 pub(super) enum Bound {
     Local(Box<temp::Change>),
-    Copy(Box<Bound>, usize),
+    Copy(Box<Bound>, usize, Option<(Relation, Arc<temp::Table>)>),
     Keys(Vec<(usize, i64)>),
     Probe(sql::Mode, Vec<update::Home>),
     Reserve(Relation, i64, i64),
@@ -84,6 +84,9 @@ impl Heap {
             if binding.descriptor.starts_with("!@0/") {
                 return Err(error("42809", "not a table"));
             }
+            if binding.descriptor.starts_with("!L") && session.replica {
+                return Err(error("0A000", "cannot access unlogged table on replica"));
+            }
             if !heap.permits(session, &binding, usage) {
                 return Err(access::denied("permission denied for table"));
             }
@@ -109,7 +112,12 @@ impl Heap {
             ))
         };
         Ok(match syntax.statement {
-            Statement::Commit => Bound::Commit,
+            Statement::Commit => {
+                if session.status() == b'T' && !matches!(request.phase, sql::Phase::Describe) {
+                    session.temp.shared.validate(self)?;
+                }
+                Bound::Commit
+            }
             Statement::Rollback => Bound::Rollback,
             Statement::Savepoint(action) => {
                 if !matches!(request.phase, sql::Phase::Describe) {
@@ -145,6 +153,7 @@ impl Heap {
             | Statement::Collation(..)
             | Statement::Alter(..)
             | Statement::Rename(..)
+            | Statement::Unlogged(..)
             | Statement::Temporary(..)
             | Statement::CopyFromTemp(..)
             | Statement::Create(..)
@@ -158,17 +167,36 @@ impl Heap {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
             Statement::CopyFromTemp(target, cols, source) => {
-                if !session.temp.resolves(self, session, &query[source.clone()]) {
-                    if self
-                        .resolve_relation(session, &query[source.clone()])
-                        .is_none()
-                    {
-                        return Err(sql::diagnostic(query, &source, "42P01", "unknown table"));
+                let shared = if session.temp.resolves(self, session, &query[source.clone()]) {
+                    None
+                } else {
+                    let binding = lookup(self, source.clone(), Usage::Read)?;
+                    if !binding.descriptor.starts_with("!L") {
+                        return Err(error("0A000", "copy requires temporary or unlogged source"));
                     }
-                    return Err(error("0A000", "copy requires a temporary source"));
-                }
-                let table = session.temp.source(&query[source])?;
-                if session.temp.resolves(self, session, &query[target.clone()]) {
+                    let id = binding.relation;
+                    if request.update_count.is_some_and(|n| n > 0) {
+                        Some(
+                            session
+                                .temp
+                                .copying
+                                .clone()
+                                .filter(|(r, _)| *r == id)
+                                .ok_or_else(|| error("40001", "unlogged source changed"))?,
+                        )
+                    } else {
+                        Some((id, self.shared_source(session, &binding)?))
+                    }
+                };
+                let table = match &shared {
+                    Some((_, table)) => table.as_ref(),
+                    None => session.temp.source(&query[source])?,
+                };
+                if session.temp.resolves(self, session, &query[target.clone()])
+                    || self
+                        .resolve_relation(session, &query[target.clone()])
+                        .is_some_and(|(_, b)| b.descriptor.starts_with("!L"))
+                {
                     return Err(error("0A000", "expected permanent copy destination"));
                 }
                 let len = table.rows.len();
@@ -199,11 +227,11 @@ impl Heap {
                     if matches!(request.phase, sql::Phase::Describe) {
                         return Ok(Bound::Empty);
                     }
-                    return Ok(Bound::Copy(Box::new(Bound::Empty), 0));
+                    return Ok(Bound::Copy(Box::new(Bound::Empty), 0, None));
                 }
                 let inner = self.bind(session, request, stmt, values_state, index)?;
                 if matches!(inner, Bound::Insert(..)) {
-                    Bound::Copy(Box::new(inner), len)
+                    Bound::Copy(Box::new(inner), len, shared)
                 } else {
                     inner
                 }
@@ -309,6 +337,9 @@ impl Heap {
             Statement::Join(join) => {
                 let source = |span: sql::Span| -> Result<_, Diagnostic> {
                     let (_, pages, last, visibility, binding) = resolve(span.clone(), Usage::Read)?;
+                    if binding.descriptor.starts_with("!L") {
+                        return Err(error("0A000", "unlogged joins unsupported"));
+                    }
                     if binding.descriptor.starts_with("!B") {
                         return Err(error(
                             "0A000",
@@ -363,7 +394,18 @@ impl Heap {
                     ));
                 }
                 let usage = if locking { Usage::Update } else { Usage::Read };
-                let binding = lookup(self, t, usage)?;
+                let binding = lookup(self, t.clone(), usage)?;
+                if binding.descriptor.starts_with("!L") {
+                    if locking {
+                        return Err(error("0A000", "unlogged key share unsupported"));
+                    }
+                    return self.shared_image(
+                        session,
+                        request,
+                        &binding,
+                        Statement::Scan(Some(t), select),
+                    );
+                }
                 let (binding, bound) = self.partition_binding(session, &binding)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.
@@ -435,7 +477,15 @@ impl Heap {
                 }
             }
             Statement::Update(t, update) => {
-                let (_, _, last, _, binding) = resolve(t, Usage::Update)?;
+                let (_, _, last, _, binding) = resolve(t.clone(), Usage::Update)?;
+                if binding.descriptor.starts_with("!L") {
+                    return self.shared_image(
+                        session,
+                        request,
+                        &binding,
+                        Statement::Update(t, update),
+                    );
+                }
                 if binding.descriptor.starts_with("!B") {
                     return Err(error("0A000", "update through the partitioned parent"));
                 }
@@ -506,7 +556,15 @@ impl Heap {
                 }
             }
             Statement::Insert(t, cols, values) => {
-                let (id, _, last, _, binding) = resolve(t, Usage::Insert)?;
+                let (id, _, last, _, binding) = resolve(t.clone(), Usage::Insert)?;
+                if binding.descriptor.starts_with("!L") {
+                    return self.shared_image(
+                        session,
+                        request,
+                        &binding,
+                        Statement::Insert(t, cols, values),
+                    );
+                }
                 if binding.descriptor.starts_with("!B") {
                     return Err(error("0A000", "insert through the partitioned parent"));
                 }
@@ -615,7 +673,8 @@ impl Heap {
                     descriptor: "schema".into(),
                 })
             }
-            Statement::Partition(ref t, ..)
+            Statement::Unlogged(ref t, ..)
+            | Statement::Partition(ref t, ..)
             | Statement::Range(ref t, ..)
             | Statement::Create(ref t, ..) => {
                 let after = self.creation_key(session, &query[t.clone()])?;
@@ -626,6 +685,9 @@ impl Heap {
                     Statement::Create(_, c, seq, constraint) => {
                         unique::descriptor(&c, seq, constraint)?
                     }
+                    Statement::Unlogged(_, c, constraint) => {
+                        format!("!L{}", unique::descriptor(&c, None, constraint)?)
+                    }
                     Statement::Range(_, c, constraint) => {
                         format!("!R{}", unique::descriptor(&c, None, constraint)?)
                     }
@@ -635,7 +697,7 @@ impl Heap {
                     _ => unreachable!(),
                 };
                 if descriptor.len() > 63 {
-                    return Err(error("54000", "partition descriptor exceeds 63 bytes"));
+                    return Err(error("54000", "table descriptor exceeds 63 bytes"));
                 }
                 Bound::Catalog(Change {
                     relation: Relation(database, self.pages.len()),

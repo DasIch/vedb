@@ -36,7 +36,8 @@ pub(super) fn fields(text: &str) -> Result<Vec<sql::Field>, InvalidRedo> {
         .or_else(|| child(text).map(|(_, _, b)| b))
         .ok_or(invalid)?;
     let plain = unique::split(base).map_or(base, |(_, b)| b);
-    if descriptor(plain)
+    if plain.starts_with("!L")
+        || descriptor(plain)
         || plain.starts_with("!@")
         || plain.starts_with("!A")
         || plain.starts_with("!C")

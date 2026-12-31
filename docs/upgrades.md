@@ -438,3 +438,15 @@ then 4,240,853 bytes and 12.668 ms with capture on. The increment was
 65,002 bytes and 1.635 ms p99 in that run. The row had one int4 key and
 five bytes of text. Replication, wider rows and concurrent writers were
 outside this measurement.
+
+## Unlogged tables
+
+Before the first CREATE UNLOGGED TABLE, upgrade every voter, learner and
+recovery tool and verify replay from a pre-upgrade base. An older voter
+can prevent activation with SQLSTATE `0A000`. The last safe downgrade
+precedes the first unlogged catalog proposal, even if it later aborts.
+Use [VEDQ readers](adr/024-format-upgrades.md#vedq-unlogged-tables)
+for subsequent restart, replication and recovery. Restoring an earlier
+base to older software loses later commits. The archive chain continues
+through activation with the upgraded reader. Restores start with empty
+unlogged tables. Never copy `unlogged.clean` into a restored volume.

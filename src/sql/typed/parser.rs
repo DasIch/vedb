@@ -790,7 +790,7 @@ pub(crate) fn parse(
             )
         }
         "create" => {
-            if !p.take("temp") {
+            if !p.take("unlogged") && !p.take("temp") {
                 p.take("temporary");
             }
             p.require("table")?;
@@ -962,7 +962,18 @@ pub(crate) fn parse(
         "select" if let Some(stmt) = p.metadata()? => stmt,
         _ => p.select()?,
     };
-    let stmt = if matches!(words, ["create", "temp" | "temporary", ..]) {
+    let stmt = if matches!(words, ["create", "unlogged", ..]) {
+        let Statement::Create(t, fields, None, constraint) = stmt else {
+            return Err(error(
+                "0A000",
+                "expected plain unlogged table without identity",
+            ));
+        };
+        if constraint == Some(Constraint::Ascii) {
+            return Err(error("0A000", "unlogged collations unsupported"));
+        }
+        Statement::Unlogged(t, fields, constraint)
+    } else if matches!(words, ["create", "temp" | "temporary", ..]) {
         let Statement::Create(t, fields, seq, constraint) = stmt else {
             return Err(error("0A000", "expected a plain temporary table"));
         };

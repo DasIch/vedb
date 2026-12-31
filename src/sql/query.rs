@@ -132,6 +132,7 @@ impl Query {
             Statement::Database(..) | Statement::Collation(..) => (Kind::AutocommitDdl, None),
             Statement::Schema(_)
             | Statement::Access(..)
+            | Statement::Unlogged(..)
             | Statement::Temporary(..)
             | Statement::Create(..)
             | Statement::Range(..)

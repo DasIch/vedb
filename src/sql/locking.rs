@@ -81,7 +81,7 @@ impl Query {
                         .to_ascii_lowercase(),
                 ));
             }
-            Create(t, ..) | Range(t, ..) => {
+            Create(t, ..) | Range(t, ..) | Unlogged(t, ..) => {
                 return Some(Action::Reserve(
                     None,
                     super::relation_parts(&self.sql[t]).1.to_ascii_lowercase(),

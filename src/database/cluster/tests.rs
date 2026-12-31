@@ -2129,3 +2129,58 @@ fn asynchronous_temporary_copy_respects_transaction_ownership() {
     assert_eq!(run(copy, &[copy, copy, "COMMIT"]).tag, "INSERT 0 2");
     assert_eq!(run(scan, &[scan]).collect_rows(), [7, 8]);
 }
+
+#[test]
+fn unlogged_rejoin_transfer_and_restart() {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let mut owner = Session::default();
+    for q in [
+        "create unlogged table stage(k int primary key)",
+        "create table sink(k int)",
+        "begin",
+        "insert into stage values(1)",
+        "insert into sink select * from stage",
+        "commit",
+    ] {
+        sim.sql(0, &mut owner, q);
+    }
+    let scan = "select k from stage";
+    assert_eq!(sim.sql(0, &mut Session::default(), scan), [1]);
+    sim.tick();
+    assert_eq!(
+        sim.try_sql(1, &mut Session::replica(), scan)
+            .unwrap_err()
+            .code,
+        "0A000"
+    );
+    for (from, to) in [(0, 1), (1, 0)] {
+        let term = sim.members[from].node.voter.leader_term().unwrap();
+        let mut stale = Cluster::session(false, crate::DatabaseId::default(), (term, 0));
+        let mut rx = transfer(&mut sim, from, VOTERS[to]);
+        for _ in 0..30 {
+            sim.tick();
+            if sim.members[from].transfer.is_none() {
+                break;
+            }
+        }
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+        assert_eq!(sim.elect(), to);
+        assert_eq!(
+            sim.try_sql(from, &mut stale, scan).unwrap_err().code,
+            "08006"
+        );
+        let mut fresh = Session::default();
+        assert!(sim.sql(to, &mut fresh, scan).is_empty());
+        assert_eq!(sim.sql(to, &mut fresh, "select * from sink"), [1]);
+        sim.sql(to, &mut fresh, "insert into stage values(2)");
+    }
+    sim.crash(0);
+    sim.cut = None;
+    let leader = sim.elect();
+    assert!(sim.sql(leader, &mut Session::default(), scan).is_empty());
+    assert_eq!(
+        sim.sql(leader, &mut Session::default(), "select * from sink"),
+        [1]
+    );
+}

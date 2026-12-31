@@ -7,11 +7,7 @@ pub(super) async fn run_listeners(
     transfer_setting: Option<std::ffi::OsString>,
     auth: Option<Arc<auth::Auth>>,
 ) -> io::Result<()> {
-    let bytes = vedb::foreground_bytes()?;
-    if bytes > tokio::sync::Semaphore::MAX_PERMITS {
-        return Err(io::Error::other("foreground budget too large"));
-    }
-    let pool = Arc::new(tokio::sync::Semaphore::new(bytes));
+    let pool = vedb::foreground_pool();
     let admin = match transfer_setting.as_deref().map(std::ffi::OsStr::to_str) {
         None | Some(Some("0")) => None,
         Some(Some("1")) if matches!(*db, Server::Cluster(_)) => Some(transfer::bind(path)?),

@@ -149,6 +149,7 @@ async fn main() -> io::Result<()> {
         return offline::dispatch(&args).await;
     }
     vedb::configure_spill()?;
+    vedb::configure_foreground()?;
     let port: u16 = setting("VEDB_PORT", std::env::var_os("VEDB_PORT"))?.unwrap_or(55432);
     let path = std::env::var_os("VEDB_DATA_DIR").unwrap_or_else(|| "vedb-data".into());
     let db = Arc::new(Server::open(std::path::Path::new(&path))?);
@@ -173,15 +174,18 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
-    run_listeners(
+    let serving = run_listeners(
         db,
         listener,
         replica,
         path.as_ref(),
         std::env::var_os("VEDB_TRANSFER"),
         auth,
-    )
-    .await
+    );
+    tokio::select! {
+        result = serving => result,
+        result = tokio::signal::ctrl_c() => result,
+    }
 }
 
 trait Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
