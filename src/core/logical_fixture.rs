@@ -209,3 +209,42 @@ fn logical_capture_rejects_unknown_versions_and_excess_input() {
     assert!(redo::decode(&[7, 1, 0]).is_err());
     assert!(redo::decode(&[7, 1]).is_err());
 }
+
+#[test]
+fn logical_capture_delete_limit_counts_all_old_values() {
+    // 28 header bytes, 6 descriptor bytes, six rows each containing
+    // two field lengths, an int4 and the text bytes.
+    let budget = 48 * 1024 - 28 - b"!ik,tv".len() - 6 * 8;
+    for extra in [0, 1] {
+        let mut c = Core::default();
+        let s = Session::default();
+        c.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
+        let create = c
+            .decide(&s, "create table t(k int,v text)", 2)
+            .proposal
+            .unwrap();
+        c.apply_committed(2, &create).unwrap();
+        for i in 0..6 {
+            let width = if i < 5 {
+                budget / 6
+            } else {
+                budget - 5 * (budget / 6) + extra
+            };
+            let q = format!("insert into t values(1,'{}')", "x".repeat(width));
+            let data = c.decide(&s, q.as_str(), c.applied + 1).proposal.unwrap();
+            c.apply_committed(c.applied + 1, &data).unwrap();
+        }
+        let decision = c.decide(&s, "delete from t", c.applied + 1);
+        if extra == 0 {
+            let data = decision.proposal.unwrap();
+            assert_eq!(
+                redo::split(&data).unwrap().logical.unwrap().len(),
+                48 * 1024
+            );
+            c.apply_committed(c.applied + 1, &data).unwrap();
+        } else {
+            assert!(decision.proposal.is_none());
+            assert_eq!(decision.reply.err().unwrap().code, "54000");
+        }
+    }
+}

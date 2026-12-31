@@ -236,3 +236,45 @@ fn logical_capture_waits_for_all_readers_and_closed_writers() {
             .is_empty()
     );
 }
+
+#[test]
+fn logical_capture_keeps_each_copied_row_and_every_home_after_alter() {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let mut s = Session::default();
+    let start = barrier(&mut sim, &mut s);
+    for q in [
+        "create table t(k int primary key)",
+        "create temp table staging(k int)",
+        "insert into staging values(7)",
+        "insert into staging values(8)",
+    ] {
+        sim.sql(0, &mut s, q);
+    }
+    let copy = "insert into t select * from staging";
+    let mut steps = 0;
+    let result = execute_direct(&mut s, copy.into(), |session, query| {
+        steps += 1;
+        assert!(steps <= 3);
+        sim.execute(0, session, query)
+    })
+    .unwrap();
+    assert_eq!(result.tag, "INSERT 0 2");
+    sim.sql(0, &mut s, "alter table t add v int default 4");
+    sim.sql(0, &mut s, "update t set v=6");
+    let changes = events(&sim.members[0].node.voter, start).unwrap();
+    assert_eq!(changes.len(), 4);
+    for (i, key) in [7, 8].into_iter().enumerate() {
+        assert_eq!(changes[i].new, row(key).new);
+        assert!(changes[i].old.is_none());
+        let pair = |n: i32| {
+            Some(vec![
+                Some(key.to_be_bytes().to_vec()),
+                Some(n.to_be_bytes().to_vec()),
+            ])
+        };
+        assert_eq!(changes[i + 2].old, pair(4));
+        assert_eq!(changes[i + 2].new, pair(6));
+        assert_ne!(changes[i].version, changes[i + 2].version);
+    }
+}
