@@ -87,7 +87,7 @@ impl Heap {
 pub(super) struct Savepoint {
     pub name: String,
     marker: u64,
-    temp: temp::Storage,
+    temp: Box<temp::Storage>,
     path: Option<Arc<str>>,
     zone: Option<chrono_tz::Tz>,
     local_zone: Option<chrono_tz::Tz>,

@@ -1,7 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
-    pub(super) temp: temp::Storage,
+    pub(super) temp: Box<temp::Storage>,
     pub(super) rewound: bool,
     pub(super) savepoints: Arc<Vec<savepoint::Savepoint>>,
     pub(super) search_path: Option<Arc<str>>,
