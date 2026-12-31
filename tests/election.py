@@ -265,6 +265,19 @@ def switchover(leader):
     rows = list(map(int, sql(ports[target], read).stdout.splitlines()))
     assert rows in (expected, expected + [len(ack) + 1, -len(ack) - 1]), (rows, ack)
     assert sql(ports[target], read).stdout.splitlines() == list(map(str, rows))
+    # The transfer only requires the target to be caught up. Before cutting
+    # off the former leader, verify the remaining voter has replayed the pairs.
+    follower = next(i for i in nodes if i not in (leader, target))
+    show = "show vedb_applied_index"
+    barrier = int(sql(ports[target], show).stdout)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        probe = sql(replicas[follower], show)
+        if probe.returncode == 0 and int(probe.stdout) >= barrier:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"voter {follower} failed to reach transfer barrier {barrier}")
     isolated.add(leader)
     sql(ports[target], "insert into handoff values(2001)").check_returncode()
     assert sql(ports[leader], read).returncode != 0

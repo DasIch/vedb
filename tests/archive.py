@@ -857,9 +857,11 @@ def disaster_recovery():
     inspect(*restore, bad, "reject", peers, VEDB_ARCHIVE_BUCKET=damaged,
             error=f"missing segment {good}")
     assert not list(Path("reject").iterdir())
+    # Reclaiming aborted slots can place later inserts ahead of earlier rows.
+    answers = "SELECT answer FROM numbers ORDER BY answer"
     clusters, histories = {"17"}, {"14"}
     for target, rows in [(good, "1\n"), (bad, "1\n2\n3\n")]:
-        assert inspect("archive-replay", base, target, "SELECT answer FROM numbers") == (
+        assert inspect("archive-replay", base, target, answers) == (
             f"cluster=17 history=14 position={target} open=1\n" + rows)
         root = "restore-" + target
         Path(root).mkdir()
@@ -881,22 +883,22 @@ def disaster_recovery():
         inspect(**settings, VEDB_ARCHIVE_HISTORY=history, error="invalid restore seed")
         seed.write_bytes(image)
         with quorum(root, cluster, history) as client:
-            assert sql("SELECT answer FROM numbers") == rows
+            assert sql(answers) == rows
             new = identified(sql("INSERT INTO numbers VALUES (4)", show), cluster, history)
             prefix = f"{cluster}/{history}/"
             for _ in range(100):
                 if f"{prefix}{new}.wal".encode() in s3("GET", "?prefix=" + prefix):
                     break
                 time.sleep(0.1)
-            assert inspect("archive-replay", target, str(new), "SELECT answer FROM numbers",
+            assert inspect("archive-replay", target, str(new), answers,
                            VEDB_ARCHIVE_CLUSTER=cluster, VEDB_ARCHIVE_HISTORY=history) == (
                 f"cluster={cluster} history={history} position={new} open=0\n" + rows + "4\n")
         seeded = dict(VEDB_ARCHIVE_CLUSTER=cluster, VEDB_ARCHIVE_HISTORY=history)
         inspect("archive-backup", target, str(new), "8388608", **seeded)
-        assert inspect("archive-replay", str(new), str(new), "SELECT answer FROM numbers",
+        assert inspect("archive-replay", str(new), str(new), answers,
                        **seeded).endswith("open=0\n" + rows + "4\n")
         with quorum(root, cluster, history) as client:
-            assert sql("SELECT answer FROM numbers") == rows + "4\n"
+            assert sql(answers) == rows + "4\n"
         # Install on an empty replacement, then on the same disconnected
         # member. Keep the two survivors serving through an archive outage.
         receiver = Path(root) / "3"
@@ -922,7 +924,7 @@ def disaster_recovery():
                 current = identified(sql(f"INSERT INTO numbers VALUES ({value})", show),
                                      cluster, history)
                 expected += f"{value}\n"
-                assert sql("SELECT answer FROM numbers") == expected
+                assert sql(answers) == expected
                 for _ in range(100):
                     if f"{prefix}{current}.wal".encode() in s3("GET", "?prefix=" + prefix):
                         break
@@ -937,7 +939,7 @@ def disaster_recovery():
                 for _ in range(100):
                     # Only a promoted voter can serve replica or primary SQL.
                     port = ports[5] if client[-1] == ports[5] else ports[6]
-                    result = subprocess.run(psql + [port, "-c", "SELECT answer FROM numbers"],
+                    result = subprocess.run(psql + [port, "-c", answers],
                                             capture_output=True, timeout=5, text=True)
                     if result.stdout == expected:
                         break
@@ -945,7 +947,7 @@ def disaster_recovery():
                 else:
                     raise AssertionError("snapshot receiver failed to catch up")
             with quorum(root, cluster, history, members=(1, 3)) as client:
-                assert sql("SELECT answer FROM numbers") == expected
+                assert sql(answers) == expected
         assert source() == objects
 
 
