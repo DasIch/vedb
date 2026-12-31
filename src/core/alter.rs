@@ -44,7 +44,7 @@ pub(super) fn fields(defaults: &str, base: &str) -> Result<Vec<Field>, InvalidRe
     if base.starts_with("!A") || base.starts_with("!@") || base.starts_with("!C") {
         return Err("invalid altered descriptor");
     }
-    let fields = tuple::fields(base)?;
+    let fields = tuple::nested_fields(base)?;
     if defaults.len() >= fields.len()
         || fields
             .iter()

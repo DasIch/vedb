@@ -215,6 +215,14 @@ fn partition_decode_rejects_empty_interval_and_nested_layouts() {
             assert!(tuple::fields(&nested).is_err(), "{nested}");
         }
     }
+    for base in ["!Rk", "!B0,3,4;k"] {
+        assert!(tuple::fields(base).is_ok(), "{base}");
+        for prefix in ["!P", "!U", "!A;", "!@1/1/1/1;"] {
+            assert!(tuple::fields(&format!("{prefix}k")).is_ok(), "{prefix}");
+            let nested = format!("{prefix}{base}");
+            assert!(tuple::fields(&nested).is_err(), "{nested}");
+        }
+    }
     assert!(tuple::fields("!R!P!Rk").is_err());
     assert!(tuple::fields("!B0,3,3;!Pk").is_err());
     assert!(tuple::fields("!B0,3,4;!Pk").is_ok());

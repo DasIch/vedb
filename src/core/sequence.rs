@@ -54,7 +54,7 @@ pub(super) fn decode(text: &str) -> Result<(Vec<Field>, Sequence), InvalidRedo> 
     if parts.next().is_some() || base.starts_with("!@") || base.starts_with("!A") {
         return Err(invalid);
     }
-    let fields = tuple::fields(base)?;
+    let fields = tuple::nested_fields(base)?;
     let ty = fields.get(identity.map_or(0, |v| v.0)).ok_or(invalid)?.ty;
     seq.limit(ty).map_err(|_| invalid)?;
     Ok((fields, seq))

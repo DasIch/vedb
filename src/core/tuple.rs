@@ -49,6 +49,14 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
     Ok(out)
 }
 
+// Reader activation depends on partition metadata being outermost.
+pub(super) fn nested_fields(base: &str) -> Result<Vec<Field>, InvalidRedo> {
+    if partition::descriptor(base) {
+        return Err("nested partition descriptor");
+    }
+    fields(base)
+}
+
 pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
     if partition::descriptor(descriptor) {
         return partition::fields(descriptor);
@@ -66,7 +74,7 @@ pub(super) fn fields(descriptor: &str) -> Result<Vec<Field>, InvalidRedo> {
         if unique::split(base).is_some() || base.starts_with("!@") || base.starts_with("!A") {
             return Err("invalid constrained descriptor");
         }
-        let fields = fields(base)?;
+        let fields = nested_fields(base)?;
         secondary::column(&fields).ok_or("missing integer index")?;
         return Ok(fields);
     }
