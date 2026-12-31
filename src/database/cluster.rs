@@ -90,6 +90,25 @@ impl<W: Wal> Replica<W> {
         })
     }
 
+    // A leader can stop before its first SQL request. In that case the
+    // applied Raft election barrier must establish the new term before we
+    // can carry a clean image through another restart.
+    fn clean_unlogged_term(&self) -> Option<u64> {
+        if self.pending.is_some() || self.transfer.is_some() {
+            return None;
+        }
+        let voter = &self.node.voter;
+        let term = voter.leader_term()?;
+        if self.ready_term != Some(term) {
+            let applied = self.node.core.applied;
+            if applied + 1 != voter.next_index() || voter.term_at(applied).ok() != Some(term) {
+                return None;
+            }
+            self.node.core.resume_unlogged(term);
+        }
+        Some(term)
+    }
+
     // Once proposed, a write must run through apply or fencing. Before
     // proposal, abandoning a read barrier leaves only a harmless no-op.
     fn cancel_barrier(&mut self) -> Option<Reply> {
@@ -869,11 +888,7 @@ impl Replica<Journal> {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => {
-                        if self.pending.is_none()
-                            && self.transfer.is_none()
-                            && let Some(term) = self.node.voter.leader_term()
-                            && self.ready_term == Some(term)
-                        {
+                        if let Some(term) = self.clean_unlogged_term() {
                             self.node.core.save_unlogged(
                                 &self.node.journal,
                                 self.node.voter.id(),

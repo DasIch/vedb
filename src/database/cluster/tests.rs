@@ -2218,6 +2218,7 @@ fn unlogged_transfer_before_first_sql_fences_the_clean_image() {
         if interrupt {
             sim.cut = Some(1);
             let mut rx = transfer(&mut sim, 0, 2);
+            assert_eq!(sim.members[0].clean_unlogged_term(), None);
             for _ in 0..30 {
                 sim.tick();
             }
@@ -2231,4 +2232,49 @@ fn unlogged_transfer_before_first_sql_fences_the_clean_image() {
         );
         assert_eq!(sim.sql(0, &mut fresh, "select * from sink"), [17]);
     }
+}
+
+#[test]
+fn unlogged_clean_restart_without_sql_between_elections() {
+    let mut sim = Sim::new();
+    assert_eq!(sim.elect(), 0);
+    let mut owner = Session::default();
+    sim.sql(0, &mut owner, "create unlogged table stage(k int)");
+    sim.sql(0, &mut owner, "insert into stage values(17)");
+    sim.tick();
+    for cycle in 0..2 {
+        let leader = &sim.members[0];
+        let term = leader.node.voter.leader_term().unwrap();
+        if cycle == 1 {
+            assert_eq!(leader.ready_term, None);
+        }
+        assert_eq!(leader.clean_unlogged_term(), Some(term));
+        let mut image = Vec::new();
+        leader
+            .node
+            .core
+            .write_unlogged(&mut image, 1, term)
+            .unwrap();
+        for i in 0..3 {
+            sim.crash(i);
+        }
+        sim.cut = None;
+        let node = &sim.members[0].node;
+        node.core
+            .read_unlogged(image.as_slice(), 1, &node.temp_pool)
+            .unwrap();
+        assert_eq!(sim.members[0].clean_unlogged_term(), None);
+        assert_eq!(sim.elect(), 0);
+        assert_eq!(sim.members[0].node.voter.leader_term(), Some(term + 1));
+        // An unapplied suffix must not authorize the next clean image.
+        sim.members[0].node.voter.barrier(false).unwrap();
+        assert_eq!(sim.members[0].clean_unlogged_term(), None);
+        sim.tick();
+    }
+    assert_eq!(
+        sim.sql(0, &mut Session::default(), "select * from stage"),
+        [17]
+    );
+    sim.begin_query(0, &mut Session::default(), "select * from stage");
+    assert_eq!(sim.members[0].clean_unlogged_term(), None);
 }
