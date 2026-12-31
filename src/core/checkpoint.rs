@@ -40,6 +40,7 @@ impl Core {
 
     fn image_size(&self, heap: &Heap) -> usize {
         encoded_size(heap)
+            + usize::from(self.logical_active) * 4
             + if self.overflow_active {
                 heap.overflow.size()
             } else {
@@ -69,6 +70,9 @@ impl Core {
             return Err(io::Error::other("checkpoint exceeds staging budget"));
         }
         let mut bytes = Vec::with_capacity(size);
+        if self.logical_active {
+            bytes.extend(b"VEL1");
+        }
         if self.index_active {
             heap.secondary.write(&mut bytes);
         }
@@ -154,6 +158,8 @@ impl Core {
         frames: buffer::Pages,
     ) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid checkpoint");
+        let logical_active = bytes.starts_with(b"VEL1");
+        let bytes = bytes.strip_prefix(b"VEL1").unwrap_or(bytes);
         let index_active = bytes.starts_with(b"VSI1");
         let mut bytes = bytes;
         let secondary = if let Some(rest) = bytes.strip_prefix(b"VSI1") {
@@ -406,6 +412,7 @@ impl Core {
         Ok(Self {
             applied: position,
             activated,
+            logical_active,
             index_active,
             namespace_active,
             access_active,

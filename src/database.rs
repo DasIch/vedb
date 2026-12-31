@@ -39,6 +39,7 @@ impl Drop for Database {
 impl Database {
     pub fn open(path: &Path) -> io::Result<Self> {
         let index_requested = cluster::format::index_requested()?;
+        let logical_requested = cluster::format::logical_requested()?;
         let started = std::time::Instant::now();
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let mut journal = Journal::open(path, &store)?;
@@ -58,6 +59,19 @@ impl Database {
             ) {
                 return Err(io::Error::other(
                     "insufficient space to activate secondary index",
+                ));
+            }
+            recovered.persist(command.to_vec())?;
+        }
+        if logical_requested && !recovered.core.logical_active {
+            let command = crate::core::redo::ACTIVATE_LOGICAL;
+            if !recovered.journal.permits(
+                OVERHEAD + command.len() as u64,
+                0,
+                recovered.voter.next_index(),
+            ) {
+                return Err(io::Error::other(
+                    "insufficient space to activate logical capture",
                 ));
             }
             recovered.persist(command.to_vec())?;
@@ -372,6 +386,13 @@ impl<W: Wal> Node<W> {
             if entry.data.as_ref() == crate::core::redo::ACTIVATE_INDEX {
                 eprintln!(
                     "Member {} applied secondary index format at index {}",
+                    self.voter.id(),
+                    entry.index
+                );
+            }
+            if entry.data.as_ref() == crate::core::redo::ACTIVATE_LOGICAL {
+                eprintln!(
+                    "Member {} applied logical capture at index {}",
                     self.voter.id(),
                     entry.index
                 );

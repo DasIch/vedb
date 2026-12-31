@@ -401,3 +401,40 @@ even if the transaction aborts. Use [VEDO readers](adr/024-format-upgrades.md#ve
 for restart, replication and recovery through that point. Keep the
 pre-upgrade base and matching tools for earlier targets. Returning to
 that base discards subsequent commits.
+
+## Logical capture
+
+Capture adds complete row values to WAL, including sensitive values that
+can outlive their heap versions. Apply the same access controls to archives
+and retained bases. Allow for increased journal traffic and replication
+load. A single physical batch can carry up to 48 KiB of logical input.
+Larger batches fail before proposal with SQLSTATE 54000. Split wide
+updates or deletes into smaller statements within the same transaction.
+
+1. Leave `VEDB_ACTIVATE_LOGICAL_READER` unset while upgrading voters and
+   recovery tools. Transfer leadership, test ordinary traffic and restore
+   a retained base on an isolated server. Keep an executable copy of
+   this build for the entire retention window.
+2. Restart voters one at a time with
+   `VEDB_ACTIVATE_LOGICAL_READER=/path/to/retained/vedb`. Each voter
+   checks the copy against its own executable. Downgrade is safe only
+   before starting the final opted-in voter or the first opted-in
+   standalone server. An uncommitted activation may already be durable.
+3. With all three voters caught up and membership stable, drain writers
+   and run `SELECT 1` on the primary. Check every voter log for
+   `applied logical capture at index` and record that index. The setting
+   may be removed after activation. Keep upgraded binaries if interrupted.
+4. Keep the same history and contiguous WAL. With the new reader, verify
+   recovery from the retained base to a commit on each side of activation,
+   then publish and restore a new base. See [the format decision](adr/024-format-upgrades.md#vedp-logical-capture).
+
+### Local capture cost
+
+Run `./scripts/with-resources timing ./scripts/with-sccache cargo test --lib logical_capture_cost -- --ignored --nocapture`
+to compare 1,000 durable autocommit key updates after 50 warmup updates
+on a fresh standalone database per mode. One debug build on macOS 27.0.1
+arm64 measured 4,175,851 WAL bytes and 11.033 ms p99 with capture off,
+then 4,240,853 bytes and 12.668 ms with capture on. The increment was
+65,002 bytes and 1.635 ms p99 in that run. The row had one int4 key and
+five bytes of text. Replication, wider rows and concurrent writers were
+outside this measurement.

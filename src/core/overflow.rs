@@ -516,3 +516,19 @@ fn reference_requires_a_generation_ordinal_and_wide_length() {
         }
     }
 }
+
+pub(super) fn resolve_input(
+    envelope: Option<&Envelope<'_>>,
+    store: &Store,
+    ty: Type,
+    r: Reference,
+    index: u64,
+) -> Result<Scalar, InvalidRedo> {
+    if r.generation != index {
+        return store.resolve(ty, r);
+    }
+    let bytes = envelope
+        .and_then(|e| e.payloads.get(r.ordinal as usize))
+        .ok_or(INVALID)?;
+    scalar(ty, bytes.to_vec())
+}

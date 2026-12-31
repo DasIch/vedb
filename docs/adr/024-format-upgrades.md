@@ -510,3 +510,34 @@ writes a replacement version under the same home. Its visible key
 determines interval membership, so a move inherits the existing writer
 outcome and the [commit model](../../specs/commit/README.md) needs no
 additional action. No checkpoint or archive side file is required.
+
+## VEDP logical capture
+
+This [rolling-compatible switch](../upgrades.md#logical-capture) uses
+field 1021 for reader (1), request (2) and protected (3). The primary
+requires matching member, term and applied prefix acknowledgements
+from all three requesting voters, stable membership and no open writer.
+The append containing the capture barrier and subsequent traffic use
+VEDP. Applying the unique command `[1,30,4]` enables capture. Prefix
+the checkpoint with `VEL1` from then on, before any index section.
+
+Within the existing time and checksum wrapper, before overflow and index
+sections, tag 7 carries a little-endian u16 length and one logical input
+for each row mutation batch. Version 1 starts with a version byte,
+three little-endian u64 values (database, relation root and binding
+version), a byte-length-prefixed catalog descriptor, an operation byte
+(`I`, `U` or `D`) and a one-byte row count. The descriptor identifies the
+historical field names and types. Each affected row carries its full
+before image for updates and deletes and its full after image for
+inserts and updates. Each field uses a little-endian u16 byte count
+(65535 for NULL) followed by PostgreSQL binary data. Capturing FULL
+also preserves old keys when key values change. Recovery checks the
+input against the same physical mutation before applying it.
+
+The [commit model](../../specs/commit/README.md) already represents a
+committed prefix and a separate writer outcome. The barrier changes no SQL
+visibility and the additional data shares the mutation's existing Raft
+entry. A decoder follows the writer's savepoint cuts and emits only at
+commit. Decoding needs the retained authoritative entries starting at
+the barrier. A later checkpoint restores capture mode but cannot replace
+discarded decoder history.

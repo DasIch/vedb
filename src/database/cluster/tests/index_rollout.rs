@@ -2,10 +2,14 @@ use super::*;
 use raft::eraftpb::MessageType;
 
 fn ready() -> (Sim, Message) {
+    requesting(|r| r.index_requested = true)
+}
+
+fn requesting(request: fn(&mut format::Rollout)) -> (Sim, Message) {
     let mut sim = Sim::new();
     assert_eq!(sim.elect(), 0);
     for member in &mut sim.members {
-        member.rollout.index_requested = true;
+        request(&mut member.rollout);
     }
     let mut response = Message {
         from: 2,
@@ -52,7 +56,21 @@ fn secondary_activation_requires_matching_ack_and_wal_reservation() {
 
 #[test]
 fn secondary_activation_discards_legacy_join_during_proposal() {
-    let (mut sim, response) = ready();
+    check_join_during_activation(ready(), b"VEDH", |c| c.index_active);
+}
+
+#[test]
+fn logical_capture_discards_legacy_join_during_proposal() {
+    check_join_during_activation(requesting(|r| r.logical_requested = true), b"VEDP", |c| {
+        c.logical_active
+    });
+}
+
+fn check_join_during_activation(
+    (mut sim, response): (Sim, Message),
+    magic: &[u8; 4],
+    active: fn(&Core) -> bool,
+) {
     assert!(sim.members[0].compatible(&response));
     assert!(sim.members[0].activate().unwrap());
     sim.drive(0);
@@ -61,7 +79,7 @@ fn secondary_activation_discards_legacy_join_during_proposal() {
         .iter()
         .find(|msg| !msg.entries.is_empty())
         .unwrap();
-    assert_eq!(format::magic(append), b"VEDH");
+    assert_eq!(format::magic(append), magic);
     let follower = &mut sim.members[slot(append.to)];
     follower.node.journal.remaining = Some(0);
     follower.receive(append.clone()).unwrap();
@@ -76,22 +94,38 @@ fn secondary_activation_discards_legacy_join_during_proposal() {
     sim.members[0].receive(join.clone()).unwrap();
     assert_eq!(sim.members[0].join, Some(6));
     sim.tick();
-    assert!(sim.members.iter().all(|m| m.node.core.index_active));
+    assert!(sim.members.iter().all(|m| active(&m.node.core)));
     let leader = &mut sim.members[0];
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(join).unwrap();
     assert!(leader.join.is_none());
-    assert_eq!(
-        format::magic(&leader.advertise(Message::default())),
-        b"VEDH"
-    );
+    assert_eq!(format::magic(&leader.advertise(Message::default())), magic);
 }
 
 #[test]
 fn secondary_standalone_reserves_activation_once() {
+    standalone_activation(
+        "VEDB_ACTIVATE_INDEX_READER",
+        crate::core::redo::ACTIVATE_INDEX,
+        "secondary index format",
+        |c| c.index_active,
+    );
+}
+
+#[test]
+fn logical_capture_standalone_reserves_activation_once() {
+    standalone_activation(
+        "VEDB_ACTIVATE_LOGICAL_READER",
+        crate::core::redo::ACTIVATE_LOGICAL,
+        "logical capture",
+        |c| c.logical_active,
+    );
+}
+
+fn standalone_activation(setting: &str, command: &[u8], name: &str, active: fn(&Core) -> bool) {
     use crate::database::Database;
     let tmp = tempfile::tempdir().unwrap();
-    if let Ok(case) = std::env::var("VEDB_TEST_INDEX_BUDGET") {
+    if let Ok(case) = std::env::var("VEDB_TEST_ACTIVATION_BUDGET") {
         let open = || Database::open(tmp.path());
         if case == "short" {
             let error = open().err().unwrap();
@@ -99,14 +133,14 @@ fn secondary_standalone_reserves_activation_once() {
         } else {
             for _ in 0..2 {
                 let db = open().unwrap();
-                assert!(db.node.lock().unwrap().core.index_active);
+                assert!(active(&db.node.lock().unwrap().core));
             }
         }
         return;
     }
     // Measure the initial campaign barrier on a fresh journal.
     let db = Database::open(tmp.path()).unwrap();
-    assert!(!db.node.lock().unwrap().core.index_active);
+    assert!(!active(&db.node.lock().unwrap().core));
     drop(db);
     let used = std::fs::read_dir(tmp.path())
         .unwrap()
@@ -114,7 +148,7 @@ fn secondary_standalone_reserves_activation_once() {
         .filter(|f| f.path().extension().is_some_and(|ext| ext == "wal"))
         .map(|f| f.metadata().unwrap().len())
         .sum::<u64>();
-    let exact = used + OVERHEAD + crate::core::redo::ACTIVATE_INDEX.len() as u64;
+    let exact = used + OVERHEAD + command.len() as u64;
     let exe = std::env::current_exe().unwrap();
     for (case, limit) in [("short", exact - 1), ("exact", exact)] {
         use std::time::{Duration, Instant};
@@ -125,8 +159,8 @@ fn secondary_standalone_reserves_activation_once() {
                 "--exact",
                 std::thread::current().name().unwrap(),
             ])
-            .env("VEDB_TEST_INDEX_BUDGET", case)
-            .env("VEDB_ACTIVATE_INDEX_READER", &exe)
+            .env("VEDB_TEST_ACTIVATION_BUDGET", case)
+            .env(setting, &exe)
             .env("VEDB_WAL_BYTES", limit.to_string())
             .stderr(stderr.reopen().unwrap())
             .stdout(std::process::Stdio::null())
@@ -148,8 +182,7 @@ fn secondary_standalone_reserves_activation_once() {
         let log = std::fs::read_to_string(stderr.path()).unwrap();
         assert!(status.success(), "{case}: {log}");
         assert_eq!(
-            log.matches("applied secondary index format at index 2")
-                .count(),
+            log.matches(&format!("applied {name} at index 2")).count(),
             2 * usize::from(case == "exact"), // initial application and replay
             "{log}"
         );

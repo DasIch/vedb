@@ -225,6 +225,7 @@ impl Command<'_> {
     }
 }
 
+pub(crate) const ACTIVATE_LOGICAL: &[u8] = &[VERSION, 30, 4];
 const INDEXED: u8 = 5;
 pub(crate) const ACTIVATE_INDEX: &[u8] = &[VERSION, 30, 3];
 
@@ -296,6 +297,7 @@ pub(crate) fn stamp(data: Vec<u8>, floor: u64, now: u64, activated: bool) -> Vec
 }
 
 pub(super) struct Envelope<'a> {
+    pub logical: Option<&'a [u8]>,
     pub overflow: Option<super::overflow::Envelope<'a>>,
     pub time: Option<u64>,
     pub leaf: Option<super::secondary::Leaf>,
@@ -309,6 +311,7 @@ pub(super) fn split(data: &[u8]) -> Result<Envelope<'_>, InvalidRedo> {
         }
         return Ok(Envelope {
             time: Some(word(body)),
+            logical: None,
             overflow: None,
             leaf: None,
             inner: &[],
@@ -325,6 +328,7 @@ pub(super) fn split(data: &[u8]) -> Result<Envelope<'_>, InvalidRedo> {
         } else {
             inner
         };
+        let (logical, inner) = super::logical::split(inner)?;
         let (overflow, inner) = super::overflow::split(inner)?;
         let (leaf, inner) = unwrap_index(inner)?;
         if word(time) == 0
@@ -350,15 +354,18 @@ pub(super) fn split(data: &[u8]) -> Result<Envelope<'_>, InvalidRedo> {
         }
         return Ok(Envelope {
             time: Some(word(time)),
+            logical,
             overflow,
             leaf,
             inner,
         });
     }
+    let (logical, data) = super::logical::split(data)?;
     let (overflow, data) = super::overflow::split(data)?;
     let (leaf, inner) = unwrap_index(data)?;
     Ok(Envelope {
         time: None,
+        logical,
         overflow,
         leaf,
         inner,
@@ -377,6 +384,10 @@ pub(super) fn checkpoint_record_size(data: &[u8]) -> usize {
     }
 }
 
+pub(crate) fn logical(data: &[u8]) -> bool {
+    split(data).is_ok_and(|e| e.logical.is_some())
+}
+
 pub(crate) fn overflow(data: &[u8]) -> bool {
     split(data).is_ok_and(|e| e.overflow.is_some())
 }
@@ -387,7 +398,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
 
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
-        [] | ACTIVATE | ACTIVATE_INDEX => Ok(Command::Noop),
+        [] | ACTIVATE | ACTIVATE_INDEX | ACTIVATE_LOGICAL => Ok(Command::Noop),
         [VERSION, MARK, body @ ..] if body.len() == 16 => {
             Ok(Command::Mark(word(body), word(&body[8..])))
         }

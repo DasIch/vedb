@@ -399,3 +399,47 @@ fn partition_pending_child_fences_embedded_writers() {
         }
     }
 }
+
+#[test]
+#[ignore = "local durable commit timing"]
+fn logical_capture_cost() {
+    for active in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute("create table t(k int primary key,v text)")
+            .unwrap();
+        db.execute("insert into t values(1,'hello')").unwrap();
+        if active {
+            db.node
+                .lock()
+                .unwrap()
+                .persist(crate::core::redo::ACTIVATE_LOGICAL.to_vec())
+                .unwrap();
+        }
+        let bytes = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|f| f.path().extension().is_some_and(|s| s == "wal"))
+                .map(|f| f.metadata().unwrap().len())
+                .sum::<u64>()
+        };
+        let sql = "update t set k=k+1";
+        for _ in 0..50 {
+            db.execute(sql).unwrap();
+        }
+        let start = bytes();
+        let mut times = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let at = std::time::Instant::now();
+            db.execute(sql).unwrap();
+            times.push(at.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "logical {active}, WAL {} bytes over 1000 updates, p99 {:?}",
+            bytes() - start,
+            times[989]
+        );
+    }
+}

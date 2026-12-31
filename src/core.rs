@@ -26,6 +26,7 @@ pub(crate) mod redo;
 use redo::Command;
 mod bind;
 mod join;
+mod logical;
 mod plan;
 mod purge;
 mod savepoint;
@@ -110,6 +111,7 @@ pub(crate) struct Core {
     // Latest UTC label, inclusive for a fence and exclusive for SQL coverage.
     pub(crate) last_time: u64,
     pub(crate) activated: bool,
+    pub(crate) logical_active: bool,
     pub(crate) index_active: bool,
     pub(crate) catalog_active: bool,
     pub(crate) schema_active: bool,
@@ -228,6 +230,7 @@ impl Core {
         let redo::Envelope {
             time,
             inner,
+            logical,
             leaf,
             overflow,
         } = redo::split(data)?;
@@ -274,6 +277,20 @@ impl Core {
         let source = leaf.map_or(secondary::Source::Derived, secondary::Source::Redo);
         let active = overflow.is_some();
         let mut heap = self.heap.lock().unwrap();
+        if data == redo::ACTIVATE_LOGICAL && (self.logical_active || !heap.open.is_empty()) {
+            return Err("invalid logical activation");
+        }
+        if self.logical_active {
+            if heap
+                .logical_input(lsn, &command, overflow.as_ref())?
+                .as_deref()
+                != logical
+            {
+                return Err("logical input mismatch");
+            }
+        } else if logical.is_some() {
+            return Err("logical input before activation");
+        }
         let change = heap.check_overflow(lsn, &command, overflow)?;
         // Live commands carry the root writer. Checkpoints already store
         // the append's segment, which may have since been rolled back.
@@ -314,6 +331,7 @@ impl Core {
         self.typed_active |= typed;
         self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
+        self.logical_active |= data == redo::ACTIVATE_LOGICAL;
         self.index_active |= data == redo::ACTIVATE_INDEX;
         self.applied = lsn;
         Ok(true)
@@ -540,7 +558,15 @@ impl Heap {
             .unwrap_or(current.zone);
         let result = sql::parse(&request.sql)
             .and_then(|syntax| self.bind(current, &request, syntax, &mut values, index))
-            .map(|statement| self.plan(core, current, statement, &request, index));
+            .and_then(|statement| {
+                let mut next = self.plan(core, current, statement, &request, index);
+                if core.logical_active
+                    && let Some(data) = next.proposal.take()
+                {
+                    next.proposal = Some(self.capture(data, index)?);
+                }
+                Ok(next)
+            });
         let mut decision = result.unwrap_or_else(|error| {
             let mut session = Session {
                 savepoints: current.savepoints.clone(),
