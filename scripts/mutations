@@ -123,6 +123,18 @@ def replay_input(path, group):
     return rev, names, str(data["seed"]), str(int(data.get("cases") or 100))
 
 
+def plan_shard(count, index, slots):
+    """Aim for eight trials per baseline, retaining full parallelism above 56."""
+    if not 0 <= index < slots:
+        raise ValueError("Invalid mutation matrix position")
+    active = min(slots, (count + 7) // 8)
+    # Job zero already runs the runner fixture. Keep it off the critical
+    # path when the other jobs can cover the whole inventory.
+    if active < slots:
+        index -= 1
+    return f"{index}/{active}" if 0 <= index < active else None
+
+
 def run(args, work, temp):
     started = time.monotonic()
     env = os.environ.copy()
@@ -177,6 +189,14 @@ def run(args, work, temp):
     if args.mode == "replay" and set(wanted) != set(names):
         sys.exit(f"Replay differs from requested set: {sorted(set(wanted) ^ set(names))}")
     total = len(names)
+    if args.plan_shard:
+        position = plan_shard(total, *args.plan_shard)
+        print(f"{total} candidates, assigned shard: {position or 'idle'}", flush=True)
+        with open(env["GITHUB_OUTPUT"], "a") as out:
+            print("shard=" + (position or "idle"), file=out)
+        if position:
+            return 0
+        names = []
     if args.mode == "quick" and names:
         wanted = [n for n in names if n.startswith(args.group)]
         if not wanted:
@@ -200,7 +220,7 @@ def run(args, work, temp):
     if not names:
         print("No mutants to test")
         summary.parent.mkdir(parents=True, exist_ok=True)
-        summary.write_text(json.dumps(dict(merge=revision, base=base, total=0, selected=[],
+        summary.write_text(json.dumps(dict(merge=revision, base=base, total=total, selected=[],
                                            seed=seed, cases=int(cases), exit=0)))
         return 0
     cache = None
@@ -248,10 +268,15 @@ def main():
     parser.add_argument("--all", action="store_true", help="Select all candidates in quick mode")
     parser.add_argument("--refresh", action="store_true", help="Ignore a prior local success")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--plan-shard", nargs=2, type=int, metavar=("INDEX", "SLOTS"),
+                        help="Assign a CI matrix job from the full inventory before cache restore")
     parser.add_argument("--timeout", type=int, default=7200, help="Mutation campaign deadline in seconds")
     parser.add_argument("--broad", action="store_true", help="Use the original test order")
     parser.add_argument("--slot", help="Isolate local build, lock and results under a named slot")
     args = parser.parse_args()
+    if args.plan_shard and (args.mode != "full" or args.list or os.getenv("GITHUB_ACTIONS") != "true"
+                            or not os.getenv("GITHUB_OUTPUT") or os.getenv("VEDB_MUTATION_SHARD")):
+        parser.error("Plan only a complete, unsharded GitHub Actions inventory")
     if args.slot is not None:
         if os.environ.get("CI") or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", args.slot):
             parser.error("Use a local alphanumeric slot name with optional - or _")

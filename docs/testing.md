@@ -188,11 +188,20 @@ before changing profiles or filters.
 On PRs, mutation and coverage checks compare the tested merge with its
 first parent and verify that the second parent is the PR head. A checkout
 mismatch fails the job. Pushes to main keep the overall coverage floor.
-The [mutation workflow](../.github/workflows/mutations.yml) runs eight
-independently reported shards. Each uses the run ID as seed and 100 Hegel
-cases. Survivors, timeouts and baseline failures fail the gate. Unviable
-mutations are reported separately. Empty shards succeed. Nightly runs
-rotate across sequence, snapshot and scan. Manual runs accept a Rust file.
+The [mutation workflow](../.github/workflows/mutations.yml) keeps eight
+required jobs. Each discovers the full inventory before restoring build
+dependencies. Allow one active shard per eight candidates, rounded up to
+a maximum of eight shards. For example, 31 candidates need four baselines.
+When fewer than eight shards are active, job zero runs the runner fixture
+without also taking a shard. Idle jobs report an empty selection. Use the
+logged `VEDB_MUTATION_SHARD` for replay because the job number can differ
+from the assigned shard.
+
+Each active shard runs its own full baseline so cargo-mutants calibrates
+the timeout on that runner. All use the run ID as seed and 100 Hegel cases.
+Survivors, timeouts and baseline failures fail the gate. Unviable mutations
+are reported separately. Nightly runs rotate across sequence, snapshot
+and scan. Manual runs accept a Rust file.
 
 Use [PR diagnostics](pr-checks.md) to watch completed jobs, preserve
 reports, classify faults and compare historical runs. Replay only trusted
