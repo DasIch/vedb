@@ -39,11 +39,50 @@ A successful check means the executables are present. Rebuild the server
 after changing sources. The [pressure workload](testing.md#resource-pressure)
 checks cgroups, I/O accounting and available capacity in the actual container.
 
+## Keep checks running across handoffs
+
+The coordinator can start a check in a detached session from the worker's
+checkout. Keep the ID with the issue. Anyone in that checkout can inspect
+the run and wait for its exit code, even after the original terminal exits.
+
+```sh
+id=$(./scripts/verify start mutations --limit 6)
+./scripts/verify status "$id"
+./scripts/verify wait "$id"
+```
+
+The supervisor records the command, head, input digest, seed, output log
+and result under `target/verification/<id>/`. Status and wait return 8
+while a check is running. Use `wait --timeout 60` to limit the wait.
+An interrupted supervisor reports a failure. A second start for the same
+check reports the active ID. Wait for that ID before retrying. Check the
+command and seed. If `changed` is true the source or HEAD changed during
+the check. Verify the proposed revision separately before publication.
+
+For independent fault experiments in the same checkout use
+`./scripts/verify start --slot replay-a mutations --group src/core/bind.rs`.
+Named slots have separate compilation directories, locks and reports.
+Keep the checkout and its target directory until all checks finish.
+The supervisor is local to this machine and does not survive a reboot.
+
 ## Schedule shared resources
 
 Keep a separate Cargo target per checkout. Lightweight checks and ordinary
 builds can run concurrently. Run latency and throughput measurements without
-competing CPU or disk workloads. Schedule heavy simulations around them.
+competing CPU or disk workloads. Local `scripts/check` and `scripts/mutations` commands share a build
+lock across worktrees. `scripts/benchmark-build` takes the exclusive timing
+lock automatically. Wrap other commands with the corresponding lock.
+
+```sh
+./scripts/with-resources build ./scripts/with-sccache cargo test --locked --lib
+./scripts/with-resources timing ./scripts/benchmark-mutations --run pair
+```
+
+A timing run waits for active builds. New builds wait for the timing run
+to exit. Schedule benchmark runs before long campaigns when possible.
+Leave the internal `VEDB_COMPUTE_SLOT` marker unset. Direct commands outside
+the launchers do not participate. Acquire the compute slot before taking
+a container slot when both are needed.
 
 The archive and pressure launchers acquire the same local advisory lock
 throughout container builds, workload execution and cleanup. To include a

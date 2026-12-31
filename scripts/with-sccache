@@ -8,11 +8,29 @@ if (( $# == 0 )); then
 fi
 
 # An empty Cargo wrapper explicitly disables a configured wrapper.
-if [[ ${CI+x} || ${RUSTC_WRAPPER+x} || ${CARGO_BUILD_RUSTC_WRAPPER+x} ||
+if [[ ${VEDB_NO_SCCACHE:-} == 1 || ${CI+x} || ${RUSTC_WRAPPER+x} || ${CARGO_BUILD_RUSTC_WRAPPER+x} ||
       ${RUSTC_WORKSPACE_WRAPPER+x} || ${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x} ]] ||
     ! command -v sccache >/dev/null; then
     exec "$@"
 fi
+
+# Do not override a wrapper chosen through Cargo configuration.
+has_wrapper() {
+    local config
+    for config in "$1"/config{,.toml}; do
+        if [[ -f $config ]] && grep -Eq '^[[:space:]]*(build[.])?rustc[-_](workspace[-_])?wrapper[[:space:]]*=' "$config"; then
+            return 0
+        fi
+    done
+    return 1
+}
+dir=$PWD
+while true; do
+    if has_wrapper "$dir/.cargo"; then exec "$@"; fi
+    [[ "$dir" == / ]] && break
+    dir=$(dirname "$dir")
+done
+if has_wrapper "${CARGO_HOME:-$HOME/.cargo}"; then exec "$@"; fi
 
 # A separate socket keeps an existing daemon's storage settings out of play.
 root="${HOME:?}/.cache/vedb"

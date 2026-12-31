@@ -130,6 +130,14 @@ pub fn b() -> bool { true }
         self.assertEqual(logs.count("VEDB_FOCUS secondary"), 2)
         self.assertEqual(logs.count("VEDB_BROAD_FALLBACK"), 1)
         self.assertIn("Reused", self.invoke(*check))
+        self.env.pop("CI", None)
+        self.invoke(*check, "--slot", "../escape", ok=False)
+        self.assertNotIn("Reused", self.invoke(*check, "--slot", "independent"))
+        isolated = self.root / "target/mutations/slots/independent"
+        self.assertTrue((isolated / "build").is_dir())
+        self.assertEqual(json.loads((isolated / "quick/report.json").read_text())["caught"],
+                         report["caught"])
+        self.assertEqual(json.loads((out / "report.json").read_text()), report)
         self.assertNotIn("Reused", self.invoke(*check, HEGEL_SEED="91"))
         self.write("tests/startup.rs", "#[test] fn starts() {}\n")
         self.assertIn("MISSED", self.invoke(*check, ok=False, HEGEL_SEED="91"))
@@ -143,6 +151,54 @@ pub fn b() -> bool { true }
         self.assertIn("MISSED", self.invoke(*replay, ok=False))
         self.assertIn("compile_error!", (self.root / file).read_text())
         self.invoke(*replay, "--group", "src/missing", ok=False)
+
+
+def test_staged_adapter_preserves_stress_fallback(tmp_path):
+    """Simulate cargo's exit protocol, including an expensive-test-only failure."""
+    adapter = ROOT / "scripts/mutation-cargo"
+    recovery = tmp_path / "src/database/cluster/tests/batched_recovery.rs"
+    recovery.parent.mkdir(parents=True)
+    recovery.write_text("#[test] fn recycling_smoke() {}")
+    fake = tmp_path / "cargo"
+    fake.write_text("""#!/usr/bin/env python3
+import os, sys
+with open("calls", "a") as out:
+    print(*sys.argv[1:], file=out)
+fault = os.environ.get("FAIL_AT")
+if fault in sys.argv and (fault == "--skip" or "--skip" not in sys.argv):
+    print("test result: FAILED.")
+    sys.exit(101)
+""")
+    fake.chmod(0o755)
+    stress = "database::cluster::tests::batched_recovery::recycled_batches"
+    calls = tmp_path / "calls"
+
+    def run(fail_at="", quick=False, extra=()):
+        calls.write_text("")
+        result = subprocess.run(
+            [adapter, "test", "--lib", *extra], cwd=tmp_path, timeout=10,
+            env=dict(os.environ, VEDB_REAL_CARGO=str(fake), FAIL_AT=fail_at,
+                     VEDB_QUICK_BASELINE=str(int(quick))))
+        assert result.returncode == (101 if fail_at else 0)
+        return calls.read_text().splitlines()
+
+    ordinary = f"test --lib -- --skip {stress}"
+    final = f"test --lib -- {stress}"
+    assert run() == ["test --lib"]
+    assert run(quick=True) == [ordinary]
+    bind = tmp_path / "src/core/bind.rs"
+    bind.parent.mkdir()
+    bind.write_text("/* ~ changed by cargo-mutants ~ */")
+    assert run(extra=["--no-run"]) == ["test --lib --no-run"]
+    focus, = run("primary_point")
+    assert "primary_scan_tail" in focus
+    assert run("--skip") == [focus, ordinary]
+    assert run(stress) == [focus, ordinary, final]
+    assert run() == [focus, ordinary, final]
+    bind.rename(tmp_path / "src/unknown.rs")
+    assert run() == [ordinary, final]
+    recovery.unlink()
+    assert run() == ["test --lib"]
 
 
 if __name__ == "__main__":

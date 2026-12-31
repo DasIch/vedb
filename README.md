@@ -68,6 +68,9 @@ For parallel local builds, see [reuse Rust dependencies across worktrees](docs/w
 
 Run `./scripts/backlog` with an authenticated GitHub CLI to list open blockers,
 relationship warnings and suggested parallel batches. Use `--json` for automation.
-Batches separate declared conflicts and shared interfaces. The
+Batches separate declared conflicts, shared interfaces and overlapping implementation paths.
+Use `--areas file.json` to supply a map such as `{"87":["src/core"],"110":["src/core/bind.rs"]}`.
+The default is `backlog-areas.json` in the common Git directory. Open PRs and
+issues named by repeated `--active N` flags reserve their areas. The
 [parallel-work skill](.agents/skills/parallel-work/SKILL.md) explains how to check
 implementation overlap and landing order.

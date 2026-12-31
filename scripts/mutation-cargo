@@ -5,18 +5,35 @@ from pathlib import Path
 import subprocess
 import sys
 
-# These are libtest substring filters. Unknown modules, baseline runs and
-# survivors always get the original invocation, including the expensive DSTs.
+# Only a failing test can short-circuit the remaining verification.
+STRESS = "database::cluster::tests::batched_recovery::recycled_batches"
+RECOVERY = Path("src/database/cluster/tests/batched_recovery.rs")
 FOCUS = {
     # Verify both handoffs directly before running clients that wait for
     # a reservation or grant to complete.
     "src/locks.rs": ("savepoint_release_wakes_waiter",),
+    "src/locks/graph.rs": ("packed_row", "queue_upgrades", "row_modes", "key_share", "wait_chain"),
+    "src/core/bind.rs": ("primary_point", "primary_scan_tail", "key_share", "collation", "unique"),
+    "src/core/plan.rs": ("primary_point", "join", "savepoint", "group"),
+    "src/core/scan.rs": ("primary_point", "scan", "collation"),
+    "src/core/session.rs": ("savepoint", "snapshot"),
+    "src/core/savepoint.rs": ("savepoint",),
+    "src/core/catalog.rs": ("catalog", "collation", "savepoint"),
+    "src/core/collation.rs": ("collation",),
+    "src/protocol.rs": ("protocol::tests",),
+    "src/extended.rs": ("extended::tests",),
+    "src/sql.rs": ("savepoint_names", "key_share", "collation", "syntax"),
+    "src/sql/query.rs": ("query::", "key_share", "savepoint"),
+    "src/sql/locking.rs": ("key_share", "queue_upgrades", "collation", "lock_action"),
+    "src/sql/typed.rs": ("primary_point", "key_share", "collation", "typed::tests"),
+    "src/sql/typed/collation.rs": ("collation",),
+    "src/sql/typed/parser": ("syntax", "key_share", "collation", "join_diagnostics"),
     "src/core/sequence.rs": ("sequence_replay_validates_ranges_and_checkpoint",),
     "src/sql/result.rs": ("unique_grant_round_trip",),
     "src/core/unique.rs": ("unique",),
     "src/core/secondary": ("secondary",),
-    "src/core/checkpoint.rs": ("checkpoint", "secondary"),
-    "src/core/redo.rs": ("redo", "secondary"),
+    "src/core/checkpoint.rs": ("checkpoint", "secondary", "recycling_smoke"),
+    "src/core/redo.rs": ("redo", "secondary", "recycling_smoke"),
     "src/core/join": ("join",),
     "src/sql/typed/group.rs": ("group",),
     "src/sql/typed/order": ("order", "spill"),
@@ -26,35 +43,54 @@ FOCUS = {
     "src/database/cluster.rs": ("index_rollout",),
     "src/database/heap_file": ("heap_file",),
     "src/database.rs": ("secondary_standalone",),
+    "src/journal": ("journal", "recycling_smoke"),
+    "src/voter": ("voter::", "recycling_smoke"),
     "src/core.rs": ("secondary",),
 }
 MARKER = b"/* ~ changed by cargo-mutants ~ */"
 
 
-def filters():
+def changed_path():
     for path in Path("src").rglob("*.rs"):
         if MARKER in path.read_bytes():
-            return next((tests for prefix, tests in FOCUS.items()
-                         if path.as_posix().startswith(prefix)), ())
-    return ()
+            return path.as_posix()
+    return None
 
 
 def main():
     cargo = os.environ["VEDB_REAL_CARGO"]
     args = [cargo, *sys.argv[1:]]
-    if args[1:2] == ["test"] and "--no-run" not in args:
-        try:
-            tests = filters()
-        except OSError:
-            tests = ()
-        if tests:
-            print("VEDB_FOCUS", *tests, flush=True)
-            result = subprocess.run([*args, "--", *tests], stdout=subprocess.PIPE)
-            sys.stdout.buffer.write(result.stdout)
-            sys.stdout.flush()
-            if result.returncode == 101 and b"test result: FAILED." in result.stdout:
-                return 101
-            print("VEDB_BROAD_FALLBACK", flush=True)
+    if args[1:2] != ["test"] or "--no-run" in args or "--" in args:
+        os.execv(cargo, args)
+    try:
+        path = changed_path()
+        split = RECOVERY.is_file() and "fn recycling_smoke()" in RECOVERY.read_text()
+    except OSError:
+        os.execv(cargo, args)
+    if path is None:
+        # Keep the original CI baseline and all historical replay selections.
+        if split and os.environ.get("VEDB_QUICK_BASELINE") == "1":
+            args.extend(["--", "--skip", STRESS])
+        os.execv(cargo, args)
+
+    tests = next((tests for prefix, tests in FOCUS.items() if path.startswith(prefix)), ())
+    if tests:
+        print("VEDB_FOCUS", *tests, flush=True)
+        result = subprocess.run([*args, "--", *tests], stdout=subprocess.PIPE)
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.flush()
+        if result.returncode == 101 and b"test result: FAILED." in result.stdout:
+            return 101
+        print("VEDB_BROAD_FALLBACK", flush=True)
+    if split:
+        # Run the short simulation with all ordinary tests. A survivor must
+        # still pass the original stress test. Use the same substring for
+        # inclusion and exclusion so these two invocations partition the suite.
+        result = subprocess.run([*args, "--", "--skip", STRESS])
+        if result.returncode:
+            return result.returncode
+        print("VEDB_STRESS_FALLBACK", flush=True)
+        args.extend(["--", STRESS])
     os.execv(cargo, args)
 
 

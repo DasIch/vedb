@@ -75,7 +75,7 @@ def test_bootstrap_is_opt_in_and_worktree_local(monkeypatch, tmp_path):
     doctor.bootstrap({"archive"})
     assert not calls
     doctor.bootstrap({"mutations"})
-    assert calls == [["cargo", "install", "--locked", "--root", "target/tools",
+    assert calls == [["./scripts/with-sccache", "cargo", "install", "--locked", "--root", "target/tools",
                        "--version", doctor.mutant_version(), "cargo-mutants"]]
 
 
@@ -95,3 +95,86 @@ test result: ok. 0 passed
     output = output.replace("10 passed", "0 passed")
     with pytest.raises(SystemExit, match="Missing test results"):
         bench.measure(["test"], tmp_path, {}, tests=True)
+
+
+def test_timing_excludes_builds_but_allows_parallel_builds(tmp_path):
+    env = dict(os.environ, HOME=str(tmp_path))
+    env.pop("VEDB_COMPUTE_SLOT", None)
+    for outer, inner, allowed in [("build", "build", True), ("build", "timing", False),
+                                  ("timing", "build", False), ("timing", "timing", False)]:
+        result = subprocess.run(
+            [LOCK, outer, sys.executable, "-c",
+             "import os,sys; os.environ.pop('VEDB_COMPUTE_SLOT'); os.execv(sys.argv[1], sys.argv[1:])",
+             LOCK, "--timeout", "0", inner, "true"], env=env, timeout=5,
+            capture_output=True, text=True)
+        if allowed:
+            assert result.returncode == 0
+        else:
+            assert result.returncode != 0 and "Timed out waiting" in result.stderr
+
+
+def test_cache_honors_wrapper_precedence(tmp_path):
+    tool = tmp_path / "sccache"
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ("CI", "CARGO_", "RUSTC_", "SCCACHE_", "VEDB_"))}
+    env.update(HOME=str(tmp_path), PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    def wrapper(**extra):
+        return subprocess.check_output(
+            [ROOT / "scripts/with-sccache", "sh", "-c", 'echo "${RUSTC_WRAPPER-unset}"'],
+            env=env | extra, cwd=tmp_path, timeout=5, text=True).strip()
+
+    assert wrapper() == "sccache"
+    assert wrapper(VEDB_NO_SCCACHE="1") == "unset"
+    assert wrapper(CI="true") == "unset"
+    assert wrapper(RUSTC_WRAPPER="") == ""
+    assert wrapper(RUSTC_WRAPPER="custom") == "custom"
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo/config.toml").write_text('[build]\nrustc-wrapper = "custom"\n')
+    assert wrapper() == "unset"
+
+
+def test_detached_checks_keep_logs_across_clients(tmp_path):
+    import json
+    import shutil
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    verify = shutil.copy(ROOT / "scripts/verify", scripts)
+    check = scripts / "check"
+    check.write_text("""#!/bin/sh
+echo "$@"
+for i in $(seq 1 200); do
+    if [ -e target/release-job ]; then exit 17; fi
+    sleep 0.05
+done
+exit 1
+""")
+    check.chmod(0o755)
+    (tmp_path / ".gitignore").write_text("/target/\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def run(*cmd, code=0):
+        proc = subprocess.run(cmd, cwd=tmp_path, env=env, timeout=15, text=True, capture_output=True)
+        assert proc.returncode == code, proc
+        return proc.stdout.strip() if not code else proc.stderr + proc.stdout
+
+    run("git", "init", "-q")
+    run("git", "add", ".")
+    run("git", "-c", "user.email=t@example.org", "-c", "user.name=test",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "test")
+    job = run(verify, "start", "mutations")
+    assert job in run(verify, "start", "mutations", code=1)
+    assert json.loads(run(verify, "status", job, code=8))["state"] == "running"
+    assert json.loads(run(verify, "wait", job, "--timeout", "0", code=8))["state"] == "running"
+    other = run(verify, "start", "--slot", "experiment", "mutations")
+    (tmp_path / "change").write_text("new inputs")
+    (tmp_path / "target/release-job").touch()
+    for ident, expected in [(job, "mutations"), (other, "mutations --slot experiment")]:
+        result = json.loads(run(verify, "wait", ident, code=17))
+        assert result["changed"] and result["state"] == "finished"
+        assert Path(result["log"]).read_text().strip() == expected
+        assert json.loads(run(verify, "status", ident, code=17)) == result
+    assert "slot" in run(verify, "start", "--slot", "../escape", "mutations", code=1)

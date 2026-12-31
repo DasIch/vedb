@@ -1,7 +1,7 @@
 # Reuse Rust dependencies across worktrees
 
-Use this optional launcher when several local checkouts build the same
-locked dependencies. For repeated edits, keep the same worktree and use
+Local `scripts/check`, `scripts/mutations` and doctor bootstrap builds
+use the launcher automatically when sccache is installed. For repeated edits, keep the same worktree and use
 `cargo check --locked` for early feedback. Run [the checks](testing.md)
 before handoff.
 
@@ -13,7 +13,7 @@ For example, with Homebrew run `brew install sccache` and check
 `sccache --version`. To install the tested version with Cargo, run
 `cargo install sccache --version 0.23.0 --locked`.
 
-From each checkout, prefix a single command or start a shell for an agent.
+For direct Cargo commands, prefix each invocation or start a shell for an agent.
 
 ```sh
 ./scripts/with-sccache cargo test --locked --lib --bins --no-run
@@ -30,7 +30,9 @@ The launcher sets `RUSTC_WRAPPER=sccache` for its child processes.
 It runs the command unchanged if sccache is missing or if `CI`,
 `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` or either corresponding
 `CARGO_BUILD_*` wrapper variable is set, even to an empty string.
-If you configure a wrapper in Cargo configuration files, skip the launcher.
+The launcher also recognizes ordinary wrapper assignments in ancestor
+and Cargo home configuration files. For custom configurations set
+`VEDB_NO_SCCACHE=1` to bypass automatic wrapping.
 Environment variables take precedence over those files.
 
 Keep Cargo's default per-checkout `target/`. Never point multiple

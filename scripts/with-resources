@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serialize local container workloads across checkouts of this user's repos."""
+"""Coordinate containers, concurrent builds and exclusive measurements across checkouts."""
 import argparse
 import fcntl
 import os
@@ -12,22 +12,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=int, default=os.environ.get("VEDB_RESOURCE_TIMEOUT", "1800"),
                         help="Maximum wait for a free slot in seconds (default 1800)")
-    parser.add_argument("resource", choices=["container"])
+    parser.add_argument("resource", choices=["container", "build", "timing"])
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.command or args.timeout < 0:
         parser.error("Provide a command and a nonnegative timeout")
-    if os.environ.get("VEDB_RESOURCES") == args.resource:
+    container = args.resource == "container"
+    marker = "VEDB_RESOURCES" if container else "VEDB_COMPUTE_SLOT"
+    held = os.environ.get(marker)
+    if held == "build" and args.resource == "timing":
+        parser.error("Start timing outside a build slot")
+    if held == args.resource or (held == "timing" and args.resource == "build"):
         os.execvp(args.command[0], args.command)
 
     directory = Path.home() / ".cache/vedb/locks"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     deadline = time.monotonic() + args.timeout
-    with (directory / args.resource).open("a+") as lock:
+    mode = fcntl.LOCK_SH if args.resource == "build" else fcntl.LOCK_EX
+    with (directory / ("container" if container else "compute")).open("a+") as lock:
         waiting = False
         while True:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if not waiting:
@@ -39,7 +45,7 @@ def main():
                 time.sleep(min(0.25, remaining))
         # The command keeps the slot until exit, including on interruption.
         os.set_inheritable(lock.fileno(), True)
-        os.environ["VEDB_RESOURCES"] = args.resource
+        os.environ[marker] = args.resource
         os.execvp(args.command[0], args.command)
 
 
