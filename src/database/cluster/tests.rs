@@ -2025,3 +2025,50 @@ fn numeric_capability_is_separate_from_typed_tables() {
         [1]
     );
 }
+
+#[test]
+fn temporary_copy_survives_leader_loss_only_after_commit() {
+    for commit in [false, true] {
+        let mut sim = Sim::new();
+        let leader = sim.elect();
+        let mut owner = Session::default();
+        for sql in [
+            "create table published(k int primary key)",
+            "create temp table staging(k int)",
+            "insert into staging values(7)",
+            "begin",
+            "insert into published select * from staging",
+        ] {
+            sim.sql(leader, &mut owner, sql);
+        }
+        assert_eq!(sim.sql(leader, &mut owner, "select k from published"), [7]);
+        let mut replica = Session::replica();
+        for sql in [
+            "create temp table private(k int)",
+            "insert into published select * from staging",
+        ] {
+            assert_eq!(
+                sim.try_sql((leader + 1) % 3, &mut replica, sql)
+                    .unwrap_err()
+                    .code,
+                "25006"
+            );
+        }
+        if commit {
+            sim.sql(leader, &mut owner, "commit");
+        }
+        sim.crash(leader);
+        let successor = sim.elect();
+        let mut fresh = Session::default();
+        assert_eq!(
+            sim.sql(successor, &mut fresh, "select k from published"),
+            if commit { vec![7] } else { vec![] }
+        );
+        assert_eq!(
+            sim.try_sql(successor, &mut fresh, "select k from staging")
+                .unwrap_err()
+                .code,
+            "42P01"
+        );
+    }
+}

@@ -788,7 +788,7 @@ impl Bound {
 
 const MAX_OUTPUT: usize = 32;
 
-fn bytes(key: &Scalar) -> usize {
+pub(crate) fn bytes(key: &Scalar) -> usize {
     match key {
         Scalar::Numeric(n) => n.text().len(),
         Scalar::Text(s) => s.len(),

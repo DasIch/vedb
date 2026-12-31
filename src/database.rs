@@ -117,10 +117,10 @@ impl Database {
     }
 
     pub fn execute(&mut self, query: impl Into<Query>) -> Result<ResultSet, Diagnostic> {
-        self.node
-            .lock()
-            .unwrap()
-            .execute(&mut self.default_session, query)
+        let mut node = self.node.lock().unwrap();
+        execute_direct(&mut self.default_session, query.into(), |session, query| {
+            node.execute(session, query)
+        })
     }
 
     pub fn execute_in(
@@ -128,8 +128,46 @@ impl Database {
         session: &mut Session,
         query: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
-        self.node.lock().unwrap().execute(session, query)
+        let mut node = self.node.lock().unwrap();
+        execute_direct(session, query.into(), |session, query| {
+            node.execute(session, query)
+        })
     }
+}
+
+// Listener copies use the lock manager's batch loop. Embedded callers
+// submit the same provisional inserts directly and own the final outcome.
+fn direct_copy(query: &Query) -> bool {
+    !query.probe
+        && query.update_count.is_none()
+        && !matches!(query.phase, crate::sql::Phase::Describe)
+        && crate::sql::parse(&query.sql)
+            .is_ok_and(|s| matches!(s.statement, crate::sql::Statement::CopyFromTemp(..)))
+}
+
+fn execute_direct(
+    session: &mut Session,
+    mut query: Query,
+    mut step: impl FnMut(&mut Session, Query) -> Result<ResultSet, Diagnostic>,
+) -> Result<ResultSet, Diagnostic> {
+    if !direct_copy(&query) {
+        return step(session, query);
+    }
+    let idle = session.status() == b'I';
+    query.update_count = Some(0);
+    let result = loop {
+        match step(session, query.clone()) {
+            Ok(rows) if rows.copy_more => query = query.update_batch(rows),
+            result => break result,
+        }
+    };
+    if idle && session.status() != b'I' {
+        step(
+            session,
+            Query::from(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }),
+        )?;
+    }
+    result
 }
 
 fn stopped() -> Diagnostic {
@@ -556,5 +594,45 @@ fn sequence_ddl_cache_recovery_and_identity_defaults() {
     assert_eq!(
         db.execute("select id from t").unwrap().collect_rows(),
         [40, 2, 3]
+    );
+}
+
+#[test]
+fn temporary_embedded_copy_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut session = Session::default();
+    for sql in [
+        "create table published(k int primary key)",
+        "create temp table staging(k int)",
+        "insert into staging values(1)",
+        "insert into staging values(3)",
+    ] {
+        db.execute_in(&mut session, sql).unwrap();
+    }
+    let copy = "insert into published select * from staging";
+    assert_eq!(db.execute_in(&mut session, copy).unwrap().tag, "INSERT 0 2");
+    assert_eq!(session.status(), b'I');
+    assert_eq!(
+        db.execute_in(&mut session, copy).err().unwrap().code,
+        "23505"
+    );
+    assert_eq!(session.status(), b'I');
+    drop(db);
+    let mut db = Database::open(dir.path()).unwrap();
+    let scan = "select k from staging";
+    assert_eq!(
+        db.execute_in(&mut session, scan).err().unwrap().code,
+        "08003"
+    );
+    assert_eq!(
+        db.execute_in(&mut session, scan).err().unwrap().code,
+        "42P01"
+    );
+    assert_eq!(
+        db.execute("select k from published order by k")
+            .unwrap()
+            .collect_rows(),
+        [1, 3]
     );
 }

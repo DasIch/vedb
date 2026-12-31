@@ -721,13 +721,15 @@ impl Cluster {
         session: &mut Session,
         sql: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
-        let gate = self.gate.clone().blocking_lock_owned();
-        let decision = self
-            .submit(gate, session, sql, None)?
-            .blocking_recv()
-            .map_err(|_| fenced())??;
-        *session = decision.session;
-        decision.reply
+        execute_direct(session, sql.into(), |session, sql| {
+            let gate = self.gate.clone().blocking_lock_owned();
+            let decision = self
+                .submit(gate, session, sql, None)?
+                .blocking_recv()
+                .map_err(|_| fenced())??;
+            *session = decision.session;
+            decision.reply
+        })
     }
 
     pub async fn execute_async(
@@ -743,6 +745,39 @@ impl Cluster {
         &self,
         session: &mut Session,
         sql: impl Into<Query>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ResultSet, Diagnostic> {
+        let mut query = sql.into();
+        if !direct_copy(&query) {
+            return self.step_query(session, query, cancel).await;
+        }
+        let idle = session.status() == b'I';
+        query.update_count = Some(0);
+        let result = loop {
+            match self
+                .step_query(session, query.clone(), cancel.clone())
+                .await
+            {
+                Ok(rows) if rows.copy_more => query = query.update_batch(rows),
+                result => break result,
+            }
+        };
+        if idle && session.status() != b'I' {
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            self.step_query(
+                session,
+                Query::from(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }),
+                rx,
+            )
+            .await?;
+        }
+        result
+    }
+
+    async fn step_query(
+        &self,
+        session: &mut Session,
+        sql: Query,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ResultSet, Diagnostic> {
         let gate = tokio::select! {

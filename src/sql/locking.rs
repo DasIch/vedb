@@ -118,7 +118,7 @@ impl Query {
                 ));
             }
             Scan(Some(t), _) => (t, Mode::AccessShare, false),
-            Update(t, ..) => {
+            Update(t, ..) | CopyFromTemp(t, ..) => {
                 return Some(Action::Update(
                     key(t),
                     Self {

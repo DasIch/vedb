@@ -1,5 +1,7 @@
 use super::*;
 pub(super) enum Bound {
+    Local(Box<temp::Change>),
+    Copy(Box<Bound>, usize),
     Keys(Vec<(usize, i64)>),
     Probe(sql::Mode, Vec<update::Home>),
     Reserve(Relation, i64, i64),
@@ -48,7 +50,7 @@ pub(super) enum Bound {
 }
 
 impl Heap {
-    fn schema_lookup<'a>(&'a self, session: &'a Session) -> impl Fn(&str) -> bool + 'a {
+    pub(super) fn schema_lookup<'a>(&'a self, session: &'a Session) -> impl Fn(&str) -> bool + 'a {
         move |name| {
             matches!(name, "public" | "information_schema")
                 || self
@@ -140,6 +142,8 @@ impl Heap {
             | Statement::Collation(..)
             | Statement::Alter(..)
             | Statement::Rename(..)
+            | Statement::Temporary(..)
+            | Statement::CopyFromTemp(..)
             | Statement::Create(..)
             | Statement::Sequence(_, true)
             | Statement::Update(..)
@@ -147,6 +151,52 @@ impl Heap {
                 if session.replica =>
             {
                 return Err(error("25006", "cannot write in a read-only transaction"));
+            }
+            Statement::CopyFromTemp(target, cols, source) => {
+                let table = session.temp.source(&query[source])?;
+                if session.temp.has(&query[target.clone()]) {
+                    return Err(error("0A000", "expected permanent copy destination"));
+                }
+                let len = table.rows.len();
+                let offset = request.update_count.unwrap_or(0);
+                let exprs = table
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let value = table
+                            .rows
+                            .get(offset)
+                            .map_or(sql::Scalar::Null, |row| row[i].clone());
+                        sql::typed::Expr::Literal(value, Some(f.ty))
+                    })
+                    .collect();
+                let stmt = sql::Syntax {
+                    span: syntax.span,
+                    statement: Statement::Insert(target, cols, exprs),
+                };
+                if request.probe || len == 0 || matches!(request.phase, sql::Phase::Describe) {
+                    let mut check = request.clone();
+                    check.phase = sql::Phase::Describe;
+                    self.bind(session, &check, stmt, values_state, index)?;
+                    if request.probe {
+                        return Ok(Bound::Probe(sql::Mode::RowExclusive, vec![]));
+                    }
+                    if matches!(request.phase, sql::Phase::Describe) {
+                        return Ok(Bound::Empty);
+                    }
+                    return Ok(Bound::Copy(Box::new(Bound::Empty), 0));
+                }
+                let inner = self.bind(session, request, stmt, values_state, index)?;
+                if matches!(inner, Bound::Insert(..)) {
+                    Bound::Copy(Box::new(inner), len)
+                } else {
+                    inner
+                }
+            }
+            stmt @ Statement::Temporary(..) => return self.local(session, request, stmt),
+            stmt if session.temp.handles(query, &stmt) => {
+                return self.local(session, request, stmt);
             }
             Statement::Alter(t, op) => return self.alter(session, request, &query[t], op, index),
             Statement::Collation(t, edit) => {

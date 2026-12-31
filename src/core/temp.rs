@@ -1,0 +1,280 @@
+//! Private tables have no page files, catalog records or redo. The proposed
+//! session holds the next image until the permanent decision is accepted.
+//! Savepoints retain the same immutable images as the statement planner.
+use super::*;
+use sql::{Constraint, OnCommit, Row, Scalar, typed::BindContext};
+
+type Tables = Arc<BTreeMap<String, Arc<Table>>>;
+
+#[derive(Default, Clone)]
+pub(super) struct Storage {
+    heap: std::sync::Weak<Mutex<Heap>>,
+    epoch: Option<(u64, u64)>,
+    committed: Tables,
+    current: Tables,
+    generation: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Table {
+    pub fields: Vec<sql::Field>,
+    pub rows: Vec<Row>,
+    constraint: Option<Constraint>,
+    action: OnCommit,
+    generation: usize,
+}
+
+fn error(code: &'static str, message: &'static str) -> Diagnostic {
+    Diagnostic {
+        code,
+        message,
+        position: 1,
+    }
+}
+
+fn name(raw: &str) -> Option<String> {
+    let (schema, table) = sql::relation_parts(raw);
+    schema
+        .is_none_or(|s| s.eq_ignore_ascii_case("pg_temp"))
+        .then(|| table.to_ascii_lowercase())
+}
+
+impl Storage {
+    pub(super) fn rewind(&mut self, snapshot: &Self) {
+        // Keep relation generations unique across rollback and re-creation.
+        self.current = snapshot.current.clone();
+    }
+
+    pub(super) fn expired(&self, core: &Core, epoch: Option<(u64, u64)>) -> bool {
+        self.generation != 0
+            && (!self.heap.ptr_eq(&Arc::downgrade(&core.heap)) || self.epoch != epoch)
+    }
+
+    pub(super) fn source(&self, raw: &str) -> Result<&Table, Diagnostic> {
+        name(raw)
+            .and_then(|n| self.current.get(&n))
+            .map(AsRef::as_ref)
+            .ok_or_else(|| error("42P01", "unknown temporary table"))
+    }
+
+    pub(super) fn has(&self, raw: &str) -> bool {
+        !self.current.is_empty() && self.source(raw).is_ok()
+    }
+
+    pub(super) fn handles(&self, query: &str, stmt: &Statement) -> bool {
+        match stmt {
+            Statement::Scan(Some(t), _)
+            | Statement::Insert(t, ..)
+            | Statement::Drop(t)
+            | Statement::Update(t, _)
+            | Statement::Rename(t, _)
+            | Statement::Lock(t, ..)
+            | Statement::Alter(t, _)
+            | Statement::Collation(t, _) => self.has(&query[t.clone()]),
+            Statement::Access(access) => self.has(&query[access.table.clone()]),
+            Statement::Join(join) => join.tables.iter().any(|t| self.has(&query[t.clone()])),
+            _ => false,
+        }
+    }
+
+    pub(super) fn finish(&mut self, commit: bool) {
+        if commit {
+            if self
+                .current
+                .values()
+                .any(|t| t.action != OnCommit::Preserve)
+            {
+                Arc::make_mut(&mut self.current).retain(|_, t| match t.action {
+                    OnCommit::Drop => false,
+                    OnCommit::Delete => {
+                        if !t.rows.is_empty() {
+                            Arc::make_mut(t).rows.clear();
+                        }
+                        true
+                    }
+                    OnCommit::Preserve => true,
+                });
+            }
+            self.committed = self.current.clone();
+        } else {
+            self.current = self.committed.clone();
+        }
+    }
+}
+
+impl Session {
+    /// The listener must never acquire shared relation or row locks for a
+    /// private name, even when it shadows a permanent relation.
+    pub fn private_statement(&self, request: &sql::Query) -> bool {
+        !self.temp.current.is_empty()
+            && sql::parse(request.text())
+                .is_ok_and(|s| self.temp.handles(request.text(), &s.statement))
+    }
+}
+
+fn charge(bytes: &mut usize, row: &[Scalar]) -> Result<(), Diagnostic> {
+    *bytes += std::mem::size_of_val(row) + row.iter().map(sql::typed::bytes).sum::<usize>();
+    if *bytes > 256 * 1024 {
+        return Err(error("54000", "temporary table budget exceeded"));
+    }
+    Ok(())
+}
+
+impl Table {
+    fn validate(&self) -> Result<(), Diagnostic> {
+        if self.rows.len() > 4096 {
+            return Err(error("54000", "too many temporary rows"));
+        }
+        let mut bytes = 0;
+        let mut keys = BTreeSet::new();
+        for row in &self.rows {
+            charge(&mut bytes, row)?;
+            if let Some(kind) = self.constraint {
+                let key = &row[secondary::column(&self.fields).unwrap()];
+                if *key == Scalar::Null {
+                    if kind == Constraint::Primary {
+                        return Err(error("23502", "null primary key"));
+                    }
+                } else if !keys.insert(key) {
+                    return Err(error("23505", "duplicate key"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Change {
+    result: ResultSet,
+    edit: Option<(String, Option<Table>)>,
+}
+
+impl Change {
+    pub(super) fn apply(
+        self,
+        core: &Core,
+        session: &mut Session,
+        request: &sql::Query,
+    ) -> ResultSet {
+        if !matches!(request.phase, sql::Phase::Describe)
+            && let Some((key, value)) = self.edit
+        {
+            let storage = &mut session.temp;
+            storage.heap = Arc::downgrade(&core.heap);
+            storage.epoch = session.admission;
+            let tables = Arc::make_mut(&mut storage.current);
+            if let Some(table) = value {
+                storage.generation = storage.generation.max(table.generation);
+                tables.insert(key, Arc::new(table));
+            } else {
+                tables.remove(&key);
+            }
+            if matches!(session.state, State::Idle) {
+                storage.finish(true);
+            }
+        }
+        self.result
+    }
+}
+
+impl Heap {
+    pub(super) fn local(
+        &self,
+        session: &Session,
+        request: &sql::Query,
+        stmt: Statement,
+    ) -> Result<Bound, Diagnostic> {
+        let sql = request.text();
+        let storage = &session.temp;
+        let schema = self.schema_lookup(session);
+        let context = BindContext::new(request, &schema);
+        let describe = matches!(request.phase, sql::Phase::Describe);
+        let mut result = ResultSet::empty();
+        let set = |t: sql::Span, table: Table| {
+            let key = name(&sql[t])
+                .ok_or_else(|| error("42P16", "temporary table requires a private schema"))?;
+            if !describe {
+                table.validate()?;
+            }
+            Ok::<_, Diagnostic>(Some((key, Some(table))))
+        };
+        let edit = match stmt {
+            Statement::Temporary(t, fields, constraint, action) => {
+                if storage.has(&sql[t.clone()]) {
+                    return Err(error("42P07", "table already exists"));
+                }
+                if storage.current.len() >= 16 {
+                    return Err(error("54000", "too many temporary tables"));
+                }
+                unique::descriptor(&fields, None, constraint)?;
+                result.tag = "CREATE TABLE".into();
+                set(
+                    t,
+                    Table {
+                        fields,
+                        constraint,
+                        action,
+                        rows: vec![],
+                        generation: storage.generation + 1,
+                    },
+                )?
+            }
+            Statement::Drop(t) => {
+                result.tag = "DROP TABLE".into();
+                Some((name(&sql[t]).unwrap(), None))
+            }
+            Statement::Insert(t, cols, values) => {
+                let mut table = storage.source(&sql[t.clone()])?.clone();
+                let (row, _) = sql::typed::insert(context, &table.fields, cols, values, &[], None)?;
+                table.rows.push(row);
+                result.tag = "INSERT 0 1".into();
+                set(t, table)?
+            }
+            Statement::Update(t, update) => {
+                let mut table = storage.source(&sql[t.clone()])?.clone();
+                let delete = update.delete;
+                let (mut plan, _) = update.bind(context, &table.fields, None, None)?;
+                let mut affected = 0;
+                let mut bytes = 0;
+                if !describe {
+                    for row in std::mem::take(&mut table.rows) {
+                        if !plan.matches(&row)? {
+                            table.rows.push(row);
+                            continue;
+                        }
+                        affected += 1;
+                        if !delete {
+                            let replacement = plan.project(&row)?.unwrap();
+                            charge(&mut bytes, &replacement)?;
+                            table.rows.push(replacement);
+                        }
+                    }
+                }
+                let verb = if delete { "DELETE" } else { "UPDATE" };
+                result.tag = format!("{verb} {affected}");
+                set(t, table)?
+            }
+            Statement::Scan(Some(t), select) => {
+                let table = storage.source(&sql[t.clone()])?;
+                let prefix = sql::relation_parts(&sql[t]).1;
+                let mut fields = table.fields.clone();
+                for f in &mut fields {
+                    f.name = format!("{prefix}.{}", f.name);
+                }
+                let plan = select.bind(context, &fields)?;
+                result
+                    .relations
+                    .push(Relation(session.database, usize::MAX - table.generation));
+                result.fields = plan.output.clone();
+                if !describe {
+                    result.tag = "SELECT".into();
+                    result.set_order(&plan, &[]);
+                    result.rows = Rows::View(None, Box::new(plan), table.rows.clone().into_iter());
+                }
+                None
+            }
+            _ => return Err(error("0A000", "unsupported temporary table operation")),
+        };
+        Ok(Bound::Local(Box::new(Change { result, edit })))
+    }
+}

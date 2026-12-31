@@ -87,6 +87,7 @@ impl Heap {
 pub(super) struct Savepoint {
     pub name: String,
     marker: u64,
+    temp: temp::Storage,
     path: Option<Arc<str>>,
     zone: Option<chrono_tz::Tz>,
     local_zone: Option<chrono_tz::Tz>,
@@ -110,6 +111,7 @@ impl Session {
                 stack.push(Savepoint {
                     name,
                     marker: index,
+                    temp: self.temp.clone(),
                     path: self.pending_path.clone(),
                     zone: self.pending_zone,
                     local_zone: self.local_zone,
@@ -126,6 +128,7 @@ impl Session {
                 stack.truncate(stack.iter().rposition(|s| s.name == name).unwrap() + 1);
                 let saved = stack.last_mut().unwrap();
                 self.state = State::Active(self.state.writer());
+                self.temp.rewind(&saved.temp);
                 self.pending_path = saved.path.clone();
                 self.pending_zone = saved.zone;
                 self.local_zone = saved.local_zone;

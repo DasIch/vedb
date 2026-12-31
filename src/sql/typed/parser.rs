@@ -790,6 +790,9 @@ pub(crate) fn parse(
             )
         }
         "create" => {
+            if !p.take("temp") {
+                p.take("temporary");
+            }
             p.require("table")?;
             let t = p.relation()?;
             p.require("(")?;
@@ -892,26 +895,65 @@ pub(crate) fn parse(
             } else {
                 vec![]
             };
-            let values = if p.take("default") {
-                p.require("values")?;
-                vec![]
+            if p.take("select") {
+                p.require("*")?;
+                p.require("from")?;
+                Statement::CopyFromTemp(t, cols, p.relation()?)
             } else {
-                p.require("values")?;
-                p.require("(")?;
-                let values = p.list(|p| {
-                    if p.take("default") {
-                        Ok(Expr::Default)
-                    } else {
-                        p.expr(0, 0)
-                    }
-                })?;
-                p.require(")")?;
-                values
-            };
-            Statement::Insert(t, cols, values)
+                let values = if p.take("default") {
+                    p.require("values")?;
+                    vec![]
+                } else {
+                    p.require("values")?;
+                    p.require("(")?;
+                    let values = p.list(|p| {
+                        if p.take("default") {
+                            Ok(Expr::Default)
+                        } else {
+                            p.expr(0, 0)
+                        }
+                    })?;
+                    p.require(")")?;
+                    values
+                };
+                Statement::Insert(t, cols, values)
+            }
         }
         "select" if let Some(stmt) = p.metadata()? => stmt,
         _ => p.select()?,
+    };
+    let stmt = if matches!(words, ["create", "temp" | "temporary", ..]) {
+        let Statement::Create(t, fields, seq, constraint) = stmt else {
+            return Err(error("0A000", "expected a plain temporary table"));
+        };
+        if seq.is_some() || constraint == Some(Constraint::Ascii) {
+            return Err(error(
+                "0A000",
+                "temporary identity and collated keys unsupported",
+            ));
+        }
+        let action = if p.take("on") {
+            p.require("commit")?;
+            if p.take("drop") {
+                OnCommit::Drop
+            } else {
+                let delete = p.take("delete");
+                if !delete {
+                    p.require("preserve")?;
+                }
+                p.require("rows")?;
+                if delete {
+                    OnCommit::Delete
+                } else {
+                    OnCommit::Preserve
+                }
+            }
+        } else {
+            OnCommit::Preserve
+        };
+        Statement::Temporary(t, fields, constraint, action)
+    } else {
+        stmt
     };
     if !p.peek().is_empty() {
         return Err(diagnostic(

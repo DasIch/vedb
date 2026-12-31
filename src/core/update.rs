@@ -38,7 +38,8 @@ impl Decision {
         index: u64,
     ) -> Option<sql::Query> {
         let rows = self.reply.as_ref().ok()?;
-        if !rows.has_update_candidates() || self.session.state.writer()? == index {
+        if rows.copy_more || !rows.has_update_candidates() || self.session.state.writer()? == index
+        {
             return None;
         }
         query.candidates = Some(rows.candidates.clone());

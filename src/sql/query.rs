@@ -128,10 +128,11 @@ impl Query {
             Statement::Scalar(_) | Statement::Setting(..) => (Kind::Read, None),
             Statement::Empty => (Kind::Empty, None),
             Statement::Update(..) => (Kind::Update, None),
-            Statement::Insert(..) => (Kind::Insert, None),
+            Statement::Insert(..) | Statement::CopyFromTemp(..) => (Kind::Insert, None),
             Statement::Database(..) | Statement::Collation(..) => (Kind::AutocommitDdl, None),
             Statement::Schema(_)
             | Statement::Access(..)
+            | Statement::Temporary(..)
             | Statement::Create(..)
             | Statement::Alter(..)
             | Statement::Rename(..)
@@ -201,6 +202,7 @@ impl Query {
             matches!(
                 s.statement,
                 Statement::Insert(..)
+                    | Statement::CopyFromTemp(..)
                     | Statement::Join(_)
                     | Statement::Update(..)
                     | Statement::Scan(Some(_), _)

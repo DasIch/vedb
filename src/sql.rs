@@ -130,7 +130,17 @@ pub(crate) enum Alter {
     Type(String, Type),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OnCommit {
+    #[default]
+    Preserve,
+    Delete,
+    Drop,
+}
+
 pub(crate) enum Statement {
+    Temporary(Span, Vec<Field>, Option<Constraint>, OnCommit),
+    CopyFromTemp(Span, Vec<Span>, Span),
     Alter(Span, Alter),
     Savepoint(Savepoint),
     Metadata(Box<typed::Metadata>),
@@ -325,7 +335,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["explain", "analyze", "select", ..]
         | ["update", ..]
         | ["delete", ..]
-        | ["create", "table" | "sequence", ..]
+        | ["create", "table" | "sequence" | "temp" | "temporary", ..]
         | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
         [
             "alter",

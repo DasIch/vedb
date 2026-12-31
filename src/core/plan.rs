@@ -8,6 +8,26 @@ impl Heap {
         request: &sql::Query,
         index: u64,
     ) -> Decision {
+        match statement {
+            Bound::Local(change) => {
+                let mut next = self.plan(core, current, Bound::Empty, request, index);
+                if next.reply.is_ok() {
+                    next.reply = Ok(change.apply(core, &mut next.session, request));
+                }
+                return next;
+            }
+            Bound::Copy(inner, len) => {
+                let mut next = self.plan(core, current, *inner, request, index);
+                if let Ok(rows) = &mut next.reply {
+                    let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
+                    rows.update_count = done;
+                    rows.copy_more = done < len;
+                    rows.tag = format!("INSERT 0 {done}");
+                }
+                return next;
+            }
+            _ => {}
+        }
         let database = current.database;
         let mut session = current.state;
         let last_commit = match statement {
@@ -46,6 +66,7 @@ impl Heap {
                         values: current.values.clone(),
                         search_path: current.search_path.clone(),
                         pending_path: current.pending_path.clone(),
+                        temp: current.temp.clone(),
                         ..*current
                     },
                     reply: Err(Diagnostic {
@@ -69,6 +90,7 @@ impl Heap {
                 pending_path: current.pending_path.clone(),
 
                 values: current.values.clone(),
+                temp: current.temp.clone(),
                 ..*current
             },
             reply: Ok(result),
@@ -157,6 +179,7 @@ impl Heap {
         }
         let failed = matches!(session, State::Failed(_));
         let (id, mut page, key, staged) = match statement {
+            Bound::Local(_) | Bound::Copy(..) => unreachable!(),
             Bound::Savepoint(action) => {
                 result.tag = match &action {
                     sql::Savepoint::Create(_) => "SAVEPOINT",
@@ -200,6 +223,7 @@ impl Heap {
                 {
                     end.session.search_path = Some(path);
                 }
+                end.session.temp.finish(commit);
                 end.session.rewound = false;
                 end.session.savepoints = Default::default();
                 end.session.snapshot = None;
@@ -321,7 +345,7 @@ impl Heap {
             }
             Bound::View(view, plan) => {
                 result.tag = "SELECT".into();
-                result.rows = Rows::View(view, Box::new(plan), Vec::new().into_iter());
+                result.rows = Rows::View(Some(view), Box::new(plan), Vec::new().into_iter());
                 return success(session, result, None);
             }
             Bound::Single(plan) => {
@@ -511,6 +535,9 @@ impl Heap {
                 );
             }
             Bound::Insert(mut id, last, value, staged) => {
+                if request.update_count.is_some() && matches!(session, State::Idle) {
+                    session = State::Active(None);
+                }
                 let mut page = *last;
                 let key = value.key;
                 if !core.purge_paused

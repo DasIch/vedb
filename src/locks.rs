@@ -246,7 +246,7 @@ impl Locks {
         let mut inspect = None;
         let mut update = None;
         let mut rewrite = false;
-        if state.status() != b'E' {
+        if state.status() != b'E' && !state.private_statement(&query) {
             let relation = |name| Key::relation(scope, state.lock_relation(name));
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
                 Some(Action::Join(tables)) => tables
