@@ -185,8 +185,12 @@ impl Query {
         }
     }
     pub fn retains_snapshot(&self) -> bool {
-        parse(&self.sql)
-            .is_ok_and(|s| matches!(s.statement, Statement::Metadata(..) | Statement::View(..)))
+        // A locking portal also retains up to 4096 frozen home handles.
+        parse(&self.sql).is_ok_and(|s| match s.statement {
+            Statement::Metadata(..) | Statement::View(..) => true,
+            Statement::Scan(_, select) => select.key_share,
+            _ => false,
+        })
     }
     pub fn references_relation(&self) -> bool {
         parse(&self.sql).is_ok_and(|s| {
@@ -276,4 +280,10 @@ impl Query {
             _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
         }
     }
+}
+
+#[test]
+fn only_locking_table_scans_retain_a_home_snapshot() {
+    assert!(!Query::from("select * from t").retains_snapshot());
+    assert!(Query::from("select * from t for key share").retains_snapshot());
 }

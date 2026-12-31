@@ -25,6 +25,8 @@ classDiagram
     Catalog --> Relation : binds names to
     Relation --> Home : contains
     Relation --> SecondaryIndex : supports integer lookups through
+    Transaction --> RowLock : holds
+    RowLock --> Home : protects
     Relation --> "0..1" UniqueConstraint : declares
     UniqueConstraint --> SecondaryIndex : checks integer candidates through
     UniqueConstraint --> CollatedIndex : checks text candidates through
@@ -92,6 +94,7 @@ and [snapshot pins](../src/core/snapshot.rs).
 | Collation | Versioned comparison rules that define text equality and ordering. The catalog selects the active version for a collated field. |
 | Collated index | A bounded lookup from text comparison keys to visible homes. It can serve ranges and enforce uniqueness when its validated version matches the active collation. |
 | Unique constraint | A rule that allows at most one live row per non-NULL value on the first integer field or a single collated text field. A primary key also forbids NULL. |
+| Row lock | A transaction grant on one stable home. KEY SHARE allows concurrent readers and non-key updates. An update to the constrained key or a deletion requires an exclusive grant. |
 | Key lock | An exclusive grant on one constrained integer value or on all keys of a collated index. It protects old and replacement keys while a writer can still commit. |
 | Index leaf | A sorted page of up to 64 integer keys and slot numbers. A checkpoint leaf identifies home slots directly. A redo leaf identifies inserted or updated rows in the accompanying image, which supplies the home mapping. |
 | Row version | A row's values at one point in its history. A deletion marker tells readers when the row disappears. |

@@ -226,6 +226,7 @@ impl Logical {
                 writer,
                 page: 0,
                 slot: 0,
+                locked: None,
                 candidates: None,
             })
             .collect();

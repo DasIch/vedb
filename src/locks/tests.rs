@@ -630,6 +630,9 @@ async fn batched_update_returns_one_tag_and_one_outcome() {
     for extended in [false, true] {
         let mut writer = Client::connect(addr, extended).await;
         let mut observer = Client::connect(addr, false).await;
+        // A false conflict on an adjacent slot must fail this test before
+        // the writer can roll back and release its row grants.
+        assert_eq!(observer.query("set lock_timeout='1s'").await, "SET");
         assert_eq!(writer.query("begin").await, "BEGIN");
         assert_eq!(
             writer.query("update t set v=42 where v>=0").await,
@@ -822,6 +825,81 @@ async fn unique_key_waits_follow_transaction_outcome() {
 }
 
 #[test]
+fn row_modes_preserve_the_strongest_grant_and_queue_conflicts() {
+    use Mode::{Exclusive as delete, RowShare as share, ShareUpdateExclusive as update};
+    use Outcome::*;
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let row = Key::row(scope, 0, 2047);
+    let [a, b, c] = [Owner(1), Owner(2), Owner(3)];
+    for (held, requested, outcome) in [
+        (share, share, Granted),
+        (share, update, Granted),
+        (share, delete, Waiting),
+        (update, share, Granted),
+        (update, update, Waiting),
+        (update, delete, Waiting),
+        (delete, share, Waiting),
+        (delete, update, Waiting),
+        (delete, delete, Waiting),
+    ] {
+        let mut graph = Graph::default();
+        assert_eq!(graph.acquire(a, &row, held), Granted);
+        assert_eq!(graph.acquire(a, &row, share), Granted);
+        assert_eq!(graph.acquire(b, &row, requested), outcome);
+    }
+    let mut graph = Graph::default();
+    assert_eq!(graph.acquire(a, &row, share), Granted);
+    assert_eq!(graph.acquire(b, &row, delete), Waiting);
+    assert_eq!(graph.acquire(c, &row, share), Waiting);
+    assert_eq!(graph.acquire(a, &row, update), Granted);
+    assert_eq!(graph.acquire(a, &row, delete), Granted);
+    // A later non-key write must not downgrade an exclusive grant.
+    assert_eq!(graph.acquire(a, &row, update), Granted);
+    assert_eq!(graph.blockers(scope, c), [a, b].into());
+    assert!(graph.release(a));
+    assert_eq!(graph.acquire(b, &row, delete), Granted);
+    assert!(graph.release(b));
+    assert_eq!(graph.acquire(c, &row, share), Granted);
+}
+
+#[tokio::test]
+async fn key_share_survives_non_key_update_and_blocks_delete() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute("create table t(k int primary key,v int)")
+            .unwrap();
+        db.execute("insert into t values(1,2)").unwrap();
+        let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
+        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listen.local_addr().unwrap();
+        let task = tokio::spawn(listener::listen(
+            listen,
+            db,
+            false,
+            Arc::new(Semaphore::new(2 << 20)),
+            None,
+        ));
+        let mut a = Client::connect(addr, true).await;
+        let mut b = Client::connect(addr, false).await;
+        let mut observer = Client::connect(addr, false).await;
+        let share = "select v from t where k=1 for key share";
+        assert_eq!(a.query("begin").await, "BEGIN");
+        assert_eq!(a.query(share).await, "2");
+        assert_eq!(b.query("update t set v=3 where k=1").await, "UPDATE 1");
+        assert_eq!(b.query(share).await, "3");
+        b.start("delete from t where k=1").await;
+        observer.wait_for(b.pid, &a.pid.to_string()).await;
+        assert_eq!(a.query("commit").await, "COMMIT");
+        assert_eq!(b.finish().await, "DELETE 1");
+        assert_eq!(a.query(share).await, "SELECT 0");
+        task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn savepoint_rewinds_child_grants_and_cancels_only_its_wait() {
     use Outcome::{Granted, Waiting};
     let mut graph = Graph::default();
@@ -909,4 +987,21 @@ fn savepoint_release_wakes_waiter() {
     assert!(changes.has_changed().unwrap());
     assert!(locks.savepoints.is_empty());
     assert_eq!(acquire(2), Outcome::Granted);
+}
+
+#[test]
+fn non_key_upgrade_preserves_neighbors_and_allows_key_share() {
+    use Mode::{Exclusive, RowShare, ShareUpdateExclusive};
+    use Outcome::{Granted, Waiting};
+    let scope = Scope(DatabaseId::default(), Some((1, 0)));
+    let row = |slot| Key::row(scope, 0, slot);
+    let mut graph = Graph::default();
+    let a = Owner(1);
+    let b = Owner(2);
+    assert_eq!(graph.acquire(a, &row(1), RowShare), Granted);
+    assert_eq!(graph.acquire(a, &row(2), RowShare), Granted);
+    assert_eq!(graph.acquire(a, &row(2), ShareUpdateExclusive), Granted);
+    assert_eq!(graph.acquire(b, &row(2), RowShare), Granted);
+    assert_eq!(graph.acquire(b, &row(3), Exclusive), Granted);
+    assert_eq!(graph.acquire(b, &row(1), Exclusive), Waiting);
 }

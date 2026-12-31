@@ -3,6 +3,7 @@ use super::{Diagnostic, Field, Row, Scalar};
 use crate::core::Rows;
 
 pub struct ResultSet {
+    pub(crate) row_mode: Option<super::Mode>,
     pub(crate) unique_keys: Vec<(usize, i64)>,
     pub(crate) update_count: usize,
     pub(crate) candidates: super::Candidates,
@@ -20,6 +21,7 @@ pub struct ResultSet {
 impl ResultSet {
     pub(crate) fn empty() -> Self {
         Self {
+            row_mode: None,
             unique_keys: vec![],
             candidates: Default::default(),
             update_count: 0,
@@ -39,6 +41,10 @@ impl ResultSet {
 
     pub fn has_update_candidates(&self) -> bool {
         !self.candidates.as_slice().is_empty()
+    }
+
+    pub fn row_mode(&self) -> super::Mode {
+        self.row_mode.expect("row selection has a lock mode")
     }
 
     pub fn update_homes(&self) -> &[(usize, usize)] {

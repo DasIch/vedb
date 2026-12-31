@@ -85,7 +85,8 @@ impl Update {
         context: BindContext<'_>,
         fields: &[Field],
         identity: Option<(usize, bool)>,
-    ) -> Result<Plan, Diagnostic> {
+        key_column: Option<usize>,
+    ) -> Result<(Plan, bool), Diagnostic> {
         let request = context.request;
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
         let mut seen = vec![false; fields.len()];
@@ -110,17 +111,20 @@ impl Update {
                     .coerce(Type::Bool, false, request.zone)
             })
             .transpose()?;
-        Ok(Plan {
-            text_hits: None,
-            groups: None,
-            zone: request.zone,
-            projection_budget: 32 * 1024 + 2 * request.sql.len(),
-            output: fields.to_vec(),
-            order: vec![],
-            limit: usize::MAX,
-            projection,
-            filter,
-        })
+        Ok((
+            Plan {
+                text_hits: None,
+                groups: None,
+                zone: request.zone,
+                projection_budget: 32 * 1024 + 2 * request.sql.len(),
+                output: fields.to_vec(),
+                order: vec![],
+                limit: usize::MAX,
+                projection,
+                filter,
+            },
+            key_column.is_some_and(|i| seen[i]),
+        ))
     }
 }
 
@@ -132,6 +136,7 @@ enum Target {
 }
 
 pub(crate) struct Select {
+    pub(crate) key_share: bool,
     group: Option<Column>,
     projection: Vec<Option<(Target, Option<String>)>>,
     filter: Option<Expr>,
@@ -1117,4 +1122,28 @@ pub(crate) fn insert(
         return Err(error("23502", "null value in identity column"));
     }
     Ok((row, generate))
+}
+
+#[test]
+fn update_projection_accepts_exact_inline_budget() {
+    let sql = "update t set v=v";
+    let Statement::Update(_, update) = super::parse(sql).unwrap().statement else {
+        panic!("expected update");
+    };
+    let fields = [Field {
+        name: "v".into(),
+        ty: Type::Text,
+    }];
+    let (mut plan, _) = update
+        .bind(
+            BindContext::new(&Query::from(sql), &|_| false),
+            &fields,
+            None,
+            None,
+        )
+        .unwrap();
+    let budget = 32_768 + sql.len() * 2;
+    let row = |size| vec![Scalar::Text("x".repeat(size))];
+    assert_eq!(plan.project(&row(budget)).unwrap(), Some(row(budget)));
+    assert_eq!(plan.project(&row(budget + 1)).unwrap_err().code, "54000");
 }

@@ -1,6 +1,7 @@
 use super::*;
 pub(super) enum Bound {
     Keys(Vec<(usize, i64)>),
+    Probe(sql::Mode, Vec<update::Home>),
     Reserve(Relation, i64, i64),
     Lock,
     SearchPath(Option<String>),
@@ -247,7 +248,15 @@ impl Heap {
             )?),
             Statement::Scan(Some(t), select) => {
                 let name = sql::relation_parts(&query[t.clone()]).1;
-                let binding = lookup(self, t, Usage::Read)?;
+                let locking = select.key_share;
+                if locking && session.replica {
+                    return Err(error(
+                        "25006",
+                        "cannot execute SELECT FOR KEY SHARE in a read-only transaction",
+                    ));
+                }
+                let usage = if locking { Usage::Update } else { Usage::Read };
+                let binding = lookup(self, t, usage)?;
                 let mut fields = tuple::fields(&binding.descriptor).map_err(storage_error)?;
                 // Use the same qualified input layout as join binding.
                 for field in &mut fields {
@@ -258,8 +267,34 @@ impl Heap {
                     &fields,
                 )?;
                 self.text_scan(&binding, session, &mut plan)?;
+                if locking && !matches!(request.phase, sql::Phase::Describe) {
+                    if request.probe {
+                        // A selection probe evaluates only the filter. Decode
+                        // the complete input tuple even for narrow projections.
+                        let mut probe = plan;
+                        probe.output = fields;
+                        let write =
+                            self.update(binding.relation, session, request, probe, false)?;
+                        return Ok(Bound::Probe(sql::Mode::RowShare, write.homes));
+                    }
+                    let Some(locked) = &request.candidates else {
+                        return Err(error("0A000", "KEY SHARE requires a row lock manager"));
+                    };
+                    if let Some(snapshot) = &session.snapshot
+                        && locked.as_slice().iter().any(|&home| {
+                            self.version(home, owner, snapshot.frontier, u64::MAX)
+                                != self.version(home, owner, u64::MAX, u64::MAX)
+                        })
+                    {
+                        return Err(error(
+                            "40001",
+                            "could not serialize access due to concurrent update",
+                        ));
+                    }
+                }
                 let ids = &self.tables[&binding.relation];
-                if unique::constraint(&binding.descriptor) == Some(sql::Constraint::Primary)
+                if !locking
+                    && unique::constraint(&binding.descriptor) == Some(sql::Constraint::Primary)
                     && let Some(column) = secondary::column(&fields)
                     && let Some(key) = plan.point_key(column)
                     && let Some(home) = self.secondary.point(ids, key)
@@ -282,10 +317,17 @@ impl Heap {
                     .get(&binding.relation)
                     .and_then(|s| s.definition.identity);
                 let delete = update.delete;
-                let mut plan = update.bind(
+                let constraint = unique::constraint(&binding.descriptor);
+                let key_column = if binding.descriptor.starts_with("!C") {
+                    Some(0)
+                } else {
+                    constraint.and_then(|_| secondary::column(&fields))
+                };
+                let (mut plan, assigns_key) = update.bind(
                     sql::typed::BindContext::new(request, &self.schema_lookup(session)),
                     &fields,
                     identity,
+                    key_column,
                 )?;
                 if matches!(request.phase, sql::Phase::Describe) {
                     Bound::Empty
@@ -309,8 +351,15 @@ impl Heap {
                             return Ok(wait);
                         }
                     }
-                    if !request.probe
-                        && let Some(kind) = unique::constraint(&binding.descriptor)
+                    if request.probe {
+                        let mode = if delete || assigns_key {
+                            sql::Mode::Exclusive
+                        } else {
+                            sql::Mode::ShareUpdateExclusive
+                        };
+                        return Ok(Bound::Probe(mode, write.homes));
+                    }
+                    if let Some(kind) = constraint
                         && let Some(wait) =
                             self.enforce(&binding, session, request, kind, &fields, &write.keys)?
                     {
