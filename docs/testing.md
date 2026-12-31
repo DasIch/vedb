@@ -449,6 +449,36 @@ to a unique path per voter. Creating that file pauses follower updates
 while replication continues. Pending entries accumulate in memory until
 the file disappears or the follower becomes leader.
 
+## Rollback under pressure
+
+```sh
+cargo test --locked --lib rollback_allocation_trace -- --nocapture
+cargo test --locked --lib interrupted_cleanup -- --nocapture
+bash tests/archive.sh cargo test --locked --lib archive_interrupted_cleanup -- --ignored --nocapture
+```
+
+The allocation trace measures the forward WAL, checkpoint and secondary
+index deltas for a split, relocation, overflow replacement, savepoint undo
+and abort. The forward command includes the image, changed keys and new
+payloads. Undo retains those physical versions. An abort changes the
+writer’s outcome in place and appends no inverse pages.
+
+The journal protects one barrier and one final outcome per open writer.
+The maximum encoded WAL is 271 bytes per writer, including four framed
+hard states, two entries and a checksummed commit. Disk admission also
+allows for partially filled blocks. A checkpoint and its replayed suffix
+identify the remaining open writers. Each applied abort removes the
+lowest outstanding writer during promotion. The next leader resumes from
+that set after committing its barrier.
+
+The drill uses three real journals and a deterministic Raft network. It
+cancels a 16-page writer near its WAL limit, delays one voter, stalls the
+archive, interrupts promotion between outcomes and restarts with a torn
+tail. It reports remaining WAL capacity, rejected attempts and elapsed
+cleanup time. The AWS Emulator variant also publishes a base and verifies
+the replayed archive. The timing includes local startup and filesystem
+syncs. External disk consumption and loss of quorum can prevent progress.
+
 ## Archive tests
 
 Install Docker or Podman and curl with SigV4 support. For Podman, set

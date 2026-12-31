@@ -131,7 +131,7 @@ fn batched_recovery() {
             if page == end {
                 // Both images are the same size as the first one. Allow
                 // exactly two plus the writer outcome, or one byte less.
-                let needed = 2 * bytes as u64 + 3 * OVERHEAD;
+                let needed = 2 * bytes as u64 + 2 * OVERHEAD + crate::journal::cleanup_wal(1);
                 sim.members[0].node.journal.remaining = Some(needed - u64::from(end == 2));
             }
             batch = sim
@@ -484,3 +484,5 @@ fn recycling(count: usize) {
         assert_eq!(sim.members[leader].node.core.open_count(), 0);
     }
 }
+
+mod cleanup;

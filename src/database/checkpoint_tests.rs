@@ -212,7 +212,7 @@ fn recycle_across_archive_stall_restart_and_open_writer() {
             frontier.store(core.applied, Ordering::Release);
             journal.checkpoint(core, voter).unwrap();
             assert_eq!(voter.storage().first_index().unwrap(), core.applied + 1);
-            assert!(journal.permits(8192, 8192, voter.next_index()));
+            assert!(journal.permits(8192, 1, voter.next_index()));
         }
         db.execute("commit").unwrap();
         drop(db);

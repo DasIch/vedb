@@ -148,7 +148,7 @@ impl<W: Wal> Replica<W> {
             && !self
                 .node
                 .journal
-                .permits(OVERHEAD, self.node.core.open_count() * OVERHEAD, target)
+                .permits(OVERHEAD, self.node.core.open_count(), target)
         {
             session.fail();
             return Ok(Some(Ok(Decision {
@@ -341,7 +341,7 @@ impl<W: Wal> Replica<W> {
                                 && self.catalog_ready(request.term, &bytes)
                                 && self.node.journal.permits(
                                     (first_len + bytes.len()) as u64 + 2 * OVERHEAD,
-                                    self.node.core.open_count() * OVERHEAD,
+                                    self.node.core.open_count(),
                                     index,
                                 )
                             {

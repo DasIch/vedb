@@ -136,34 +136,33 @@ impl<W: Wal> Replica<W> {
 
             // Until the prefix applies, conservatively count each earlier
             // pending entry as a possible writer. In this batch only the
-            // first provisional image of a transaction adds an obligation.
-            let mut writers =
-                self.node.core.open_count() + msg.index.saturating_sub(self.node.core.applied);
+            // first provisional image or marker adds an obligation.
+            let mut writers = self
+                .node
+                .core
+                .open_count()
+                .saturating_add(msg.index.saturating_sub(self.node.core.applied));
             let mut growth = false;
             for entry in &msg.entries {
-                use crate::core::redo::{Command, decode};
-                growth |= entry.data.as_ref() == crate::core::redo::ACTIVATE
-                    || entry.data.as_ref() == crate::core::redo::ACTIVATE_INDEX
-                    || entry.context.as_ref() == b"read"
-                    || crate::core::redo::is_fence(&entry.data);
-                match decode(&entry.data) {
-                    Ok(Command::Database(_)) => growth = true,
-                    Ok(
-                        Command::Image(_, _, _, writer)
-                        | Command::Catalog(_, writer)
-                        | Command::Update(_, _, _, writer, _),
-                    ) => {
+                if entry.get_entry_type() != raft::eraftpb::EntryType::EntryNormal
+                    || entry.data.is_empty() && entry.context.is_empty()
+                {
+                    continue; // consensus or protected barrier
+                }
+                match charge(&entry.data, entry.index) {
+                    Some(Charge::Outcome) => {}
+                    Some(Charge::Growth(new)) => {
                         growth = true;
-                        writers += u64::from(writer == Some(entry.index));
+                        writers = writers.saturating_add(new);
                     }
-                    _ => {}
+                    None => return Err(io::Error::other("cannot bound invalid redo")),
                 }
             }
             let stopped = pending > 1024
                 || growth
                     && !self.node.journal.permits(
                         u64::from(msg.compute_size()) + OVERHEAD,
-                        writers.saturating_mul(OVERHEAD),
+                        writers,
                         last.index,
                     );
             if stopped && !self.replication_stopped {

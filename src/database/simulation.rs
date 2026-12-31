@@ -24,11 +24,12 @@ pub(super) struct Disk {
 }
 
 impl Wal for Disk {
-    fn permits(&self, forward: u64, rollback: u64, _: u64) -> bool {
-        self.remaining.is_none_or(|n| forward + rollback <= n)
+    fn permits(&self, forward: u64, writers: u64, _: u64) -> bool {
+        let needed = forward.saturating_add(crate::journal::cleanup_wal(writers));
+        self.remaining.is_none_or(|n| needed <= n)
             && self
                 .limit
-                .is_none_or(|n| forward + rollback <= n.saturating_sub(self.durable.len() as u64))
+                .is_none_or(|n| needed <= n.saturating_sub(self.durable.len() as u64))
     }
     fn append(&mut self, frame: &[u8]) -> io::Result<()> {
         assert!(self.buffered.is_empty());
@@ -224,7 +225,8 @@ fn reserve_one_outcome_per_writer_before_proposing() {
     let insert = "insert into t values(7)";
     run(&mut node, &mut a, "begin");
     run(&mut node, &mut b, "begin");
-    node.journal.remaining = Some(3 * OVERHEAD);
+    let bytes = node.decide(&a, insert).proposal.unwrap().len() as u64;
+    node.journal.remaining = Some(bytes + OVERHEAD + crate::journal::cleanup_wal(1));
     run(&mut node, &mut a, insert);
     run(&mut node, &mut a, insert);
     let before = (node.voter.next_index(), node.journal.durable.len());
@@ -356,8 +358,8 @@ fn one_sync_covers_all_images_in_a_ready() {
 
 #[test]
 fn savepoint_cleanup_keeps_one_final_outcome_reserved() {
-    // Two WAL frames of headroom plus a version, opcode and two u64s.
-    let exact = 2 * OVERHEAD + 18;
+    // One marker (version, opcode and two u64s) plus protected cleanup.
+    let exact = OVERHEAD + 18 + crate::journal::cleanup_wal(1);
     for remaining in [0, exact - 1, exact] {
         let mut node = boot(vec![]);
         let mut tx = Session::default();
@@ -442,4 +444,84 @@ fn savepoint_failed_cleanup_can_still_target_an_older_boundary() {
     assert_eq!(tx.savepoint_depth(), 1);
     run(&mut node, &mut tx, "commit");
     assert_eq!(run(&mut node, &mut tx, "select * from t"), [1]);
+}
+
+#[test]
+fn rollback_allocation_trace() {
+    use crate::{core::redo, journal::cleanup_wal};
+    let mut node = boot(vec![]);
+    node.persist(redo::ACTIVATE_INDEX.to_vec()).unwrap();
+    let mut tx = Session::default();
+    let state = |node: &Node<Disk>| {
+        (
+            node.journal.durable.len() as u64,
+            node.core.checkpoint_size(),
+            node.core.index_size(),
+        )
+    };
+    let inline = "x".repeat(3000);
+    let large = "y".repeat(6000);
+    for (name, sql) in [
+        ("catalog", "create table t(k int primary key,v text)"),
+        ("insert", &format!("insert into t values(1,'{inline}')")),
+        ("split", &format!("insert into t values(2,'{inline}')")),
+        ("begin", "begin"),
+        ("relocate", "update t set k=3 where k=1"),
+        ("marker", "savepoint s"),
+        ("overflow", &format!("update t set v='{large}' where k=3")),
+        ("undo", "rollback to s"),
+        ("abort", "rollback"),
+    ] {
+        let (wal, image, index) = state(&node);
+        let redo = node.decide(&tx, sql).proposal.unwrap_or_default();
+        let size = redo.len() as u64;
+        if name == "overflow" {
+            assert!(redo::overflow(&redo));
+        }
+        if name == "abort" {
+            node.journal.remaining = Some(0);
+        }
+        run(&mut node, &mut tx, sql);
+        let (after, snapshot, tree) = state(&node);
+        let appended = after - wal;
+        eprintln!(
+            "{name} redo={size} WAL={appended} checkpoint={} index={}",
+            snapshot as i64 - image as i64,
+            tree as i64 - index as i64
+        );
+        assert!(appended <= size + OVERHEAD);
+        assert!(snapshot <= image + Core::MAX_CHECKPOINT_GROWTH + Core::MAX_INDEX_GROWTH);
+        match name {
+            "split" => assert!(snapshot >= image + crate::core::SIZE as u64),
+            "relocate" => assert!(tree > index),
+            "overflow" => assert!(snapshot >= image + large.len() as u64),
+            "undo" => assert_eq!(tree, index),
+            "abort" => {
+                assert!(appended <= cleanup_wal(1));
+                assert_eq!((snapshot, tree), (image, index));
+            }
+            _ => {}
+        }
+    }
+    let mut recovered = boot(node.journal.durable);
+    assert_eq!(recovered.core.open_count(), 0);
+    assert_eq!(
+        run(&mut recovered, &mut tx, "select k from t where k=1"),
+        [1]
+    );
+    assert!(run(&mut recovered, &mut tx, "select k from t where k=3").is_empty());
+}
+
+#[test]
+fn unbounded_outcome_cannot_spend_a_reservation() {
+    // Overflow envelopes belong to writes. Even if their inner command
+    // decodes as an outcome, they exceed the protected append size.
+    let mut wrapped = vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 1, 12, 0];
+    wrapped.extend([1; 12]);
+    wrapped.extend(outcome(1, false));
+    assert!(matches!(
+        crate::core::redo::decode(&wrapped),
+        Ok(crate::core::redo::Command::Outcome(..))
+    ));
+    assert!(charge(&wrapped, 2).is_none());
 }

@@ -286,12 +286,13 @@ impl Journal {
         let size = core.checkpoint_size().saturating_add(METADATA);
         // Every unapplied entry could add a new rollback obligation.
         let pending = voter.next_index() - 1 - core.applied;
-        let rollback = core
-            .open_count()
-            .saturating_add(pending)
-            .saturating_mul(OVERHEAD);
+        let writers = core.open_count().saturating_add(pending);
         if size > budget
-            || size.saturating_add(rollback) > available(&self.dir.0)?.saturating_sub(self.reserve)
+            || !fits_disk(
+                available(&self.dir.0)?.saturating_sub(self.reserve),
+                size,
+                writers,
+            )
         {
             return Err(io::Error::other(
                 "local checkpoint exceeds staging or disk budget",
@@ -455,6 +456,11 @@ pub(crate) struct Recycle {
 }
 
 impl Recycle {
+    #[cfg(test)]
+    pub(crate) fn test_archive_base(&mut self, base: u64) {
+        self.base = Some(base);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_limits(
         &mut self,
