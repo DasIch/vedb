@@ -197,7 +197,15 @@ fn partition_probes_skip_excluded_sibling_before_visit_limit() {
 }
 
 #[test]
-fn partition_decode_rejects_empty_interval() {
+fn partition_decode_rejects_empty_interval_and_nested_layouts() {
+    for base in ["!R!Pk", "!B0,3,4;!Pk", "!@1/1/1/1;k", "!A;!Pk"] {
+        assert!(tuple::fields(base).is_ok(), "{base}");
+        for prefix in ["!R", "!B1,3,4;"] {
+            let nested = format!("{prefix}{base}");
+            assert!(tuple::fields(&nested).is_err(), "{nested}");
+        }
+    }
+    assert!(tuple::fields("!R!P!Rk").is_err());
     assert!(tuple::fields("!B0,3,3;!Pk").is_err());
     assert!(tuple::fields("!B0,3,4;!Pk").is_ok());
 }
