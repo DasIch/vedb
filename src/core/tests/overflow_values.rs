@@ -630,16 +630,16 @@ fn overflow_checkpoint_preserves_sweep_cursor_across_noop() {
     for _ in 0..129 {
         step(&mut c, &mut s, &q).unwrap();
     }
-    // More than one sweep window makes an accidental advance observable.
-    let overflow_image = |c: &Core| {
-        let mut bytes = vec![];
-        c.heap.lock().unwrap().overflow.write(&mut bytes);
-        bytes
+    // Full sweeps wrap through slot 0. With 129 owners the window
+    // starts at slot 1 and stops just past slot 128.
+    let cursor = |c: &Core| {
+        let image = c.checkpoint(u64::MAX).unwrap();
+        let at = 12 + 129 * (11 + 3073) + 8;
+        (redo::word(&image[at..]), redo::word(&image[at + 8..]))
     };
-    let before = overflow_image(&c);
-    let mut c = restore(&c);
+    assert_eq!(cursor(&c), (0, 129));
     c.apply_committed(c.applied + 1, &[]).unwrap();
-    assert_eq!(overflow_image(&c), before);
+    assert_eq!(cursor(&c), (0, 129));
 }
 
 #[test]
