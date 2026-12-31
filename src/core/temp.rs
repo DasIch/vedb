@@ -241,6 +241,11 @@ fn charge(bytes: &mut usize, row: &[Scalar]) -> Result<(), Diagnostic> {
 }
 
 impl Table {
+    // All edits in the private image belong to the same next publication.
+    fn next_revision(&self) -> usize {
+        self.generation + 1
+    }
+
     pub(super) fn validate(&self) -> Result<(), Diagnostic> {
         self.validate_image(true)
     }
@@ -379,7 +384,7 @@ impl Heap {
                 table._credit = credit;
                 let (row, _) = sql::typed::insert(context, &table.fields, cols, values, &[], None)?;
                 if shared.is_some() {
-                    table.versions.insert(table.generation + 1);
+                    table.versions.insert(table.next_revision());
                 }
                 table.rows.push(row);
                 result.tag = "INSERT 0 1".into();
@@ -449,7 +454,7 @@ impl Heap {
                                 }
                             }
                             if let Some(mut stamp) = stamp {
-                                stamp.revision = table.generation + 1;
+                                stamp.revision = table.next_revision();
                                 table.versions.rows.push(stamp);
                             }
                             table.rows.push(replacement);

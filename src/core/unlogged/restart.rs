@@ -112,7 +112,13 @@ impl Core {
                     .find(|b| b.relation == id && b.descriptor.starts_with("!L"))
                     .ok_or_else(invalid)?;
                 let fields = tuple::fields(&binding.descriptor).map_err(io::Error::other)?;
-                if rows as usize * fields.len() * std::mem::size_of::<sql::Scalar>() > 256 * 1024 {
+                // Only complete rows fit. Scalar size need not divide the
+                // byte budget, so compare against the last admissible row.
+                let row_bytes = fields.len() * size_of::<sql::Scalar>();
+                let capacity = (256 * 1024usize)
+                    .checked_div(row_bytes)
+                    .ok_or_else(invalid)?;
+                if rows as usize > capacity {
                     return Err(invalid());
                 }
                 let mut table = Table {
@@ -194,3 +200,6 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

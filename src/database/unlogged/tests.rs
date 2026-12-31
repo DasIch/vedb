@@ -383,3 +383,26 @@ fn unlogged_copy_pins_probe_through_every_batch() {
         [1, 2, 3]
     );
 }
+
+#[test]
+fn unlogged_snapshot_reserves_one_mib_per_table_without_wrapping() {
+    assert_eq!(snapshot_reservation(0), 0);
+    assert_eq!(snapshot_reservation(3), 3 * 1024 * 1024);
+    assert_eq!(snapshot_reservation(u64::MAX), u64::MAX);
+}
+
+#[test]
+fn unlogged_marker_open_failure_must_prevent_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    // A symlink loop fails even for privileged test users. Only a missing
+    // image can safely be treated as an empty restart.
+    let marker = dir.path().join(FILE);
+    std::os::unix::fs::symlink(FILE, &marker).unwrap();
+    let err = Database::open(dir.path())
+        .err()
+        .expect("unreadable clean marker");
+    assert_eq!(
+        err.raw_os_error(),
+        std::fs::File::open(marker).unwrap_err().raw_os_error()
+    );
+}

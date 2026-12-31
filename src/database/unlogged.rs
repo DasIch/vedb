@@ -4,6 +4,11 @@ use super::*;
 
 const FILE: &str = "unlogged.clean";
 
+// Reserve a full image per table, including space for variable-length rows.
+fn snapshot_reservation(tables: u64) -> u64 {
+    tables.saturating_mul(1 << 20)
+}
+
 impl Core {
     pub(super) fn save_unlogged(
         &self,
@@ -15,7 +20,7 @@ impl Core {
         if tables == 0 {
             return Ok(());
         }
-        journal.room_for_snapshot(tables.saturating_mul(1 << 20), self.open_count())?;
+        journal.room_for_snapshot(snapshot_reservation(tables), self.open_count())?;
         let mut file = tempfile::NamedTempFile::new_in(journal.path())?;
         self.write_unlogged(&mut file, member, term)?;
         file.as_file().sync_all()?;
@@ -45,3 +50,6 @@ impl Core {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod copy_tests;

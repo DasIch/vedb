@@ -3840,3 +3840,72 @@ fn overflow_null_predicate_reads_the_referenced_payload() {
         assert_eq!(result.collect_rows(), vec![expected]);
     }
 }
+
+#[test]
+fn unlogged_sweep_only_follows_catalog_changes_with_resident_images() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    session.set_temp_pool(Arc::new(tokio::sync::Semaphore::new(8 << 20)));
+    step(
+        &mut core,
+        &mut session,
+        "create unlogged table stage(k int)",
+    )
+    .unwrap();
+    assert!(!core.heap.lock().unwrap().sweep_local);
+    core.publish_local(&mut session);
+    for sql in ["insert into stage values(1)", "create table sink(k int)"] {
+        step(&mut core, &mut session, sql).unwrap();
+        core.publish_local(&mut session);
+    }
+    assert_eq!(core.local_table_count(), 1);
+    step(&mut core, &mut session, "insert into sink values(1)").unwrap();
+    assert!(!core.heap.lock().unwrap().sweep_local);
+    step(&mut core, &mut session, "drop table stage").unwrap();
+    assert!(core.heap.lock().unwrap().sweep_local);
+    core.publish_local(&mut session);
+    assert_eq!(core.local_table_count(), 0);
+}
+
+#[test]
+fn unlogged_merged_edits_share_the_new_publication_revision() {
+    let mut core = Core::default();
+    let pool = Arc::new(tokio::sync::Semaphore::new(16 << 20));
+    let mut writer = Session::default();
+    let mut peer = Session::default();
+    writer.set_temp_pool(pool.clone());
+    peer.set_temp_pool(pool);
+    for (other, sql) in [
+        (false, "create unlogged table stage(k int)"),
+        (false, "insert into stage values(1)"),
+        (false, "begin isolation level repeatable read"),
+        (false, "select k from stage"),
+        (true, "insert into stage values(2)"),
+        (false, "update stage set k=3 where k=1"),
+        (false, "insert into stage values(4)"),
+        (false, "commit"),
+    ] {
+        let session = if other { &mut peer } else { &mut writer };
+        step(&mut core, session, sql).unwrap();
+        core.publish_local(session);
+        if other {
+            let heap = core.heap.lock().unwrap();
+            let table = heap.local_rows.values().next().unwrap();
+            assert_eq!(table.versions.rows[0].revision, 1);
+            assert_eq!(table.versions.rows[1].revision, 2);
+        }
+    }
+    let heap = core.heap.lock().unwrap();
+    let table = heap.local_rows.values().next().unwrap();
+    // The peer's row keeps its revision, while both edits publish together.
+    assert_eq!(table.generation, 3);
+    assert_eq!(
+        table
+            .versions
+            .rows
+            .iter()
+            .map(|s| s.revision)
+            .collect::<Vec<_>>(),
+        [3, 2, 3]
+    );
+}
