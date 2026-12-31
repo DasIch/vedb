@@ -675,7 +675,8 @@ INSERT INTO published SELECT * FROM staging;
 COMMIT;
 ```
 
-A temporary table shadows permanent tables for unqualified references.
+By default, temporary tables shadow permanent tables for unqualified
+references. Listing `pg_temp` explicitly in `search_path` sets its priority.
 Use `pg_temp.staging` for the private table and `public.staging` for a
 permanent table in public. Both the definition and the data participate
 in savepoint rollback. `ON COMMIT PRESERVE ROWS` is the default.
@@ -685,7 +686,11 @@ implicit commit, including the commit of CREATE itself.
 
 Each session can have 16 temporary tables. Each table image holds up to
 4096 rows and 256 KiB of scalar slots and variable data. Savepoints can
-retain older images. A disconnect or restart discards the private data.
+retain older images. Each image and frozen scan reserves 1 MiB from the
+shared foreground pool before copying rows. If the pool cannot grant that
+reservation, the statement fails with `53300`. Release old savepoints or
+end the transaction to free retained history. A disconnect or restart
+discards the private data.
 Only committed copies into permanent tables survive a leadership change.
 
 Use single-table SELECT, INSERT VALUES, UPDATE, DELETE and DROP TABLE.

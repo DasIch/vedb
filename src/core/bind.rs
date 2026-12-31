@@ -89,6 +89,9 @@ impl Heap {
             }
             Ok(binding)
         };
+        let private = session
+            .temp
+            .handles(self, session, query, &syntax.statement);
         let mut resolve = |table, usage: Usage| {
             let binding = lookup(self, table, usage)?;
             let ids = &self.tables[&binding.relation];
@@ -153,8 +156,11 @@ impl Heap {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
             Statement::CopyFromTemp(target, cols, source) => {
+                if !session.temp.resolves(self, session, &query[source.clone()]) {
+                    return Err(error("0A000", "copy requires a temporary source"));
+                }
                 let table = session.temp.source(&query[source])?;
-                if session.temp.has(&query[target.clone()]) {
+                if session.temp.resolves(self, session, &query[target.clone()]) {
                     return Err(error("0A000", "expected permanent copy destination"));
                 }
                 let len = table.rows.len();
@@ -195,7 +201,7 @@ impl Heap {
                 }
             }
             stmt @ Statement::Temporary(..) => return self.local(session, request, stmt),
-            stmt if session.temp.handles(query, &stmt) => {
+            stmt if private => {
                 return self.local(session, request, stmt);
             }
             Statement::Alter(t, op) => return self.alter(session, request, &query[t], op, index),

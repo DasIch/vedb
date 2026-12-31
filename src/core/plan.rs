@@ -8,25 +8,15 @@ impl Heap {
         request: &sql::Query,
         index: u64,
     ) -> Decision {
-        match statement {
-            Bound::Local(change) => {
-                let mut next = self.plan(core, current, Bound::Empty, request, index);
-                if next.reply.is_ok() {
-                    next.reply = Ok(change.apply(core, &mut next.session, request));
-                }
-                return next;
+        if let Bound::Copy(inner, len) = statement {
+            let mut next = self.plan(core, current, *inner, request, index);
+            if let Ok(rows) = &mut next.reply {
+                let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
+                rows.update_count = done;
+                rows.copy_more = done < len;
+                rows.tag = format!("INSERT 0 {done}");
             }
-            Bound::Copy(inner, len) => {
-                let mut next = self.plan(core, current, *inner, request, index);
-                if let Ok(rows) = &mut next.reply {
-                    let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
-                    rows.update_count = done;
-                    rows.copy_more = done < len;
-                    rows.tag = format!("INSERT 0 {done}");
-                }
-                return next;
-            }
-            _ => {}
+            return next;
         }
         let database = current.database;
         let mut session = current.state;
@@ -41,7 +31,8 @@ impl Heap {
             && !matches!(request.phase, sql::Phase::Describe)
             && matches!(
                 statement,
-                Bound::Scalar(..)
+                Bound::Local(_)
+                    | Bound::Scalar(..)
                     | Bound::Single(..)
                     | Bound::Point(..)
                     | Bound::Scan(..)
@@ -96,6 +87,11 @@ impl Heap {
             reply: Ok(result),
             proposal,
         };
+        if let Bound::Local(change) = statement {
+            let mut next = success(session, ResultSet::empty(), None);
+            next.reply = Ok(change.apply(core, &mut next.session, request));
+            return next;
+        }
         let mut result = ResultSet::empty();
         let mut column = None;
         match &statement {

@@ -636,3 +636,43 @@ fn temporary_embedded_copy_and_restart() {
         [1, 3]
     );
 }
+
+#[test]
+fn temporary_memory_tracks_savepoint_images_and_releases_after_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut session = Session::default();
+    let pool = Arc::new(tokio::sync::Semaphore::new(3 << 20));
+    session.set_temp_pool(pool.clone());
+    for sql in [
+        "create temp table t(k int)",
+        "create temp table u(k int)",
+        "begin",
+        "savepoint a",
+        "insert into t values(3)",
+        "savepoint b",
+    ] {
+        db.execute_in(&mut session, sql).unwrap();
+    }
+    assert_eq!(pool.available_permits(), 0);
+    assert_eq!(
+        db.execute_in(&mut session, "insert into u values(4)")
+            .err()
+            .unwrap()
+            .code,
+        "53300"
+    );
+    db.execute_in(&mut session, "rollback to a").unwrap();
+    assert_eq!(pool.available_permits(), 1 << 20);
+    db.execute_in(&mut session, "insert into u values(4)")
+        .unwrap();
+    db.execute_in(&mut session, "commit").unwrap();
+    assert_eq!(
+        db.execute_in(&mut session, "select k from u")
+            .unwrap()
+            .collect_rows(),
+        [4]
+    );
+    drop(session);
+    assert_eq!(pool.available_permits(), 3 << 20);
+}
