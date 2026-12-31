@@ -542,6 +542,8 @@ impl Heap {
     }
 }
 #[cfg(test)]
+pub(crate) mod logical_fixture;
+#[cfg(test)]
 pub(crate) mod secondary_fixture;
 #[cfg(test)]
 mod tests;
