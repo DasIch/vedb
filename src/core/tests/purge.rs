@@ -204,16 +204,16 @@ fn purge_sweep_passes_cold_pages_during_growth() {
     assert_eq!(c.applied, 63);
     assert_eq!(held.collect_rows(), (0..20).collect::<Vec<_>>());
     let pages = c.heap.lock().unwrap().pages.len();
-    for _ in 0..8 {
+    for _ in 0..512 {
         step(&mut c, &mut w, hot).unwrap();
     }
     assert!(c.purge_active);
-    assert!(c.heap.lock().unwrap().pages.len() < pages + 8);
+    assert_eq!(c.heap.lock().unwrap().pages.len(), pages);
     assert_eq!(
         step(&mut c, &mut w, "select v from t where k=0")
             .unwrap()
             .collect_rows(),
-        [30]
+        [534]
     );
 }
 

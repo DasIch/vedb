@@ -4,6 +4,8 @@
 use super::*;
 use std::sync::Weak;
 
+const WINDOW: usize = 15;
+
 // Keep the anchor posting while its original tuple is part of the
 // checkpoint, even if its key disappears from the update history.
 pub(super) struct Retired {
@@ -102,14 +104,16 @@ impl Heap {
     // past a run of live pages even if every miss adds another page.
     pub(super) fn advance_sweep(&mut self, db: DatabaseId, id: usize, reused: bool) {
         let start = self.purge.cursors.entry(db).or_default();
-        *start = if reused {
+        let next = self
+            .updates
+            .batches
+            .range(*start..)
+            .nth(WINDOW - 1)
+            .map(|(&page, _)| page + 1);
+        *start = if reused && id >= *start && next.is_none_or(|end| id < end) {
             id + 1
         } else {
-            self.updates
-                .batches
-                .range(*start..)
-                .nth(15)
-                .map_or(0, |(&id, _)| id + 1)
+            next.unwrap_or(0)
         };
     }
 
@@ -118,19 +122,29 @@ impl Heap {
     pub(super) fn replacement(
         &self,
         db: DatabaseId,
-        after: usize,
+        home: update::Home,
         applied: u64,
     ) -> redo::Destination {
         let n = self.pages.len();
-        let first = after + 1;
+        let first = home.0 + 1;
         let horizon = self.oldest().unwrap_or(applied);
         if first < n {
             let start = first.max(self.purge.cursors.get(&db).copied().unwrap_or_default());
             let batches = &self.updates.batches;
-            for (&id, _) in batches
+            // Reserve one check for the immediately superseded version
+            // of a hot home. Passing a cold window need not grow the file.
+            let predecessor = self
+                .updates
+                .targets
+                .get(&home)
+                .and_then(|chain| chain.values().nth_back(1))
+                .map(|&(id, _)| id);
+            for id in batches
                 .range(start..)
                 .chain(batches.range(first..start))
-                .take(16)
+                .take(WINDOW)
+                .map(|(&id, _)| id)
+                .chain(predecessor)
             {
                 if self
                     .reclaim_at(db, id, applied)

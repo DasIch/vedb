@@ -458,7 +458,7 @@ impl Heap {
                     && !result.has_update_candidates()
                     && request.update_count.unwrap_or(0) == 0
                 {
-                    self.replacement(database, homes.last().unwrap().0, core.applied)
+                    self.replacement(database, *homes.last().unwrap(), core.applied)
                 } else {
                     redo::Destination::append(self.pages.len())
                 };
@@ -479,7 +479,7 @@ impl Heap {
                     page[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
                     page[..8].copy_from_slice(&index.to_le_bytes());
                     value.relocated().append(&mut page);
-                    let mut destination = self.replacement(database, id, core.applied);
+                    let mut destination = self.replacement(database, (id, slot), core.applied);
                     destination.reinsert = true;
                     let mut data =
                         Command::Update(database, destination, &page, None, vec![(id, slot)])
