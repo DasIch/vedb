@@ -2,10 +2,14 @@ use super::*;
 use raft::eraftpb::MessageType;
 
 fn ready() -> (Sim, Message) {
+    requesting(|r| r.index_requested = true)
+}
+
+fn requesting(request: fn(&mut format::Rollout)) -> (Sim, Message) {
     let mut sim = Sim::new();
     assert_eq!(sim.elect(), 0);
     for member in &mut sim.members {
-        member.rollout.index_requested = true;
+        request(&mut member.rollout);
     }
     let mut response = Message {
         from: 2,
@@ -52,7 +56,21 @@ fn secondary_activation_requires_matching_ack_and_wal_reservation() {
 
 #[test]
 fn secondary_activation_discards_legacy_join_during_proposal() {
-    let (mut sim, response) = ready();
+    check_join_during_activation(ready(), b"VEDH", |c| c.index_active);
+}
+
+#[test]
+fn logical_capture_discards_legacy_join_during_proposal() {
+    check_join_during_activation(requesting(|r| r.logical_requested = true), b"VEDP", |c| {
+        c.logical_active
+    });
+}
+
+fn check_join_during_activation(
+    (mut sim, response): (Sim, Message),
+    magic: &[u8; 4],
+    active: fn(&Core) -> bool,
+) {
     assert!(sim.members[0].compatible(&response));
     assert!(sim.members[0].activate().unwrap());
     sim.drive(0);
@@ -61,7 +79,7 @@ fn secondary_activation_discards_legacy_join_during_proposal() {
         .iter()
         .find(|msg| !msg.entries.is_empty())
         .unwrap();
-    assert_eq!(format::magic(append), b"VEDH");
+    assert_eq!(format::magic(append), magic);
     let follower = &mut sim.members[slot(append.to)];
     follower.node.journal.remaining = Some(0);
     follower.receive(append.clone()).unwrap();
@@ -76,15 +94,12 @@ fn secondary_activation_discards_legacy_join_during_proposal() {
     sim.members[0].receive(join.clone()).unwrap();
     assert_eq!(sim.members[0].join, Some(6));
     sim.tick();
-    assert!(sim.members.iter().all(|m| m.node.core.index_active));
+    assert!(sim.members.iter().all(|m| active(&m.node.core)));
     let leader = &mut sim.members[0];
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(join).unwrap();
     assert!(leader.join.is_none());
-    assert_eq!(
-        format::magic(&leader.advertise(Message::default())),
-        b"VEDH"
-    );
+    assert_eq!(format::magic(&leader.advertise(Message::default())), magic);
 }
 
 #[test]

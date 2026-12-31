@@ -38,6 +38,24 @@ fn append(bytes: &mut Vec<u8>, fields: &[sql::Field], row: sql::Row) -> Result<(
     Ok(())
 }
 
+// Every physical row needs at least a two-byte slot and one byte
+// of tuple data. Check this before looking up the final insert slot.
+// Deletes have no rows and inserts have no update homes.
+fn valid_batch(rows: usize, homes: usize) -> bool {
+    rows <= (SIZE - HEADER) / 3 && (homes == 0 || rows == 0 || rows == homes)
+}
+
+#[test]
+fn logical_capture_checks_batch_shape_before_tuple_access() {
+    let full = (SIZE - HEADER) / (size_of::<u16>() + 1);
+    assert!(valid_batch(full, 0));
+    assert!(!valid_batch(full + 1, 0));
+    assert!(valid_batch(0, 2));
+    assert!(valid_batch(2, 2));
+    assert!(!valid_batch(1, 2));
+    assert!(!valid_batch(2, 1));
+}
+
 impl Heap {
     pub(super) fn capture(&mut self, data: Vec<u8>, index: u64) -> Result<Vec<u8>, Diagnostic> {
         let mut encode = || {
@@ -97,9 +115,7 @@ impl Heap {
             ),
             _ => return Ok(None),
         };
-        if slot(count(page)) > SIZE
-            || !homes.is_empty() && count(page) != 0 && homes.len() != count(page)
-        {
+        if !valid_batch(count(page), homes.len()) {
             return Err(INVALID);
         }
         let physical = name(page, 10)?;
