@@ -1,3 +1,4 @@
+mod alter;
 mod collation;
 mod discovery;
 mod secondary;

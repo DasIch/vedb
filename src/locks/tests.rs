@@ -1005,3 +1005,71 @@ fn non_key_upgrade_preserves_neighbors_and_allows_key_share() {
     assert_eq!(graph.acquire(b, &row(3), Exclusive), Granted);
     assert_eq!(graph.acquire(b, &row(1), Exclusive), Waiting);
 }
+
+#[tokio::test]
+async fn alter_waits_and_failed_rewrite_rewinds_only_the_savepoint() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let db = Arc::new(Server::Local(Arc::new(tokio::sync::Mutex::new(db))));
+        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listen.local_addr().unwrap();
+        let task = tokio::spawn(listener::listen(
+            listen,
+            db,
+            false,
+            Arc::new(Semaphore::new(2 << 20)),
+            None,
+        ));
+        let mut a = Client::connect(addr, false).await;
+        let mut b = Client::connect(addr, true).await;
+        let mut observer = Client::connect(addr, false).await;
+        assert_eq!(
+            a.query("create table t(k int primary key,v text)").await,
+            "CREATE TABLE"
+        );
+        for k in 0..2 {
+            assert_eq!(
+                a.query(&format!("insert into t values({k},'{}')", "x".repeat(3000)))
+                    .await,
+                "INSERT 0 1"
+            );
+        }
+        // The second waiter's extended Bind promised int4 before the
+        // width change. It must rebind before it can read int8.
+        for (change, expected) in [
+            ("alter table t add x int default -8", "1"),
+            ("alter table public.t alter column k type bigint", "0A000"),
+        ] {
+            assert_eq!(a.query("begin").await, "BEGIN");
+            assert_eq!(a.query(change).await, "ALTER TABLE");
+            b.start("select k from t where k=1").await;
+            observer.wait_for(b.pid, &a.pid.to_string()).await;
+            assert_eq!(a.query("commit").await, "COMMIT");
+            assert_eq!(b.finish().await, expected);
+            assert_eq!(b.query("select k from t where k=1").await, "1");
+        }
+        assert_eq!(a.query("begin").await, "BEGIN");
+        assert_eq!(
+            a.query("insert into t(k) values(40000)").await,
+            "INSERT 0 1"
+        );
+        assert_eq!(a.query("savepoint s").await, "SAVEPOINT");
+        assert_eq!(
+            a.query("alter table t alter k type smallint").await,
+            "22003"
+        );
+        assert_eq!(a.query("rollback to s").await, "ROLLBACK");
+        assert_eq!(b.query("select x from t where k=40000").await, "SELECT 0");
+        assert_eq!(a.query("commit").await, "COMMIT");
+        assert_eq!(b.query("select x from t where k=40000").await, "-8");
+        assert_eq!(
+            a.query("alter table t alter k type smallint").await,
+            "22003"
+        );
+        assert_eq!(b.query("insert into t(k) values(40000)").await, "23505");
+        task.abort();
+    })
+    .await
+    .unwrap()
+}

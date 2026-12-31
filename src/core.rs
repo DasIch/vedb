@@ -7,6 +7,7 @@ use std::{
 };
 
 mod access;
+mod alter;
 pub(crate) mod buffer;
 mod catalog;
 mod collation;
@@ -117,6 +118,7 @@ pub(crate) struct Core {
     pub(crate) savepoint_active: bool,
     pub(crate) collation_active: bool,
     pub(crate) purge_active: bool,
+    pub(crate) alter_active: bool,
     pub(crate) overflow_active: bool,
     pub(crate) purge_paused: bool,
     pub(crate) unique_active: bool,
@@ -255,6 +257,7 @@ impl Core {
         let numeric = command.numeric();
         let deleted = command.delete();
         let marked = matches!(command, Command::Mark(..));
+        let altered = command.alter();
         let collated = command.collation();
         let recycled = command.recycles();
         let constrained = command.unique();
@@ -286,6 +289,7 @@ impl Core {
         self.update_active |= updated;
         self.delete_active |= deleted;
         self.savepoint_active |= marked;
+        self.alter_active |= altered;
         self.collation_active |= collated;
         self.purge_active |= recycled;
         self.unique_active |= constrained;

@@ -245,6 +245,7 @@ impl Locks {
         self.active(state, &query);
         let mut inspect = None;
         let mut update = None;
+        let mut rewrite = false;
         if state.status() != b'E' {
             let requests = match query.lock_action(state.status() == b'T' && !implicit) {
                 Some(Action::Join(tables)) => tables
@@ -254,6 +255,15 @@ impl Locks {
                 Some(Action::KeyShare(table, probe)) => {
                     update = Some((probe, true));
                     vec![Some((Key::relation(scope, table), Mode::RowShare, false))]
+                }
+                Some(Action::Rewrite(table, probe)) => {
+                    rewrite = true;
+                    update = Some((probe, false));
+                    vec![Some((
+                        Key::relation(scope, table),
+                        Mode::AccessExclusive,
+                        false,
+                    ))]
                 }
                 Some(Action::Update(table, probe)) => {
                     update = Some((probe, false));
@@ -315,6 +325,7 @@ impl Locks {
         // Freeze the statement's matching homes before waiting. A second
         // barrier rechecks just these rows, excluding concurrent inserts.
         if let Some((probe, key_share)) = update {
+            let autocommit = state.status() == b'I';
             let set = match db.execute_cancellable(state, probe, cancel.clone()).await {
                 Ok(set) => set,
                 Err(error) => {
@@ -322,7 +333,9 @@ impl Locks {
                     return Err(error);
                 }
             };
-            for (i, &(page, slot)) in set.update_homes().iter().enumerate() {
+            // The rewrite already holds AccessExclusive on every home.
+            let homes = if rewrite { &[][..] } else { set.update_homes() };
+            for (i, &(page, slot)) in homes.iter().enumerate() {
                 // Uncontested grants never suspend. Yield between chunks
                 // without dropping earlier locks or refreshing the probe.
                 if i != 0 && i % 128 == 0 {
@@ -360,7 +373,6 @@ impl Locks {
             }
             // Re-enter the proposal gate between bounded batches so unrelated writers
             // can progress. Never carry a private page across the gate.
-            let autocommit = state.status() == b'I';
             let mut previous = set;
             let result = loop {
                 let batch = query.clone().update_batch(previous);
@@ -397,7 +409,12 @@ impl Locks {
             if result.is_err() {
                 self.release_failed(db, state).await?;
             }
-            return result;
+            return result.map(|mut rows| {
+                if rewrite {
+                    rows.tag = "ALTER TABLE".into();
+                }
+                rows
+            });
         }
         let result = self
             .execute_with_keys(conn, db, state, self.resolve(query).await, cancel)

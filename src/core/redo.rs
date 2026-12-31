@@ -67,6 +67,9 @@ impl Command<'_> {
     pub(crate) fn recycles(&self) -> bool {
         matches!(self, Self::Update(_,d,..) if d.reuse || d.reinsert)
     }
+    pub(crate) fn alter(&self) -> bool {
+        matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!A"))
+    }
     pub(crate) fn collation(&self) -> bool {
         matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!C"))
     }

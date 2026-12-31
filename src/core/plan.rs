@@ -31,6 +31,7 @@ impl Heap {
                     | Bound::Update(..)
                     | Bound::Probe(..)
                     | Bound::Reserve(..)
+                    | Bound::Rewrite(..)
                     | Bound::Catalog(..)
             )
         {
@@ -91,8 +92,8 @@ impl Heap {
                     join.plan.output.clone()
                 };
             }
-            Bound::Point(_, _, _, plan)
-            | Bound::Scan(_, _, _, _, plan)
+            Bound::Point(_, _, _, _, plan)
+            | Bound::Scan(_, _, _, _, _, plan)
             | Bound::View(_, plan)
             | Bound::Single(plan) => {
                 result.set_order(plan, &[]);
@@ -345,7 +346,7 @@ impl Heap {
                 result.rows = Rows::Join(Box::new(join));
                 return success(session, result, None);
             }
-            Bound::Point(_, home, fields, plan) => {
+            Bound::Point(_, home, fields, defaults, plan) => {
                 // Freeze the visible physical version under the same guard as
                 // the index probe. Later inserts cannot change this result.
                 let pin = snapshot.as_deref();
@@ -360,18 +361,20 @@ impl Heap {
                     target,
                     pin: self.statement_pin(frontier),
                     fields,
+                    defaults,
                     plan,
                 }));
                 result.tag = "SELECT".into();
                 return success(session, result, None);
             }
-            Bound::Scan(table, pages, last, fields, plan) => {
+            Bound::Scan(table, pages, last, fields, defaults, plan) => {
                 // Inserts only append to the last page or add a new page.
                 // Freeze both bounds since autocommit slots have no writer.
                 result.rows = Rows::Scan(Box::new(Scan {
                     heap: core.heap.clone(),
                     table,
                     fields,
+                    defaults,
                     plan: Some(plan),
                     pages,
                     last_count: count(&last),
@@ -395,6 +398,19 @@ impl Heap {
                 }
                 .into();
                 return success(session, result, Some(Command::Database(change).encode()));
+            }
+            Bound::Rewrite(change, homes) => {
+                if matches!(session, State::Idle) {
+                    session = State::Active(None);
+                }
+                let writer = session.begin_write(index);
+                result.candidates = sql::Candidates::new(homes);
+                result.candidates.pin = Some(self.purge.selections.clone());
+                return success(
+                    session,
+                    result,
+                    Some(Command::Catalog(change, writer).encode()),
+                );
             }
             Bound::Catalog(change) => {
                 result.tag = if change.after.starts_with('.') {
@@ -477,6 +493,7 @@ impl Heap {
                 let mut page = *last;
                 let key = value.key;
                 if !core.purge_paused
+                    && id < self.pages.len()
                     && matches!(session, State::Idle)
                     && let Some(slot) = self.vacant_slot(database, id, count(&last))
                 {

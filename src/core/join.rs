@@ -6,6 +6,7 @@ mod search;
 pub(super) struct Source {
     pub relation: Relation,
     pub fields: Vec<sql::Field>,
+    pub defaults: Option<Vec<i64>>,
     pub pages: usize,
     pub last_count: usize,
     pub name: String,
@@ -219,6 +220,7 @@ impl Logical {
                 heap: core.heap.clone(),
                 table: source.relation,
                 fields: source.fields,
+                defaults: source.defaults,
                 pages: source.pages,
                 last_count: source.last_count,
                 plan: None,

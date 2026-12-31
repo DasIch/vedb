@@ -46,6 +46,7 @@ impl Mode {
 
 pub enum Action {
     Join(Vec<String>),
+    Rewrite(String, Query),
     Update(String, Query),
     KeyShare(String, Query),
     Acquire(String, Mode, bool),
@@ -81,7 +82,16 @@ impl Query {
                 },
                 false,
             ),
-            Drop(t) | Collation(t, _) => (t, Mode::AccessExclusive, false),
+            Alter(t, super::Alter::Type(..)) => {
+                return Some(Action::Rewrite(
+                    key(t),
+                    Self {
+                        probe: true,
+                        ..self.clone()
+                    },
+                ));
+            }
+            Alter(t, _) | Drop(t) | Collation(t, _) => (t, Mode::AccessExclusive, false),
             Rename(t, new) => {
                 return Some(Action::Reserve(
                     Some(key(t)),

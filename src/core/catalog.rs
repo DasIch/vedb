@@ -90,7 +90,8 @@ impl Change {
         let valid_edit = match row.edit {
             None => {
                 row.before != row.after
-                    || (!row.before.is_empty() && row.descriptor.starts_with("!C"))
+                    || (!row.before.is_empty()
+                        && (row.descriptor.starts_with("!C") || row.descriptor.starts_with("!A")))
             }
             Some(Edit::Owner(_)) if row.before.is_empty() => !row.after.is_empty(),
             Some(_) => !row.before.is_empty() && row.before == row.after,
@@ -127,6 +128,9 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn legacy_root(&self, db: DatabaseId, physical: &str) -> Option<usize> {
+        self.legacy.get(&(db, physical.into())).map(|t| t.1)
+    }
     pub(super) fn legacy_count(&self) -> usize {
         self.legacy.len()
     }
@@ -193,9 +197,12 @@ impl Heap {
                 .get(&(db, physical.into()))
                 .map_or(id, |rel| rel.1)
         };
+        if root == id && name(page, 74)?.starts_with("!A") {
+            return Err("invalid initial layout");
+        }
         if root != id {
             let original = self.pages.pin(db, root, true)?;
-            if original[10..HEADER] != page[10..HEADER] {
+            if !alter::compatible(&original, page)? {
                 return Err("inconsistent table descriptor");
             }
         }
@@ -274,8 +281,12 @@ impl Heap {
                 b.relation != relation
                     || b.version != change.expected_version
                     || if change.before == change.after && change.edit.is_none() {
-                        writer.is_some()
-                            || !collation::transition(&b.descriptor, &change.descriptor)
+                        if change.descriptor.starts_with("!A") {
+                            !alter::transition(&b.descriptor, &change.descriptor, writer)
+                        } else {
+                            writer.is_some()
+                                || !collation::transition(&b.descriptor, &change.descriptor)
+                        }
                     } else {
                         b.descriptor != change.descriptor
                     }
@@ -293,6 +304,9 @@ impl Heap {
             return Err("duplicate catalog name");
         }
         if change.before.is_empty() {
+            if change.descriptor.starts_with("!A") {
+                return Err("invalid initial layout");
+            }
             if change.descriptor.starts_with("!C") && !change.descriptor.starts_with("!C11") {
                 return Err("invalid initial collation");
             }

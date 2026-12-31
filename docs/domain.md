@@ -23,6 +23,9 @@ classDiagram
     Transaction --> "0..1" Writer : writes as
     Database --> Catalog : scopes
     Catalog --> Relation : binds names to
+    Catalog --> ColumnDefault : supplies missing trailing values from
+    TableRewrite --> Relation : replaces visible rows in
+    TableRewrite --> Writer : publishes through
     Relation --> Home : contains
     Relation --> SecondaryIndex : supports integer lookups through
     Transaction --> RowLock : holds
@@ -96,6 +99,8 @@ and [snapshot pins](../src/core/snapshot.rs).
 
 | Term | Meaning in VEDB |
 | --- | --- |
+| Column default | A constant stored in a catalog version for an added column. It supplies the value for older rows and for inserts that omit the column or specify DEFAULT. |
+| Table rewrite | A physical replacement of a relation's visible rows under a new column layout. One writer publishes the replacement versions and catalog change together, preserving homes and integer keys. |
 | Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
 | Home | The page and slot identifying a row. Updates keep this address. An insert can reuse a deleted or discarded home once readers and frozen selections release it. |

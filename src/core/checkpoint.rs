@@ -227,6 +227,7 @@ impl Core {
         let mut temporal_active = false;
         let mut delete_active = deleted;
         let mut collation_active = false;
+        let mut alter_active = false;
         let mut unique_active = false;
         let mut typed_active = false;
         let mut databases = Vec::new();
@@ -329,6 +330,7 @@ impl Core {
                 continue;
             }
             let row = Change::decode(body).map_err(io::Error::other)?;
+            alter_active |= row.descriptor.starts_with("!A");
             collation_active |= row.descriptor.starts_with("!C");
             unique_active |= unique::constraint(&row.descriptor).is_some();
             schema_active |= row.qualified();
@@ -415,6 +417,7 @@ impl Core {
             collation_active,
             purge_active,
             purge_paused: false,
+            alter_active,
             overflow_active,
             unique_active,
             temporal_active,
