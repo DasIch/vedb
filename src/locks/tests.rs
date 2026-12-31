@@ -1028,6 +1028,23 @@ async fn alter_waits_and_failed_rewrite_rewinds_only_the_savepoint() {
             a.query("create table t(k int primary key,v text)").await,
             "CREATE TABLE"
         );
+        // A successful CREATE makes only that exact destination private.
+        // A reader holding the shared basename must not block the new table.
+        assert_eq!(a.query("create schema other").await, "CREATE SCHEMA");
+        assert_eq!(a.query("begin").await, "BEGIN");
+        assert_eq!(a.query("create table other.t(k int)").await, "CREATE TABLE");
+        assert_eq!(a.query("set local lock_timeout='50ms'").await, "SET");
+        assert_eq!(b.query("begin").await, "BEGIN");
+        assert_eq!(b.query("select k from public.t").await, "SELECT 0");
+        for (table, tag) in [("other.t", "ALTER TABLE"), ("public.t", "55P03")] {
+            assert_eq!(
+                a.query(&format!("alter table {table} add x int default 7"))
+                    .await,
+                tag
+            );
+        }
+        assert_eq!(a.query("rollback").await, "ROLLBACK");
+        assert_eq!(b.query("rollback").await, "ROLLBACK");
         for k in 0..2 {
             assert_eq!(
                 a.query(&format!("insert into t values({k},'{}')", "x".repeat(3000)))
@@ -1113,4 +1130,36 @@ fn alter_private_destinations_preserve_shared_waits_and_rewind() {
         Granted
     );
     assert_eq!(graph.acquire(b, &relation("t"), AccessShare), Waiting);
+}
+
+#[test]
+fn alter_private_destinations_fall_back_to_shared_waits_at_capacity() {
+    use Mode::{AccessExclusive, AccessShare};
+    use Outcome::{Granted, Waiting};
+    let mut graph = Graph::default();
+    let scope = Scope(DatabaseId::default(), None);
+    let ddl = Owner(1);
+    let reader = Owner(2);
+    assert_eq!(
+        graph.acquire(ddl, &Key::reservation(scope, "t"), AccessExclusive),
+        Granted
+    );
+    assert_eq!(
+        graph.acquire(
+            reader,
+            &Key::relation(scope, "public.t".into()),
+            AccessShare
+        ),
+        Granted
+    );
+    // One basename reservation can cover multiple schemas.
+    for i in 0..=128 {
+        let name = format!("s{i}.t");
+        graph.record_private(ddl, scope, &name);
+        assert_eq!(
+            graph.acquire(ddl, &Key::relation(scope, name), AccessExclusive),
+            if i < 128 { Granted } else { Waiting }
+        );
+    }
+    assert_eq!(graph.blockers(scope, ddl), [reader].into());
 }
