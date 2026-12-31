@@ -133,6 +133,8 @@ fn alter_rejects_malformed_transitions_and_unsupported_sql() {
         "!P!A;v",
         "!A;!C11!tv",
         "!A;!@1/1/1/1;k",
+        "!@0/1/1/1;!A;v",
+        "!@1/1/1/1;!A7;!ik,iv",
         "!A;!@0/1;v",
         "!A7;v",
         "!A7;!iv,tb",
