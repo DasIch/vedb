@@ -125,3 +125,32 @@ fn unlogged_requires_same_member_position_and_next_term() {
             .is_err()
     );
 }
+
+#[test]
+fn unlogged_restore_reserves_sql_headroom_for_the_whole_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    for table in ["stage", "other"] {
+        db.execute(&format!("create unlogged table {table}(k int)"))
+            .unwrap();
+        db.execute(&format!("insert into {table} values(17)"))
+            .unwrap();
+    }
+    let node = db.node.lock().unwrap();
+    let core = &node.core;
+    let mut image = vec![];
+    core.write_unlogged(&mut image, 2, 7).unwrap();
+    let headroom = 256 * 1024;
+    let exact = 2 * 1024 * 1024 + headroom;
+    for bytes in [exact - 1, exact] {
+        let pool = Arc::new(tokio::sync::Semaphore::new(bytes));
+        let result = core.read_unlogged(image.as_slice(), 2, &pool);
+        if bytes == exact {
+            result.unwrap();
+            assert_eq!(pool.available_permits(), headroom);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(pool.available_permits(), bytes);
+        }
+    }
+}

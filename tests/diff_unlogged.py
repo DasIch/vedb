@@ -64,3 +64,20 @@ def test_unlogged_restart(request, tmp_path):
     with server(tmp_path, clean=True) as conn:
         assert run(conn, "SELECT k FROM stage") == b"SELECT 0"
         assert run(conn, "SELECT k FROM sink") == b"1"
+
+
+def test_unlogged_restart_with_smaller_pool(request, tmp_path, monkeypatch):
+    if supervised(request):
+        return
+    from unlogged_staging import server
+
+    with server(tmp_path, clean=True) as conn:
+        assert run(conn, "CREATE UNLOGGED TABLE stage(k int)") == b"CREATE TABLE"
+        assert run(conn, "INSERT INTO stage VALUES(17)") == b"INSERT 0 1"
+        assert run(conn, "CREATE TABLE sink(k int)") == b"CREATE TABLE"
+        assert run(conn, "INSERT INTO sink SELECT * FROM stage") == b"INSERT 0 1"
+    assert (tmp_path / "unlogged.clean").exists()
+    monkeypatch.setenv("VEDB_FOREGROUND_BYTES", "1MiB")
+    with server(tmp_path, clean=True) as conn:
+        assert run(conn, "SELECT k FROM sink") == b"17"
+        assert run(conn, "DROP TABLE stage") == b"DROP TABLE"

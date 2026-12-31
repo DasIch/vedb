@@ -56,6 +56,12 @@ impl Core {
         member: u64,
         pool: &Arc<Semaphore>,
     ) -> io::Result<()> {
+        // The listener charges 192 KiB plus eight times the request length.
+        // Leave room for an 8 KiB SQL request, including DROP TABLE, even
+        // after restarting with a smaller foreground budget.
+        let _request = pool
+            .try_acquire_many(256 * 1024)
+            .map_err(io::Error::other)?;
         let mut input = io::BufReader::new(file);
         let mut hash = crc32fast::Hasher::new();
         let mut heap = self.heap.lock().unwrap();
