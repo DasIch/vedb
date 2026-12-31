@@ -134,6 +134,8 @@ fn alter_rejects_malformed_transitions_and_unsupported_sql() {
         "!A;!C11!tv",
         "!A;!@1/1/1/1;k",
         "!@0/1/1/1;!A;v",
+        "!@0/1/1/1;!@0/1/1/1;v",
+        "!@0/1/1/1/2;v",
         "!@1/1/1/1;!A7;!ik,iv",
         "!A;!@0/1;v",
         "!A7;v",
@@ -464,4 +466,152 @@ fn alter_layout_requires_an_append_strictly_between_change_and_cut() {
     assert!(check(change).is_err());
     check(append).unwrap();
     assert!(check(cut).is_err());
+}
+
+#[test]
+fn alter_rejects_incompatible_physical_layouts() {
+    for (old, new) in [
+        ("!@1/1/1/1;k", "!A7;!ik,iv"),
+        ("!C11!tk", "!A7;!tk,iv"),
+        ("!Pk", "!A7;!ik,iv"),
+        ("k", "!A;!lv"),
+        ("k", "!A;!ik,iv"),
+        ("!tk", "!A;!ik"),
+        ("k", "!A;!tk"),
+    ] {
+        let root = catalog::empty_page(1, "#0", old);
+        let page = catalog::empty_page(3, "#0", new);
+        assert!(
+            !super::super::alter::compatible(&root, &page).unwrap(),
+            "{old} {new}"
+        );
+        assert!(
+            !super::super::alter::transition(old, new, Some(2)),
+            "{old} {new}"
+        );
+    }
+}
+
+#[test]
+fn alter_descriptor_limits_and_rewrite_preconditions() {
+    for n in [54, 55] {
+        let mut c = Core::default();
+        let mut s = Session::default();
+        step(&mut c, &mut s, "create table t(k int)").unwrap();
+        let sql = format!("alter table t add {} int default 7", "v".repeat(n));
+        assert_eq!(
+            step(&mut c, &mut s, &sql).err().map(|d| d.code),
+            (n == 55).then_some("54000")
+        );
+    }
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(
+        &mut c,
+        &mut s,
+        "create table u(k int generated always as identity)",
+    )
+    .unwrap();
+    assert_eq!(
+        step(&mut c, &mut s, "alter table u add v int default 1")
+            .err()
+            .unwrap()
+            .code,
+        "0A000"
+    );
+    step(&mut c, &mut s, "create table t(k int)").unwrap();
+    let mut request = sql::Query::from("alter table t alter k type int");
+    request.update_count = Some(0);
+    for started in [false, true] {
+        request.candidates = (!started).then(Default::default);
+        if started {
+            step(&mut c, &mut s, "begin").unwrap();
+            step(&mut c, &mut s, "insert into t values(3)").unwrap();
+        }
+        assert_eq!(
+            c.decide(&s, request.clone(), c.applied + 1)
+                .reply
+                .err()
+                .unwrap()
+                .code,
+            "55000"
+        );
+    }
+}
+
+#[test]
+fn alter_distinguishes_legacy_roots() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table a(k int)").unwrap();
+    step(&mut c, &mut s, "create table b(k int)").unwrap();
+    let heap = c.heap.lock().unwrap();
+    assert_eq!(heap.catalog.legacy_root(DatabaseId(0), "b"), Some(1));
+    assert_eq!(heap.catalog.legacy_root(DatabaseId(0), "absent"), None);
+}
+
+#[test]
+fn alter_partial_postings_still_scan_missing_defaults() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    c.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    for sql in [
+        "create table t(v text)",
+        "insert into t values('a')",
+        "insert into t values('b')",
+        "alter table t add k int default 7",
+    ] {
+        step(&mut c, &mut s, sql).unwrap();
+    }
+    // Exercise a partial partition explicitly. Unindexed old pages
+    // normally have no partition, which always forces a scan.
+    c.heap
+        .lock()
+        .unwrap()
+        .secondary
+        .append(0, 0, vec![None, None]);
+    step(&mut c, &mut s, "update t set k=8 where v='a'").unwrap();
+    assert_eq!(
+        step(&mut c, &mut s, "select k from t where k=7")
+            .unwrap()
+            .collect_rows(),
+        [7]
+    );
+    step(&mut c, &mut s, "update t set v='c' where v='b'").unwrap();
+    let heap = c.heap.lock().unwrap();
+    assert_eq!(
+        heap.secondary.candidates(0, None, 7..=7).unwrap(),
+        [false, true]
+    );
+}
+
+#[test]
+fn alter_update_rejects_mismatched_anchor_and_layout() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    step(&mut c, &mut s, "create table t(k int)").unwrap();
+    step(&mut c, &mut s, "insert into t values(1)").unwrap();
+    let mut heap = c.heap.lock().unwrap();
+    let db = DatabaseId(0);
+    let anchor = *heap.pages.pin(db, 0, false).unwrap();
+    let table = name(&anchor, 10).unwrap();
+    let column = name(&anchor, 74).unwrap();
+    for (physical, descriptor) in [("other", column), (table, "!A;!lx")] {
+        let mut page = catalog::empty_page(3, physical, descriptor);
+        page[9] = 0x80;
+        assert!(
+            heap.apply_update(
+                3,
+                db,
+                (redo::Destination::append(1), &page),
+                update::Batch {
+                    writer: None,
+                    homes: vec![(0, 0)]
+                },
+                crate::core::secondary::Source::Derived,
+                catalog::Apply::Validate
+            )
+            .is_err()
+        );
+    }
 }
