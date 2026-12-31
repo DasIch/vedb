@@ -176,3 +176,32 @@ def test_fault_scope(fault):
     drill = Fake("sandbox")
     assert drill(fault) == {"old": "vedb-0", "new": "vedb-1"}
     assert drill.deleted == (fault in ("partition", "kill"))
+
+
+def test_numeric_sqlstate_is_not_a_replay_barrier():
+    from unittest.mock import Mock
+    from psycopg import pq
+    from kube_history import applied_index, connection
+
+    failed = Mock(status=pq.ConnStatus.OK)
+    failed.exec_.return_value.status = pq.ExecStatus.FATAL_ERROR
+    failed.exec_.return_value.error_field.return_value = b"53300"
+    with pytest.raises(ConnectionError, match="53300"):
+        applied_index(failed)
+    failed.exec_.assert_called_once_with(b"SHOW vedb_applied_index")
+
+    healthy = Mock(status=pq.ConnStatus.OK)
+    result = healthy.exec_.return_value
+    result.status = pq.ExecStatus.TUPLES_OK
+    result.ntuples = result.nfields = 1
+    result.get_value.return_value = b"123"
+    with connection(Mock(side_effect=[failed, healthy]), replica=True, barrier=123) as conn:
+        assert conn is healthy
+        failed.finish.assert_called_once()
+    result.ntuples = 2
+    with pytest.raises(AssertionError):
+        applied_index(healthy)
+    result.ntuples = 1
+    result.get_value.return_value = None
+    with pytest.raises(ValueError):
+        applied_index(healthy)

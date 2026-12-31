@@ -50,8 +50,9 @@ dependencies from `tests/requirements.txt`, kubectl, GNU timeout and the
 On headless Linux install Xvfb and xauth. Provide the authenticated SQL
 environment from [routing and verification](README.md#routing-and-verification)
 and the default in-cluster kubectl configuration. Use no other kubeconfig
-or libpq address override. The client needs to list voter Pods, delete a
-voter Pod and exec the transfer command. It also needs create, get, watch
+or libpq address override. The client needs get, list, watch and delete
+access to voter Pods and create access to pods/exec for transfers.
+It also needs create, get, list, watch
 and delete access to namespace-scoped Chaos Mesh
 [PodChaos](https://chaos-mesh.org/docs/simulate-pod-chaos-on-kubernetes/)
 and [NetworkChaos](https://chaos-mesh.org/docs/simulate-network-chaos-on-kubernetes/)

@@ -68,6 +68,18 @@ def values(conn, sql):
     return sorted(int(result.get_value(i, 0)) for i in range(result.ntuples))
 
 
+def applied_index(conn):
+    result = conn.exec_(BARRIER.encode())
+    if result.status != pq.ExecStatus.TUPLES_OK:
+        state = result.error_field(pq.DiagnosticField.SQLSTATE)
+        raise ConnectionError(f"applied index probe failed with SQLSTATE {state!r}")
+    require((result.ntuples, result.nfields), (1, 1))
+    value = result.get_value(0, 0)
+    if not value or not value.isdigit():
+        raise ValueError("expected one decimal applied index")
+    return int(value)
+
+
 @contextmanager
 def connection(connect, replica=False, barrier=0):
     deadline = time.monotonic() + 120
@@ -75,8 +87,11 @@ def connection(connect, replica=False, barrier=0):
         conn = connect(replica)
         try:
             if conn.status == pq.ConnStatus.OK:
-                index = run(conn, BARRIER)
-                if index and index.isdigit() and int(index) >= barrier:
+                try:
+                    index = applied_index(conn)
+                except ConnectionError:
+                    index = None
+                if index is not None and index >= barrier:
                     yield conn
                     return
         finally:
@@ -152,7 +167,7 @@ def replay(source, fault, name, connect, inject, result):
             pos = i % 26
             replica = pos >= 20
             if sql.startswith("BEGIN"):
-                barrier = int(run(sessions[who - 1], BARRIER)) if replica else 0
+                barrier = applied_index(sessions[who - 1]) if replica else 0
                 sessions[who] = stack.enter_context(connection(connect, replica, barrier))
                 if replica:
                     require(run(sessions[who], "BEGIN ISOLATION LEVEL SERIALIZABLE"), b"0A000")
