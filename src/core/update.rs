@@ -381,3 +381,13 @@ impl Heap {
         Ok(false)
     }
 }
+
+impl Versions {
+    pub(super) fn has_pending(&self, home: Home, pending: impl Fn(&u64) -> bool) -> bool {
+        self.targets.get(&home).is_some_and(|chain| {
+            chain
+                .iter()
+                .any(|(id, _)| self.batches[id].writer.as_ref().is_some_and(&pending))
+        })
+    }
+}

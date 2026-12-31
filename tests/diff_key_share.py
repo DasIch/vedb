@@ -74,3 +74,21 @@ def test_key_share(request, extended):
     pg, vedb = request.getfixturevalue("targets")
     schedule(pg, True, extended)
     schedule(vedb, False, extended)
+
+
+def test_collated_key_share(targets, extended):
+    _, target = targets
+    with session(target) as a, session(target) as b, session(target) as observer:
+        def execute(sql):
+            return run(a, sql, extended)
+
+        assert execute("CREATE TABLE t(k text COLLATE vedb_ascii UNIQUE)") == b"CREATE TABLE"
+        assert execute("INSERT INTO t VALUES ('A')") == b"INSERT 0 1"
+        assert execute("ALTER TABLE t UPGRADE COLLATION") == b"ALTER TABLE"
+        assert execute("ALTER TABLE t VALIDATE COLLATION") == b"ALTER TABLE"
+        assert execute("BEGIN") == b"BEGIN"
+        assert execute("SELECT * FROM t WHERE k='a' FOR KEY SHARE") == b"A"
+        send(b, "UPDATE t SET k='B' WHERE k='A'", extended)
+        wait_for(observer, b, a, False)
+        assert execute("ROLLBACK") == b"ROLLBACK"
+        assert finish(b) == b"UPDATE 1"

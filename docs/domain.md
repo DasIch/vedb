@@ -25,12 +25,16 @@ classDiagram
     Catalog --> Relation : binds names to
     Relation --> Home : contains
     Relation --> SecondaryIndex : supports integer lookups through
-    Relation --> "0..1" UniqueConstraint : declares
-    UniqueConstraint --> SecondaryIndex : checks candidates through
     Transaction --> RowLock : holds
     RowLock --> Home : protects
+    Relation --> "0..1" UniqueConstraint : declares
+    UniqueConstraint --> SecondaryIndex : checks integer candidates through
+    UniqueConstraint --> CollatedIndex : checks text candidates through
+    CollatedIndex --> Home : locates
+    CollatedIndex --> Collation : records validated version of
+    Catalog --> Collation : selects active version of
     Transaction --> KeyLock : holds
-    KeyLock --> UniqueConstraint : protects one value for
+    KeyLock --> UniqueConstraint : serializes writers for
     SecondaryIndex --> IndexLeaf : stores keys in
     IndexLeaf --> Home : identifies candidates at
     RedoCommand --> IndexLeaf : may carry
@@ -87,9 +91,11 @@ and [snapshot pins](../src/core/snapshot.rs).
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
 | Home | The original page and slot of an inserted row. Updates keep this address even when the new values live elsewhere. |
 | Secondary index | A bounded, non-unique lookup on the first integer field of a relation. It retains candidate homes across key changes. Readers recheck each visible row version. |
-| Unique constraint | A rule on the first integer field of a relation that allows at most one live row per non-NULL value. A primary key also forbids NULL. |
+| Collation | Versioned comparison rules that define text equality and ordering. The catalog selects the active version for a collated field. |
+| Collated index | A bounded lookup from text comparison keys to visible homes. It can serve ranges and enforce uniqueness when its validated version matches the active collation. |
+| Unique constraint | A rule that allows at most one live row per non-NULL value on the first integer field or a single collated text field. A primary key also forbids NULL. |
 | Row lock | A transaction grant on one stable home. KEY SHARE allows concurrent readers and non-key updates. An update to the constrained key or a deletion requires an exclusive grant. |
-| Key lock | An exclusive grant on one constrained integer value in a relation. It protects old and replacement keys while a writer can still commit. |
+| Key lock | An exclusive grant on one constrained integer value or on all keys of a collated index. It protects old and replacement keys while a writer can still commit. |
 | Index leaf | A sorted page of up to 64 integer keys and slot numbers. A checkpoint leaf identifies home slots directly. A redo leaf identifies inserted or updated rows in the accompanying image, which supplies the home mapping. |
 | Row version | A row's values at one point in its history. A deletion marker tells readers when the row disappears. |
 

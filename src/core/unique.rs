@@ -36,6 +36,7 @@ pub(super) fn descriptor(
             match kind {
                 Constraint::Primary => "!P",
                 Constraint::Unique => "!U",
+                Constraint::Ascii => "!C11",
             },
         );
         if text.len() > 63 {

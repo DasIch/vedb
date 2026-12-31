@@ -815,7 +815,11 @@ pub(crate) fn parse(
                     p.require("identity")?;
                     seq = Some(p.sequence(ty, Some((col, always)))?);
                 }
-                let kind = if p.take("primary") {
+                let kind = if p.take("collate") {
+                    p.require("vedb_ascii")?;
+                    p.require("unique")?;
+                    Some(crate::sql::Constraint::Ascii)
+                } else if p.take("primary") {
                     p.require("key")?;
                     Some(crate::sql::Constraint::Primary)
                 } else if p.take("unique") {
@@ -836,7 +840,11 @@ pub(crate) fn parse(
             let first = fields
                 .iter()
                 .position(|f| matches!(f.ty, Type::Int2 | Type::Int4 | Type::Int8));
-            if constraint.is_some_and(|(i, _)| Some(i) != first) {
+            if matches!(constraint, Some((_, crate::sql::Constraint::Ascii))) {
+                if fields.len() != 1 || fields[0].ty != Type::Text || seq.is_some() {
+                    return Err(error("0A000", "vedb_ascii requires one text column"));
+                }
+            } else if constraint.is_some_and(|(i, _)| Some(i) != first) {
                 return Err(error(
                     "0A000",
                     "constraint requires the first integer column",
