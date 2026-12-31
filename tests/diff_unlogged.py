@@ -204,3 +204,17 @@ def test_unlogged_snapshot_and_waiters(request, extended):
             check(a, "UPDATE stage SET k=2 WHERE k=1", b"40001")
             check(a, "ROLLBACK", b"ROLLBACK")
             assert keys(observer, extended) == [2, 3]
+
+            check(a, "CREATE TABLE sink(k int)", b"CREATE TABLE")
+            check(b, "BEGIN", b"BEGIN")
+            check(b, "INSERT INTO stage VALUES(1)", b"INSERT 0 1")
+            check(a, begin_rr, b"BEGIN")
+            send(a, "INSERT INTO stage VALUES(1)", extended)
+            wait_for(observer, a, b, target == pg)
+            check(observer, "INSERT INTO sink VALUES(2)", b"INSERT 0 1")
+            check(b, "ROLLBACK", b"ROLLBACK")
+            assert finish(a) == b"INSERT 0 1"
+            check(a, "SELECT k FROM sink", b"SELECT 0")
+            check(a, "COMMIT", b"COMMIT")
+            check(a, "SELECT k FROM sink", b"2")
+            assert keys(observer, extended) == [1, 2, 3]

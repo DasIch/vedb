@@ -42,6 +42,7 @@ impl Heap {
                     | Bound::Insert(..)
                     | Bound::Update(..)
                     | Bound::Probe(..)
+                    | Bound::Keys(_)
                     | Bound::Reserve(..)
                     | Bound::Rewrite(..)
                     | Bound::Catalog(..)
