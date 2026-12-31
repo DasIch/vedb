@@ -342,6 +342,12 @@ fn collation_activation_discards_legacy_join() {
     );
 }
 
+#[test]
+fn overflow_activation_discards_legacy_join() {
+    let sql = format!("insert into old values('{}')", "x".repeat(5000));
+    check_join_fence(&sql, 1018, b"VEDM");
+}
+
 fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     let mut sim = Sim::new();
     assert_eq!(sim.elect(), 0);
@@ -385,6 +391,7 @@ fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
     assert_eq!(leader.node.core.unique_active, feature == 1014);
     assert_eq!(leader.node.core.savepoint_active, feature == 1015);
     assert_eq!(leader.node.core.collation_active, feature == 1016);
+    assert_eq!(leader.node.core.overflow_active, feature == 1018);
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(legacy).unwrap();
     assert!(leader.join.is_none());
@@ -602,6 +609,48 @@ fn purge_activation_waits_for_current_readers() {
         assert_eq!(
             format::magic(&member.advertise(Message::default())),
             b"VEDL"
+        );
+        assert!(!member.compatible(&old));
+    }
+}
+
+#[test]
+fn overflow_activation_waits_for_current_readers() {
+    let (mut sim, reply) = ready();
+    let mut writer = Session::default();
+    sim.sql(0, &mut writer, "create table t(v text,b text)");
+    sim.tick();
+    let sql = format!(
+        "insert into t values('{}','{}')",
+        "x".repeat(2500),
+        "y".repeat(2500)
+    );
+    let leader = &mut sim.members[0];
+    let command = leader
+        .node
+        .core
+        .decide(&writer, sql.as_str(), leader.node.voter.next_index())
+        .proposal
+        .unwrap();
+    let mut old = reply.clone();
+    old.mut_unknown_fields().remove(1018);
+    assert!(leader.compatible(&old));
+    assert!(!leader.catalog_ready(reply.term, &command));
+    assert!(leader.compatible(&reply));
+    assert!(leader.catalog_ready(reply.term, &command));
+    let mut append = Message::default();
+    append.mut_entries().push(raft::eraftpb::Entry {
+        data: command.into(),
+        ..Default::default()
+    });
+    assert_eq!(format::magic(&leader.advertise(append)), b"VEDM");
+    sim.sql(0, &mut writer, &sql);
+    sim.tick();
+    for member in &mut sim.members {
+        assert!(member.node.core.overflow_active);
+        assert_eq!(
+            format::magic(&member.advertise(Message::default())),
+            b"VEDM"
         );
         assert!(!member.compatible(&old));
     }

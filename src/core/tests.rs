@@ -775,7 +775,7 @@ fn typed_base_preserves_boundaries_nulls_and_snapshot_across_page_growth() {
         step(
             &mut core,
             &mut session,
-            &format!("insert into typed values('{full}x')")
+            &format!("insert into typed values('{}')", "x".repeat(12 * 1024 + 1))
         )
         .err()
         .unwrap()
@@ -974,7 +974,7 @@ fn nullable_row_codec_round_trip(tc: TestCase) {
     }
     tuple::validate(&page, 0).unwrap();
     for (i, row) in out.iter().enumerate() {
-        assert_eq!(&tuple::read(&page, i, &fields).unwrap(), row);
+        assert_eq!(&tuple::inline_fields(&page, i, &fields).unwrap(), row);
     }
 }
 
@@ -3808,6 +3808,33 @@ fn checkpoint_reserves_one_full_update_with_both_format_headers() {
     // VEP1 and delete flag, VECU, then the update and its writer outcome.
     let headers = b"VEP1\x01VECU";
     let outcome = [0_u64; 2];
-    let reservation = headers.len() + record.len() + size_of_val(&outcome);
+    // Bound a full VEO1 image independently of the reservation formula.
+    // The empty image includes the counts and sweep cursor. Each payload
+    // adds a generation, ordinal and length, each owner a page/slot pair.
+    let mut image = Vec::new();
+    overflow::Store::default().write(&mut image);
+    let descriptor = size_of::<u64>() + size_of::<u8>() + size_of::<u16>();
+    let growth = image.len()
+        + overflow::MAX_RECORD
+        + usize::from(u8::MAX) * descriptor
+        + update::MAX_ROWS * size_of::<[u64; 2]>();
+    let reservation = growth + headers.len() + record.len() + size_of_val(&outcome);
     assert_eq!(Core::MAX_CHECKPOINT_GROWTH, reservation as u64);
+}
+
+mod overflow_values;
+
+#[test]
+fn overflow_null_predicate_reads_the_referenced_payload() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table t(k int,v text)").unwrap();
+    let insert = format!("insert into t values(1,'{}')", "a".repeat(5000));
+    step(&mut core, &mut session, &insert).unwrap();
+    step(&mut core, &mut session, "insert into t values(2,null)").unwrap();
+    for (predicate, expected) in [("is null", 2), ("is not null", 1)] {
+        let sql = format!("select k from t where v {predicate}");
+        let result = step(&mut core, &mut session, &sql).unwrap();
+        assert_eq!(result.collect_rows(), vec![expected]);
+    }
 }

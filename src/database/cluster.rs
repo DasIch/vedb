@@ -178,6 +178,7 @@ impl<W: Wal> Replica<W> {
             let had_update = self.node.core.update_active;
             let had_delete = self.node.core.delete_active;
             let had_savepoint = self.node.core.savepoint_active;
+            let had_overflow = self.node.core.overflow_active;
             let had_purge = self.node.core.purge_active;
             let had_collation = self.node.core.collation_active;
             let had_unique = self.node.core.unique_active;
@@ -232,6 +233,7 @@ impl<W: Wal> Replica<W> {
                 || !had_update && self.node.core.update_active
                 || !had_delete && self.node.core.delete_active
                 || !had_savepoint && self.node.core.savepoint_active
+                || !had_overflow && self.node.core.overflow_active
                 || !had_purge && self.node.core.purge_active
                 || !had_collation && self.node.core.collation_active
                 || !had_unique && self.node.core.unique_active
@@ -826,6 +828,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
             | b"VEDJ"
             | b"VEDK"
             | b"VEDL"
+            | b"VEDM"
     ) {
         return Err(io::Error::other("incompatible peer format"));
     }

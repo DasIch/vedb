@@ -92,6 +92,7 @@ after building, run one of these commands.
 | `python -m pytest tests/diff_access.py` | Authenticated privilege changes on both listeners, prepared revocation, recreation and leadership transfer |
 | `python -m pytest tests/diff_catalog.py` | Transactional DDL, stale prepared statements and rename waits |
 | `python -m pytest tests/diff_locks.py` | Table locks, waits and deadlocks |
+| `python -m pytest tests/diff_overflow.py` | Compare large text and bytea values with PG18 and recover across a process kill with a pinned snapshot and provisional replacement |
 | `python -m pytest tests/diff_heap.py` | Rows after a crash with a two-page cache, dirty pages and read latency during scans |
 | `VEDB_CANCEL_PYTHON=$(command -v python) cargo test --locked --bin vedb cancel` | Cancellation, rollback and session reuse with a slow client |
 

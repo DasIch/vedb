@@ -31,7 +31,7 @@ fn encoded_size(heap: &Heap) -> usize {
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        5 + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
+        overflow::GROWTH + 5 + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
 
     // One new partition header or up to 64 updates to separate homes.
     // Charge a full overflow interval and slot mask for each changed home.
@@ -40,6 +40,11 @@ impl Core {
 
     fn image_size(&self, heap: &Heap) -> usize {
         encoded_size(heap)
+            + if self.overflow_active {
+                heap.overflow.size()
+            } else {
+                0
+            }
             + usize::from(self.purge_active) * 5
             + usize::from(self.activated) * 4
             + if self.index_active {
@@ -66,6 +71,9 @@ impl Core {
         let mut bytes = Vec::with_capacity(size);
         if self.index_active {
             heap.secondary.write(&mut bytes);
+        }
+        if self.overflow_active {
+            heap.overflow.write(&mut bytes);
         }
         if self.purge_active {
             bytes.extend(b"VEP1");
@@ -154,6 +162,13 @@ impl Core {
         } else {
             secondary::Secondary::default()
         };
+        let overflow_active = bytes.starts_with(b"VEO1");
+        let overflow = if let Some(rest) = bytes.strip_prefix(b"VEO1") {
+            bytes = rest;
+            overflow::Store::read(&mut bytes, position).map_err(io::Error::other)?
+        } else {
+            overflow::Store::default()
+        };
         let purge_active = bytes.starts_with(b"VEP1");
         let (deleted, bytes) = if purge_active {
             match &bytes[4..] {
@@ -204,6 +219,7 @@ impl Core {
         let outcomes = word(&mut input)?;
         let mut heap = Heap {
             pages: frames,
+            overflow,
             secondary,
             ..Heap::default()
         };
@@ -378,6 +394,8 @@ impl Core {
                 return Err(invalid());
             }
         }
+        heap.restore_overflow(position, overflow_active)
+            .map_err(io::Error::other)?;
         heap.pages
             .sync(position, buffer::SyncPoint::RestoredSeed, &heap.secondary)
             .map_err(io::Error::other)?;
@@ -397,6 +415,7 @@ impl Core {
             collation_active,
             purge_active,
             purge_paused: false,
+            overflow_active,
             unique_active,
             temporal_active,
             typed_active,

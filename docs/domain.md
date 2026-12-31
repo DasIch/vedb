@@ -40,6 +40,11 @@ classDiagram
     RedoCommand --> IndexLeaf : may carry
     Checkpoint --> IndexLeaf : may contain
     Home --> RowVersion : tracks
+    RowVersion --> "0..*" OverflowReference : may store
+    OverflowReference --> "1..*" OverflowChunk : resolves to while retained
+    RedoCommand --> OverflowChunk : creates
+    Checkpoint --> OverflowChunk : retains
+    PurgeHorizon --> OverflowChunk : bounds reclamation of
     Snapshot --> PurgeHorizon : limits
     PurgeBatch --> PurgeHorizon : respects on the primary
     PurgeBatch --> RowVersion : retires
@@ -103,6 +108,8 @@ and [snapshot pins](../src/core/snapshot.rs).
 | Row lock | A transaction grant on one stable home. KEY SHARE allows concurrent readers and non-key updates. An update to the constrained key or a deletion requires an exclusive grant. |
 | Key lock | An exclusive grant on one constrained integer value or on all keys of a collated index. It protects old and replacement keys while a writer can still commit. |
 | Index leaf | A sorted page of up to 64 integer keys and slot numbers. A checkpoint leaf identifies home slots directly. A redo leaf identifies inserted or updated rows in the accompanying image, which supplies the home mapping. |
+| Overflow reference | A length, creating log position and ordinal in a row version that identify an immutable text or bytea payload. Unchanged fields share the reference across versions. |
+| Overflow chunk | An immutable slice of a large field logged with its first row version. Readers and rollback history retain the chunks until the purge horizon permits reclamation. |
 | Row version | A row's values at one point in its history. A deletion marker tells readers when the row disappears. |
 
 See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/update.rs).

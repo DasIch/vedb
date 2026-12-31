@@ -11,6 +11,7 @@ const NAMESPACE: u32 = 1005;
 
 const SCHEMA: u32 = 1011;
 const SAVEPOINT: u32 = 1015;
+const OVERFLOW: u32 = 1018;
 const PURGE: u32 = 1017;
 const COLLATION: u32 = 1016;
 const UNIQUE: u32 = 1014;
@@ -37,6 +38,7 @@ pub(super) struct Rollout {
     namespace_readers: [Option<(u64, u64)>; 3],
 
     savepoint_readers: [Option<(u64, u64)>; 3],
+    overflow_readers: [Option<(u64, u64)>; 3],
     purge_readers: [Option<(u64, u64)>; 3],
     collation_readers: [Option<(u64, u64)>; 3],
     unique_readers: [Option<(u64, u64)>; 3],
@@ -107,7 +109,9 @@ fn catalog_support(msg: &Message, field: u32) -> Option<u64> {
 }
 
 pub(super) fn magic(msg: &Message) -> &'static [u8; 4] {
-    if catalog_support(msg, PURGE) == Some(PROTECTED) {
+    if catalog_support(msg, OVERFLOW) == Some(PROTECTED) {
+        b"VEDM"
+    } else if catalog_support(msg, PURGE) == Some(PROTECTED) {
         b"VEDL"
     } else if catalog_support(msg, COLLATION) == Some(PROTECTED) {
         b"VEDK"
@@ -178,6 +182,12 @@ impl<W: Wal> Replica<W> {
         if matches!(cmd, Command::Mark(..)) {
             return core.savepoint_active
                 || self.readers_ready(term, &self.rollout.savepoint_readers);
+        }
+        if crate::core::redo::overflow(redo)
+            && !core.overflow_active
+            && !self.readers_ready(term, &self.rollout.overflow_readers)
+        {
+            return false;
         }
         if cmd.recycles()
             && !core.purge_active
@@ -312,6 +322,14 @@ impl<W: Wal> Replica<W> {
         msg.mut_unknown_fields().remove(SAVEPOINT);
         msg.mut_unknown_fields()
             .add_varint(SAVEPOINT, if savepoint { PROTECTED } else { READER });
+        let overflow = self.node.core.overflow_active
+            || msg
+                .entries
+                .iter()
+                .any(|e| crate::core::redo::overflow(&e.data));
+        msg.mut_unknown_fields().remove(OVERFLOW);
+        msg.mut_unknown_fields()
+            .add_varint(OVERFLOW, if overflow { PROTECTED } else { READER });
         let purge = self.node.core.purge_active
             || msg
                 .entries
@@ -425,6 +443,11 @@ impl<W: Wal> Replica<W> {
                 SAVEPOINT,
                 self.node.core.savepoint_active,
                 &mut self.rollout.savepoint_readers,
+            ),
+            (
+                OVERFLOW,
+                self.node.core.overflow_active,
+                &mut self.rollout.overflow_readers,
             ),
             (
                 PURGE,

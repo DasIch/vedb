@@ -19,3 +19,22 @@ Update a small column beside a large bytea value; verify zero payload reads and 
 ## Reference
 
 - <https://www.postgresql.org/docs/18/storage-toast.html>
+
+## Local observation on 2026-12-31
+
+Run `./scripts/with-resources timing .venv/bin/python tests/benchmark_overflow.py`
+after a debug build. A single libpq writer on macOS replaced an 8 KiB bytea
+100 times with a two-page cache. The second run held a repeatable-read
+snapshot across all replacements. The reader returned the original bytes.
+
+| Snapshot | WAL growth (bytes) | Commit p99 (ms) | Payload bytes before release | Payload bytes after next write |
+| --- | ---: | ---: | ---: | ---: |
+| None | 1,237,800 | 12.32 | 16,384 | 8,192 |
+| Pinned | 1,237,800 | 16.31 | 827,392 | 8,192 |
+
+Each final neighbor-column update added 4,184 WAL bytes and fetched and
+rewrote zero payload bytes. The sweep uses the pre-write horizon, so the
+unpinned run retained one predecessor until the next write. These two
+short runs measure local journal growth and resident payload bytes.
+Filesystem allocation, compression and production latency need separate
+measurements before tuning the threshold.

@@ -44,7 +44,7 @@ expressions allow 32 levels of nesting. Applications that need stronger isolatio
 
 Before creating a typed table or storing NULL, check the
 [upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
-`integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields inline.
+`integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields.
 Use one VALUES row per INSERT. Omitted columns default to NULL unless they use [identity](#sequences-and-identity).
 
 ```sql
@@ -104,8 +104,33 @@ name plus two bytes per column. A single int4 column keeps its original
 63-byte name limit. Each stored tuple has 3,956 bytes available, including
 one NULL bit per field rounded up to whole bytes, non-NULL fixed-width
 values and two length bytes for each non-NULL text, numeric or bytea value.
-Numeric payloads use the bytes of their decimal text. A single
-text column therefore holds up to 3,953 UTF8 bytes. SELECT accepts up to
+Numeric payloads use the bytes of their decimal text.
+
+[Upgrade all readers](upgrades.md#overflow-payloads) before inserting or
+updating rows with text or bytea values larger than 3,072 bytes or a
+combined tuple size above 3,956 bytes. UPDATE can move a previously
+inline value into chunks even when only a neighboring field changes.
+New writes store values larger than 3,072 bytes as
+immutable chunks and count 11 reference bytes after the two length bytes.
+If the tuple still exceeds the page limit, VEDB moves the largest
+remaining text or bytea value that saves space into chunks, repeating
+until the row fits. Ties use column order. A row can reference up to 12 KiB of payloads
+and one redo batch can create up to 12 KiB. Each server keeps up to 8 MiB
+of payload bytes in memory outside the page cache. A write that cannot fit
+returns `54000`. Close old snapshots and update a small column to advance
+the bounded sweep. Large backlogs may need several writes. `SHOW vedb_heap` reports current
+`overflow_bytes`, payload fetches in `overflow_reads` and cumulative
+payload bytes in `overflow_written` since the last base restore.
+
+**DROP TABLE retains the last payloads indefinitely**, including after
+restart. They continue to consume the shared 8 MiB RAM budget. Before
+discarding a table with large values, quiesce its users, commit a DELETE
+of its rows and release old snapshots. Advance the sweep with committed
+small-column updates on a separate helper table. Check `overflow_bytes`
+for the expected decrease before dropping the empty table. DELETE is
+irreversible after commit, even if a later DROP fails.
+
+SELECT accepts up to
 32 output fields and 32 KiB plus twice the SQL length in variable-width
 output per row before wire formatting. Exceeding these limits raises `54000`.
 

@@ -138,7 +138,10 @@ impl Heap {
                         .pages
                         .pin(table.0, target, true)
                         .map_err(storage_error)?;
-                    let row = tuple::read(&page, at, &fields).map_err(storage_error)?;
+                    let row = self
+                        .overflow
+                        .row(&page, at, &fields)
+                        .map_err(storage_error)?;
                     if let Some(key) = state.key(&row[0])
                         && entries.insert(key, home).is_some()
                     {
