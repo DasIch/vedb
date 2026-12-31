@@ -433,3 +433,35 @@ fn alter_after_rollback_uses_replacement_segment_for_append_and_update() {
         );
     }
 }
+
+#[test]
+fn alter_layout_requires_an_append_strictly_between_change_and_cut() {
+    let mut c = Core::default();
+    let mut s = Session::default();
+    let db = DatabaseId(0);
+    for sql in [
+        "create table t(k integer)",
+        "begin",
+        "savepoint s",
+        "alter table t add v int default 7",
+    ] {
+        step(&mut c, &mut s, sql).unwrap();
+    }
+    let change = c.applied;
+    step(&mut c, &mut s, "insert into t values(3,3)").unwrap();
+    let append = c.applied;
+    step(&mut c, &mut s, "rollback to s").unwrap();
+    let cut = c.applied;
+    let mut heap = c.heap.lock().unwrap();
+    let segment = *heap.markers.discarded.keys().next().unwrap();
+    let page = *heap.pages.pin(db, 1, false).unwrap();
+    assert!(heap.validate_new_page(db, 0, &page).is_err());
+    let check = |lsn: u64| {
+        let mut image = page;
+        image[..8].copy_from_slice(&lsn.to_le_bytes());
+        heap.check_layout(db, &image, Some(segment))
+    };
+    assert!(check(change).is_err());
+    check(append).unwrap();
+    assert!(check(cut).is_err());
+}
