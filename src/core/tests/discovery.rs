@@ -367,6 +367,9 @@ fn logical_position_casts_reject_wrong_wire_types_at_prepare() {
             ("42846", if expr.starts_with("cast") { 8 } else { 19 })
         );
     }
+    let sql = "select slot_name, restart_lsn::boolean from pg_replication_slots";
+    let err = sql::Query::prepare(sql, None).err().unwrap();
+    assert_eq!((err.code, err.position), ("42846", 30));
     for ty in ["text", "name", "varchar"] {
         let sql = format!("select restart_lsn::{ty} from pg_replication_slots");
         sql::Query::prepare(&sql, None).unwrap();
