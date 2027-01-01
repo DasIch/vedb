@@ -173,6 +173,16 @@ impl Metadata {
         let name = name.trim().to_ascii_lowercase();
         let schema = name.strip_prefix("pg_catalog.");
         let bare = schema.unwrap_or(&name);
+        // Unqualified SQL CHAR means bpchar, outside the inventory. The
+        // internal one-byte type is spelled "char" or pg_catalog.char.
+        if schema.is_none() && matches!(bare, "char" | "char[]") {
+            return None;
+        }
+        let bare = match bare {
+            "\"char\"" => "char",
+            "\"char\"[]" => "_char",
+            _ => bare,
+        };
         let canonical = match bare {
             "int" => "int4",
             "int[]" => "_int4",

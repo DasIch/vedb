@@ -1719,3 +1719,72 @@ fn discovery_catalog_path_handles_shadowed_builtin_names() {
         ["b"]
     );
 }
+
+#[test]
+fn discovery_alias_membership_and_signatures() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    assert_eq!(
+        one(run(
+            "select oid from pg_type where oid in ('int4'::regtype)"
+        )),
+        ["23"]
+    );
+    assert_eq!(
+        one(run(
+            "select oid from pg_type where typinput=any(array[42::oid,null])"
+        )),
+        ["23"]
+    );
+    assert_eq!(
+        one(run(
+            "select typinput in (42,null),typinput not in (0,null),typinput=any(array[0::oid,null]) from pg_type where oid=23"
+        )),
+        ["t", "NULL", "NULL"]
+    );
+    assert_eq!(
+        one(run(
+            r#"select to_regtype('char'),to_regtype('"char"')::oid,to_regtype('"char"[]')::oid"#
+        )),
+        ["NULL", "18", "1002"]
+    );
+    run("create schema east");
+    run("create table east.int4(v integer)");
+    run("set search_path=east,pg_catalog");
+    assert_eq!(
+        one(run(
+            "select to_regtype('int4[]'),to_regtype('integer[]'),to_regtype('east.int4[]')"
+        )),
+        ["int4[]", "integer[]", "int4[]"]
+    );
+    for query in [
+        "select current_schemas(1)",
+        "select format_type(true,null)",
+        "select format_type(23,false)",
+        "select pg_type_is_visible(false)",
+        "select to_regtype(1)",
+        "select array_lower(1,1)",
+    ] {
+        assert_eq!(
+            sql::Query::prepare(query, None).err().unwrap().code,
+            "42883",
+            "{query}"
+        );
+    }
+    let prepared = sql::Query::prepare("select format_type($1,$2),current_schemas($3)", None)
+        .unwrap()
+        .0;
+    let result = core
+        .decide(
+            &user,
+            prepared.bind_texts(&[Some("1184"), Some("3"), Some("false")]),
+            core.applied + 1,
+        )
+        .reply
+        .unwrap();
+    assert_eq!(
+        one(result),
+        ["timestamp(3) with time zone", "{east,pg_catalog}"]
+    );
+}

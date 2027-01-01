@@ -190,7 +190,12 @@ impl Parser<'_> {
             ty = array(ty)?;
         }
         if matches!(ty, Type::Regtype | Type::Regproc) {
-            return Ok(value(ty.name(), ty, Node::Cast(Box::new(v))));
+            let name = if v.field.name == "?column?" {
+                ty.name().into()
+            } else {
+                v.field.name.clone()
+            };
+            return Ok(value(&name, ty, Node::Cast(Box::new(v))));
         }
         if let Node::Literal(Scalar::Text(s)) = &v.kind {
             let literal = eval::cast(Scalar::Text(s.clone()), ty).map_err(|e| {
@@ -398,6 +403,54 @@ impl Parser<'_> {
                         })
             {
                 return Ok(value(name, ty, Node::Session(i)));
+            }
+            // Resolve unknown literals and parameters before Describe. Accept
+            // only implicit conversions to the admitted function signatures.
+            let expected: &[Type] = match first {
+                "pg_type_is_visible" => &[Type::Oid],
+                "current_schemas" => &[Type::Bool],
+                "format_type" => &[Type::Oid, Type::Int4],
+                "to_regtype" => &[Type::Text],
+                "array_upper" | "array_lower" if args.len() == 2 => {
+                    if element(args[0].field.ty).is_err() {
+                        return Err(diagnostic(self.sql, &span, "42883", "expected array"));
+                    }
+                    &[args[0].field.ty, Type::Int4]
+                }
+                _ => &[],
+            };
+            for (arg, &target) in args.iter_mut().zip(expected) {
+                match &mut arg.kind {
+                    Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) => {
+                        *v = eval::cast(v.clone(), target)?;
+                        arg.field.ty = target;
+                    }
+                    Node::Parameter(i) if self.declared.get(*i).copied().flatten().is_none() => {
+                        params[*i] = target;
+                        arg.field.ty = target;
+                    }
+                    _ if arg.field.ty == target
+                        || matches!(
+                            (arg.field.ty, target),
+                            (
+                                Type::Int2
+                                    | Type::Int4
+                                    | Type::Int8
+                                    | Type::Regtype
+                                    | Type::Regproc,
+                                Type::Oid
+                            ) | (Type::Int2, Type::Int4)
+                                | (Type::Name | Type::Varchar, Type::Text)
+                        ) => {}
+                    _ => {
+                        return Err(diagnostic(
+                            self.sql,
+                            &span,
+                            "42883",
+                            "incompatible catalog function arguments",
+                        ));
+                    }
+                }
             }
             let ty = match (first, args.as_slice()) {
                 ("array_agg", [v]) => array(v.field.ty)?,

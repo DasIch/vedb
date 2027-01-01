@@ -1,5 +1,7 @@
 """PostgreSQL 18 type-discovery contracts, including the stock CDC client queries."""
 from pathlib import Path
+import subprocess
+import sys
 
 from psycopg import pq
 
@@ -20,7 +22,7 @@ def fetch(conn, sql, extended):
     return observe(result)
 
 
-def test_type_projections(shared_targets, extended):
+def probe_type_projections(shared_targets, extended):
     with session(shared_targets[0]) as pg, session(shared_targets[1]) as db:
         for sql in [
             """select t.oid,typname,typarray,typelem,nspname,typinput,typoutput,
@@ -41,18 +43,28 @@ def test_type_projections(shared_targets, extended):
             "select 'int4'::regtype, 'pg_catalog.int4in'::regproc, 'integer[]'::regtype, to_regtype('absent')",
             "select format_type(23,null),format_type(1007,-1),format_type(1184,2),format_type(1043,13),format_type(1700,655366)",
             "select pg_type_is_visible(23), pg_type_is_visible(9999999), pg_type_is_visible(null)",
+            "select oid from pg_type where oid in ('int4'::regtype)",
+            "select oid from pg_type where typinput=any(array[42::oid,null])",
+            "select typinput in (42,null),typinput not in (0,null),typinput=any(array[0::oid,null]) from pg_type where oid=23",
+            "select to_regtype('\"char\"')::oid, to_regtype('pg_catalog.char')::oid",
             DRIVER.replace("$1", "'int4'"), DRIVER.replace("$1", "'hstore'"),
         ]:
             assert fetch(pg, sql, extended) == fetch(db, sql, extended), sql
         for sql, code in [("select 'abs'::regproc", b"42725"),
                           ("select 'absent'::regproc", b"42883"),
+                          ("select current_schemas(1)", b"42883"),
+                          ("select format_type(true,null)", b"42883"),
+                          ("select format_type(23,false)", b"42883"),
+                          ("select pg_type_is_visible(false)", b"42883"),
+                          ("select to_regtype(1)", b"42883"),
+                          ("select array_lower(1,1)", b"42883"),
                           ("select 'absent'::regtype", b"42704")]:
             for conn in [pg, db]:
                 result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
                 assert result.error_field(pq.DiagnosticField.SQLSTATE) == code, result.error_message
 
 
-def test_driver_queries(shared_targets, extended):
+def probe_driver_queries(shared_targets, extended):
     with session(shared_targets[0]) as pg, session(shared_targets[1]) as db:
         for sql in [JDBC, ENUMS]:
             ref = fetch(pg, sql, extended)
@@ -64,18 +76,28 @@ def test_driver_queries(shared_targets, extended):
             assert {b"23", b"1007", b"25", b"1114", b"1184"} <= {row[index] for row in actual[4]}
             for row in actual[4]:
                 assert row == by_oid[row[index]]
-        for sql, parameter in [(DRIVER, b"int4"), (DRIVER, b"hstore"), (ENUMS + " AND t.oid=$1", b"23")]:
-            results = []
+        for conn in [pg, db]:
+            sql = b"select format_type($1,$2),current_schemas($3),pg_type_is_visible($4)"
+            result = conn.prepare(b"", sql)
+            assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
+            description = conn.describe_prepared(b"")
+            assert [description.param_type(i) for i in range(description.nparams)] == [26, 23, 16, 26]
+            result = conn.exec_prepared(b"", [b"1184", b"2", b"false", b"23"])
+            assert observe(result)[4] == [[b"timestamp(2) with time zone", b"{public}", b"t"]]
+        for sql, parameters in [(DRIVER, [b"hstore", b"int4", b"hstore"]), (ENUMS + " AND t.oid=$1", [b"23"])]:
             for conn in [pg, db]:
                 result = conn.prepare(b"", sql.encode())
                 assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
-                result = conn.exec_prepared(b"", [parameter])
-                assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
-                results.append(observe(result))
-            assert results[0] == results[1]
+            for value in parameters:
+                results = []
+                for conn in [pg, db]:
+                    result = conn.exec_prepared(b"", [value])
+                    assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                    results.append(observe(result))
+                assert results[0] == results[1]
 
 
-def test_composite_links(targets, extended):
+def probe_composite_links(targets, extended):
     with session(targets[0]) as pg, session(targets[1]) as db:
         for conn in [pg, db]:
             for schema in ["east", "west"]:
@@ -99,7 +121,8 @@ def test_composite_links(targets, extended):
             new = fetch(conn, "select 'east.renamed'::regtype::oid, 'east.renamed[]'::regtype::oid", extended)[4]
             assert old == new and old[0][0] != old[0][1]
 
-def test_wire_identities(shared_targets):
+
+def probe_wire_identities(shared_targets):
     with session(shared_targets[0]) as pg, session(shared_targets[1]) as db:
         for query in [
             b"select typinput,typoutput,oid::regtype,typarray from pg_type where oid=23",
@@ -110,7 +133,7 @@ def test_wire_identities(shared_targets):
             assert observe(expected) == observe(db.exec_params(query, [], result_format=1))
 
 
-def test_explicit_catalog_position(targets):
+def probe_explicit_catalog_position(targets):
     with session(targets[0]) as pg, session(targets[1]) as db:
         for conn in [pg, db]:
             assert run(conn, "create schema east") == b"CREATE SCHEMA"
@@ -122,5 +145,40 @@ def test_explicit_catalog_position(targets):
             for query in [
                 "select pg_type_is_visible(23), pg_type_is_visible(25), format_type(23,null),format_type(25,null),'pg_catalog.text'::regtype,'int4'::regtype",
                 "select typtype from pg_type where oid=to_regtype('int4')",
+                "select to_regtype('int4[]'),to_regtype('integer[]'),to_regtype('east.int4[]')",
+                "select typname from pg_type where oid=to_regtype('int4[]')",
             ]:
                 assert fetch(pg, query, True) == fetch(db, query, True)
+
+
+def bounded(targets, probe, *args):
+    # All blocking libpq exchanges run in the child. pytest owns both servers.
+    subprocess.run([sys.executable, __file__, probe, *targets, *args], check=True, timeout=60)
+
+
+def test_driver_discovery(shared_targets):
+    bounded(shared_targets, "discovery")
+
+
+def test_composite_links(targets, extended):
+    bounded(targets, "composites", str(int(extended)))
+
+
+def test_catalog_position(targets):
+    bounded(targets, "path")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("catalog verification requires assertions")
+    probe, pg, db, *args = sys.argv[1:]
+    if probe == "discovery":
+        for extended in [False, True]:
+            probe_type_projections((pg, db), extended)
+            probe_driver_queries((pg, db), extended)
+        probe_wire_identities((pg, db))
+    elif probe == "composites":
+        probe_composite_links((pg, db), bool(int(args[0])))
+    else:
+        assert probe == "path"
+        probe_explicit_catalog_position((pg, db))

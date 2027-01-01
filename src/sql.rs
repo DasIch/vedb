@@ -418,6 +418,12 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
                             | "round"
                             | "abs"
                             | "generate_series"
+                            | "pg_type_is_visible"
+                            | "current_schemas"
+                            | "format_type"
+                            | "to_regtype"
+                            | "array_upper"
+                            | "array_lower"
                     )
                     || matches!(
                         *t,

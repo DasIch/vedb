@@ -444,11 +444,13 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         "notnull" => Bool(v[0] != Null),
         "and" if v.contains(&Bool(false)) => Bool(false),
         "or" if v.contains(&Bool(true)) => Bool(true),
-        "in" | "notin" if v[0] != Null && v[1..].contains(&v[0]) => Bool(op == "in"),
+        "in" | "notin" if v[0] != Null && v[1..].iter().any(|item| oid(item) == oid(&v[0])) => {
+            Bool(op == "in")
+        }
         "format_type" if v[0] != Null => format_type(ctx, oid(&v[0]), &v[1])?,
         "array_position" => elements(&v[0], args[0].field.ty)?
             .iter()
-            .position(|x| x == &v[1])
+            .position(|x| oid(x) == oid(&v[1]))
             .map_or(Null, |i| {
                 Integer(
                     i as i64
@@ -465,7 +467,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
                 Bool(false)
             } else if v[0] == Null {
                 Null
-            } else if items.contains(&v[0]) {
+            } else if items.iter().any(|item| oid(item) == oid(&v[0])) {
                 Bool(true)
             } else if items.contains(&Null) {
                 Null
@@ -741,7 +743,11 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
             if let Some(ctx) = ctx
                 && shadowed(ctx, &r[1])?
             {
-                if text != r[1].text() {
+                let name = r[1].text();
+                let array = text
+                    .strip_suffix("[]")
+                    .is_some_and(|elem| name.strip_prefix('_') == Some(elem));
+                if text != name && !array {
                     let Integer(n) = r[0] else { unreachable!() };
                     return Ok(Registered(n as u32, type_display(ctx, &r[0])?.unwrap()));
                 }

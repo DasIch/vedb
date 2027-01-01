@@ -36,6 +36,8 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "format_type"
                 | "pg_type_is_visible"
                 | "current_schemas"
+                | "array_upper"
+                | "array_lower"
                 | "regproc"
         )
     });
