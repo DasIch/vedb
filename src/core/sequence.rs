@@ -211,7 +211,7 @@ impl Heap {
                 self.lookup(
                     session.database,
                     &catalog::relation_key(schema, key),
-                    session.state.writer(),
+                    session.transaction.state.writer(),
                 )
             };
             if let Some(binding) = lookup(name) {

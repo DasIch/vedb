@@ -4,11 +4,10 @@ pub(super) async fn query(
     sql: &str,
     db: Shared,
     state: &mut Session,
-    backend: &cancel::Backend,
+    cancel: tokio::sync::watch::Receiver<bool>,
     locks: &mut locks::Locks,
     pool: &Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
-    let cancel = backend.begin();
     let result = locks
         .execute(conn, &db, state, sql.into(), cancel.clone(), false)
         .await;
@@ -48,7 +47,7 @@ pub(super) async fn query(
             send(conn, tag, &body).await?;
         }
     }
-    backend.finish();
+
     if fatal {
         conn.flush().await?;
         return Err(io::ErrorKind::ConnectionReset.into());
@@ -144,7 +143,7 @@ async fn disconnect_while_writing_a_scan() {
             "select * from t",
             db.clone(),
             &mut session,
-            &backend,
+            backend.begin(),
             &mut locks,
             &pool,
         )
@@ -183,7 +182,7 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             "select * from t",
             db.clone(),
             &mut state,
-            &backend,
+            backend.begin(),
             &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
             &Arc::new(tokio::sync::Semaphore::new(0)),
         )
@@ -194,7 +193,7 @@ async fn cancel_mid_frame_preserves_row_and_next_command() {
             "select 2",
             db,
             &mut state,
-            &backend,
+            backend.begin(),
             &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
             &Arc::new(tokio::sync::Semaphore::new(0)),
         )

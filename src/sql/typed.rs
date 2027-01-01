@@ -56,12 +56,12 @@ pub(crate) struct Update {
 
 #[derive(Clone, Copy)]
 pub(crate) struct BindContext<'a> {
-    request: &'a Query,
+    request: Parameters<'a>,
     schema_exists: &'a dyn Fn(&str) -> bool,
 }
 
 impl<'a> BindContext<'a> {
-    pub(crate) fn new(request: &'a Query, schema_exists: &'a dyn Fn(&str) -> bool) -> Self {
+    pub(crate) fn new(request: Parameters<'a>, schema_exists: &'a dyn Fn(&str) -> bool) -> Self {
         Self {
             request,
             schema_exists,
@@ -69,7 +69,7 @@ impl<'a> BindContext<'a> {
     }
 
     fn check_schema(self, span: &Span) -> Result<(), Diagnostic> {
-        let sql = &self.request.sql;
+        let sql = self.request.sql;
         let name = catalog_name(&sql[span.clone()]);
         if (self.schema_exists)(&name) {
             Ok(())
@@ -143,7 +143,7 @@ impl Update {
         let mut projection: Vec<_> = (0..fields.len()).map(Bound::Slot).collect();
         let mut seen = vec![false; fields.len()];
         for (span, expr) in self.assignments {
-            let i = slot(&request.sql, fields, None, span)?;
+            let i = slot(request.sql, fields, None, span)?;
             if identity == Some((i, true)) {
                 return Err(error("428C9", "cannot update an ALWAYS identity column"));
             }
@@ -215,7 +215,7 @@ fn volatile_calls_are_distinct_and_advance_only_when_evaluated() {
         let Statement::Scan(None, select) = super::parse(sql)?.statement else {
             panic!("expected a constant select");
         };
-        select.bind(BindContext::new(&Query::from(sql), &|_| false), &[])
+        select.bind(BindContext::new(Query::from(sql).inputs(), &|_| false), &[])
     }
 
     let plan = bind(r#"select "vedb_tick"(), "vedb_tick"() where true"#).unwrap();
@@ -324,7 +324,7 @@ impl Join {
             }
             // Bind each ON clause before making later aliases visible.
             let key = |expr: Expr| match expr {
-                Expr::Column(q, s) => slot(&request.sql, &fields, q, s),
+                Expr::Column(q, s) => slot(request.sql, &fields, q, s),
                 _ => Err(error("0A000", "expected join column")),
             };
             let [a, b] = keys.next().unwrap();
@@ -427,7 +427,7 @@ impl Expr {
             Self::NonCatalogCast(child, schema) => {
                 child.bind(context, fields)?;
                 context.check_schema(&schema)?;
-                return Err(diagnostic(&request.sql, &schema, "42704", "unknown type"));
+                return Err(diagnostic(request.sql, &schema, "42704", "unknown type"));
             }
             Self::Call(name, schema, args) => {
                 let function = catalog_name(&request.sql[name.clone()]);
@@ -441,13 +441,13 @@ impl Expr {
                 {
                     context.check_schema(&schema)?;
                     return Err(diagnostic(
-                        &request.sql,
+                        request.sql,
                         &schema,
                         "42883",
                         "function does not exist",
                     ));
                 }
-                let failure = |code, msg| diagnostic(&request.sql, &(start..name.end), code, msg);
+                let failure = |code, msg| diagnostic(request.sql, &(start..name.end), code, msg);
                 #[cfg(any(test, feature = "scan-bench"))]
                 if function == "vedb_tick" && args.is_empty() {
                     return Ok(Term(Bound::Tick(Default::default()), Some(Type::Int8)));
@@ -547,12 +547,12 @@ impl Expr {
             ),
             Self::Default => return Err(error("42601", "unexpected DEFAULT")),
             Self::Column(qualifier, span) => {
-                let i = slot(&request.sql, fields, qualifier, span)?;
+                let i = slot(request.sql, fields, qualifier, span)?;
                 Term(Bound::Slot(i), Some(fields[i].ty))
             }
             Self::Parameter(s) if request.infer_insert => {
                 return Err(diagnostic(
-                    &request.sql,
+                    request.sql,
                     &s,
                     "0A000",
                     "specify int4 for this parameter",
@@ -574,7 +574,7 @@ impl Expr {
                     unreachable!()
                 };
                 let n = numeric::Numeric::parse(&scan::text(&request.sql[span.clone()]))
-                    .map_err(|e| diagnostic(&request.sql, &span, e.code, e.message))?;
+                    .map_err(|e| diagnostic(request.sql, &span, e.code, e.message))?;
                 Term(Bound::Literal(Scalar::Numeric(n)), Some(Type::Numeric))
             }
             Self::Literal(v, ty) => Term(Bound::Literal(v), ty),
@@ -836,11 +836,11 @@ impl Select {
         let mut output = vec![];
         let mut groups = self
             .group
-            .map(|(q, s)| slot(&request.sql, fields, q, s).map(group::Groups::new))
+            .map(|(q, s)| slot(request.sql, fields, q, s).map(group::Groups::new))
             .transpose()?;
         for item in self.projection {
             if let Some(groups) = &mut groups {
-                output.push(groups.bind(item, &request.sql, fields)?);
+                output.push(groups.bind(item, request.sql, fields)?);
             } else if let Some((target, alias)) = item {
                 let Target::Value(expr) = target else {
                     return Err(error("0A000", "count requires GROUP BY"));
@@ -863,7 +863,7 @@ impl Select {
                     });
                     projection.push(Bound::Slot(0));
                 } else {
-                    let name = alias.unwrap_or_else(|| expr.name(&request.sql));
+                    let name = alias.unwrap_or_else(|| expr.name(request.sql));
                     let term = expr.bind(context, fields)?;
                     let ty = term.1.unwrap_or(Type::Text);
                     output.push(Field { name, ty });
@@ -893,15 +893,7 @@ impl Select {
         let order = self
             .order
             .into_iter()
-            .map(|key| {
-                key.bind(
-                    &request.sql,
-                    fields,
-                    &output,
-                    &projection,
-                    groups.as_deref(),
-                )
-            })
+            .map(|key| key.bind(request.sql, fields, &output, &projection, groups.as_deref()))
             .collect::<Result<_, _>>()?;
         if !matches!(request.phase, Phase::Describe) {
             for expr in projection.iter_mut().chain(&mut filter) {
@@ -1153,7 +1145,7 @@ pub(crate) fn insert(
         let i = if cols.is_empty() {
             pos
         } else {
-            slot(&request.sql, fields, None, cols[pos].clone())?
+            slot(request.sql, fields, None, cols[pos].clone())?
         };
         if seen[i] {
             return Err(error("42701", "duplicate column"));
@@ -1205,7 +1197,7 @@ fn update_projection_accepts_exact_inline_budget() {
     }];
     let (mut plan, _) = update
         .bind(
-            BindContext::new(&Query::from(sql), &|_| false),
+            BindContext::new(Query::from(sql).inputs(), &|_| false),
             &fields,
             None,
             None,

@@ -206,7 +206,7 @@ done
 wait
 ```
 
-VEC4 checkpoints preserve [format epoch 2](upgrades.md#rolling-format-activation) across restores.
+VEC4 checkpoints preserve [format epoch 2](upgrades.md#optional-features) across restores.
 Keep each `seed` file with its journal. The new history starts with that
 seed as its first base. Supply its position explicitly to backup and replay.
 `VEDB_RESTORE_BYTES` (default 64 MiB) limits each input base, output

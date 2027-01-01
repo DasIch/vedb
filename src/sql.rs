@@ -1,11 +1,10 @@
 use std::ops::Range;
 pub(crate) mod locking;
-pub use locking::{Action, Mode};
-mod query;
-mod result;
-pub(crate) use query::{Candidates, Phase};
-pub use query::{Kind, Query};
-pub use result::ResultSet;
+pub use crate::execution::Action;
+mod parameters;
+pub use crate::execution::{Kind, Query, ResultSet};
+pub use locking::Mode;
+pub(crate) use parameters::{Parameters, Phase};
 pub use typed::SortKey;
 #[derive(Debug)]
 pub struct Diagnostic {
@@ -16,10 +15,8 @@ pub struct Diagnostic {
 
 pub(crate) type Span = Range<usize>;
 
-pub(crate) struct Syntax {
-    pub span: Span,
-    pub statement: Statement,
-}
+mod syntax;
+pub(crate) use syntax::{Alter, CollationEdit, Constraint, OnCommit, Savepoint, Statement, Syntax};
 
 pub(crate) fn int4(sql: &str, span: Span) -> Result<i32, Diagnostic> {
     let literal = &sql[span.clone()];
@@ -58,7 +55,7 @@ pub(crate) fn diagnostic(
 mod access;
 mod expression;
 pub(crate) use access::{Access, Operation, Rights};
-mod scan;
+pub(crate) mod scan;
 mod sequence;
 pub(crate) use sequence::Sequence;
 pub mod simple;
@@ -103,81 +100,6 @@ impl View {
             })
             .collect()
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Constraint {
-    Primary,
-    Unique,
-    Ascii,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CollationEdit {
-    Upgrade,
-    Validate,
-    Revert,
-}
-
-pub(crate) enum Savepoint {
-    Create(String),
-    Release(String),
-    Rollback(String),
-}
-
-pub(crate) enum Alter {
-    Add(String, i32),
-    Type(String, Type),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum OnCommit {
-    #[default]
-    Preserve,
-    Delete,
-    Drop,
-}
-
-pub(crate) enum Statement {
-    Unlogged(Span, Vec<Field>, Option<Constraint>),
-    Temporary(Span, Vec<Field>, Option<Constraint>, OnCommit),
-    CopyFromTemp(Span, Vec<Span>, Span),
-    Alter(Span, Alter),
-    Savepoint(Savepoint),
-    Metadata(Box<typed::Metadata>),
-    View(View, typed::Select),
-    Database(Span, bool),
-    Schema(Span),
-    SearchPath(Option<String>),
-    Access(Access),
-    Lock(Span, Mode, bool),
-    Blockers(u32),
-    Timeout(u32, bool),
-    Zone(Option<chrono_tz::Tz>, bool),
-    ShowZone,
-    ResetTimeout,
-    ShowTimeout,
-    HeapStats,
-    AppliedIndex,
-    LastCommit,
-    Begin(bool),
-    Commit,
-    Rollback,
-    Partition(Span, Span, i64, i64),
-    Range(Span, Vec<Field>, Option<Constraint>),
-    Create(Span, Vec<Field>, Option<Sequence>, Option<Constraint>),
-    Sequence(String, bool),
-    Rename(Span, Span),
-    Collation(Span, CollationEdit),
-    Drop(Span),
-    Update(Span, typed::Update),
-    Insert(Span, Vec<Span>, Vec<typed::Expr>),
-    Join(Box<typed::Join>),
-    Scan(Option<Span>, typed::Select),
-    Empty,
-    Parameter(Span, bool),
-    Scalar(expression::Expression),
-    Setting(&'static str, &'static str),
 }
 
 // Input is a parsed relation span. Preserve the identifier tokens and

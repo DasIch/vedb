@@ -167,7 +167,7 @@ fn secondary_repair_survives_another_crash() {
             });
             db.execute(&secondary_fixture::relocate()).unwrap();
         }
-        secondary_fixture::check(|q| db.execute(q).unwrap(), true);
+        secondary_fixture::check(|q| db.dispatch(q).unwrap(), true);
         return;
     }
     let exe = env::current_exe().unwrap();

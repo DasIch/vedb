@@ -5,7 +5,7 @@ const UPGRADE: &str = "alter table t upgrade collation";
 const VALIDATE: &str = "alter table t validate collation";
 const REVERT: &str = "alter table t revert collation";
 
-fn values(mut result: ResultSet) -> Vec<String> {
+fn values(mut result: Output) -> Vec<String> {
     let mut out = Vec::new();
     let mut row = [vec![]];
     for _ in query_steps() {
@@ -62,7 +62,6 @@ fn collation_upgrade_collision_and_repair() {
     );
     assert_eq!(step(&mut c, &mut s, VALIDATE).err().unwrap().code, "23505");
     c = Core::restore(c.applied, &c.checkpoint(u64::MAX).unwrap()).unwrap();
-    assert!(c.collation_active);
     for q in [
         "insert into t values('b')",
         "update t set k='z'",

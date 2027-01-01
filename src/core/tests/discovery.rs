@@ -61,7 +61,7 @@ fn discovery_uses_database_scoped_identity_and_transactional_acl() {
     assert_ne!(before[1], query(&mut core, &mut owner, classes)[0][1]);
 }
 
-fn one(mut set: ResultSet) -> Vec<String> {
+fn one(mut set: Output) -> Vec<String> {
     let mut batch = [vec![]];
     assert_eq!(set.pull_rows(&mut batch).unwrap(), Some(1));
     let values = batch[0].iter().map(sql::Scalar::text).collect();

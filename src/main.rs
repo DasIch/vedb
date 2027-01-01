@@ -104,7 +104,7 @@ impl Server {
         &self,
         session: &mut Session,
         sql: impl Into<vedb::sql::Query>,
-    ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
+    ) -> Result<vedb::execution::Output, vedb::sql::Diagnostic> {
         let (_tx, rx) = tokio::sync::watch::channel(false);
         self.execute_cancellable(session, sql, rx).await
     }
@@ -114,7 +114,7 @@ impl Server {
         session: &mut Session,
         sql: impl Into<vedb::sql::Query>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<vedb::sql::ResultSet, vedb::sql::Diagnostic> {
+    ) -> Result<vedb::execution::Output, vedb::sql::Diagnostic> {
         match self {
             Self::Local(db) => {
                 let mut db = tokio::select! {
@@ -125,7 +125,7 @@ impl Server {
                 let mut state = std::mem::take(session);
                 let sql = sql.into();
                 let (state, result) = tokio::task::spawn_blocking(move || {
-                    let result = db.execute_in(&mut state, sql);
+                    let result = db.dispatch_in(&mut state, sql);
                     (state, result)
                 })
                 .await

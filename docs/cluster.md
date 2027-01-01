@@ -118,7 +118,7 @@ Remove `VEDB_BOOTSTRAP` after the first launch.
 
 For [Kubernetes](../deploy/kubernetes/README.md), a TLS peer can bind a
 local IP with `VEDB_RAFT_HOST` while keeping the advertised Service address
-on disk. Both VED4 and VED5 peer frames run inside TLS.
+on disk. VEDR peer frames run inside TLS. Use the same build on all members.
 
 ## Replace a lost volume
 
@@ -146,7 +146,7 @@ replacement.
 
 Use this for [restored clusters](backups.md#start-the-restored-voters)
 and for a disconnected member that needs entries older than the leader
-retains. First upgrade all three slots to a snapshot-aware binary. Keep
+retains. Check that all three slots run the same build. Keep
 the receiver stopped. For a returning follower, use its existing directory
 and full member ID. Never reuse a lost voter's ID on an empty volume.
 

@@ -31,7 +31,7 @@ impl Point {
         };
         let row = {
             let mut heap = self.heap.lock().unwrap();
-            heap.check_pin(*self.pin)?;
+            heap.purge.check_pin(*self.pin)?;
             let page = heap
                 .pages
                 .pin(self.database, id, false)
@@ -71,7 +71,7 @@ pub(crate) struct Scan {
     pub(super) writer: Option<u64>,
     pub(super) page: usize,
     pub(super) slot: usize,
-    pub(super) locked: Option<sql::Candidates>,
+    pub(super) locked: Option<crate::execution::Candidates>,
     pub(super) candidates: Option<Vec<bool>>,
 }
 
@@ -99,7 +99,7 @@ impl Scan {
         if self.page < self.pages {
             // Even a long run of invisible rows releases the lock between pages.
             let mut heap = self.heap.lock().unwrap();
-            heap.check_pin(*self.pin)?;
+            heap.purge.check_pin(*self.pin)?;
             let id = heap.tables[&self.table][self.page];
             let tail = (self.page + 1 == self.pages).then_some(self.last_count);
             if self.slot == 0 {

@@ -51,7 +51,7 @@ at startup. Enable [journal recycling](docs/server.md#journal-recycling) to recl
 - [Replication](docs/cluster.md) explains how to start three servers, read from replicas and handle failover.
 - [Kubernetes](deploy/kubernetes/README.md) shows how to deploy three persistent voters.
 - <a name="archive-inspection"></a>[Backups and recovery](docs/backups.md) explains how to archive writes to S3 and restore a cluster.
-- <a name="timed-wal-cutover"></a><a name="rolling-format-activation"></a>[Upgrades](docs/upgrades.md) covers offline conversion and rolling upgrades.
+- <a name="timed-wal-cutover"></a><a name="rolling-format-activation"></a>[Upgrades](docs/upgrades.md) covers changing builds and activating optional log features.
 
 ## Contributing
 
@@ -60,7 +60,7 @@ When domain terms, meanings or relationships change, update both the glossary
 and diagram in the same change. Highlight each new term and its definition
 under **New domain definitions** in the PR description, including drafts.
 
-See the [design decisions](docs/adr/README.md) for architectural context.
+See [how a statement runs](docs/architecture.md) and the [design decisions](docs/adr/README.md) for architectural context.
 Run `./scripts/check` before submitting changes. It needs rustfmt, Clippy,
 OpenSSL, Python 3, pytest and `psql`. See the [testing guide](docs/testing.md) for
 Python setup, individual checks and comparisons with PostgreSQL 18.

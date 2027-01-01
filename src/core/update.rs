@@ -25,26 +25,22 @@ pub(super) struct Write {
     pub homes: Vec<Home>,
     pub page: Box<Page>,
     pub leaf: secondary::Leaf,
-    pub remaining: sql::Candidates,
+    pub remaining: crate::execution::Candidates,
 }
 
 impl Decision {
     // The first page must apply before the session can use its writer.
     // Later pages consume disjoint suffixes of the same locked selection.
     // The proposal gate excludes any intervening page allocation.
-    pub(super) fn update_continuation(
-        &self,
-        mut query: sql::Query,
-        index: u64,
-    ) -> Option<sql::Query> {
+    pub(super) fn update_continuation(&self, query: sql::Query, index: u64) -> Option<sql::Query> {
         let rows = self.reply.as_ref().ok()?;
-        if rows.copy_more || !rows.has_update_candidates() || self.session.state.writer()? == index
+        if rows.continuation.copy_more
+            || !rows.has_update_candidates()
+            || self.session.transaction.state.writer()? == index
         {
             return None;
         }
-        query.candidates = Some(rows.candidates.clone());
-        query.update_count = Some(rows.update_count);
-        Some(query)
+        Some(query.resume(rows.continuation.clone()))
     }
 }
 
@@ -96,11 +92,11 @@ impl Heap {
                 if match batch.writer {
                     None => lsn <= frontier,
                     Some(writer) => {
-                        let Some(writer) = self.markers.owner(writer) else {
+                        let Some(writer) = self.transactions.markers.owner(writer) else {
                             continue;
                         };
                         owner == Some(writer)
-                            || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
+                            || matches!(self.transactions.outcomes[&writer], Outcome::Committed(at) if at <= frontier)
                     }
                 } {
                     // A visible tombstone ends lookup. Falling through to an
@@ -134,8 +130,8 @@ impl Heap {
         let defaults = binding.defaults();
         let visibility = self.rewrite_visibility(binding, session);
         let db = table.0;
-        let owner = session.state.writer();
-        let pin = visibility.pin(session.snapshot.as_deref());
+        let owner = session.transaction.state.writer();
+        let pin = visibility.pin(session.transaction.snapshot.as_deref());
         let frontier = pin.map_or(u64::MAX, |s| s.frontier);
         let mut page = Box::new([0; SIZE]);
         page[10..HEADER].copy_from_slice(
@@ -156,7 +152,7 @@ impl Heap {
         let mut homes = Vec::new();
         let mut leaf = secondary::Leaf::default();
         let column = secondary::column(&plan.output);
-        let mut remaining = sql::Candidates::default();
+        let mut remaining = crate::execution::Candidates::default();
         // The probe keeps only stable handles, bounded by the scan budget.
         // The listener packs row locks by home page.
         const MAX_VISITS: usize = 4096;
@@ -181,14 +177,14 @@ impl Heap {
                 if plan.carries(col) {
                     carry.push((col, r));
                 }
-                if plan.reads_for_update(col, request.probe) {
+                if plan.reads_for_update(col, request.context.probe) {
                     heap.overflow.resolve(ty, r)
                 } else {
                     Ok(sql::Scalar::Null)
                 }
             })
             .map_err(storage_error)?;
-            if request.probe {
+            if request.context.probe {
                 if !plan.matches(&row)? {
                     return Ok(true);
                 }
@@ -197,7 +193,7 @@ impl Heap {
                 let Some(row) = plan.project(&row)? else {
                     return Ok(true);
                 };
-                if session.snapshot.is_some()
+                if session.transaction.snapshot.is_some()
                     && Some((target, i)) != heap.version(home, owner, u64::MAX, u64::MAX)
                 {
                     return Err(Diagnostic {
@@ -208,14 +204,16 @@ impl Heap {
                 }
                 // Synchronous embedded calls have no asynchronous lock
                 // manager. Fail closed if a different writer owns this row.
-                if request.candidates.is_none()
-                    && !heap.open.is_empty()
+                if request.context.candidates.is_none()
+                    && !heap.transactions.open.is_empty()
                     && heap.updates.targets.get(&home).is_some_and(|chain| {
                         chain.values().any(|(id, _)| {
                             heap.updates.batches[id]
                                 .writer
-                                .and_then(|id| heap.markers.owner(id))
-                                .is_some_and(|id| Some(id) != owner && heap.open.contains(&id))
+                                .and_then(|id| heap.transactions.markers.owner(id))
+                                .is_some_and(|id| {
+                                    Some(id) != owner && heap.transactions.open.contains(&id)
+                                })
                         })
                     })
                 {
@@ -281,7 +279,7 @@ impl Heap {
             homes.push(home);
             Ok(true)
         };
-        if let Some(keys) = &request.candidates {
+        if let Some(keys) = &request.context.candidates {
             // Validate membership before dereferencing a returned handle.
             // Appends during a wait cannot change this statement's budget.
             for (i, &(id, slot)) in keys.as_slice().iter().enumerate() {
@@ -291,7 +289,7 @@ impl Heap {
                     return Err(storage_error("stale update handle"));
                 }
                 if !visit(self, (id, slot))? {
-                    if request.update_count.is_none() || i == 0 {
+                    if request.context.update_count.is_none() || i == 0 {
                         return Err(limit());
                     }
                     remaining = keys.skip(i);
@@ -414,7 +412,7 @@ impl Heap {
                 || writer > lsn
                 || matches!(mode, catalog::Apply::Redo)
                     && writer != lsn
-                    && !self.open.contains(&writer))
+                    && !self.transactions.open.contains(&writer))
         {
             return Err("unknown update writer");
         }
@@ -440,8 +438,7 @@ impl Heap {
             self.secondary.record(home, key);
         }
         if batch.writer == Some(lsn) && matches!(mode, catalog::Apply::Redo) {
-            self.open.insert(lsn);
-            self.outcomes.insert(lsn, Outcome::Open);
+            self.transactions.begin(lsn);
         }
         if count(page) == 0 {
             self.updates.deletions.insert(id);
@@ -454,7 +451,7 @@ impl Heap {
         }
         let mut batch = batch;
         if matches!(mode, catalog::Apply::Redo) {
-            batch.writer = batch.writer.map(|w| self.markers.segment(w));
+            batch.writer = batch.writer.map(|w| self.transactions.markers.segment(w));
         }
         if let Some(w) = batch.writer {
             *self.purge.refs.entry(w).or_default() += 1;
@@ -477,15 +474,16 @@ impl Heap {
         col: usize,
         key: i64,
     ) -> Result<bool, Diagnostic> {
-        if self.open.is_empty() {
+        if self.transactions.open.is_empty() {
             return Ok(false);
         }
         let writer = self
+            .transactions
             .writers
             .get(&(db, home.0, home.1))
             .copied()
-            .and_then(|w| self.markers.owner(w))
-            .filter(|w| self.open.contains(w))
+            .and_then(|w| self.transactions.markers.owner(w))
+            .filter(|w| self.transactions.open.contains(w))
             .or_else(|| {
                 self.updates
                     .targets
@@ -493,8 +491,8 @@ impl Heap {
                     .values()
                     .rev()
                     .filter_map(|(id, _)| self.updates.batches[id].writer)
-                    .filter_map(|w| self.markers.owner(w))
-                    .find(|w| self.open.contains(w))
+                    .filter_map(|w| self.transactions.markers.owner(w))
+                    .find(|w| self.transactions.open.contains(w))
             });
         if writer.is_some() && writer != owner {
             return self.matches_key(db, home, writer, col, key);

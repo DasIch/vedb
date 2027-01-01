@@ -28,7 +28,7 @@ fn unlogged_copy_cannot_resume_from_an_offset_without_its_source() {
     db.execute("insert into stage values(2)").unwrap();
     db.execute("create table sink(k int)").unwrap();
     let mut resume = Query::from("insert into sink select * from stage");
-    resume.update_count = Some(1);
+    resume.context.update_count = Some(1);
     assert_eq!(db.execute(resume).err().unwrap().code, "40001");
     assert!(
         db.execute("select * from sink")

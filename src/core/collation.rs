@@ -114,16 +114,23 @@ impl Heap {
                 return Err(limit());
             }
             let pending = |segment: &u64| {
-                self.markers
+                self.transactions
+                    .markers
                     .owner(*segment)
-                    .is_some_and(|writer| Some(writer) != owner && self.open.contains(&writer))
+                    .is_some_and(|writer| {
+                        Some(writer) != owner && self.transactions.open.contains(&writer)
+                    })
             };
             for &id in &self.tables[&table] {
                 let n = count(&*self.pages.pin(table.0, id, true).map_err(storage_error)?);
                 remaining = remaining.checked_sub(n).ok_or_else(limit)?;
                 for slot in 0..n {
                     let home = (id, slot);
-                    if self.writers.get(&(table.0, id, slot)).is_some_and(pending)
+                    if self
+                        .transactions
+                        .writers
+                        .get(&(table.0, id, slot))
+                        .is_some_and(pending)
                         || self.updates.has_pending(home, pending)
                     {
                         return Err(busy());
@@ -178,10 +185,10 @@ impl Heap {
         };
         state.compare(plan)?;
         if state != State::Pending
-            && session.snapshot.is_none()
+            && session.transaction.snapshot.is_none()
             && let Some(range) = plan.text_range()
         {
-            match self.text_index(binding, state, session.state.writer()) {
+            match self.text_index(binding, state, session.transaction.state.writer()) {
                 Ok(index) => {
                     let mut hits = index
                         .entries
@@ -214,10 +221,10 @@ impl Heap {
         // Serialize text writes at the relation. Embedded requests also
         // check provisional versions when rebuilding the index.
         let grant = (binding.relation.1, 0);
-        if request.granted && request.unique_keys.as_ref() != [grant] {
+        if request.context.granted && request.context.unique_keys.as_ref() != [grant] {
             return Ok(Some(Bound::Keys(vec![grant])));
         }
-        let index = self.text_index(binding, state, session.state.writer())?;
+        let index = self.text_index(binding, state, session.transaction.state.writer())?;
         let mut keys = BTreeSet::new();
         let mut replaced = BTreeSet::new();
         for change in changes {
@@ -309,7 +316,7 @@ fn collation_counts_physical_homes_and_reports_unexpected_collisions() {
         .decide(&session, "select * from t where k='a'", core.applied + 1)
         .reply
         .unwrap();
-    let Rows::Scan(mut scan) = result.rows else {
+    let Rows::Scan(mut scan) = result.result.rows else {
         panic!()
     };
     let mut heap = core.heap.lock().unwrap();

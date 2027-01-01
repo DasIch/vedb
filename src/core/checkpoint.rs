@@ -24,14 +24,14 @@ fn encoded_size(heap: &Heap) -> usize {
         + usize::from(!heap.updates.batches.is_empty()) * 4
         + heap.updates.batches.len() * 8
         + heap.updates.slots * 10
-        + heap.writers.len() * 24
-        + heap.outcomes.len() * 16
+        + heap.transactions.writers.len() * 24
+        + heap.transactions.outcomes.len() * 16
 }
 
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        overflow::GROWTH + 5 + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
+        overflow::GROWTH + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
 
     // One new partition header or up to 64 updates to separate homes.
     // Charge a full overflow interval and slot mask for each changed home.
@@ -46,7 +46,6 @@ impl Core {
             } else {
                 0
             }
-            + usize::from(self.purge_active) * 5
             + usize::from(self.activated) * 4
             + if self.index_active {
                 heap.secondary.size()
@@ -79,10 +78,6 @@ impl Core {
         if self.overflow_active {
             heap.overflow.write(&mut bytes);
         }
-        if self.purge_active {
-            bytes.extend(b"VEP1");
-            bytes.push(u8::from(self.delete_active));
-        }
         if !heap.updates.batches.is_empty() {
             bytes.extend(b"VECU");
         }
@@ -109,7 +104,7 @@ impl Core {
         bytes.extend(self.last_time.to_le_bytes());
         bytes.extend(self.applied.to_le_bytes());
         bytes.extend((heap.pages.len() as u64).to_le_bytes());
-        bytes.extend((heap.outcomes.len() as u64).to_le_bytes());
+        bytes.extend((heap.transactions.outcomes.len() as u64).to_le_bytes());
         for id in 0..heap.pages.len() {
             let db = heap.pages.database(id);
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
@@ -128,7 +123,7 @@ impl Core {
                 bytes.extend(Command::Image(db, id as u64, &*page, None).encode());
             }
         }
-        for (&writer, status) in &heap.outcomes {
+        for (&writer, status) in &heap.transactions.outcomes {
             bytes.extend(writer.to_le_bytes());
             bytes.extend(
                 match status {
@@ -139,7 +134,7 @@ impl Core {
                 .to_le_bytes(),
             );
         }
-        for (&(_, id, slot), &writer) in &heap.writers {
+        for (&(_, id, slot), &writer) in &heap.transactions.writers {
             for n in [id as u64, slot as u64, writer] {
                 bytes.extend(n.to_le_bytes());
             }
@@ -174,15 +169,6 @@ impl Core {
             overflow::Store::read(&mut bytes, position).map_err(io::Error::other)?
         } else {
             overflow::Store::default()
-        };
-        let purge_active = bytes.starts_with(b"VEP1");
-        let (deleted, bytes) = if purge_active {
-            match &bytes[4..] {
-                [flag @ 0..=1, rest @ ..] => (*flag == 1, rest),
-                _ => return Err(invalid()),
-            }
-        } else {
-            (false, bytes)
         };
         let update_active = bytes.starts_with(b"VECU");
         let bytes = bytes.strip_prefix(b"VECU").unwrap_or(bytes);
@@ -229,15 +215,7 @@ impl Core {
             secondary,
             ..Heap::default()
         };
-        let mut numeric_active = false;
-        let mut temporal_active = false;
-        let mut delete_active = deleted;
-        let mut collation_active = false;
         let mut unlogged_active = false;
-        let mut partition_active = false;
-        let mut alter_active = false;
-        let mut unique_active = false;
-        let mut typed_active = false;
         let mut databases = Vec::new();
         for expected in 0..pages {
             let (image, rest) = input
@@ -250,10 +228,6 @@ impl Core {
             } else {
                 secondary::Source::Derived
             };
-            numeric_active |= command.numeric();
-            temporal_active |= command.temporal();
-            typed_active |= command.typed();
-            delete_active |= command.delete();
             if let Command::Update(db, id, page, writer, homes) = command {
                 let lsn = redo::word(page);
                 if !update_active || !(1..=position).contains(&lsn) {
@@ -289,24 +263,22 @@ impl Core {
             let writer = word(&mut input)?;
             let status = match word(&mut input)? {
                 0 => {
-                    heap.open.insert(writer);
+                    heap.transactions.open.insert(writer);
                     Outcome::Open
                 }
                 u64::MAX => Outcome::Aborted,
                 n if n > writer && n <= position => Outcome::Committed(n),
                 _ => return Err(invalid()),
             };
-            if !(1..=position).contains(&writer) || heap.outcomes.insert(writer, status).is_some() {
+            if !(1..=position).contains(&writer)
+                || heap.transactions.outcomes.insert(writer, status).is_some()
+            {
                 return Err(invalid());
             }
         }
-        let mut savepoint_active = false;
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
-        let mut schema_active = false;
-        let mut namespace_active = false;
-        let mut access_active = false;
         let mut last_root = None;
         let mut previous = 0;
         while !catalog.is_empty() {
@@ -325,7 +297,6 @@ impl Core {
                 }
                 heap.mark(version, word(&mut input)?, word(&mut input)?, true)
                     .map_err(io::Error::other)?;
-                savepoint_active = true;
                 catalog = rest;
                 continue;
             }
@@ -333,18 +304,11 @@ impl Core {
                 let change = namespace::Change::decode(body).map_err(io::Error::other)?;
                 heap.apply_namespace(version, change, false)
                     .map_err(io::Error::other)?;
-                namespace_active = true;
                 catalog = rest;
                 continue;
             }
             let row = Change::decode(body).map_err(io::Error::other)?;
             unlogged_active |= row.descriptor.starts_with("!L");
-            partition_active |= partition::descriptor(&row.descriptor);
-            alter_active |= row.descriptor.starts_with("!A");
-            collation_active |= row.descriptor.starts_with("!C");
-            unique_active |= unique::constraint(&row.descriptor).is_some();
-            schema_active |= row.qualified();
-            access_active |= row.has_access();
             if row.before.is_empty() {
                 if last_root.is_some_and(|id| id >= row.relation.1) {
                     return Err(invalid());
@@ -361,14 +325,18 @@ impl Core {
             .map_err(io::Error::other)?;
             catalog = rest;
         }
-        if purge_active && !update_active
-            || update_active == heap.updates.batches.is_empty()
+        if update_active == heap.updates.batches.is_empty()
             || heap
                 .updates
                 .batches
                 .values()
                 .filter_map(|b| b.writer)
-                .any(|w| !heap.markers.valid(w, &heap.outcomes))
+                .any(|w| {
+                    !heap
+                        .transactions
+                        .markers
+                        .valid(w, &heap.transactions.outcomes)
+                })
         {
             return Err(invalid());
         }
@@ -400,8 +368,15 @@ impl Core {
             let page = heap.pages.pin(db, id, true).map_err(io::Error::other)?;
             if heap.updates.batches.contains_key(&id)
                 || slot >= count(&page)
-                || !heap.markers.valid(writer, &heap.outcomes)
-                || heap.writers.insert((db, id, slot), writer).is_some()
+                || !heap
+                    .transactions
+                    .markers
+                    .valid(writer, &heap.transactions.outcomes)
+                || heap
+                    .transactions
+                    .writers
+                    .insert((db, id, slot), writer)
+                    .is_some()
             {
                 return Err(invalid());
             }
@@ -416,25 +391,8 @@ impl Core {
             activated,
             logical_active,
             index_active,
-            namespace_active,
-            access_active,
-            catalog_active: !heap.catalog.records.is_empty(),
-            schema_active,
-            sequence_active: !heap.sequences.is_empty(),
-            numeric_active,
-            update_active,
-            delete_active,
-            savepoint_active,
-            collation_active,
-            purge_active,
-            purge_paused: false,
             unlogged_active,
-            partition_active,
-            alter_active,
             overflow_active,
-            unique_active,
-            temporal_active,
-            typed_active,
             last_time,
             fenced,
             heap: Arc::new(Mutex::new(heap)),

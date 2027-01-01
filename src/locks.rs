@@ -12,9 +12,10 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::watch,
 };
+use vedb::execution::{Output, ResultSet, StatementRun};
 use vedb::{
     Session,
-    sql::{Action, Diagnostic, Mode, Query, ResultSet},
+    sql::{Action, Diagnostic, Mode, Query},
 };
 
 #[derive(Clone)]
@@ -180,7 +181,7 @@ impl Locks {
         state: &mut Session,
         mut query: Query,
         cancel: watch::Receiver<bool>,
-    ) -> Result<ResultSet, Diagnostic> {
+    ) -> Result<Output, Diagnostic> {
         loop {
             let set = db
                 .execute_cancellable(state, query.clone(), cancel.clone())
@@ -379,13 +380,13 @@ impl Locks {
                 if result.is_err() {
                     self.release_failed(db, state).await?;
                 }
-                return result;
+                return result.map(|output| output.result);
             }
             // Re-enter the proposal gate between bounded batches so unrelated writers
             // can progress. Never carry a private page across the gate.
-            let mut previous = set;
+            let mut run = StatementRun::after_probe(query, set, autocommit);
             let result = loop {
-                let batch = query.clone().update_batch(previous);
+                let batch = run.request();
                 let result = self
                     .execute_with_keys(conn, db, state, batch, cancel.clone())
                     .await;
@@ -400,17 +401,15 @@ impl Locks {
                 if result.is_ok() && state.status() == b'T' && *cancel.borrow() {
                     break Err(state.cancel_statement());
                 }
-                match result {
-                    Ok(next) if next.has_update_candidates() => previous = next,
-                    result => break result,
+                if let std::ops::ControlFlow::Break(done) = run.advance(result) {
+                    break done;
                 }
             };
             if result.is_err() {
                 state.fail();
             }
-            if autocommit && state.status() != b'I' {
+            if let Some(end) = run.finish(state, result.is_ok()) {
                 // Cleanup must survive cancellation of the originating query.
-                let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
                 if let Err(error) = db.execute_in(state, end).await {
                     self.release_failed(db, state).await?;
                     return Err(error);
@@ -423,7 +422,7 @@ impl Locks {
                 if rewrite {
                     rows.tag = "ALTER TABLE".into();
                 }
-                rows
+                rows.result
             });
         }
         let result = self
@@ -462,7 +461,7 @@ impl Locks {
             self.release_failed(db, state).await?;
             return Err(error);
         }
-        Ok(set)
+        Ok(set.result)
     }
 }
 

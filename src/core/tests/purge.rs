@@ -41,14 +41,14 @@ fn purge_horizon_restart_and_replay_conflict() {
     for _ in 0..40 {
         churn(&mut c, &mut replica, &w);
     }
-    assert!(!c.purge_active);
+    assert!(!c.has_reclaimed());
     assert_eq!(old.collect_rows(), [1]);
     assert_eq!(heap.collect_rows(), [1]);
     let size = c.heap.lock().unwrap().pages.len();
     for _ in 0..200 {
         churn(&mut c, &mut replica, &w);
     }
-    assert!(c.purge_active);
+    assert!(c.has_reclaimed());
     assert_eq!(size, c.heap.lock().unwrap().pages.len());
     assert_eq!(delayed.pull_rows(&mut [vec![]]).unwrap_err().code, "40001");
     assert_eq!(
@@ -64,6 +64,7 @@ fn purge_horizon_restart_and_replay_conflict() {
     assert_eq!(r.status(), b'I');
     let stats = step(&mut replica, &mut r, "show vedb_heap")
         .unwrap()
+        .result
         .text
         .unwrap();
     assert!(stats.contains("replay_conflicts=1"));
@@ -71,7 +72,7 @@ fn purge_horizon_restart_and_replay_conflict() {
     assert_eq!(bytes, replica.checkpoint(u64::MAX).unwrap());
     let mut restored = Core::restore(c.applied, &bytes).unwrap();
     assert_eq!(restored.checkpoint(u64::MAX).unwrap(), bytes);
-    assert!(restored.purge_active);
+
     for c in [&mut c, &mut replica, &mut restored] {
         assert_eq!(rows(c, &w), [241]);
         assert_eq!(
@@ -91,7 +92,7 @@ fn purge_aborted_writer_and_deleted_home() {
     for _ in 0..32 {
         step(&mut c, &mut s, "update t set k=k+1").unwrap();
     }
-    let writer = s.state.writer().unwrap();
+    let writer = s.transaction.state.writer().unwrap();
     assert_eq!(rows(&c, &s), [33]);
     assert_eq!(rows(&c, &Session::default()), [1]);
     assert_eq!(
@@ -106,14 +107,21 @@ fn purge_aborted_writer_and_deleted_home() {
     for _ in 0..128 {
         step(&mut c, &mut s, "update t set k=k+1").unwrap();
     }
-    assert!(!c.heap.lock().unwrap().outcomes.contains_key(&writer));
+    assert!(
+        !c.heap
+            .lock()
+            .unwrap()
+            .transactions
+            .outcomes
+            .contains_key(&writer)
+    );
     let before = c.heap.lock().unwrap().pages.len();
     for k in 130..160 {
         step(&mut c, &mut s, "delete from t").unwrap();
         step(&mut c, &mut s, &format!("insert into t values({k})")).unwrap();
         assert_eq!(rows(&c, &s), [k]);
         c = Core::restore(c.applied, &c.checkpoint(u64::MAX).unwrap()).unwrap();
-        assert!(c.delete_active);
+        assert_eq!(rows(&c, &s), [k]);
     }
     assert_eq!(before, c.heap.lock().unwrap().pages.len());
     let h = c.heap.lock().unwrap();
@@ -152,7 +160,7 @@ fn purge_provisional_reuse_preserves_savepoint_and_rollback() {
     ] {
         step(&mut c, &mut s, q).unwrap();
     }
-    assert!(c.purge_active);
+    assert!(c.has_reclaimed());
     assert_eq!(rows(&c, &s), [3]);
     assert_eq!(rows(&c, &Session::default()), [2]);
     c = Core::restore(c.applied, &c.checkpoint(u64::MAX).unwrap()).unwrap();
@@ -207,7 +215,7 @@ fn purge_sweep_passes_cold_pages_during_growth() {
     for _ in 0..512 {
         step(&mut c, &mut w, hot).unwrap();
     }
-    assert!(c.purge_active);
+    assert!(c.has_reclaimed());
     assert_eq!(c.heap.lock().unwrap().pages.len(), pages);
     assert_eq!(
         step(&mut c, &mut w, "select v from t where k=0")
@@ -227,6 +235,7 @@ fn purge_limits_diagnostics_and_retires_deep_history() {
     assert_eq!(old.collect_rows(), [1]);
     let stats = step(&mut c, &mut w, "show vedb_heap")
         .unwrap()
+        .result
         .text
         .unwrap();
     assert!(stats.contains("sampled_batches=512 total_batches=2049"));
@@ -289,7 +298,7 @@ fn purge_committed_delete_releases_predecessors_at_commit() {
     let mut budget = 16;
     assert!(h.vacant(db, (0, 0), &mut budget));
     assert_eq!(budget, 15);
-    let pin = h.statement_pin(c.applied);
+    let pin = h.purge.statement_pin(c.applied);
     assert!(h.retention_stats(c.applied).contains("purge_backlog=15 "));
     let retired = h.retire_keys(db, 1, c.applied).unwrap();
     h.retire(1, retired);
@@ -297,7 +306,7 @@ fn purge_committed_delete_releases_predecessors_at_commit() {
         h.retention_stats(c.applied)
             .contains("recycled_batches=1 reused_homes=0 replay_delay_ms=0 replay_conflicts=0")
     );
-    h.check_pin(*pin).unwrap();
+    h.purge.check_pin(*pin).unwrap();
 }
 
 #[test]
@@ -305,31 +314,31 @@ fn purge_replay_caps_discarded_insert_births_and_drains_at_equality() {
     let db = DatabaseId::default();
     let mut h = Heap::default();
     let discarded = |h: &mut Heap, slot, at| {
-        h.writers.insert((db, 0, slot), 1);
-        h.outcomes.insert(1, Outcome::Aborted);
+        h.transactions.writers.insert((db, 0, slot), 1);
+        h.transactions.outcomes.insert(1, Outcome::Aborted);
         h.purge.refs.insert(1, 1);
         h.reinsert(db, (0, slot), at);
     };
     discarded(&mut h, 0, 2);
     assert!(h.purge.births.is_empty());
-    let reader = h.statement_pin(2);
+    let reader = h.purge.statement_pin(2);
     discarded(&mut h, 1, 3);
     assert_eq!(h.purge.births[&(0, 1)], 3);
     drop(reader);
-    let reader = h.statement_pin(3);
+    let reader = h.purge.statement_pin(3);
     for slot in 2..130 {
         discarded(&mut h, slot, slot as u64 + 2);
     }
     assert_eq!(h.purge.births.len(), 128);
     assert!(!h.purge.births.contains_key(&(0, 1)));
-    h.check_pin(*reader).unwrap();
+    h.purge.check_pin(*reader).unwrap();
     discarded(&mut h, 130, 132);
     assert!(h.purge.births.is_empty());
-    assert!(h.check_pin(*reader).is_err());
+    assert!(h.purge.check_pin(*reader).is_err());
     assert!(h.retention_stats(132).contains("reused_homes=131 "));
-    let reader = h.statement_pin(132);
+    let reader = h.purge.statement_pin(132);
     h.reinsert(db, (0, 0), 133);
-    assert!(h.check_pin(*reader).is_err());
+    assert!(h.purge.check_pin(*reader).is_err());
 }
 
 #[test]
@@ -390,7 +399,7 @@ fn checkpoint_restores_each_aborted_insert_reference_before_reuse() {
     ] {
         step(&mut core, &mut session, sql).unwrap();
     }
-    let writer = session.state.writer().unwrap();
+    let writer = session.transaction.state.writer().unwrap();
     step(&mut core, &mut session, "rollback").unwrap();
     core = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
     assert_eq!(core.heap.lock().unwrap().purge.refs[&writer], 2);
@@ -399,11 +408,11 @@ fn checkpoint_restores_each_aborted_insert_reference_before_reuse() {
     {
         let heap = core.heap.lock().unwrap();
         assert_eq!(heap.purge.refs[&writer], 1);
-        assert!(heap.outcomes.contains_key(&writer));
+        assert!(heap.transactions.outcomes.contains_key(&writer));
     }
     step(&mut core, &mut session, "insert into t values(5)").unwrap();
     assert_eq!(rows(&core, &session), [1, 4, 5]);
     let heap = core.heap.lock().unwrap();
     assert!(!heap.purge.refs.contains_key(&writer));
-    assert!(!heap.outcomes.contains_key(&writer));
+    assert!(!heap.transactions.outcomes.contains_key(&writer));
 }

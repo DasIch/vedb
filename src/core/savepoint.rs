@@ -42,16 +42,17 @@ impl Heap {
         if writer == 0
             || writer > lsn
             || if restoring {
-                !self.outcomes.contains_key(&writer)
-                    || matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= lsn)
+                !self.transactions.outcomes.contains_key(&writer)
+                    || matches!(self.transactions.outcomes[&writer], Outcome::Committed(at) if at <= lsn)
             } else {
-                writer != lsn && !self.open.contains(&writer)
+                writer != lsn && !self.transactions.open.contains(&writer)
             }
         {
             return Err("invalid savepoint writer");
         }
         if cut != 0 {
             let Some(live) = self
+                .transactions
                 .markers
                 .live
                 .get_mut(&writer)
@@ -60,17 +61,24 @@ impl Heap {
                 return Err("invalid savepoint boundary");
             };
             for id in live.split_off(&cut) {
-                self.markers.discarded.insert(id, (writer, lsn));
-                self.markers.owners.insert(id, None);
+                self.transactions
+                    .markers
+                    .discarded
+                    .insert(id, (writer, lsn));
+                self.transactions.markers.owners.insert(id, None);
             }
         }
         if writer == lsn && !restoring {
-            self.open.insert(writer);
-            self.outcomes.insert(writer, Outcome::Open);
+            self.transactions.begin(writer);
         }
         self.purge.anchored.insert(writer);
-        self.markers.live.entry(writer).or_default().insert(lsn);
-        self.markers.owners.insert(lsn, Some(writer));
+        self.transactions
+            .markers
+            .live
+            .entry(writer)
+            .or_default()
+            .insert(lsn);
+        self.transactions.markers.owners.insert(lsn, Some(writer));
         // Replay in catalog order so a rename before a rollback can still
         // resolve its source, including grants and names later reused.
         let bytes = &mut self.catalog.records;
@@ -88,16 +96,12 @@ pub(super) struct Savepoint {
     pub name: String,
     marker: u64,
     temp: Box<temp::Storage>,
-    path: Option<Arc<str>>,
-    zone: Option<chrono_tz::Tz>,
-    local_zone: Option<chrono_tz::Tz>,
-    timeout: Option<u32>,
-    local_timeout: Option<u32>,
+    settings: session::TransactionSettings,
 }
 
 impl Session {
     pub fn savepoint_depth(&self) -> usize {
-        self.savepoints.len()
+        self.transaction.savepoints.len()
     }
 
     pub(super) fn change_savepoint(
@@ -105,18 +109,14 @@ impl Session {
         action: sql::Savepoint,
         index: u64,
     ) -> Option<Vec<u8>> {
-        let stack = Arc::make_mut(&mut self.savepoints);
+        let stack = Arc::make_mut(&mut self.transaction.savepoints);
         let cut = match action {
             sql::Savepoint::Create(name) => {
                 stack.push(Savepoint {
                     name,
                     marker: index,
                     temp: self.temp.clone(),
-                    path: self.pending_path.clone(),
-                    zone: self.pending_zone,
-                    local_zone: self.local_zone,
-                    timeout: self.pending_timeout,
-                    local_timeout: self.local_timeout,
+                    settings: self.transaction.settings.clone(),
                 });
                 0
             }
@@ -127,20 +127,16 @@ impl Session {
             sql::Savepoint::Rollback(name) => {
                 stack.truncate(stack.iter().rposition(|s| s.name == name).unwrap() + 1);
                 let saved = stack.last_mut().unwrap();
-                self.state = State::Active(self.state.writer());
+                self.transaction.state = State::Active(self.transaction.state.writer());
                 self.temp.rewind(&saved.temp);
-                self.pending_path = saved.path.clone();
-                self.pending_zone = saved.zone;
-                self.local_zone = saved.local_zone;
-                self.pending_timeout = saved.timeout;
-                self.local_timeout = saved.local_timeout;
+                self.transaction.settings = saved.settings.clone();
                 std::mem::replace(&mut saved.marker, index)
             }
         };
         if self.replica {
             return None;
         }
-        let writer = self.state.begin_write(index).unwrap();
+        let writer = self.transaction.state.begin_write(index).unwrap();
         Some(Command::Mark(writer, cut).encode())
     }
 }

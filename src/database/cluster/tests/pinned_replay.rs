@@ -174,7 +174,7 @@ fn purge_replays_across_lag_election_and_restart() {
     for _ in 0..20 {
         sim.sql(PRIMARY, &mut w, "update t set k=k+1");
     }
-    assert!(sim.members[PRIMARY].node.core.purge_active);
+    assert!(sim.members[PRIMARY].node.core.has_reclaimed());
     check(&mut sim, READER, &mut reader, &[1]);
     sim.members[READER].pause_file = None;
     sim.tick();
@@ -213,6 +213,6 @@ fn purge_replays_across_lag_election_and_restart() {
     }
     for i in 0..3 {
         check(&mut sim, i, &mut Session::replica(), &[22]);
-        assert!(sim.members[i].node.core.purge_active);
+        assert!(sim.members[i].node.core.has_reclaimed());
     }
 }

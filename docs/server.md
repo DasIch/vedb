@@ -14,7 +14,7 @@ Set environment variables before starting each server.
 By default anyone on the local host can connect without authentication.
 To accept remote connections, configure all three settings below on every
 voter before opening access. Both SQL ports then require TLS and SCRAM.
-SQL ports reject replication requests. Check the [table access upgrade](upgrades.md#table-access) before enabling authentication on existing data.
+SQL ports reject replication requests. Verify table ownership and grants before enabling authentication on existing data.
 
 | Setting | Contents |
 | --- | --- |
@@ -213,7 +213,7 @@ Until activation VEDB reconstructs the index from heap images.
 
 ### Inspect version retention
 
-After the [reader upgrade](upgrades.md#incremental-reclamation), single-batch
+Single-batch
 updates and deletes inspect at most 16 update pages in the metadata directory
 and can replace one obsolete page. A replacement can check up to 64 home
 tuples to remove obsolete integer keys. Original home keys, overflow

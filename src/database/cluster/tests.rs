@@ -1,5 +1,18 @@
 //! Virtual ticks, deterministic election deadlines and FIFO message delivery.
 //! A cut drops all traffic to and from one member, including queued messages.
+mod activation;
+mod batched_recovery;
+mod durable_quorum;
+mod index_rollout;
+mod local_tables;
+mod logical_capture;
+mod pinned_replay;
+mod promotion;
+mod replacement;
+mod sequences;
+mod snapshot_install;
+mod transfers;
+
 use super::*;
 use crate::{database::simulation::Disk, journal::replay_segment};
 use std::collections::VecDeque;
@@ -106,7 +119,7 @@ impl<W: Wal> Sim<W> {
         sql: &str,
     ) -> Result<Vec<i32>, Diagnostic> {
         self.execute(i, session, sql.into())
-            .map(ResultSet::collect_rows)
+            .map(StatementOutput::collect_rows)
     }
 
     fn execute(
@@ -114,7 +127,7 @@ impl<W: Wal> Sim<W> {
         i: usize,
         session: &mut Session,
         sql: Query,
-    ) -> Result<ResultSet, Diagnostic> {
+    ) -> Result<StatementOutput, Diagnostic> {
         let statement = sql.sql.clone();
         if let Some(reply) = self.members[i].start(std::mem::take(session), sql).unwrap() {
             let decision = reply?;
@@ -140,7 +153,7 @@ impl<W: Wal> Sim<W> {
 }
 
 #[test]
-fn access_rollout_and_revocation_across_leader_loss() {
+fn access_and_revocation_across_leader_loss() {
     let login = |id| Session::default().authenticated(crate::RoleId::new(id).unwrap());
     for commit in [false, true] {
         let mut sim = Sim::new();
@@ -148,41 +161,7 @@ fn access_rollout_and_revocation_across_leader_loss() {
         let mut owner = login(1);
         sim.sql(leader, &mut owner, "select 1");
         sim.tick();
-        let mut old = Message {
-            from: 3,
-            to: 1,
-            term: sim.members[leader].node.voter.leader_term().unwrap(),
-            ..Default::default()
-        };
-        old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-        old.mut_unknown_fields().add_varint(1001, 1);
-        sim.cut = Some(2);
-        assert!(sim.members[leader].compatible(&old));
-        assert_eq!(
-            sim.try_sql(leader, &mut owner, "create table t(v int)")
-                .unwrap_err()
-                .code,
-            "0A000"
-        );
-        sim.cut = None;
-        sim.sql(leader, &mut owner, "select 1");
-        sim.tick();
-        sim.begin_query(leader, &mut owner, "create table t(v int)");
-        while !sim.messages.iter().any(|m| format::magic(m) == b"VED7") {
-            sim.deliver();
-        }
-        let first = sim
-            .messages
-            .iter()
-            .find(|m| format::magic(m) == b"VED7")
-            .unwrap();
-        let mut bytes = vec![];
-        write_frame(&mut bytes, first, 19).unwrap();
-        assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
-        let decision = sim.tick().unwrap().unwrap();
-        decision.reply.unwrap();
-        owner = decision.session;
-        assert!(!sim.members[leader].compatible(&old));
+        sim.sql(leader, &mut owner, "create table t(v int)");
         for sql in [
             "insert into t values(42)",
             "grant select on t to public",
@@ -1197,347 +1176,6 @@ fn transfer(sim: &mut Sim, from: usize, target: u64) -> oneshot::Receiver<transf
 }
 
 #[test]
-fn format_activation_requires_all_readers_follows_transfer_and_survives_restart() {
-    for late in [0, 2] {
-        let mut sim = Sim::new();
-        for (i, member) in sim.members.iter_mut().enumerate() {
-            member.rollout.requested = i != late;
-        }
-        let mut session = Session::default();
-        assert_eq!(sim.elect(), 0);
-        sim.sql(0, &mut session, "create table t(v int)");
-        let mut rx = transfer(&mut sim, 0, 2);
-        for _ in 0..15 {
-            sim.tick();
-        }
-        assert_eq!(rx.try_recv().unwrap(), Ok(()));
-        assert_eq!(sim.elect(), 1);
-        sim.sql(1, &mut session, "insert into t values(1)");
-        sim.tick();
-        let node = &sim.members[1].node;
-        assert!(!node.core.activated);
-        let (_, log) = node.voter.persisted_log();
-        assert_eq!(log.last().unwrap().data[0], 2);
-        let base = node.core.checkpoint(8192).unwrap();
-        let start = node.core.applied;
-        assert!(base.starts_with(b"VEC2"));
-        sim.members[late].rollout.requested = true;
-        sim.sql(1, &mut session, "select * from t");
-        // Persist the proposal on the leader, with all append messages
-        // still in flight. No format switch on local flush alone.
-        while !sim.messages.is_empty() && !sim.messages.iter().any(format::protected) {
-            sim.deliver();
-        }
-        assert!(sim.messages.iter().any(format::protected));
-        assert!(!sim.members[1].node.core.activated);
-        // An older member's discovery request cannot create a learner.
-        let mut join = Message {
-            from: 6,
-            to: 2,
-            ..Message::default()
-        };
-        join.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
-        sim.members[1].receive(join.clone()).unwrap();
-        assert_eq!(sim.members[1].join, Some(6));
-        sim.tick();
-        assert!(sim.members.iter().all(|m| m.node.core.activated));
-        assert!(sim.members[1].node.voter.membership().learners.is_empty());
-        sim.sql(1, &mut session, "insert into t values(2)");
-        sim.tick();
-        let node = &sim.members[1].node;
-        let (_, log) = node.voter.persisted_log();
-        assert_eq!(log.last().unwrap().data[0], 4);
-        let mut restored = Core::restore(start, &base).unwrap();
-        for e in &log[start as usize..] {
-            restored.apply_committed(e.index, &e.data).unwrap();
-        }
-        assert_eq!(
-            restored.checkpoint(8192).unwrap(),
-            node.core.checkpoint(8192).unwrap()
-        );
-
-        sim.members[1].receive(join).unwrap();
-        assert!(sim.members[1].join.is_none());
-        sim.crash(1);
-        assert!(sim.members[1].node.core.activated);
-        let next = sim.elect();
-        assert_eq!(sim.sql(next, &mut session, "select * from t"), [1, 2]);
-    }
-}
-
-#[test]
-fn format_probe_and_wire_boundary() {
-    let binary = std::env::current_exe().unwrap();
-    format::check_reader(&binary).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let bad = tmp.path().join("bad");
-    std::fs::write(&bad, b"old reader").unwrap();
-    assert!(format::check_reader(&bad).is_err());
-    assert!(format::check_reader(tmp.path()).is_err());
-    std::fs::copy(&binary, &bad).unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&bad)
-        .unwrap()
-        .write_all(b"wrong")
-        .unwrap();
-    assert!(format::check_reader(&bad).is_err());
-    let mut member = reopen(1, Disk::default());
-    for (activated, magic) in [(false, b"VED4"), (true, b"VED5")] {
-        member.node.core.activated = activated;
-        let mut bytes = vec![];
-        let msg = member.advertise(Message::default());
-        write_frame(&mut bytes, &msg, 12).unwrap();
-        assert_eq!(&bytes[..4], magic);
-        assert_eq!(read_frame(&bytes[..], 12).unwrap(), msg);
-        bytes[3] ^= 1;
-        assert!(read_frame(&bytes[..], 12).is_err());
-    }
-}
-
-#[test]
-fn format_switch_resolves_an_interrupted_activation_through_election() {
-    for replicated in [false, true] {
-        let mut sim = Sim::new();
-        assert_eq!(sim.elect(), 0);
-        let mut session = Session::default();
-        sim.sql(0, &mut session, "create table t(v int)");
-        sim.tick();
-        for m in &mut sim.members {
-            m.rollout.requested = true;
-        }
-        sim.sql(0, &mut session, "select * from t");
-        while !sim.messages.iter().any(format::protected) {
-            sim.deliver();
-        }
-        if replicated {
-            // One durable follower. Lose the reply before local leader apply.
-            let i = sim.messages.iter().position(format::protected).unwrap();
-            sim.messages.swap(0, i);
-            sim.deliver();
-        }
-        sim.messages.clear();
-        sim.crash(0);
-        assert!(sim.members.iter().all(|m| !m.node.core.activated));
-        for m in &mut sim.members {
-            m.rollout.requested = false;
-        }
-        let leader = sim.elect();
-        sim.sql(leader, &mut session, "insert into t values(57)");
-        let node = &sim.members[leader].node;
-        assert_eq!(node.core.activated, replicated);
-        let (_, log) = node.voter.persisted_log();
-        assert_eq!(log.last().unwrap().data[0], if replicated { 4 } else { 2 });
-        sim.cut = None;
-        for _ in 0..15 {
-            sim.tick();
-        }
-        assert!(
-            sim.members
-                .iter()
-                .all(|m| m.node.core.activated == replicated)
-        );
-    }
-}
-
-#[test]
-fn transfer_catches_up_both_targets_and_fences_old_sessions() {
-    for target in [1, 2] {
-        for delay in 0..=8 {
-            let mut sim = Sim::new();
-            assert_eq!(sim.elect(), 0);
-            let mut s = Session::default();
-            sim.sql(0, &mut s, "create table t(v int)");
-            let term = sim.members[0].node.voter.leader_term().unwrap();
-            let mut stale = Cluster::session(false, crate::DatabaseId::default(), (term, 0));
-            let mut replica = Session::replica();
-            sim.cut = Some(target);
-            sim.sql(0, &mut s, "insert into t values(42)");
-            sim.sql(0, &mut s, "begin");
-            sim.sql(0, &mut s, "insert into t values(7)");
-            sim.sql(0, &mut s, "insert into t values(8)");
-            // Suppress a committed reply to the client before draining.
-            sim.begin_query(0, &mut s, "commit");
-            while sim.deliver().is_none() {}
-            sim.sql(0, &mut stale, "begin");
-            sim.sql(0, &mut stale, "insert into t values(99)");
-            let mut rx = transfer(&mut sim, 0, VOTERS[target]);
-            for _ in 0..delay {
-                sim.tick();
-                assert!(sim.members[0].transfer.is_some());
-                assert!(sim.members[0].node.voter.leader_term().is_some());
-            }
-            sim.cut = None;
-            for _ in 0..30 {
-                sim.tick();
-                if sim.members[0].transfer.is_none() {
-                    break;
-                }
-            }
-            assert_eq!(rx.try_recv().unwrap(), Ok(()));
-            assert_eq!(sim.elect(), target);
-            assert_eq!(
-                sim.try_sql(0, &mut stale, "commit").unwrap_err().code,
-                "08006"
-            );
-            assert_eq!(
-                sim.try_sql(target, &mut replica, "insert into t values(10)")
-                    .unwrap_err()
-                    .code,
-                "25006"
-            );
-            let mut fresh = Session::default();
-            assert_eq!(sim.sql(target, &mut fresh, "select * from t"), [42, 7, 8]);
-            sim.sql(target, &mut fresh, "insert into t values(9)");
-            assert_eq!(
-                sim.sql(target, &mut fresh, "select * from t"),
-                [42, 7, 8, 9]
-            );
-        }
-    }
-}
-
-#[test]
-fn interrupted_transfer_bounds_the_drain_and_resumes_through_a_barrier() {
-    for after_catchup in [false, true] {
-        let mut sim = Sim::new();
-        assert_eq!(sim.elect(), 0);
-        let term = sim.members[0].node.voter.leader_term().unwrap();
-        let mut idle = Cluster::session(false, crate::DatabaseId::default(), (term, 0));
-        let mut writer = Cluster::session(false, crate::DatabaseId::default(), (term, 0));
-        sim.sql(0, &mut writer, "create table t(v int)");
-        sim.sql(0, &mut writer, "begin");
-        sim.sql(0, &mut writer, "insert into t values(99)");
-        sim.members[0].fences = Some(FenceSchedule {
-            period: TICK,
-            elapsed: Duration::ZERO,
-            sample: Some(1),
-        });
-        let mut rx = transfer(&mut sim, 0, 2);
-        let end = sim.members[0].node.voter.next_index();
-        if after_catchup {
-            while !sim
-                .messages
-                .iter()
-                .any(|m| m.get_msg_type() == raft::eraftpb::MessageType::MsgTimeoutNow)
-            {
-                assert!(sim.deliver().is_none());
-            }
-        }
-        sim.cut = Some(1);
-        assert!(transfer(&mut sim, 0, 3).try_recv().unwrap().is_err());
-        assert_eq!(
-            sim.try_sql(0, &mut Session::default(), "select 1")
-                .unwrap_err()
-                .code,
-            "08006"
-        );
-        for _ in 0..29 {
-            sim.tick();
-            assert!(sim.members[0].transfer.is_some());
-            assert_eq!(sim.members[0].node.voter.next_index(), end);
-        }
-        sim.tick();
-        assert!(rx.try_recv().unwrap().unwrap_err().contains("timed out"));
-        assert_eq!(
-            sim.try_sql(0, &mut idle, "select 1").unwrap_err().code,
-            "08006"
-        );
-        assert_eq!(
-            sim.try_sql(0, &mut writer, "commit").unwrap_err().code,
-            "08006"
-        );
-        let mut fresh = Session::default();
-        sim.sql(0, &mut fresh, "insert into t values(42)");
-        assert_eq!(sim.sql(0, &mut fresh, "select * from t"), [42]);
-        assert!(sim.members[0].node.core.unfinished().is_empty());
-    }
-}
-
-#[test]
-fn exclude_membership_changes_and_unadmitted_transfers() {
-    let mut sim = Sim::new();
-    assert_eq!(sim.elect(), 0);
-    for (from, target) in [(0, 1), (0, 9), (1, 3)] {
-        assert!(
-            transfer(&mut sim, from, target)
-                .try_recv()
-                .unwrap()
-                .is_err()
-        );
-    }
-    sim.members[0].node.journal.remaining = Some(0);
-    assert!(transfer(&mut sim, 0, 2).try_recv().unwrap().is_err());
-    sim.members[0].node.journal.remaining = None;
-    let mut msg = Message {
-        from: 2,
-        to: 1,
-        ..Default::default()
-    };
-    msg.set_msg_type(raft::eraftpb::MessageType::MsgTransferLeader);
-    sim.members[0].receive(msg).unwrap();
-    sim.drive(0);
-    assert!(
-        !sim.messages
-            .iter()
-            .any(|m| m.get_msg_type() == raft::eraftpb::MessageType::MsgTimeoutNow)
-    );
-    let mut join = Message {
-        from: 5,
-        to: 1,
-        ..Default::default()
-    };
-    join.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
-    sim.members[0].receive(join).unwrap();
-    assert!(transfer(&mut sim, 0, 3).try_recv().unwrap().is_err());
-    for _ in 0..3 {
-        sim.tick();
-    }
-    assert!(sim.members[0].node.voter.membership().learners.contains(&5));
-    assert!(transfer(&mut sim, 0, 3).try_recv().unwrap().is_err());
-}
-
-#[test]
-fn isolated_old_leader_resumes_without_authority_after_transfer() {
-    let mut sim = Sim::new();
-    assert_eq!(sim.elect(), 0);
-    sim.sql(0, &mut Session::default(), "create table t(v int)");
-    let mut response = transfer(&mut sim, 0, 2);
-    loop {
-        let campaign = sim.messages.front().unwrap().get_msg_type()
-            == raft::eraftpb::MessageType::MsgTimeoutNow;
-        sim.deliver();
-        if campaign {
-            break;
-        }
-    }
-    sim.cut = Some(0);
-    assert_eq!(sim.elect(), 1);
-    sim.sql(1, &mut Session::default(), "insert into t values(42)");
-    for _ in 0..30 {
-        sim.tick();
-    }
-    assert!(response.try_recv().unwrap().is_err());
-    assert_eq!(
-        sim.try_sql(0, &mut Session::default(), "select * from t")
-            .unwrap_err()
-            .code,
-        "08006"
-    );
-    sim.cut = None;
-    for _ in 0..10 {
-        sim.tick();
-    }
-    assert_eq!(
-        sim.try_sql(0, &mut Session::default(), "insert into t values(9)")
-            .unwrap_err()
-            .code,
-        "08006"
-    );
-    assert_eq!(sim.sql(0, &mut Session::replica(), "select * from t"), [42]);
-}
-
-#[test]
 fn configured_nonvoters_cannot_request_or_supply_votes() {
     use raft::eraftpb::MessageType::*;
     let mut sim = Sim::new();
@@ -1602,300 +1240,13 @@ fn endpoint_identity_survives_restore_without_plaintext_fallback() {
 }
 
 #[test]
-fn cancel_quorum_wait_keeps_writer_for_rollback() {
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    let mut session = Session::default();
-    sim.sql(leader, &mut session, "create table t(v int)");
-    sim.sql(leader, &mut session, "begin");
-    sim.sql(leader, &mut session, "insert into t values(42)");
-    sim.begin_query(leader, &mut session, "select * from t");
-    let cancelled = sim.members[leader].cancel_barrier().unwrap().unwrap();
-    assert_eq!(cancelled.reply.err().unwrap().code, "57014");
-    session = cancelled.session;
-    assert_eq!(session.status(), b'E');
-    sim.sql(leader, &mut session, "rollback");
-    assert!(sim.sql(leader, &mut session, "select * from t").is_empty());
-}
-
-#[test]
-fn restarted_follower_keeps_the_writer_until_commit_or_promotion() {
-    for promote in [false, true] {
-        let mut sim = Sim::new();
-        let leader = sim.elect();
-        let mut writer = Session::default();
-        sim.sql(leader, &mut writer, "create table t(v int)");
-        sim.sql(leader, &mut writer, "begin");
-        sim.sql(leader, &mut writer, "insert into t values(19)");
-        sim.tick();
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        std::fs::write(path.join("heap.v1"), [0xff; 2048]).unwrap();
-        let disk = std::mem::take(&mut sim.members[1].node.journal);
-        let store = MemStorage::new_with_conf_state((VOTERS.to_vec(), vec![]));
-        replay_segment(&disk.durable, true, &store).unwrap();
-        let mut follower = Replica::recover(2, store, disk).unwrap();
-        follower.node.core = Core::with_pages(heap_file::open(path).unwrap());
-        follower.drive(|_| {}).unwrap();
-        follower
-            .node
-            .core
-            .sync_heap(SyncPoint::EndOfRecovery)
-            .unwrap();
-        assert_eq!(follower.node.core.open_count(), 1);
-        assert_eq!(std::fs::metadata(path.join("heap.v1")).unwrap().len(), 4096);
-        sim.members[1] = follower;
-        if promote {
-            sim.crash(leader);
-            assert_eq!(sim.elect(), 1);
-            assert!(
-                sim.sql(1, &mut Session::default(), "select * from t")
-                    .is_empty()
-            );
-        } else {
-            sim.sql(leader, &mut writer, "commit");
-            sim.tick();
-            assert_eq!(sim.sql(1, &mut Session::replica(), "select * from t"), [19]);
-        }
-        assert_eq!(sim.members[1].node.core.open_count(), 0);
-    }
-}
-
-#[test]
-fn promotion_replays_catalog_and_rows_with_one_outcome() {
-    for commit in [false, true] {
-        let mut sim = Sim::new();
-        let leader = sim.elect();
-        let mut s = Session::default();
-        sim.sql(leader, &mut s, "create table t(v int)");
-        sim.sql(leader, &mut s, "insert into t values(1)");
-        sim.tick();
-        for sql in [
-            "begin",
-            "alter table t rename to u",
-            "insert into u values(2)",
-            "create table t(v int)",
-            "insert into t values(3)",
-        ] {
-            sim.sql(leader, &mut s, sql);
-        }
-        if commit {
-            sim.sql(leader, &mut s, "commit");
-        }
-        sim.crash(leader);
-        let successor = sim.elect();
-        let mut client = Session::default();
-        if commit {
-            assert_eq!(sim.sql(successor, &mut client, "select * from u"), [1, 2]);
-            assert_eq!(sim.sql(successor, &mut client, "select * from t"), [3]);
-        } else {
-            assert_eq!(
-                sim.try_sql(successor, &mut client, "select * from u")
-                    .unwrap_err()
-                    .code,
-                "42P01"
-            );
-            assert_eq!(sim.sql(successor, &mut client, "select * from t"), [1]);
-        }
-        let core = &sim.members[successor].node.core;
-        assert!(core.catalog_active);
-        assert!(core.unfinished().is_empty());
-        let image = core.checkpoint(u64::MAX).unwrap();
-        let restored = Core::restore(core.applied, &image).unwrap();
-        assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
-    }
-}
-
-#[test]
-fn temporal_capability_is_separate_from_typed_tables() {
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    let mut session = Session::default();
-    sim.sql(leader, &mut session, "create table old(v text)");
-    sim.tick();
-    let mut old = Message {
-        from: 3,
-        to: 1,
-        term: sim.members[leader].node.voter.leader_term().unwrap(),
-        ..Default::default()
-    };
-    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-    old.mut_unknown_fields().add_varint(1001, 1);
-    old.mut_unknown_fields().add_varint(1003, 3);
-    sim.cut = Some(2);
-    assert!(sim.members[leader].compatible(&old));
-    let create = "create table n(x timestamptz)";
-    assert_eq!(
-        sim.try_sql(leader, &mut session, create).unwrap_err().code,
-        "0A000"
-    );
-    sim.cut = None;
-    sim.sql(leader, &mut session, "insert into old values('ok')");
-    sim.tick();
-    sim.sql(leader, &mut session, create);
-    assert!(!sim.members[leader].compatible(&old));
-    sim.sql(leader, &mut session, "set time zone 'Europe/Berlin'");
-    sim.sql(
-        leader,
-        &mut session,
-        "insert into n values('2024-03-31 02:30')",
-    );
-    sim.tick();
-    sim.crash(leader);
-    let promoted = sim.elect();
-    assert_eq!(
-        sim.sql(
-            promoted,
-            &mut Session::default(),
-            "select 1 from n where x='2024-03-31 01:30+00'"
-        ),
-        [1]
-    );
-}
-
-#[test]
-fn typed_tables_require_capable_peers_and_survive_promotion() {
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    let mut session = Session::default();
-    sim.sql(leader, &mut session, "create table old(v int)");
-    sim.sql(leader, &mut session, "insert into old values(1)");
-    sim.tick();
-    let mut old = Message {
-        from: 3,
-        to: 1,
-        term: sim.members[leader].node.voter.leader_term().unwrap(),
-        ..Default::default()
-    };
-    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-    old.mut_unknown_fields().add_varint(1001, 1);
-    sim.cut = Some(2);
-    assert!(sim.members[leader].compatible(&old));
-    assert_eq!(
-        sim.try_sql(leader, &mut session, "insert into old values(NULL)")
-            .unwrap_err()
-            .code,
-        "0A000"
-    );
-    sim.cut = None;
-    sim.sql(leader, &mut session, "select * from old");
-    sim.tick();
-    sim.begin_query(leader, &mut session, "insert into old values(NULL)");
-    while !sim.messages.iter().any(|m| format::magic(m) == b"VED8") {
-        sim.deliver();
-    }
-    let first = sim
-        .messages
-        .iter()
-        .find(|m| format::magic(m) == b"VED8")
-        .unwrap();
-    let mut bytes = vec![];
-    write_frame(&mut bytes, first, 19).unwrap();
-    assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
-    assert!(!sim.members[leader].node.core.typed_active);
-    sim.tick().unwrap().unwrap().reply.unwrap();
-    assert!(!sim.members[leader].compatible(&old));
-    sim.sql(
-        leader,
-        &mut session,
-        "create table t(a int,b text,c bytea,d boolean)",
-    );
-    sim.sql(
-        leader,
-        &mut session,
-        r"insert into t values(19,'π','\x00ff',null)",
-    );
-    sim.tick();
-    let query = r"select a from t where b='π' and c='\x00ff' and d is null";
-    assert_eq!(sim.sql(1, &mut Session::replica(), query), [19]);
-    sim.crash(leader);
-    let promoted = sim.elect();
-    assert_eq!(sim.sql(promoted, &mut Session::default(), query), [19]);
-}
-
-#[test]
-fn catalog_requires_capable_members_and_fences_old_peers() {
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    let mut s = Session::default();
-    sim.sql(leader, &mut s, "create table t(v int)");
-    sim.tick();
-    let term = sim.members[leader].node.voter.leader_term().unwrap();
-    let mut old = Message {
-        from: 3,
-        to: 1,
-        term,
-        ..Default::default()
-    };
-    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-    sim.cut = Some(2);
-    assert!(sim.members[leader].compatible(&old));
-    assert_eq!(
-        sim.try_sql(leader, &mut s, "drop table t")
-            .unwrap_err()
-            .code,
-        "0A000"
-    );
-    assert!(!sim.members[leader].node.core.catalog_active);
-    sim.cut = None;
-    sim.sql(leader, &mut s, "select * from t");
-    sim.tick();
-    sim.begin_query(leader, &mut s, "drop table t");
-    while !sim.messages.iter().any(|m| format::magic(m) == b"VED6") {
-        sim.deliver();
-    }
-    let first = sim
-        .messages
-        .iter()
-        .find(|m| format::magic(m) == b"VED6")
-        .unwrap();
-    assert!(!sim.members[leader].node.core.catalog_active);
-    let mut bytes = vec![];
-    write_frame(&mut bytes, first, 19).unwrap();
-    assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
-    bytes[..4].copy_from_slice(b"VED4");
-    assert!(read_frame(&bytes[..], 19).is_err());
-    sim.tick().unwrap().unwrap().reply.unwrap();
-    assert!(!sim.members[leader].compatible(&old));
-}
-
-mod durable_quorum;
-mod snapshot_install;
-
-#[test]
-fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
+fn database_switch_preserves_identity_on_crash() {
     let mut sim = Sim::new();
     let leader = sim.elect();
     let mut admin = Session::default();
     sim.sql(leader, &mut admin, "select 1");
     sim.tick();
-    let mut old = Message {
-        from: 3,
-        to: 1,
-        term: sim.members[leader].node.voter.leader_term().unwrap(),
-        ..Default::default()
-    };
-    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-    for reader in 1001..=1003 {
-        old.mut_unknown_fields().add_varint(reader, 1);
-    }
-    sim.cut = Some(2);
-    assert!(sim.members[leader].compatible(&old));
-    let create = "create database app";
-    assert_eq!(
-        sim.try_sql(leader, &mut admin, create).unwrap_err().code,
-        "0A000"
-    );
-    sim.cut = None;
-    sim.sql(leader, &mut admin, "select 1");
-    sim.tick();
-    sim.begin_query(leader, &mut admin, create);
-    while !sim.messages.iter().any(|m| format::magic(m) == b"VEDA") {
-        sim.deliver();
-    }
-    sim.tick().unwrap().unwrap().reply.unwrap();
-    assert!(!sim.members[leader].compatible(&old));
+    sim.sql(leader, &mut admin, "create database app");
     let (id, _lease) = sim.members[leader].node.core.connect("app").unwrap();
     let mut writer = Session::new(id);
     sim.sql(leader, &mut writer, "create table t(v int)");
@@ -1911,17 +1262,11 @@ fn database_switch_fences_old_peers_and_preserves_identity_on_crash() {
     );
 }
 
-mod batched_recovery;
-mod index_rollout;
-mod logical_capture;
-mod pinned_replay;
-mod replacement;
-mod sequences;
 #[test]
-fn update_rollout_and_relocation_across_promotion() {
-    for (update, magic, visible) in [
-        ("update t set v=2 where v=1", b"VEDB", &[2][..]),
-        ("delete from t where v=1", b"VEDG", &[][..]),
+fn update_and_relocation_across_promotion() {
+    for (update, visible) in [
+        ("update t set v=2 where v=1", &[2][..]),
+        ("delete from t where v=1", &[][..]),
     ] {
         for commit in [false, true] {
             let mut sim = Sim::new();
@@ -1930,43 +1275,8 @@ fn update_rollout_and_relocation_across_promotion() {
             sim.sql(leader, &mut writer, "create table t(v int)");
             sim.sql(leader, &mut writer, "insert into t values(1)");
             sim.tick();
-            let mut old = Message {
-                from: 3,
-                to: 1,
-                term: sim.members[leader].node.voter.leader_term().unwrap(),
-                ..Default::default()
-            };
-            old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-            old.mut_unknown_fields().add_varint(1003, 1);
-            sim.cut = Some(2);
-            assert!(sim.members[leader].compatible(&old));
-            if magic == b"VEDG" {
-                old.mut_unknown_fields().add_varint(1006, 1);
-                assert!(sim.members[leader].compatible(&old));
-            }
-            assert_eq!(
-                sim.try_sql(leader, &mut writer, update).unwrap_err().code,
-                "0A000"
-            );
-            sim.cut = None;
             sim.sql(leader, &mut writer, "begin");
-            sim.tick();
-            sim.begin_query(leader, &mut writer, update);
-            while !sim.messages.iter().any(|m| format::magic(m) == magic) {
-                sim.deliver();
-            }
-            let first = sim
-                .messages
-                .iter()
-                .find(|m| format::magic(m) == magic)
-                .unwrap();
-            let mut bytes = vec![];
-            write_frame(&mut bytes, first, 19).unwrap();
-            assert_eq!(read_frame(&bytes[..], 19).unwrap(), *first);
-            let decision = sim.tick().unwrap().unwrap();
-            decision.reply.unwrap();
-            writer = decision.session;
-            assert!(!sim.members[leader].compatible(&old));
+            sim.sql(leader, &mut writer, update);
             let scan = "select * from t";
             assert_eq!(sim.sql(leader, &mut writer, scan), visible);
             sim.tick();
@@ -1985,33 +1295,16 @@ fn update_rollout_and_relocation_across_promotion() {
 }
 
 #[test]
-fn numeric_capability_is_separate_from_typed_tables() {
+fn numeric_survives_promotion() {
     let mut sim = Sim::new();
     let leader = sim.elect();
     let mut session = Session::default();
     sim.sql(leader, &mut session, "create table old(v text)");
     sim.tick();
-    let mut old = Message {
-        from: 3,
-        to: 1,
-        term: sim.members[leader].node.voter.leader_term().unwrap(),
-        ..Default::default()
-    };
-    old.set_msg_type(raft::eraftpb::MessageType::MsgAppendResponse);
-    old.mut_unknown_fields().add_varint(1001, 1);
-    old.mut_unknown_fields().add_varint(1003, 3);
-    sim.cut = Some(2);
-    assert!(sim.members[leader].compatible(&old));
     let create = "create table n(x numeric)";
-    assert_eq!(
-        sim.try_sql(leader, &mut session, create).unwrap_err().code,
-        "0A000"
-    );
-    sim.cut = None;
     sim.sql(leader, &mut session, "insert into old values('ok')");
     sim.tick();
     sim.sql(leader, &mut session, create);
-    assert!(!sim.members[leader].compatible(&old));
     sim.sql(leader, &mut session, "insert into n values(0.1+0.2)");
     sim.tick();
     sim.crash(leader);
@@ -2024,257 +1317,4 @@ fn numeric_capability_is_separate_from_typed_tables() {
         ),
         [1]
     );
-}
-
-#[test]
-fn temporary_copy_survives_leader_loss_only_after_commit() {
-    for commit in [false, true] {
-        let mut sim = Sim::new();
-        let leader = sim.elect();
-        let mut owner = Session::default();
-        for sql in [
-            "create table published(k int primary key)",
-            "create temp table staging(k int)",
-            "insert into staging values(7)",
-            "begin",
-            "insert into published select * from staging",
-        ] {
-            sim.sql(leader, &mut owner, sql);
-        }
-        assert_eq!(sim.sql(leader, &mut owner, "select k from published"), [7]);
-        let mut replica = Session::replica();
-        for sql in [
-            "create temp table private(k int)",
-            "insert into published select * from staging",
-        ] {
-            assert_eq!(
-                sim.try_sql((leader + 1) % 3, &mut replica, sql)
-                    .unwrap_err()
-                    .code,
-                "25006"
-            );
-        }
-        if commit {
-            sim.sql(leader, &mut owner, "commit");
-        }
-        sim.crash(leader);
-        let successor = sim.elect();
-        let mut fresh = Session::default();
-        assert_eq!(
-            sim.sql(successor, &mut fresh, "select k from published"),
-            if commit { vec![7] } else { vec![] }
-        );
-        assert_eq!(
-            sim.try_sql(successor, &mut fresh, "select k from staging")
-                .unwrap_err()
-                .code,
-            "42P01"
-        );
-    }
-}
-
-#[test]
-fn asynchronous_temporary_copy_respects_transaction_ownership() {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let cluster = Cluster {
-        _archive: None,
-        gate: Arc::default(),
-        events: Some(Arc::new(tx)),
-        address: "127.0.0.1:0".parse().unwrap(),
-        workers: vec![],
-    };
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    let mut session = Session::default();
-    let mut run = |sql: &str, expected: &[&str]| {
-        let mut future = std::pin::pin!(cluster.execute_async(&mut session, sql));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        for command in expected {
-            assert!(future.as_mut().poll(&mut cx).is_pending(), "{sql}");
-            let Event::Query(mut state, query, client) = rx.try_recv().unwrap() else {
-                panic!()
-            };
-            assert_eq!(query.text(), *command);
-            let reply = sim.execute(leader, &mut state, query);
-            assert!(
-                client
-                    .reply
-                    .send(Ok(Decision {
-                        session: state,
-                        reply,
-                        proposal: None
-                    }))
-                    .is_ok()
-            );
-        }
-        let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) else {
-            panic!("extra command for {sql}")
-        };
-        result.unwrap()
-    };
-    let copy = "insert into published select * from staging";
-    for sql in [
-        "create table published(k int primary key)",
-        "create temp table staging(k int)",
-        "insert into staging values(7)",
-        "insert into staging values(8)",
-        "begin",
-    ] {
-        run(sql, &[sql]);
-    }
-    assert_eq!(run(copy, &[copy, copy]).tag, "INSERT 0 2");
-    run("rollback", &["rollback"]);
-    let scan = "select k from published order by k";
-    assert!(run(scan, &[scan]).collect_rows().is_empty());
-    assert_eq!(run(copy, &[copy, copy, "COMMIT"]).tag, "INSERT 0 2");
-    assert_eq!(run(scan, &[scan]).collect_rows(), [7, 8]);
-}
-
-#[test]
-fn unlogged_rejoin_transfer_and_restart() {
-    let mut sim = Sim::new();
-    assert_eq!(sim.elect(), 0);
-    let mut owner = Session::default();
-    for q in [
-        "create unlogged table stage(k int primary key)",
-        "create table sink(k int)",
-        "begin",
-        "insert into stage values(1)",
-        "insert into sink select * from stage",
-        "commit",
-    ] {
-        sim.sql(0, &mut owner, q);
-    }
-    let scan = "select k from stage";
-    assert_eq!(sim.sql(0, &mut Session::default(), scan), [1]);
-    sim.tick();
-    assert_eq!(
-        sim.try_sql(1, &mut Session::replica(), scan)
-            .unwrap_err()
-            .code,
-        "0A000"
-    );
-    for (from, to) in [(0, 1), (1, 0)] {
-        let term = sim.members[from].node.voter.leader_term().unwrap();
-        let mut stale = Cluster::session(false, crate::DatabaseId::default(), (term, 0));
-        let mut rx = transfer(&mut sim, from, VOTERS[to]);
-        for _ in 0..30 {
-            sim.tick();
-            if sim.members[from].transfer.is_none() {
-                break;
-            }
-        }
-        assert_eq!(rx.try_recv().unwrap(), Ok(()));
-        assert_eq!(sim.elect(), to);
-        assert_eq!(
-            sim.try_sql(from, &mut stale, scan).unwrap_err().code,
-            "08006"
-        );
-        let mut fresh = Session::default();
-        assert!(sim.sql(to, &mut fresh, scan).is_empty());
-        assert_eq!(sim.sql(to, &mut fresh, "select * from sink"), [1]);
-        sim.sql(to, &mut fresh, "insert into stage values(2)");
-    }
-    sim.crash(0);
-    sim.cut = None;
-    let leader = sim.elect();
-    assert!(sim.sql(leader, &mut Session::default(), scan).is_empty());
-    assert_eq!(
-        sim.sql(leader, &mut Session::default(), "select * from sink"),
-        [1]
-    );
-}
-
-#[test]
-fn unlogged_transfer_before_first_sql_fences_the_clean_image() {
-    for interrupt in [false, true] {
-        let mut sim = Sim::new();
-        assert_eq!(sim.elect(), 0);
-        let mut owner = Session::default();
-        for q in [
-            "create unlogged table stage(k int)",
-            "create table sink(k int)",
-            "insert into stage values(17)",
-            "insert into sink select * from stage",
-        ] {
-            sim.sql(0, &mut owner, q);
-        }
-        sim.tick();
-        let node = &sim.members[0].node;
-        let term = node.voter.leader_term().unwrap();
-        let mut image = Vec::new();
-        node.core.write_unlogged(&mut image, 1, term).unwrap();
-        for i in 0..3 {
-            sim.crash(i);
-        }
-        sim.cut = None;
-        let node = &sim.members[0].node;
-        node.core
-            .read_unlogged(image.as_slice(), 1, &node.temp_pool)
-            .unwrap();
-        assert_eq!(sim.elect(), 0);
-        assert_eq!(sim.members[0].node.voter.leader_term(), Some(term + 1));
-        assert_eq!(sim.members[0].ready_term, None);
-        if interrupt {
-            sim.cut = Some(1);
-            let mut rx = transfer(&mut sim, 0, 2);
-            assert_eq!(sim.members[0].clean_unlogged_term(), None);
-            for _ in 0..30 {
-                sim.tick();
-            }
-            assert!(rx.try_recv().unwrap().unwrap_err().contains("timed out"));
-            assert_eq!(sim.members[0].node.voter.leader_term(), Some(term + 1));
-        }
-        let mut fresh = Session::default();
-        assert_eq!(
-            sim.sql(0, &mut fresh, "select * from stage"),
-            if interrupt { vec![] } else { vec![17] }
-        );
-        assert_eq!(sim.sql(0, &mut fresh, "select * from sink"), [17]);
-    }
-}
-
-#[test]
-fn unlogged_clean_restart_without_sql_between_elections() {
-    let mut sim = Sim::new();
-    assert_eq!(sim.elect(), 0);
-    let mut owner = Session::default();
-    sim.sql(0, &mut owner, "create unlogged table stage(k int)");
-    sim.sql(0, &mut owner, "insert into stage values(17)");
-    sim.tick();
-    for cycle in 0..2 {
-        let leader = &sim.members[0];
-        let term = leader.node.voter.leader_term().unwrap();
-        if cycle == 1 {
-            assert_eq!(leader.ready_term, None);
-        }
-        assert_eq!(leader.clean_unlogged_term(), Some(term));
-        let mut image = Vec::new();
-        leader
-            .node
-            .core
-            .write_unlogged(&mut image, 1, term)
-            .unwrap();
-        for i in 0..3 {
-            sim.crash(i);
-        }
-        sim.cut = None;
-        let node = &sim.members[0].node;
-        node.core
-            .read_unlogged(image.as_slice(), 1, &node.temp_pool)
-            .unwrap();
-        assert_eq!(sim.members[0].clean_unlogged_term(), None);
-        assert_eq!(sim.elect(), 0);
-        assert_eq!(sim.members[0].node.voter.leader_term(), Some(term + 1));
-        // An unapplied suffix must not authorize the next clean image.
-        sim.members[0].node.voter.barrier(false).unwrap();
-        assert_eq!(sim.members[0].clean_unlogged_term(), None);
-        sim.tick();
-    }
-    assert_eq!(
-        sim.sql(0, &mut Session::default(), "select * from stage"),
-        [17]
-    );
-    sim.begin_query(0, &mut Session::default(), "select * from stage");
-    assert_eq!(sim.members[0].clean_unlogged_term(), None);
 }

@@ -3,7 +3,6 @@ use super::*;
 fn restore(c: &Core) -> Core {
     let image = c.checkpoint(c.checkpoint_size()).unwrap();
     let restored = Core::restore(c.applied, &image).unwrap();
-    assert!(restored.alter_active);
     assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
     restored
 }
@@ -455,7 +454,7 @@ fn alter_layout_requires_an_append_strictly_between_change_and_cut() {
     step(&mut c, &mut s, "rollback to s").unwrap();
     let cut = c.applied;
     let mut heap = c.heap.lock().unwrap();
-    let segment = *heap.markers.discarded.keys().next().unwrap();
+    let segment = *heap.transactions.markers.discarded.keys().next().unwrap();
     let page = *heap.pages.pin(db, 1, false).unwrap();
     assert!(heap.validate_new_page(db, 0, &page).is_err());
     let check = |lsn: u64| {
@@ -521,9 +520,9 @@ fn alter_descriptor_limits_and_rewrite_preconditions() {
     );
     step(&mut c, &mut s, "create table t(k int)").unwrap();
     let mut request = sql::Query::from("alter table t alter k type int");
-    request.update_count = Some(0);
+    request.context.update_count = Some(0);
     for started in [false, true] {
-        request.candidates = (!started).then(Default::default);
+        request.context.candidates = (!started).then(Default::default);
         if started {
             step(&mut c, &mut s, "begin").unwrap();
             step(&mut c, &mut s, "insert into t values(3)").unwrap();

@@ -150,6 +150,7 @@ fn only_applied_images_are_flushed_even_after_short_write() {
             .decide(&session, "show vedb_heap", 3)
             .reply
             .unwrap()
+            .result
             .text
             .unwrap()
             .contains("peak=1 ")

@@ -1,15 +1,18 @@
-use super::typed::{Ordered, Plan, SortKey};
-use super::{Diagnostic, Field, Row, Scalar};
 use crate::core::Rows;
+use crate::sql::typed::{Ordered, Plan, SortKey};
+use crate::sql::{Diagnostic, Field, Row, Scalar};
 
-pub struct ResultSet {
+pub struct Output {
+    pub result: ResultSet,
     pub(crate) private_destination: Option<String>,
-    pub(crate) row_mode: Option<super::Mode>,
+    pub(crate) row_mode: Option<crate::sql::Mode>,
     pub(crate) unique_keys: Vec<(usize, i64)>,
-    pub(crate) update_count: usize,
+    pub(crate) continuation: super::Continuation,
+}
+pub struct ResultSet {
+    // A suspended portal retains the table image after lock processing.
     pub(crate) temp_credit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
-    pub(crate) copy_more: bool,
-    pub(crate) candidates: super::Candidates,
+
     pub fields: Vec<Field>,
     /// Empty for unordered output. Keys refer to zero-based output slots.
     pub ordering: Vec<SortKey>,
@@ -21,24 +24,35 @@ pub struct ResultSet {
     pub(crate) returned: usize,
 }
 
-impl ResultSet {
+impl std::ops::Deref for Output {
+    type Target = ResultSet;
+    fn deref(&self) -> &ResultSet {
+        &self.result
+    }
+}
+impl std::ops::DerefMut for Output {
+    fn deref_mut(&mut self) -> &mut ResultSet {
+        &mut self.result
+    }
+}
+impl Output {
     pub(crate) fn empty() -> Self {
         Self {
             private_destination: None,
             row_mode: None,
             unique_keys: vec![],
-            candidates: Default::default(),
-            update_count: 0,
-            temp_credit: None,
-            copy_more: false,
-            fields: vec![],
-            ordering: vec![],
-            ordered: None,
-            relations: vec![],
-            text: None,
-            rows: Rows::Empty,
-            returned: 0,
-            tag: String::new(),
+            continuation: Default::default(),
+            result: ResultSet {
+                temp_credit: None,
+                fields: vec![],
+                ordering: vec![],
+                ordered: None,
+                relations: vec![],
+                text: None,
+                rows: Rows::Empty,
+                returned: 0,
+                tag: String::new(),
+            },
         }
     }
     pub fn private_destination(&self) -> Option<&str> {
@@ -50,15 +64,15 @@ impl ResultSet {
     }
 
     pub fn has_update_candidates(&self) -> bool {
-        self.copy_more || !self.candidates.as_slice().is_empty()
+        self.continuation.pending()
     }
 
-    pub fn row_mode(&self) -> super::Mode {
+    pub fn row_mode(&self) -> crate::sql::Mode {
         self.row_mode.expect("row selection has a lock mode")
     }
 
     pub fn update_homes(&self) -> &[(usize, usize)] {
-        self.candidates.as_slice()
+        self.continuation.candidates.as_slice()
     }
 
     pub fn row_locks(&self) -> impl Iterator<Item = String> + '_ {
@@ -66,7 +80,8 @@ impl ResultSet {
             .iter()
             .map(|(page, slot)| format!("@{page}/{slot}"))
     }
-
+}
+impl ResultSet {
     /// A bound portal retains rows from a specific database and root.
     pub fn same_relation(&self, current: &Self) -> bool {
         self.relations == current.relations
@@ -119,7 +134,7 @@ impl ResultSet {
     /// Capture the listener-local view after ordinary admission and binding.
     pub fn observe(
         &mut self,
-        snapshot: impl FnOnce(super::View) -> Result<Vec<Row>, Diagnostic>,
+        snapshot: impl FnOnce(crate::sql::View) -> Result<Vec<Row>, Diagnostic>,
     ) -> Result<(), Diagnostic> {
         if let crate::core::Rows::View(Some(view), _, rows) = &mut self.rows {
             *rows = snapshot(*view)?.into_iter();
@@ -283,7 +298,14 @@ impl ResultSet {
         }
         Some(n)
     }
-
+}
+#[cfg(test)]
+impl Output {
+    pub(crate) fn collect_rows(self) -> Vec<i32> {
+        self.result.collect_rows()
+    }
+}
+impl ResultSet {
     #[cfg(test)]
     pub(crate) fn collect_rows(mut self) -> Vec<i32> {
         let mut rows = Vec::new();

@@ -207,7 +207,10 @@ impl Heap {
                 // A table rewrite must include rows committed before the lock
                 // grant even if the user took an older repeatable-read snapshot.
                 let current = Session {
-                    state: session.state,
+                    transaction: Transaction {
+                        state: session.transaction.state,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 let field = fields
@@ -217,15 +220,15 @@ impl Heap {
                 if !field.ty.integer() {
                     return Err(error("42804", "expected an integer column"));
                 }
-                if request.update_count.is_some() {
+                if request.context.update_count.is_some() {
                     if field.ty != ty
-                        || session.state.writer().is_none()
-                        || request.candidates.is_none()
+                        || session.transaction.state.writer().is_none()
+                        || request.context.candidates.is_none()
                     {
                         return Err(error("55000", "missing provisional schema"));
                     }
                     let (plan, _) = sql::typed::Update::rewrite().bind(
-                        sql::typed::BindContext::new(request, &|_| false),
+                        sql::typed::BindContext::new(request.inputs(), &|_| false),
                         &fields,
                         None,
                         None,
@@ -246,11 +249,11 @@ impl Heap {
                 {
                     return Err(error("22003", "column default out of range"));
                 }
-                if !request.probe {
+                if !request.context.probe {
                     return Err(error("0A000", "rewrite requires the relation lock manager"));
                 }
                 let (plan, _) = sql::typed::Update::rewrite().bind(
-                    sql::typed::BindContext::new(request, &|_| false),
+                    sql::typed::BindContext::new(request.inputs(), &|_| false),
                     &tuple::fields(&binding.descriptor).map_err(storage_error)?,
                     None,
                     None,

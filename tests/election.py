@@ -63,7 +63,7 @@ def relay(index, proxy, target, isolated):
             except ConnectionResetError:
                 continue
             # Forward every complete VED frame. The receiving voter validates
-            # the format byte against the capabilities in the message.
+            # the peer prefix before decoding the message.
             if not data.startswith(b"VED") or len(data) != 16 + int.from_bytes(data[4:8], "big"):
                 continue  # voter killed mid-frame
             message = fields(data[8:-8])
@@ -278,7 +278,7 @@ def switchover(leader):
     assert rows in (expected, expected + [len(ack) + 1, -len(ack) - 1]), (rows, ack)
     assert sql(ports[target], read).stdout.splitlines() == list(map(str, rows))
     # Leave a reusable slot even if the transfer interrupted the writer
-    # between transactions. The next insert can send VEDL to the quorum.
+    # between transactions. The next insert can reuse the discarded home.
     sql(ports[target], "begin", "insert into handoff values(2000)", "rollback").check_returncode()
     isolated.add(leader)
     sql(ports[target], "insert into handoff values(2001)").check_returncode()

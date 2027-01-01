@@ -73,7 +73,7 @@ impl Heap {
         edit: Edit,
     ) {
         let rights = |role| self.rights(relation, role, writer);
-        let writer = writer.map(|w| self.markers.segment(w));
+        let writer = writer.map(|w| self.transactions.markers.segment(w));
         let (role, updated) = match edit {
             Edit::Owner(role) => {
                 let inherited = old_owner.map_or(Rights::ALL, |id| rights(Some(id)));
@@ -115,7 +115,7 @@ impl Heap {
             // The loopback development identity owns only unowned tables.
             return binding.owner.is_none();
         };
-        let writer = session.state.writer();
+        let writer = session.transaction.state.writer();
         let rights = self
             .rights(binding.relation, Some(role), writer)
             .union(self.rights(binding.relation, None, writer));

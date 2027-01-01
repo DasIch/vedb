@@ -385,8 +385,6 @@ fn restore_typed_rows_across_format_boundary() {
         let (restored, position) =
             replay_to(&archive, archive.load(start).unwrap(), Cut::Commit(4)).unwrap();
         assert_eq!(position, 4);
-        assert!(restored.typed_active);
-        assert!(restored.numeric_active);
         for (predicate, n) in [
             (r"b='π' and c='\xff' and d is null and e=0.30", 68),
             ("b is null and c is null", 69),

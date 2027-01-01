@@ -1,6 +1,7 @@
 //! Deterministic SQL decisions and committed redo application.
 //! A decision can be discarded without changing either the session or the heap.
-use crate::sql::{self, Diagnostic, ResultSet, Statement};
+use crate::execution::Output;
+use crate::sql::{self, Diagnostic, Statement};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -36,19 +37,21 @@ mod scan;
 mod secondary;
 mod sequence;
 mod session;
+mod transactions;
+use transactions::Transactions;
 mod snapshot;
 use bind::Bound;
 pub(crate) use scan::Rows;
 use scan::Scan;
 pub use session::Session;
-use session::State;
+use session::{State, Transaction};
 use snapshot::{RewriteVisibility, Snapshot};
 
 type InvalidRedo = &'static str;
 
 pub(crate) struct Decision {
     pub session: Session,
-    pub reply: Result<ResultSet, Diagnostic>,
+    pub reply: Result<Output, Diagnostic>,
     pub proposal: Option<Vec<u8>>,
 }
 
@@ -115,25 +118,8 @@ pub(crate) struct Core {
     pub(crate) activated: bool,
     pub(crate) logical_active: bool,
     pub(crate) index_active: bool,
-    pub(crate) catalog_active: bool,
-    pub(crate) schema_active: bool,
-    pub(crate) sequence_active: bool,
-    pub(crate) numeric_active: bool,
-    pub(crate) update_active: bool,
-    pub(crate) delete_active: bool,
-    pub(crate) savepoint_active: bool,
-    pub(crate) collation_active: bool,
-    pub(crate) purge_active: bool,
     pub(crate) unlogged_active: bool,
-    pub(crate) partition_active: bool,
-    pub(crate) alter_active: bool,
     pub(crate) overflow_active: bool,
-    pub(crate) purge_paused: bool,
-    pub(crate) unique_active: bool,
-    pub(crate) temporal_active: bool,
-    pub(crate) typed_active: bool,
-    pub(crate) namespace_active: bool,
-    pub(crate) access_active: bool,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
 }
@@ -147,14 +133,10 @@ struct Heap {
     // Append-only slots never change identity, even when a later image
     // of the same page includes inserts by several different writers.
     purge: purge::Retention,
-    snapshots: Vec<std::sync::Weak<Snapshot>>,
     updates: update::Versions,
     text_index: Option<collation::Index>,
     secondary: secondary::Secondary,
-    writers: BTreeMap<(DatabaseId, usize, usize), u64>,
-    markers: savepoint::Markers,
-    open: BTreeSet<u64>,
-    outcomes: BTreeMap<u64, Outcome>,
+    transactions: Transactions,
     pages: buffer::Pages,
     tables: BTreeMap<Relation, Vec<usize>>,
     namespaces: namespace::Namespaces,
@@ -200,22 +182,26 @@ impl Core {
 
     #[cfg(test)]
     pub fn unfinished(&self) -> Vec<u64> {
-        self.heap.lock().unwrap().open.iter().copied().collect()
+        self.heap
+            .lock()
+            .unwrap()
+            .transactions
+            .open
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub fn open_count(&self) -> u64 {
-        self.heap.lock().unwrap().open.len() as u64
+        self.heap.lock().unwrap().transactions.open.len() as u64
     }
 
     pub(crate) fn abort_open(&mut self) {
-        let mut heap = self.heap.lock().unwrap();
-        for writer in std::mem::take(&mut heap.open) {
-            heap.outcomes.insert(writer, Outcome::Aborted);
-        }
+        self.heap.lock().unwrap().transactions.abort_open();
     }
 
     pub fn first_open(&self) -> Option<u64> {
-        self.heap.lock().unwrap().open.first().copied()
+        self.heap.lock().unwrap().transactions.open.first().copied()
     }
 
     pub fn apply_committed(&mut self, lsn: u64, data: &[u8]) -> Result<(), InvalidRedo> {
@@ -264,29 +250,15 @@ impl Core {
             return Err("untimed SQL commit after timed commit");
         }
         let beyond = time.zip(limit).is_some_and(|(t, end)| t > end);
-        let schema = command.schema();
-        let sequence = command.sequence();
-        let numeric = command.numeric();
-        let deleted = command.delete();
-        let marked = matches!(command, Command::Mark(..));
         let unlogged = command.unlogged();
         let sweep_local =
             unlogged || matches!(command, Command::Outcome(_, true) | Command::Database(_));
-        let partitioned = command.partition();
-        let altered = command.alter();
-        let collated = command.collation();
-        let recycled = command.recycles();
-        let constrained = command.unique();
-        let updated = matches!(command, Command::Update(..));
-        let temporal = command.temporal();
-        let typed = command.typed();
-        let access = matches!(&command, Command::Catalog(change, _) if change.has_access());
-        let namespace = matches!(command, Command::Database(..));
-        let catalog = marked || namespace || matches!(command, Command::Catalog(..));
         let source = leaf.map_or(secondary::Source::Derived, secondary::Source::Redo);
         let active = overflow.is_some();
         let mut heap = self.heap.lock().unwrap();
-        if data == redo::ACTIVATE_LOGICAL && (self.logical_active || !heap.open.is_empty()) {
+        if data == redo::ACTIVATE_LOGICAL
+            && (self.logical_active || !heap.transactions.open.is_empty())
+        {
             return Err("invalid logical activation");
         }
         if self.logical_active {
@@ -303,7 +275,7 @@ impl Core {
         let change = heap.check_overflow(lsn, &command, overflow)?;
         // Live commands carry the root writer. Checkpoints already store
         // the append's segment, which may have since been rolled back.
-        let segment = |writer: Option<u64>| writer.map(|w| heap.markers.segment(w));
+        let segment = |writer: Option<u64>| writer.map(|w| heap.transactions.markers.segment(w));
         match &command {
             Command::Update(db, _, page, writer, ..) => {
                 heap.check_layout(*db, page, segment(*writer))?
@@ -324,23 +296,7 @@ impl Core {
             self.last_time = time;
             self.fenced = redo::is_fence(data);
         }
-        self.namespace_active |= namespace;
-        self.catalog_active |= catalog;
-        self.schema_active |= schema;
-        self.sequence_active |= sequence;
-        self.numeric_active |= numeric;
-        self.update_active |= updated;
-        self.delete_active |= deleted;
-        self.savepoint_active |= marked;
         self.unlogged_active |= unlogged;
-        self.partition_active |= partitioned;
-        self.alter_active |= altered;
-        self.collation_active |= collated;
-        self.purge_active |= recycled;
-        self.unique_active |= constrained;
-        self.temporal_active |= temporal;
-        self.typed_active |= typed;
-        self.access_active |= access;
         self.activated |= data == redo::ACTIVATE;
         self.logical_active |= data == redo::ACTIVATE_LOGICAL;
         self.index_active |= data == redo::ACTIVATE_INDEX;
@@ -407,19 +363,7 @@ impl Heap {
             Command::Mark(writer, cut) => return self.mark(lsn, writer, cut, false),
             Command::Noop => return Ok(()),
             Command::Outcome(writer, commit) => {
-                let Some(status @ Outcome::Open) = self.outcomes.get_mut(&writer) else {
-                    return Err("invalid transaction outcome");
-                };
-                if validate_only {
-                    return Ok(());
-                }
-                self.open.remove(&writer);
-                *status = if commit {
-                    Outcome::Committed(lsn)
-                } else {
-                    Outcome::Aborted
-                };
-                return Ok(());
+                return self.transactions.finish(writer, commit, lsn, validate_only);
             }
             Command::Image(db, id, page, writer) => (
                 db,
@@ -469,7 +413,7 @@ impl Heap {
             if count(&page) != prior_count + 1 {
                 return Err("invalid provisional insert");
             }
-            if writer != lsn && self.outcomes.get(&writer) != Some(&Outcome::Open) {
+            if writer != lsn && self.transactions.outcomes.get(&writer) != Some(&Outcome::Open) {
                 return Err("unknown writer");
             }
         }
@@ -477,21 +421,20 @@ impl Heap {
         self.secondary.append(id, prior_count, keys);
         if let Some(writer) = writer {
             if writer == lsn {
-                self.open.insert(writer);
-                self.outcomes.insert(writer, Outcome::Open);
+                self.transactions.begin(writer);
             }
             *self
                 .purge
                 .refs
-                .entry(self.markers.segment(writer))
+                .entry(self.transactions.markers.segment(writer))
                 .or_default() += 1;
-            self.writers.insert(
+            self.transactions.writers.insert(
                 (database, id, count(&page) - 1),
-                self.markers.segment(writer),
+                self.transactions.markers.segment(writer),
             );
         }
         if writer.is_none() && !new && count(&page) > prior_count {
-            self.record_append(id, prior_count);
+            self.purge.record_append(id, prior_count);
         }
         if new {
             self.register_page(database, id, &page)?;
@@ -508,51 +451,35 @@ impl Heap {
     ) -> Decision {
         // A caller of the embedded API may retain a session across a restart.
         // Never allow such a handle to resurrect or finish a resolved writer.
-        if let Some(snapshot) = &current.snapshot
+        if let Some(snapshot) = &current.transaction.snapshot
             && !snapshot.expired(core)
-            && let Err(error) = self.check_pin(snapshot.frontier)
+            && let Err(error) = self.purge.check_pin(snapshot.frontier)
         {
             return Decision {
                 session: Session {
-                    state: State::Failed(current.state.writer()),
-                    snapshot: None,
-                    repeatable: false,
                     last_commit: None,
-                    savepoints: Default::default(),
-                    pending_path: None,
-                    lease: current.lease.clone(),
-                    search_path: current.search_path.clone(),
-                    values: current.values.clone(),
-                    temp: current.temp.clone(),
-                    ..*current
+                    ..current.with_transaction(Transaction {
+                        state: State::Failed(current.transaction.state.writer()),
+                        ..Default::default()
+                    })
                 },
                 reply: Err(error),
                 proposal: None,
             };
         }
         if current.temp.expired(core, current.admission)
-            || current.snapshot.as_ref().is_some_and(|s| s.expired(core))
-            || self.namespaces.expired(current.database)
             || current
-                .state
-                .writer()
-                .is_some_and(|writer| self.outcomes.get(&writer) != Some(&Outcome::Open))
+                .transaction
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.expired(core))
+            || self.namespaces.expired(current.database)
+            || current.transaction.state.writer().is_some_and(|writer| {
+                self.transactions.outcomes.get(&writer) != Some(&Outcome::Open)
+            })
         {
             return Decision {
-                session: Session {
-                    savepoints: Default::default(),
-                    snapshot: None,
-                    repeatable: false,
-                    last_commit: None,
-                    state: State::Idle,
-                    lease: current.lease.clone(),
-                    search_path: current.search_path.clone(),
-                    pending_path: None,
-
-                    values: current.values.clone(),
-                    temp: current.temp.expired_state(),
-                    ..*current
-                },
+                session: current.expired(),
                 reply: Err(Diagnostic {
                     code: "08003",
                     message: "transaction session expired",
@@ -564,8 +491,10 @@ impl Heap {
         let mut values = current.values.for_heap(core);
         let mut request = request;
         request.zone = current
+            .transaction
+            .settings
             .local_zone
-            .or(current.pending_zone)
+            .or(current.transaction.settings.pending_zone)
             .unwrap_or(current.zone);
         let result = sql::parse(&request.sql)
             .and_then(|syntax| self.bind(current, &request, syntax, &mut values, index))
@@ -579,17 +508,8 @@ impl Heap {
                 Ok(next)
             });
         let mut decision = result.unwrap_or_else(|error| {
-            let mut session = Session {
-                savepoints: current.savepoints.clone(),
-                snapshot: current.snapshot.clone(),
-                term: 0,
-                lease: current.lease.clone(),
-                search_path: current.search_path.clone(),
-                pending_path: current.pending_path.clone(),
-                values: current.values.clone(),
-                temp: current.temp.clone(),
-                ..*current
-            };
+            let mut session = current.with_transaction(current.transaction.clone());
+            session.term = 0;
             session.fail();
             Decision {
                 session,

@@ -64,72 +64,13 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Command<'_> {
+    #[cfg(test)]
     pub(crate) fn recycles(&self) -> bool {
         matches!(self, Self::Update(_,d,..) if d.reuse || d.reinsert)
     }
     pub(crate) fn unlogged(&self) -> bool {
         matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!L"))
     }
-    pub(crate) fn partition(&self) -> bool {
-        matches!(self, Self::Catalog(c,_) if super::partition::descriptor(&c.descriptor))
-    }
-    pub(crate) fn alter(&self) -> bool {
-        matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!A"))
-    }
-    pub(crate) fn collation(&self) -> bool {
-        matches!(self, Self::Catalog(c,_) if c.descriptor.starts_with("!C"))
-    }
-    pub(crate) fn unique(&self) -> bool {
-        matches!(self, Self::Catalog(c,_) if super::unique::constraint(&c.descriptor).is_some())
-    }
-    pub(crate) fn delete(&self) -> bool {
-        matches!(self, Self::Update(_,_,page,..) if super::count(page) == 0)
-    }
-    pub(crate) fn schema(&self) -> bool {
-        matches!(self, Self::Catalog(c,_) if c.qualified())
-    }
-    pub(crate) fn sequence(&self) -> bool {
-        matches!(self, Self::Reserve(..))
-            || matches!(self,Self::Catalog(c,_) if c.descriptor.starts_with("!@"))
-    }
-    pub(crate) fn numeric(&self) -> bool {
-        self.has_field(&['n'])
-    }
-    pub(crate) fn temporal(&self) -> bool {
-        self.has_field(&['d', 'u'])
-    }
-    fn has_field(&self, codes: &[char]) -> bool {
-        let descriptor = match self {
-            Self::Update(_, _, page, ..) => super::name(page, 74).unwrap_or_default(),
-            Self::Image(_, _, page, _) => {
-                super::name((*page).try_into().expect("decoded page"), 74).unwrap_or_default()
-            }
-            Self::Catalog(change, _) => &change.descriptor,
-            _ => return false,
-        };
-        // Identity metadata precedes the ordinary field descriptor.
-        let descriptor = descriptor
-            .split_once(';')
-            .map_or(descriptor, |(_, fields)| fields);
-        let descriptor = descriptor
-            .strip_prefix("!R")
-            .or_else(|| descriptor.strip_prefix("!L"))
-            .unwrap_or(descriptor);
-        let descriptor = super::unique::split(descriptor).map_or(descriptor, |(_, base)| base);
-        descriptor
-            .strip_prefix('!')
-            .is_some_and(|fields| fields.split(',').any(|field| field.starts_with(codes)))
-    }
-
-    pub(crate) fn typed(&self) -> bool {
-        match self {
-            Self::Update(..) => true,
-            Self::Image(_, _, page, _) => super::tuple::typed(page),
-            Self::Catalog(change, _) => change.descriptor.starts_with('!'),
-            _ => false,
-        }
-    }
-
     pub(crate) fn is_commit(&self) -> bool {
         matches!(
             self,
@@ -394,6 +335,7 @@ pub(crate) fn logical(data: &[u8]) -> bool {
     split(data).is_ok_and(|e| e.logical.is_some())
 }
 
+#[cfg(test)]
 pub(crate) fn overflow(data: &[u8]) -> bool {
     split(data).is_ok_and(|e| e.overflow.is_some())
 }

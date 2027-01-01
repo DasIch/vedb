@@ -1,76 +1,24 @@
-use super::*;
+use super::{Candidates, Continuation, Output};
+use crate::sql::*;
 use std::sync::Arc;
 
-// One frozen statement selection, shared by every provisional page.
-// Only the cursor advances. A wide UPDATE must not copy the unconsumed
-// tail on every proposal.
+/// Per-execution grants and cursor. A new Bind always starts without
+/// any lock grants or row selections from an earlier execution.
 #[derive(Clone, Default)]
-pub(crate) struct Candidates {
-    selection: Selection,
-    pub(crate) pin: Option<Arc<()>>,
-    start: usize,
+pub(crate) struct ExecutionContext {
+    pub(crate) unique_keys: Arc<[(usize, i64)]>,
+    pub(crate) probe: bool,
+    pub(crate) update_count: Option<usize>,
+    pub(crate) candidates: Option<Candidates>,
+    pub(crate) granted: bool,
+    pub(crate) private_source: bool,
 }
 
-// Local row identities never enter the physical row-lock namespace.
-#[derive(Clone, Default)]
-enum Selection {
-    #[default]
-    Empty,
-    Homes(Arc<[(usize, usize)]>),
-    Local(Arc<[usize]>),
-    Copy(Arc<crate::core::CopySource>),
-}
-
-impl Candidates {
-    pub(crate) fn copy(source: Arc<crate::core::CopySource>) -> Self {
-        Self {
-            selection: Selection::Copy(source),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn copy_source(&self) -> Option<&Arc<crate::core::CopySource>> {
-        match &self.selection {
-            Selection::Copy(source) => Some(source),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn local(ids: Vec<usize>) -> Self {
-        Self {
-            selection: Selection::Local(ids.into()),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn local_ids(&self) -> Option<&[usize]> {
-        match &self.selection {
-            Selection::Local(ids) => Some(ids),
-            _ => None,
-        }
-    }
-
-    pub fn new(homes: Vec<(usize, usize)>) -> Self {
-        Self {
-            selection: Selection::Homes(homes.into()),
-            pin: None,
-            start: 0,
-        }
-    }
-
-    pub fn as_slice(&self) -> &[(usize, usize)] {
-        match &self.selection {
-            Selection::Homes(homes) => &homes[self.start..],
-            _ => &[],
-        }
-    }
-
-    pub fn skip(&self, n: usize) -> Self {
-        Self {
-            selection: self.selection.clone(),
-            pin: self.pin.clone(),
-            start: self.start + n,
-        }
+impl Query {
+    pub(crate) fn probe(&self) -> Self {
+        let mut query = self.clone();
+        query.context.probe = true;
+        query
     }
 }
 
@@ -78,26 +26,13 @@ impl Candidates {
 /// Parameters travel as typed values, never as interpolated SQL.
 #[derive(Clone)]
 pub struct Query {
-    pub(crate) unique_keys: Arc<[(usize, i64)]>,
+    pub(crate) context: ExecutionContext,
     pub(crate) text_value: Option<Arc<str>>,
-    pub(crate) probe: bool,
-    pub(crate) update_count: Option<usize>,
-    pub(crate) candidates: Option<Candidates>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
-    pub(crate) granted: bool,
-    pub(crate) private_source: bool,
     pub(crate) infer_insert: bool,
     pub(crate) phase: Phase,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Phase {
-    AbortFailed,
-    Simple,
-    Describe,
-    Execute(Option<i32>),
 }
 
 impl<T: AsRef<str> + ?Sized> From<&T> for Query {
@@ -105,13 +40,8 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
         Self {
             sql: sql.as_ref().into(),
             zone: Default::default(),
-            unique_keys: Default::default(),
-            granted: false,
-            private_source: false,
+            context: Default::default(),
             text_value: None,
-            probe: false,
-            update_count: None,
-            candidates: None,
             grantee: None,
             infer_insert: false,
             phase: Phase::Simple,
@@ -205,14 +135,9 @@ impl Query {
         Ok((
             Self {
                 sql: sql.into(),
-                unique_keys: Default::default(),
+                context: Default::default(),
                 zone: Default::default(),
-                granted: false,
-                private_source: false,
                 text_value: None,
-                probe: false,
-                update_count: None,
-                candidates: None,
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
                 phase: Phase::Describe,
@@ -264,36 +189,48 @@ impl Query {
         })
     }
 
-    pub fn with_unique_grants(mut self, result: ResultSet) -> Self {
-        self.unique_keys = result.unique_keys.into();
+    pub fn with_unique_grants(mut self, result: Output) -> Self {
+        self.context.unique_keys = result.unique_keys.into();
         self
     }
 
     /// Resume under the same row locks and transaction. If a batch opens
     /// an implicit transaction the caller must finish it before replying.
-    pub fn update_batch(mut self, previous: ResultSet) -> Self {
+    pub fn update_batch(self, previous: Output) -> Self {
         // A copy probe starts at zero. Every continuation after that must
         // advance by one source row and leave another row in the table.
         #[cfg(test)]
-        if let Some(offset) = self.update_count
+        if let Some(offset) = self.context.update_count
             && matches!(
                 parse(&self.sql).unwrap().statement,
                 Statement::CopyFromTemp(..)
             )
         {
-            assert!(previous.copy_more, "copy continued after the final row");
-            assert_eq!(previous.update_count, offset + 1, "copy did not advance");
             assert!(
-                previous.update_count < 4096,
+                previous.continuation.copy_more,
+                "copy continued after the final row"
+            );
+            assert_eq!(
+                previous.continuation.count,
+                offset + 1,
+                "copy did not advance"
+            );
+            assert!(
+                previous.continuation.count < 4096,
                 "copy exceeds temporary row limit"
             );
         }
-        self.update_count = Some(previous.update_count);
-        self.recheck(previous)
+        self.resume(previous.continuation)
     }
 
-    pub fn recheck(mut self, probe: ResultSet) -> Self {
-        self.candidates = Some(probe.candidates);
+    pub(crate) fn resume(mut self, progress: Continuation) -> Self {
+        self.context.update_count = Some(progress.count);
+        self.context.candidates = Some(progress.candidates);
+        self
+    }
+
+    pub fn recheck(mut self, probe: Output) -> Self {
+        self.context.candidates = Some(probe.continuation.candidates);
         self
     }
 
@@ -332,25 +269,21 @@ impl Query {
     pub fn bind(&self, value: Option<i32>) -> Self {
         Self {
             sql: self.sql.clone(),
-            unique_keys: Default::default(),
+            context: Default::default(),
             zone: Default::default(),
-            granted: false,
-            private_source: false,
             text_value: None,
-            probe: false,
-            update_count: None,
-            candidates: None,
             grantee: None,
             infer_insert: self.infer_insert,
             phase: Phase::Execute(value),
         }
     }
 
-    pub(crate) fn parameter(&self, span: Span) -> Result<Scalar, Diagnostic> {
-        match self.phase {
-            Phase::Describe | Phase::Execute(None) => Ok(Scalar::Null),
-            Phase::Execute(Some(value)) => Ok(Scalar::Integer(value.into())),
-            _ => Err(diagnostic(&self.sql, &span, "42P02", "missing parameter")),
+    pub(crate) fn inputs(&self) -> Parameters<'_> {
+        Parameters {
+            sql: &self.sql,
+            phase: self.phase,
+            zone: self.zone,
+            infer_insert: self.infer_insert,
         }
     }
 }

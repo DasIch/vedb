@@ -25,7 +25,6 @@ fn partition_move_recovers_one_visible_version_at_each_outcome() {
         assert_eq!(rows(&c, &Session::default()), [-1]);
         let image = c.checkpoint(c.checkpoint_size()).unwrap();
         let mut recovered = Core::restore(c.applied, &image).unwrap();
-        assert!(recovered.partition_active);
         if commit {
             let decision = c.decide(&s, "commit", c.applied + 1);
             recovered
@@ -64,7 +63,7 @@ fn partition_scan_has_only_overlapping_intervals() {
             &format!("select k from t where {predicate}"),
         )
         .unwrap();
-        let Rows::Scan(mut scan) = result.rows else {
+        let Rows::Scan(mut scan) = result.result.rows else {
             panic!("expected scan")
         };
         let mut output = [vec![]];
@@ -185,7 +184,7 @@ fn partition_probes_skip_excluded_sibling_before_visit_limit() {
     // candidate even though the row-lock result stays empty.
     let probe = |core: &Core, session: &Session| {
         let mut query = sql::Query::from("delete from t where k=1");
-        query.probe = true;
+        query.context.probe = true;
         core.decide(session, query, core.applied + 1).reply
     };
     assert!(probe(&c, &s).unwrap().update_homes().is_empty());
@@ -197,7 +196,7 @@ fn partition_probes_skip_excluded_sibling_before_visit_limit() {
         "delete from t where k<0",
     ] {
         let mut q = sql::Query::from(sql);
-        q.probe = true;
+        q.context.probe = true;
         let result = c.decide(&s, q, c.applied + 1).reply.unwrap();
         assert_eq!(result.update_homes().len(), 1);
     }

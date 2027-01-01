@@ -31,6 +31,8 @@ classDiagram
     Transaction --> "0..*" Savepoint : can roll back to
     Savepoint --> "0..1" UndoMarker : records a primary boundary with
     UndoMarker --> Writer : partitions changes by
+    Transaction --> TransactionSettings : scopes
+    Savepoint --> TransactionSettings : preserves
     Transaction --> Snapshot : reads through
     Transaction --> "0..1" Writer : writes as
     Database --> Catalog : scopes
@@ -69,6 +71,8 @@ classDiagram
     Snapshot --> RowVersion : bounds visibility of
     Writer --> ProvisionalChange : owns
     Outcome --> Writer : resolves
+    StatementRun --> Decision : advances through
+    StatementRun --> "0..1" Continuation : resumes from
     Session --> Decision : supplies state for
     Decision --> "0..1" Proposal : produces
     Proposal --> RedoCommand : encodes
@@ -109,6 +113,7 @@ classDiagram
 | Node memory budget | Optional limit used at startup to cap the foreground memory pool after reserving capacity for the engine, checkpoint staging, recovery and headroom. |
 | Prepared statement | SQL saved for reuse within a connection. |
 | Portal | A prepared statement bound to parameter values and result formats. Execution can pause and resume here. |
+| Transaction settings | Pending session changes and local overrides for the open transaction. Commit applies pending changes. Transaction end and session expiry discard local overrides. |
 | Transaction | Unit of SQL work that commits or rolls back together. An explicit transaction can remain open in a failed state. |
 | Savepoint | Named boundary in an open transaction. Rolling back to it discards later changes and restores the locks and transactional settings held there. |
 | Undo marker | Redo command that starts a group of provisional versions for one writer. A rollback marker also invalidates the groups from its target onward. |
@@ -148,6 +153,8 @@ See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/
 
 | Term | Meaning in VEDB |
 | --- | --- |
+| Statement run | Execution of one SQL statement across one or more decisions. It finishes an implicit transaction it opened and leaves an explicit transaction to the caller. |
+| Continuation | Progress and frozen selection used to resume a statement under the same grants. |
 | Decision | The SQL engine's candidate next session state, reply and optional proposal. Discarding it leaves the session and heap unchanged. |
 | Proposal | Encoded work submitted for replication. Submission alone gives no guarantee of commitment. |
 | Redo command | An instruction that each voter can apply deterministically without running the original SQL again. |
