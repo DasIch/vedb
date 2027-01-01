@@ -365,6 +365,42 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    fn bounded_probe(
+        cmd: &mut std::process::Command,
+        limit: std::time::Duration,
+    ) -> io::Result<std::process::Output> {
+        use std::process::Stdio;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return child.wait_with_output(),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                result => {
+                    let _ = child.kill();
+                    child.wait()?;
+                    result?;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pgoutput_probe_reaps_silent_child() {
+        let result = bounded_probe(
+            std::process::Command::new("sleep").arg("10"),
+            std::time::Duration::from_millis(50),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
     #[tokio::test]
     async fn standalone_handshake() {
         use crate::{Server, listener::listen};
@@ -437,10 +473,18 @@ pub(crate) mod tests {
                 .replace("\n9 manager", " replication:vedb_2:pub:t=16384\n9 manager");
             fs::write(file, registry).unwrap();
             let identify = |login: &str| {
-                sql(
-                    command().args(["-U", login, "-d", "dbname=postgres replication=database"]),
-                    "IDENTIFY_SYSTEM",
+                bounded_probe(
+                    command().args([
+                        "-U",
+                        login,
+                        "-d",
+                        "dbname=postgres replication=database",
+                        "-c",
+                        "IDENTIFY_SYSTEM",
+                    ]),
+                    std::time::Duration::from_secs(8),
                 )
+                .unwrap()
             };
             let error = identify("reader");
             assert!(!error.status.success());

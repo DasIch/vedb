@@ -126,43 +126,66 @@ pub(super) async fn execute_control(
     Ok(())
 }
 
-async fn read_slot(
-    db: &Server,
-    state: &mut Session,
-    request: SlotRequest,
-) -> io::Result<Box<SlotReply>> {
-    db.execute_in(state, request)
-        .await
-        .map_err(|e| io::Error::other(e.message))?
-        .slot
-        .take()
-        .ok_or_else(|| io::Error::other("missing slot"))
-}
+const CONTROL_BYTES: u32 = 16 * 1024;
+const COPY_BYTES: u32 = 3 * 1024 * 1024;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn serve(
-    mut conn: Connection,
+    conn: Connection,
     db: &Server,
     mut state: Session,
     pool: &tokio::sync::Semaphore,
     p: Arc<Publication>,
     system: u64,
 ) -> io::Result<()> {
-    // Includes references pinning up to the retention limit after pruning,
-    // a transaction's batch vector, and one expanded text batch.
-    let Ok(_credit) = pool.try_acquire_many(3 * 1024 * 1024) else {
-        return reject(
-            &mut conn,
-            b"SFATAL\0C53300\0Mforeground memory exhausted\0\0",
+    run(conn, pool, p, system, (db, &mut state)).await
+}
+
+trait SlotSource {
+    fn request(
+        &mut self,
+        request: SlotRequest,
+    ) -> impl Future<Output = io::Result<Option<Box<SlotReply>>>> + Send;
+}
+
+impl SlotSource for (&Server, &mut Session) {
+    async fn request(&mut self, request: SlotRequest) -> io::Result<Option<Box<SlotReply>>> {
+        Ok(self
+            .0
+            .execute_in(self.1, request)
+            .await
+            .map_err(|e| io::Error::other(e.message))?
+            .slot
+            .take())
+    }
+}
+
+async fn run(
+    mut conn: Connection,
+    pool: &tokio::sync::Semaphore,
+    p: Arc<Publication>,
+    system: u64,
+    mut execute: impl SlotSource,
+) -> io::Result<()> {
+    let Ok(_control) = pool.try_acquire_many(CONTROL_BYTES) else {
+        return timeout(
+            CONTROL_TIMEOUT,
+            reject(
+                &mut conn,
+                b"SFATAL\0C53300\0Mforeground memory exhausted\0\0",
+            ),
         )
-        .await;
+        .await?;
     };
-    startup(&mut conn).await?;
+    timeout(CONTROL_TIMEOUT, startup(&mut conn)).await??;
     let mut transaction = false;
     loop {
-        send(&mut conn, b'Z', if transaction { b"T" } else { b"I" }).await?;
-        conn.flush().await?;
-        let tag = conn.read_u8().await?;
-        let body = payload(&mut conn, 8192).await?;
+        let (tag, body) = timeout(CONTROL_TIMEOUT, async {
+            send(&mut conn, b'Z', if transaction { b"T" } else { b"I" }).await?;
+            conn.flush().await?;
+            Ok::<_, io::Error>((conn.read_u8().await?, payload(&mut conn, 8192).await?))
+        })
+        .await??;
         if tag == b'X' && body.is_empty() {
             return Ok(());
         }
@@ -173,97 +196,132 @@ pub(super) async fn serve(
             .ok_or_else(|| io::Error::other("expected replication command"))?
             .trim()
             .trim_end_matches(';');
-        let info = match read_slot(db, &mut state, SlotRequest::Inspect(p.clone())).await {
-            Ok(info) => info,
+        let info = match execute.request(SlotRequest::Inspect(p.clone())).await {
+            Ok(Some(info)) => info,
+            Ok(None) => return Err(io::Error::other("missing slot")),
             Err(e) => {
                 transaction = false;
-                send(
-                    &mut conn,
-                    b'E',
-                    format!("SERROR\0C55000\0M{e}\0\0").as_bytes(),
+                timeout(
+                    CONTROL_TIMEOUT,
+                    send(
+                        &mut conn,
+                        b'E',
+                        format!("SERROR\0C55000\0M{e}\0\0").as_bytes(),
+                    ),
                 )
-                .await?;
+                .await??;
                 continue;
             }
         };
-        match cmd {
-            "BEGIN" if !transaction => {
-                transaction = true;
-                send(&mut conn, b'C', b"BEGIN\0").await?;
-            }
-            "COMMIT" if transaction => {
-                transaction = false;
-                send(&mut conn, b'C', b"COMMIT\0").await?;
-            }
-            "select pg_is_in_recovery()" => {
-                row(
-                    &mut conn,
-                    &[("pg_is_in_recovery", Type::Bool, "f".into())],
-                    b"SELECT 1\0",
-                )
-                .await?
-            }
-            _ if cmd
-                == format!(
-                    "SELECT puballtables FROM pg_publication WHERE pubname = '{}'",
-                    p.name
-                ) =>
-            {
-                row(
-                    &mut conn,
-                    &[("puballtables", Type::Bool, "f".into())],
-                    b"SELECT 1\0",
-                )
-                .await?
-            }
-            "IDENTIFY_SYSTEM" if !transaction => {
-                row(
-                    &mut conn,
-                    &[
-                        ("systemid", Type::Text, system.to_string()),
-                        ("timeline", Type::Int4, "1".into()),
-                        ("xlogpos", Type::Text, lsn(info.through)),
-                        ("dbname", Type::Text, "postgres".into()),
-                    ],
-                    b"IDENTIFY_SYSTEM\0",
-                )
-                .await?
-            }
-            _ => {
-                let Some(at) = start(cmd, &p).filter(|at| {
-                    !transaction && *at <= info.through && (*at == 0 || *at >= info.acknowledged)
-                }) else {
-                    return reject(
+        enum Control {
+            Exit,
+            Next,
+            Start(u64),
+        }
+        let at = timeout(CONTROL_TIMEOUT, async {
+            match cmd {
+                "BEGIN" if !transaction => {
+                    transaction = true;
+                    send(&mut conn, b'C', b"BEGIN\0").await?;
+                }
+                "COMMIT" if transaction => {
+                    transaction = false;
+                    send(&mut conn, b'C', b"COMMIT\0").await?;
+                }
+                "select pg_is_in_recovery()" => {
+                    row(
                         &mut conn,
-                        b"SFATAL\0C0A000\0Munsupported replication command or position\0\0",
+                        &[("pg_is_in_recovery", Type::Bool, "f".into())],
+                        b"SELECT 1\0",
                     )
-                    .await;
-                };
-                let Some(_active) = Active::acquire(p.slot) else {
-                    return reject(
-                        &mut conn,
-                        b"SFATAL\0C55006\0Mlogical slot already active\0\0",
-                    )
-                    .await;
-                };
-                timeout(STATUS_TIMEOUT, async {
-                    send(&mut conn, b'W', &[0, 0, 0]).await?;
-                    conn.flush().await
-                })
-                .await??;
-                if let Err(e) = copy(
-                    &mut conn,
-                    db,
-                    &mut state,
-                    &p,
-                    at.max(info.acknowledged),
-                    info.acknowledged,
-                )
-                .await
+                    .await?
+                }
+                _ if cmd
+                    == format!(
+                        "SELECT puballtables FROM pg_publication WHERE pubname = '{}'",
+                        p.name
+                    ) =>
                 {
-                    return timeout(Duration::from_secs(5), fatal(&mut conn, e)).await?;
+                    row(
+                        &mut conn,
+                        &[("puballtables", Type::Bool, "f".into())],
+                        b"SELECT 1\0",
+                    )
+                    .await?
+                }
+                "IDENTIFY_SYSTEM" if !transaction => {
+                    row(
+                        &mut conn,
+                        &[
+                            ("systemid", Type::Text, system.to_string()),
+                            ("timeline", Type::Int4, "1".into()),
+                            ("xlogpos", Type::Text, lsn(info.through)),
+                            ("dbname", Type::Text, "postgres".into()),
+                        ],
+                        b"IDENTIFY_SYSTEM\0",
+                    )
+                    .await?
+                }
+                _ => {
+                    let Some(at) = start(cmd, &p).filter(|at| {
+                        !transaction
+                            && *at <= info.through
+                            && (*at == 0 || *at >= info.acknowledged)
+                    }) else {
+                        reject(
+                            &mut conn,
+                            b"SFATAL\0C0A000\0Munsupported replication command or position\0\0",
+                        )
+                        .await?;
+                        return Ok::<_, io::Error>(Control::Exit);
+                    };
+                    return Ok(Control::Start(at));
                 }
             }
+            Ok(Control::Next)
+        })
+        .await??;
+        let at = match at {
+            Control::Exit => return Ok(()),
+            Control::Next => continue,
+            Control::Start(at) => at,
+        };
+        let Some(_active) = Active::acquire(p.slot) else {
+            return timeout(
+                CONTROL_TIMEOUT,
+                reject(
+                    &mut conn,
+                    b"SFATAL\0C55006\0Mlogical slot already active\0\0",
+                ),
+            )
+            .await?;
+        };
+        // Pins up to one retention window, a batch vector and an expanded text batch.
+        let Ok(_credit) = pool.try_acquire_many(COPY_BYTES) else {
+            return timeout(
+                CONTROL_TIMEOUT,
+                reject(
+                    &mut conn,
+                    b"SFATAL\0C53300\0Mforeground memory exhausted\0\0",
+                ),
+            )
+            .await?;
+        };
+        timeout(CONTROL_TIMEOUT, async {
+            send(&mut conn, b'W', &[0, 0, 0]).await?;
+            conn.flush().await
+        })
+        .await??;
+        if let Err(e) = copy(
+            &mut conn,
+            &mut execute,
+            &p,
+            at.max(info.acknowledged),
+            info.acknowledged,
+        )
+        .await
+        {
+            return timeout(Duration::from_secs(5), fatal(&mut conn, e)).await?;
         }
     }
 }
@@ -387,8 +445,7 @@ enum Peer {
 
 async fn copy(
     conn: &mut Connection,
-    db: &Server,
-    state: &mut Session,
+    execute: &mut impl SlotSource,
     p: &Arc<Publication>,
     mut sent: u64,
     mut ack: u64,
@@ -402,7 +459,10 @@ async fn copy(
         match wait_peer(conn, sent, next, &mut heartbeat, deadline).await? {
             Peer::Done => return Ok(()),
             Peer::Poll => {
-                let slot = read_slot(db, state, SlotRequest::Stream(p.clone(), sent)).await?;
+                let slot = execute
+                    .request(SlotRequest::Stream(p.clone(), sent))
+                    .await?
+                    .ok_or_else(|| io::Error::other("missing slot"))?;
                 let idle = slot.through == sent;
                 if !slot.batches.is_empty() {
                     timeout_at(deadline, transaction(conn, &slot, p)).await??;
@@ -416,9 +476,9 @@ async fn copy(
             Peer::Status(flush) => {
                 deadline = Instant::now() + STATUS_TIMEOUT;
                 if flush > ack {
-                    db.execute_in(state, SlotRequest::Feedback(p.clone(), flush))
-                        .await
-                        .map_err(|e| io::Error::other(e.message))?;
+                    execute
+                        .request(SlotRequest::Feedback(p.clone(), flush))
+                        .await?;
                     ack = flush;
                 }
             }
@@ -510,4 +570,68 @@ fn pgoutput_feedback_advances_only_flushed_positions() {
     assert_eq!(feedback(&status, 200).unwrap(), (195, false));
     status[0] = b'h';
     assert!(feedback(&status, 200).is_err());
+}
+
+#[tokio::test]
+async fn pgoutput_only_reserves_stream_memory_during_copy() {
+    let (socket, mut client) = tokio::io::duplex(8192);
+    let pool = tokio::sync::Semaphore::new((CONTROL_BYTES + COPY_BYTES) as usize);
+    let p = Arc::new(Publication {
+        slot: 222,
+        name: "pub".into(),
+        tables: Default::default(),
+    });
+    struct Idle;
+    impl SlotSource for Idle {
+        async fn request(&mut self, _: SlotRequest) -> io::Result<Option<Box<SlotReply>>> {
+            Ok(Some(Box::new(SlotReply {
+                id: 222,
+                through: 1,
+                acknowledged: 1,
+                restart: 2,
+                pinned_bytes: 0,
+                batches: vec![],
+            })))
+        }
+    }
+    let server = run(BufWriter::new(Box::new(socket)), &pool, p, 1, Idle);
+    let probe = async {
+        let mut started = false;
+        for (tag, free) in [(b'Z', COPY_BYTES), (b'W', 0), (b'Z', COPY_BYTES)] {
+            for i in 0..12 {
+                let t = client.read_u8().await.unwrap();
+                let n = client.read_u32().await.unwrap();
+                client
+                    .read_exact(&mut vec![0; n as usize - 4])
+                    .await
+                    .unwrap();
+                if i == 11 {
+                    assert_eq!(t, tag);
+                }
+                if t == tag {
+                    break;
+                }
+            }
+            assert_eq!(pool.available_permits(), free as usize);
+            if tag == b'W' {
+                send(&mut client, b'c', &[]).await.unwrap();
+            } else if !active(222) && free > 0 {
+                if !started {
+                    send(&mut client,b'Q',b"START_REPLICATION SLOT \"vedb_222\" LOGICAL 0/0 (\"proto_version\" '1', \"publication_names\" 'pub')\0").await.unwrap();
+                    started = true;
+                } else {
+                    send(&mut client, b'X', &[]).await.unwrap();
+                }
+            }
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(server, probe).0.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pool.available_permits(),
+        (CONTROL_BYTES + COPY_BYTES) as usize
+    );
 }

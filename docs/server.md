@@ -101,8 +101,9 @@ its committed index as the inclusive LSN. The wire transaction ID derives
 from this index and wraps. Timestamps record delivery time. Deduplicate
 by history and transaction LSN. Persist a complete transaction and its
 position before reporting that position as flushed in a standby status
-update. A reconnect from `0/0` resumes after durable feedback. Each
-stream reserves 3 MiB of foreground memory. Send valid status updates
+update. A reconnect from `0/0` resumes after durable feedback. A
+replication connection reserves 16 KiB for control commands and an extra
+3 MiB while streaming. Idle command reads time out after 30 seconds. Send valid status updates
 at least once every 60 seconds. A stalled stream loses its connection
 and releases its active slot reservation. Its durable position survives.
 
