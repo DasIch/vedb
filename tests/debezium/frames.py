@@ -9,7 +9,7 @@ import time
 from psycopg import pq
 
 from compare import KEYS, ddl, invalidate, large, postgres, purge, setup
-from voters import voters
+from voters import execute, voters
 
 
 @contextmanager
@@ -22,16 +22,16 @@ def stream(root, port, password, slot, position=0, expired=False):
     try:
         assert conn.status == pq.ConnStatus.OK, conn.error_message
         if not expired:
-            assert conn.exec_(b"IDENTIFY_SYSTEM").get_value(0, 3) == b"postgres"
-            assert conn.exec_(b"BEGIN").command_status == b"BEGIN"
-            assert conn.exec_(b"select pg_is_in_recovery()").get_value(0, 0) == b"f"
+            assert execute(conn, b"IDENTIFY_SYSTEM").get_value(0, 3) == b"postgres"
+            assert execute(conn, b"BEGIN").command_status == b"BEGIN"
+            assert execute(conn, b"select pg_is_in_recovery()").get_value(0, 0) == b"f"
             query = b"SELECT puballtables FROM pg_publication WHERE pubname = 'vedb_pub'"
-            assert conn.exec_(query).get_value(0, 0) == b"f"
-            assert conn.exec_(b"COMMIT").command_status == b"COMMIT"
+            assert execute(conn, query).get_value(0, 0) == b"f"
+            assert execute(conn, b"COMMIT").command_status == b"COMMIT"
         lsn = f"{position >> 32:X}/{position & 0xFFFFFFFF:X}"
         command = (f'START_REPLICATION SLOT "{slot}" LOGICAL {lsn} '
                    """("proto_version" '1', "publication_names" 'vedb_pub', "messages" 'true')""")
-        result = conn.exec_(command.encode())
+        result = execute(conn, command.encode(), terminal=True)
         if expired:
             assert result.status == pq.ExecStatus.FATAL_ERROR
             assert any(msg in result.error_message for msg in
@@ -71,7 +71,9 @@ def transactions(conn, counts):
         tag, final, timestamp, xid = struct.unpack("!cQQI", begin)
         assert tag == b"B" and xid > 0 and final >= end
         changes = []
-        while True:
+        # At most one descriptor per row plus one commit. Fail even if a
+        # broken peer keeps sending otherwise valid descriptors forever.
+        for _ in range(2 * count + 1):
             data = read(conn)
             if data.startswith(b"C"):
                 _, flags, commit, end, at = struct.unpack("!cBQQQ", data)
@@ -83,33 +85,56 @@ def transactions(conn, counts):
             else:
                 assert data[:1] in (b"I", b"U", b"D"), data[:1]
                 changes.append((relations[oid], data[:1], data[5:]))
+        else:
+            raise AssertionError(f"missing commit after {count} expected changes")
         assert len(changes) == count, len(changes)
         output.append(changes)
     return end, output
 
 
-def snapshot(root, port, password, cluster):
+@contextmanager
+def reader(root, port, password, cluster):
     tls = (f"sslmode=verify-full sslrootcert={root}/sql.pem" if cluster else "sslmode=disable")
     params = (f"host=127.0.0.1 port={port} user=cdc password={password} dbname=postgres "
               f"connect_timeout=5 gssencmode=disable {tls}")
     conn = pq.PGconn.connect(params.encode())
     try:
         assert conn.status == pq.ConnStatus.OK, conn.error_message
+        yield conn
+    finally:
+        conn.finish()
+
+
+def snapshot(root, port, password, cluster):
+    with reader(root, port, password, cluster) as conn:
         if cluster:
-            result = conn.exec_(b"SELECT * FROM vedb_slot_snapshot()")
+            result = execute(conn, b"SELECT * FROM vedb_slot_snapshot()")
         else:
-            assert conn.exec_(b"BEGIN ISOLATION LEVEL REPEATABLE READ").command_status == b"BEGIN"
-            result = conn.exec_(b"SELECT pg_current_wal_lsn()")
+            assert execute(conn, b"BEGIN ISOLATION LEVEL REPEATABLE READ").command_status == b"BEGIN"
+            result = execute(conn, b"SELECT pg_current_wal_lsn()")
         assert result.command_status == b"SELECT 1", result.error_message
         high, low = result.get_value(0, 0).split(b"/")
         for table, expected in [(b"cdc_a", [b"1", b"11", b"empty"]), (b"cdc_b", [b"2", b"22"])]:
-            result = conn.exec_(b"SELECT * FROM " + table)
+            result = execute(conn, b"SELECT * FROM " + table)
             assert result.ntuples == 1, result.error_message
             assert [result.get_value(0, i) for i in range(result.nfields)] == expected
-        assert conn.exec_(b"COMMIT").command_status == b"COMMIT"
+        assert execute(conn, b"COMMIT").command_status == b"COMMIT"
         return (int(high, 16) << 32) + int(low, 16)
-    finally:
-        conn.finish()
+
+
+def confirmed(root, port, password, cluster, slot, saved):
+    with reader(root, port, password, cluster) as conn:
+        query = f"SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='{slot}'"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            reply = execute(conn, query.encode())
+            assert reply.ntuples == 1, reply.error_message
+            high, low = reply.get_value(0, 0).split(b"/")
+            actual = (int(high, 16) << 32) + int(low, 16)
+            if actual == saved:
+                return
+            time.sleep(.05)
+        raise TimeoutError(f"confirmed_flush_lsn {actual} did not reach {saved}")
 
 
 def run(root, db, port, password, reference=None):
@@ -123,6 +148,7 @@ def run(root, db, port, password, reference=None):
         status = struct.pack("!cQQQQB", b"r", saved, saved, saved, 0, 1)
         assert conn.put_copy_data(status) == 1
         assert conn.flush() == 0
+        confirmed(root, port, password, cluster, slot, saved)
     large(db.execute)
     with stream(root, port, password, slot, saved) as conn:
         _, delivered = transactions(conn, [len(KEYS)])
@@ -130,7 +156,8 @@ def run(root, db, port, password, reference=None):
     purge(db, cluster)
     if cluster:
         port = db.port
-    with stream(root, port, password, slot, saved) as conn:
+    confirmed(root, port, password, cluster, slot, saved)
+    with stream(root, port, password, slot) as conn:
         _, replay = transactions(conn, [len(KEYS)] + [1] * 32)
         assert delivered == replay[:1]
     if cluster:
@@ -140,6 +167,17 @@ def run(root, db, port, password, reference=None):
     invalidate(db.execute, cluster)
     with stream(root, port, password, slot, saved, expired=True):
         pass
+    if cluster:
+        with reader(root, port, password, cluster) as conn:
+            query = ("SELECT wal_status, invalidation_reason FROM pg_replication_slots "
+                     f"WHERE slot_name='{slot}'").encode()
+            reply = execute(conn, query)
+            assert reply.ntuples == 1, reply.error_message
+            assert reply.get_value(0, 0) == b"lost"
+            assert reply.get_value(0, 1) == b"wal_removed"
+            assert db.execute(f"SELECT vedb_drop_logical_slot('{slot}')") == "t"
+            reply = execute(conn, query)
+            assert reply.status == pq.ExecStatus.TUPLES_OK and reply.ntuples == 0
     return first + replay
 
 

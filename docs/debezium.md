@@ -51,10 +51,10 @@ PostgreSQL delivered the two snapshot rows while a writer held updates
 open. After commit the harness checked one three-change transaction,
 including full old images. It rejected unpublished changes, savepoint
 rollbacks and aborted writes. It checked the default and new value after
-adding an integer column. A second consumer stopped after receiving the
-first of 96 inserts carrying 3,000 bytes each. A fresh process reused the
-saved file offsets after vacuum, replayed all 96 rows and consumed 32
-updates. Idle timeout and a checkpoint invalidated the slot. The next
+adding an integer column. A second consumer used a copy of the saved
+offsets and stopped after receiving the first of 96 inserts carrying
+3,000 bytes each. A fresh process reused the original offsets after
+vacuum, replayed all 96 rows and consumed 32 updates. Idle timeout and a checkpoint invalidated the slot. The next
 connection reported the invalidation and delivered no records.
 
 On VEDB the connector reaches
@@ -76,11 +76,14 @@ and a version 1 replication connection. It compares transaction
 boundaries, relation descriptors and tuple bytes. It ignores per-server
 relation OIDs, transaction IDs, timestamps, LSN values and repeated
 relation descriptors. It checks the begin and commit positions within
-each stream, sends a standby status update, then disconnects before
-acknowledging the large transaction. VEDB transfers leadership while
-the consumer is offline. The test checks heap recycling before resuming
-from the saved offset and drives enough unpublished writes to exceed
-the 1 MiB retention limit. A successful wire comparison leaves connector
+each stream and waits for the standby status update to appear in
+`confirmed_flush_lsn`. The client reconnects from the saved offset, reads
+the large transaction and disconnects without acknowledging it. VEDB
+transfers leadership while the consumer is offline. The test checks heap
+recycling and the confirmed position before resuming from `0/0`. It
+drives enough unpublished writes to exceed the 1 MiB retention limit,
+checks the expired slot's status and verifies that dropping it removes
+the catalog entry. A successful wire comparison leaves connector
 discovery and the connector's own snapshot handoff unverified on VEDB.
 
 The wire run matched two snapshot rows and 35 committed transactions

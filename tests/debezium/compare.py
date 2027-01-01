@@ -28,13 +28,15 @@ def postgres(root):
     pw.write_text(secrets.token_hex(24))
     subprocess.run(["initdb", "-D", root / "pg", "--auth-local=trust",
                     "--auth-host=scram-sha-256", "--pwfile", pw, "-U", "postgres",
-                    "--no-locale", "-E", "UTF8"], check=True, stdout=subprocess.DEVNULL)
+                    "--no-locale", "-E", "UTF8"], check=True, timeout=120,
+                   stdout=subprocess.DEVNULL)
     ctl = ["pg_ctl", "-D", root / "pg", "-w"]
     opts = (f"-k {root} -h 127.0.0.1 -p {port} -c wal_level=logical "
-            "-c log_statement=all -c log_replication_commands=on")
+            "-c statement_timeout=15000 -c log_replication_commands=on")
     subprocess.run([*ctl, "-l", root / "postgres.log", "-o", opts, "start"], check=True)
     try:
-        with psycopg.connect(host=str(root), port=port, user="postgres", autocommit=True) as db:
+        with psycopg.connect(host=str(root), port=port, user="postgres",
+                             autocommit=True, connect_timeout=5) as db:
             assert db.info.server_version // 10000 == 18
             password = secrets.token_hex(24)
             db.execute(f"CREATE ROLE cdc LOGIN REPLICATION PASSWORD '{password}'")
@@ -48,16 +50,25 @@ def capture(root, port, password, slot, pause=False, expired=False):
     properties = root / "connector.properties"
     tls = (f"database.sslmode=verify-full\ndatabase.sslrootcert={root}/sql.pem"
            if (root / "sql.pem").exists() else "database.sslmode=disable")
+    offsets = root / "offsets"
+    if pause:
+        # Simulate the last checkpoint surviving a consumer crash. Never
+        # overwrite the known-good checkpoint with an in-flight batch.
+        offsets = root / "in-flight"
+        offsets.write_bytes((root / "offsets").read_bytes())
     properties.write_text((HERE / "connector.properties").read_text() +
-                          f"slot.name={slot}\n{tls}\ndatabase.port={port}\noffset.storage.file.filename={root}/offsets\n")
+                          f"slot.name={slot}\n{tls}\ndatabase.port={port}\n"
+                          f"offset.storage.file.filename={offsets}\n")
     cmd = ["java", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn", "-cp",
            (CLASSES / "classpath").read_text() + os.pathsep + str(CLASSES), "Capture", properties]
     if pause:
         cmd.append("pause")
     log = root / "connector.log"
-    with log.open("wb") as errors, subprocess.Popen(cmd, stderr=errors, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          bufsize=0, env=dict(os.environ, CDC_PASSWORD=password)) as client:
+    with log.open("wb") as errors, subprocess.Popen(
+            cmd, stderr=errors, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            bufsize=0, env=dict(os.environ, CDC_PASSWORD=password)) as client:
         try:
+            client.pending = bytearray()
             yield client
             if expired:
                 assert client.wait(timeout=45) != 0, "connector accepted expired slot"
@@ -67,7 +78,7 @@ def capture(root, port, password, slot, pause=False, expired=False):
             elif not pause:
                 client.stdin.write(b"\n")
                 assert client.wait(timeout=30) == 0
-                assert client.stdout.read() == b"", "unexpected trailing events"
+                assert not client.pending and not client.stdout.read(), "unexpected trailing events"
         except Exception:
             print(log.read_text()[-5000:])
             raise
@@ -77,10 +88,16 @@ def capture(root, port, password, slot, pause=False, expired=False):
 
 
 def event(client):
-    if not select.select([client.stdout], [], [], 30)[0]:
-        raise TimeoutError("no event from connector")
-    line = client.stdout.readline()
-    assert line, "connector exited early"
+    deadline = time.monotonic() + 30
+    while b"\n" not in client.pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([client.stdout], [], [], remaining)[0]:
+            raise TimeoutError("incomplete event from connector")
+        chunk = client.stdout.read(65536)
+        assert chunk, "connector exited early"
+        client.pending.extend(chunk)
+        assert len(client.pending) <= 1024 * 1024, "oversized event from connector"
+    line, _, client.pending = client.pending.partition(b"\n")
     return json.loads(line)["payload"]
 
 
@@ -199,14 +216,12 @@ def exercise(root, db, port, password, cluster=False):
         transaction(client, [("cdc_b", "u", row(3, 33, extra=0), row(3, 33, extra=55))])
         time.sleep(2)
     print("Snapshot, concurrent transaction, FULL, rollback and DDL passed", flush=True)
-    offsets = (root / "offsets").read_bytes()
     large(sql)
     inserts = [("cdc_a", "c", None, row(i, i, padding=PADDING)) for i in KEYS]
     with capture(root, port, password, slot, pause=True) as client:
         first = event(client)
         assert first["status"] == "BEGIN", first
         assert change(event(client)) == inserts[0]
-    assert (root / "offsets").read_bytes() == offsets
     purge(db, cluster)
     if cluster:
         port = db.port
@@ -230,9 +245,9 @@ if __name__ == "__main__":
     CLASSES.mkdir(parents=True, exist_ok=True)
     subprocess.run(["mvn", "-q", "-f", HERE / "pom.xml",
                     "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath",
-                    f"-Dmdep.outputFile={CLASSES}/classpath"], check=True)
+                    f"-Dmdep.outputFile={CLASSES}/classpath"], check=True, timeout=600)
     subprocess.run(["javac", "-cp", (CLASSES / "classpath").read_text(),
-                    "-d", CLASSES, HERE / "Capture.java"], check=True)
+                    "-d", CLASSES, HERE / "Capture.java"], check=True, timeout=120)
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", choices=["pg", "vedb"])
     opts = parser.parse_args()

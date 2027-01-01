@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import subprocess
 import time
@@ -11,6 +12,36 @@ from psycopg import pq
 
 
 BINARY = Path("target/debug/vedb").resolve()
+
+
+def execute(conn, command, *, terminal=False, timeout=15):
+    """Bound writes and reads, including a peer silent before ReadyForQuery."""
+    deadline = time.monotonic() + timeout
+    conn.nonblocking = 1
+    conn.send_query(command)
+
+    def wait(write=False):
+        remaining = deadline - time.monotonic()
+        readers, writers = ([], [conn.socket]) if write else ([conn.socket], [])
+        if remaining <= 0 or not any(select.select(readers, writers, [], remaining)):
+            raise TimeoutError(f"libpq timeout on {command[:80]!r}")
+
+    while conn.flush():
+        wait(write=True)
+
+    def receive():
+        while conn.is_busy():
+            wait()
+            conn.consume_input()
+        return conn.get_result()
+
+    result = receive()
+    assert result is not None, conn.error_message
+    # START_REPLICATION replies with COPY BOTH or an error. Read it before
+    # any following TLS shutdown can replace a fatal diagnostic with EOF.
+    if not terminal:
+        assert receive() is None, "unexpected second result"
+    return result
 
 
 class Voters:
@@ -51,7 +82,7 @@ class Voters:
                           f"sslrootcert={self.root}/sql.pem channel_binding=require gssencmode=disable "
                           "user=postgres dbname=postgres connect_timeout=3")
                 db = pq.PGconn.connect(target.encode())
-                if db.status == pq.ConnStatus.OK and db.exec_(b"SELECT 1").ntuples == 1:
+                if db.status == pq.ConnStatus.OK and execute(db, b"SELECT 1").ntuples == 1:
                     self.db = db
                     self.stack.callback(db.finish)
                     self.leader = i
@@ -62,9 +93,9 @@ class Voters:
         raise TimeoutError("no writable primary")
 
     def execute(self, query):
-        result = self.db.exec_(query.encode())
+        result = execute(self.db, query.encode())
         assert result.status in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK), (
-            query, result.error_message)
+            query[:100], result.error_message)
         if result.ntuples:
             return result.get_value(0, 0).decode()
 
