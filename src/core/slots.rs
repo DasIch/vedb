@@ -149,6 +149,7 @@ impl Slots {
                     *ack = None;
                 }
             }
+            assert_ne!(self.frontier(), Some(oldest), "slot expiry must advance");
             self.prune(|_| true);
         }
     }
@@ -450,6 +451,7 @@ mod tests {
             let d = core.decide(&denied, Create, 2);
             assert!(d.proposal.is_none() && d.reply.is_err());
         }
+        assert!(execute(&mut core, Drop(0)).is_err());
         let mut ids = Vec::new();
         for _ in 0..8 {
             ids.push(execute(&mut core, Create).unwrap().unwrap().id);
@@ -459,6 +461,7 @@ mod tests {
         assert!(execute(&mut core, Acknowledge(ids[0], 0)).is_err());
         let snap = core.decide(&Session::default(), Snapshot(ids[0]), 10);
         assert!(snap.reply.is_ok());
+        assert!(snap.session.transaction.repeatable);
         assert!(core.decide(&snap.session, Poll(ids[0]), 10).reply.is_err());
         core.abort_open();
         assert_eq!(execute(&mut core, Poll(ids[0])).unwrap_err(), EXPIRED);
@@ -473,16 +476,7 @@ mod tests {
         let mut remaining = 1_048_576;
         while remaining > 0 {
             let size = remaining.min(48 * 1024 + 26);
-            // One bytea insert with a length-prefixed descriptor and field.
-            let mut input = vec![1];
-            input.extend(0u64.to_le_bytes());
-            input.extend(0u64.to_le_bytes());
-            input.extend(1u64.to_le_bytes());
-            input.extend(b"\x03!xvI\x01");
-            let len = size - 26 - input.len() - 2;
-            input.extend((len as u16).to_le_bytes());
-            input.resize(size - 26, 42);
-            slots.record(next, 3, &input);
+            slots.record(next, 3, &bytea_insert(size - 26));
             remaining -= size;
             next += 1;
         }
@@ -496,6 +490,11 @@ mod tests {
         assert_eq!(recovered.ack(1), Ok(1));
         assert_eq!(recovered.ack(2), Ok(2));
         assert_eq!(recovered.bytes, 1_048_576);
+        let last = slots.inputs.last_mut().unwrap();
+        last.data = bytea_insert(last.data.len() + 1).into();
+        let mut oversized = vec![];
+        slots.write(&mut oversized);
+        assert!(Slots::read(&mut &oversized[..], next).is_err());
         recovered.record(next, 3, &[1]);
         assert_eq!(recovered.ack(1), Err(EXPIRED));
         assert_eq!(recovered.ack(2), Err(EXPIRED));
@@ -514,6 +513,70 @@ mod tests {
             damaged[offset] = 255;
             assert!(Slots::read(&mut &damaged[..], next).is_err(), "{offset}");
         }
+    }
+
+    #[test]
+    fn logical_slot_feedback_preserves_other_writers_and_rollback_cut() {
+        let mut slots = Slots::default();
+        slots.control(0, 0, 1, false).unwrap();
+        slots.record(2, 2, &[1, 2]);
+        slots.record(3, 3, &[1, 3]);
+        slots.record(4, 2, &[1, 4]);
+        slots.finish(2, 4, None);
+        slots.finish(3, 0, Some(5));
+        assert_eq!(
+            slots.reply(1, 1, 5, true).batches,
+            [Arc::<[u8]>::from([1, 3])]
+        );
+        slots.control(1, 5, 6, false).unwrap();
+        slots.finish(2, 0, Some(7));
+        assert_eq!(
+            slots.reply(1, 5, 7, true).batches,
+            [Arc::<[u8]>::from([1, 2])]
+        );
+        slots.control(1, 7, 8, false).unwrap();
+        assert_eq!(slots.reply(1, 7, 8, true).restart, 9);
+    }
+
+    #[test]
+    fn logical_slot_restore_enforces_checkpoint_boundaries() {
+        let restore = |slots: &Slots, end| {
+            let mut bytes = vec![];
+            slots.write(&mut bytes);
+            Slots::read(&mut &bytes[..], end)
+        };
+        let mut slots = Slots::default();
+        slots.control(0, 0, 2, false).unwrap();
+        assert_eq!(restore(&slots, 2).unwrap().ack(2), Ok(2));
+        for ack in [Some(1), Some(3)] {
+            slots.consumers.insert(2, ack);
+            assert!(restore(&slots, 2).is_err());
+        }
+        slots.consumers.insert(2, None);
+        assert!(restore(&slots, 1).is_err());
+        slots.consumers.insert(2, Some(2));
+        slots.record(3, 0, &bytea_insert(40));
+        assert!(restore(&slots, 3).is_ok());
+        assert!(restore(&slots, 2).is_err());
+        slots.inputs[0].commit = 4;
+        assert!(restore(&slots, 4).is_err());
+        slots.inputs[0].writer = 3;
+        assert!(restore(&slots, 4).is_ok());
+        assert!(restore(&slots, 3).is_err());
+        slots.inputs[0].data = bytea_insert(logical::LIMIT + 1).into();
+        assert!(restore(&slots, 4).is_err());
+    }
+
+    fn bytea_insert(size: usize) -> Vec<u8> {
+        let mut input = vec![1];
+        input.extend(0u64.to_le_bytes());
+        input.extend(0u64.to_le_bytes());
+        input.extend(1u64.to_le_bytes());
+        input.extend(b"\x03!xvI\x01");
+        let len = size - input.len() - 2;
+        input.extend((len as u16).to_le_bytes());
+        input.resize(size, 42);
+        input
     }
 
     #[test]
