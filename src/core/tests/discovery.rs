@@ -1120,7 +1120,7 @@ fn catalog_visible_oid_tracks_later_tables_and_projection_descriptors() {
     run("create table first_table(a int)");
     run("create table another(a int)");
     let set = run(
-        "select c.relname::text,1::int,2+1,exists(select a.attname from pg_attribute a where a.attrelid=c.oid),array(select a.attname from pg_attribute a where a.attrelid=c.oid) from pg_class c where c.relname='another' and pg_table_is_visible(c.oid)",
+        "select c.relname::text,c.relname || '_id' as key_name,1::int,2+1,exists(select a.attname from pg_attribute a where a.attrelid=c.oid),array(select a.attname from pg_attribute a where a.attrelid=c.oid) from pg_class c where c.relname='another' and pg_table_is_visible(c.oid)",
     );
     assert_eq!(
         set.fields
@@ -1129,13 +1129,14 @@ fn catalog_visible_oid_tracks_later_tables_and_projection_descriptors() {
             .collect::<Vec<_>>(),
         [
             ("relname", sql::Type::Text),
+            ("key_name", sql::Type::Text),
             ("int4", sql::Type::Int4),
             ("?column?", sql::Type::Int4),
             ("exists", sql::Type::Bool),
             ("array", sql::Type::NameArray)
         ]
     );
-    assert_eq!(one(set), ["another", "1", "3", "t", "{a}"]);
+    assert_eq!(one(set), ["another", "another_id", "1", "3", "t", "{a}"]);
     assert_eq!(
         one(run(
             "select case when v.x=1 then v.x else null end from (select 1 as x) v"
