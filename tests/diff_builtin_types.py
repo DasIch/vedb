@@ -37,6 +37,7 @@ def probe_type_projections(shared_targets, extended):
             "select oid,proname,proargtypes,prorettype from pg_proc where proname='abs' and prorettype in (20,21,23,1700) order by oid",
             "select o.oid,o.oprleft,o.oprright,o.oprresult,o.oprcode,p.oid,p.proname,p.proargtypes,p.prorettype from pg_operator o join pg_proc p on o.oprcode=p.oid where o.oprname='%' and o.oprleft in (20,21,23,1700) order by o.oid",
             "select oid,proname,proargtypes,prorettype from pg_proc where oid in (1574,1575,1729,2706) order by oid",
+            "select oid,proname,proargtypes,prorettype from pg_proc where proname in ('pg_has_role','has_database_privilege') order by oid",
             "select oid,typname,typarray,typelem from pg_type where oid in (2205,2210) order by oid",
             "select to_regtype('\"_int4\"'),to_regtype('pg_catalog.\"_int4\"')",
             "select oid,oprname,oprcode,oprleft,oprright,oprresult from pg_operator where oprleft=23 and oprright=23 and oprname in ('=','<>','<','>','<=','>=','+','-','*','/') order by oid",
@@ -68,6 +69,8 @@ def probe_type_projections(shared_targets, extended):
         for sql, code in [("select 'abs'::regproc", b"42725"),
                           ("select 'absent'::regproc", b"42883"),
                           ("select 'array_agg'::regproc", b"42725"),
+                          ("select 'pg_has_role'::regproc", b"42725"),
+                          ("select 'has_database_privilege'::regproc", b"42725"),
                           ("select typname from pg_type where typinput='int4in'", b"22P02"),
                           ("select 'int4'::regtype='int4'", b"22P02"),
                           ("select 'unnest'::regproc", b"42725"),
@@ -98,7 +101,7 @@ def probe_driver_queries(shared_targets, extended):
         routine_sql = "select oid,oid::regproc from pg_proc"
         reference = dict(fetch(pg, routine_sql, extended)[4])
         routines = fetch(db, routine_sql, extended)[4]
-        assert len(routines) >= 410
+        assert len(routines) >= 421
         for oid, spelling in routines:
             assert reference[oid] == spelling, oid
         for sql in [JDBC, ENUMS]:

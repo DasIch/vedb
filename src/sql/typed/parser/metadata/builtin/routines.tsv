@@ -287,6 +287,12 @@
 2219	regclassout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2205	2275	regclassout	f
 2220	regtypein	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	2206	regtypein	f
 2221	regtypeout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2206	2275	regtypeout	f
+2250	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 25 25	16	pg_catalog.has_database_privilege	t
+2251	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 26 25	16	pg_catalog.has_database_privilege	t
+2252	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 25 25	16	pg_catalog.has_database_privilege	t
+2253	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 26 25	16	pg_catalog.has_database_privilege	t
+2254	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	25 25	16	pg_catalog.has_database_privilege	t
+2255	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	26 25	16	pg_catalog.has_database_privilege	t
 2290	record_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	2249	record_in	f
 2291	record_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2249	2275	record_out	f
 2292	cstring_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2275	cstring_in	f
@@ -366,7 +372,12 @@
 2532	timestamptz_ne_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_ne_timestamp	f
 2557	bool	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	16	pg_catalog.bool	t
 2558	int4	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	16	23	pg_catalog.int4	t
+2705	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 19 25	16	pg_catalog.pg_has_role	t
 2706	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 26 25	16	pg_catalog.pg_has_role	t
+2707	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 19 25	16	pg_catalog.pg_has_role	t
+2708	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 26 25	16	pg_catalog.pg_has_role	t
+2709	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	19 25	16	pg_catalog.pg_has_role	t
+2710	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	26 25	16	pg_catalog.pg_has_role	t
 2777	anynonarray_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2776	anynonarray_in	f
 2778	anynonarray_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2776	2275	anynonarray_out	f
 2803	count	11	10	12	1	0	0	a	f	f	f	f	i	s	0	0		20	pg_catalog.count	t
