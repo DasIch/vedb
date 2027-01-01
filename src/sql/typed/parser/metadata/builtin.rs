@@ -254,7 +254,6 @@ impl Metadata {
             "int[]" => "_int4",
             "decimal" => "numeric",
             "decimal[]" => "_numeric",
-            "timestamp with time zone" => "timestamptz",
             _ => bare,
         };
         Source::Types.inventory().iter().find(|r| {

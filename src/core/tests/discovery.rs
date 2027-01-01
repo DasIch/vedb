@@ -1460,6 +1460,16 @@ fn discovery_inventory_matches_wire_types_and_reverse_links() {
                 .all(|pair| pair[0][0] < pair[1][0])
         );
     }
+    for (name, oid) in [
+        (r#"pg_catalog."char""#, 18),
+        (r#"pg_catalog."char"[]"#, 1002),
+        ("timestamp with time zone", 1184),
+    ] {
+        assert_eq!(
+            sql::typed::Metadata::builtin_type(name).unwrap()[0],
+            Integer(oid)
+        );
+    }
     let types = Source::Types.inventory();
     let procs = Source::Routines.inventory();
     for ty in [
@@ -1661,6 +1671,8 @@ fn discovery_custom_type_names_and_errors() {
     for (sql, code) in [
         ("select 'abs'::regproc", "42725"),
         ("select 'nosuch'::regproc", "42883"),
+        ("select to_regtype('array')", "42601"),
+        ("select to_regtype('timestamp(2) foo')", "42601"),
         ("select 'nosuch'::regtype", "42704"),
         (
             "select distinct on (typname) oid from pg_type order by oid",
@@ -1896,6 +1908,17 @@ fn discovery_large_catalog_point_lookups_and_alias_boundaries() {
         )
         .unwrap();
     }
+    let lookup = sql::Query::prepare("select typname from pg_type where typname=$1", None)
+        .unwrap()
+        .0;
+    let bound = lookup.bind_texts(&[Some("t54")]);
+    assert_eq!(
+        one(core.decide(&user, bound, core.applied + 1).reply.unwrap()),
+        ["t54"]
+    );
+    let nested =
+        "select (select t.typname from pg_type t where t.typname='t0') from (select 1 as a) x";
+    assert_eq!(one(step(&mut core, &mut user, nested).unwrap()), ["t0"]);
     let prepared =
         sql::Query::prepare("select typname from pg_type where oid=to_regtype($1)", None)
             .unwrap()
@@ -2173,4 +2196,81 @@ fn discovery_oid_alias_casts_preserve_high_bits_except_in_signed_int4() {
             );
         }
     }
+}
+
+#[test]
+fn discovery_join_keys_and_catalog_comparison_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let sql = "select n.oid,r.a,r.b from pg_namespace n join (select 1 as a,2 as b,'public'::name as nspname) r using(nspname)";
+    assert_eq!(
+        one(step(&mut core, &mut user, sql).unwrap()),
+        ["2200", "1", "2"]
+    );
+    let sql = "select oid>=22,oid>=23,oid>=24 from pg_type where oid=23";
+    assert_eq!(
+        one(step(&mut core, &mut user, sql).unwrap()),
+        ["t", "t", "f"]
+    );
+}
+
+#[test]
+fn discovery_format_type_modifier_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    // The four-byte header leaves 65535, whose signed eleven-bit scale is -1.
+    assert_eq!(
+        one(step(&mut core, &mut user,
+            "select format_type(1043,3),format_type(1700,3),format_type(1700,65539),format_type(1114,-1)"
+        ).unwrap()),
+        ["character varying","numeric","numeric(0,-1)","timestamp without time zone"]
+    );
+}
+
+#[test]
+fn discovery_catalog_array_bounds_and_depth() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let sql = "select array_lower(current_schemas(true),1),array_upper(current_schemas(true),2),
+               array_lower(proargtypes,1) from pg_proc where oid=1402";
+    assert_eq!(
+        one(step(&mut core, &mut user, sql).unwrap()),
+        ["1", "NULL", "0"]
+    );
+    let nested = format!(
+        "select {}0{} from pg_proc",
+        "proargtypes[".repeat(17),
+        "]".repeat(17)
+    );
+    assert_eq!(
+        sql::Query::prepare(&nested, None).err().unwrap().code,
+        "54000"
+    );
+    assert_eq!(
+        sql::Query::prepare("select array_lower()", None)
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
+    assert_eq!(
+        sql::Query::prepare("select current_schemas($1)", Some(23))
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
+}
+
+#[test]
+fn discovery_regtype_labels_and_composite_visibility() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create table sample(a integer)").unwrap();
+    let sql = "select 'int4'::regtype,oid::regtype,pg_type_is_visible(oid)
+               from pg_type where typname='sample'";
+    let set = step(&mut core, &mut user, sql).unwrap();
+    assert_eq!(set.fields[0].name, "regtype");
+    assert_eq!(set.fields[1].name, "oid");
+    assert_eq!(one(set), ["integer", "sample", "t"]);
 }

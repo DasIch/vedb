@@ -810,12 +810,14 @@ fn alias_name(raw: &str, ty: Type) -> ResultOf<(String, bool)> {
             }
             array = true;
         }
-        if tokens.len() > 1
-            && tokens
-                .last()
-                .is_some_and(|s| s.eq_ignore_ascii_case("array"))
+        if tokens
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case("array"))
         {
             tokens.pop();
+            if tokens.is_empty() {
+                return Err(error("42601", "ARRAY requires an element type"));
+            }
             array = true;
         }
     }
@@ -844,9 +846,6 @@ fn alias_name(raw: &str, ty: Type) -> ResultOf<(String, bool)> {
             text.push_str(name);
             quoted_name = true;
         } else {
-            if token == "." {
-                quoted_name = false;
-            }
             text.push_str(&token.to_ascii_lowercase());
         }
     }
