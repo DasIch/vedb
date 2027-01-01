@@ -16,7 +16,9 @@ pub struct Diagnostic {
 pub(crate) type Span = Range<usize>;
 
 mod syntax;
-pub(crate) use syntax::{Alter, CollationEdit, Constraint, OnCommit, Savepoint, Statement, Syntax};
+pub(crate) use syntax::{
+    Alter, CollationEdit, Constraint, Isolation, OnCommit, Savepoint, Statement, Syntax,
+};
 
 pub(crate) fn int4(sql: &str, span: Span) -> Result<i32, Diagnostic> {
     let literal = &sql[span.clone()];
@@ -134,6 +136,22 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     let at = |i: usize| spans[i].clone();
     let name = |s: &str| s.len() <= 63 && s.is_ascii() && s.as_bytes()[0].is_ascii_alphabetic();
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
+    let savepoint = || {
+        let i = tokens.len() - 1;
+        let token = tokens[i];
+        if token.starts_with('"') {
+            let raw = &sql[at(i)];
+            let name = raw[1..raw.len() - 1].replace("\"\"", "\"");
+            if name.len() <= 63 {
+                return Ok(name);
+            }
+        } else if typed::identifier(token)
+            || (token.starts_with('_') && token.len() <= 63 && token.is_ascii())
+        {
+            return Ok(token.to_owned());
+        }
+        Err(unsupported(&span))
+    };
     let statement = match tokens.as_slice() {
         ["lock", "table", table, tail @ ..] if name(table) => {
             let mode = tail.strip_suffix(&["nowait"]).unwrap_or(tail);
@@ -167,6 +185,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             }))
         }
         ["reset", "search_path"] => Statement::SearchPath(None),
+        ["show", "transaction", "isolation", "level"] | ["show", "transaction_isolation"] => {
+            Statement::ShowIsolation
+        }
         ["show", "timezone"] | ["show", "time", "zone"] => Statement::ShowZone,
         ["reset", "timezone"] => Statement::Zone(None, false),
         ["set", "time", "zone", value]
@@ -218,10 +239,15 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["begin", "transaction" | "work", modes @ ..]
         | ["start", "transaction", modes @ ..]
         | ["begin", modes @ ..] => match modes {
-            [] | ["isolation", "level", "read", "committed" | "uncommitted"] => {
-                Statement::Begin(false)
+            [] | ["isolation", "level", "read", "committed"] => {
+                Statement::Begin(Isolation::ReadCommitted)
             }
-            ["isolation", "level", "repeatable", "read"] => Statement::Begin(true),
+            ["isolation", "level", "read", "uncommitted"] => {
+                Statement::Begin(Isolation::ReadUncommitted)
+            }
+            ["isolation", "level", "repeatable", "read"] => {
+                Statement::Begin(Isolation::RepeatableRead)
+            }
             _ => return Err(unsupported(&span)),
         },
         ["prepare", "transaction", ..] => {
@@ -232,19 +258,15 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
                 "prepared transactions are not supported",
             ));
         }
-        ["savepoint", s] if typed::identifier(s) => {
-            Statement::Savepoint(Savepoint::Create(s.to_string()))
+        ["savepoint", _] => Statement::Savepoint(Savepoint::Create(savepoint()?)),
+        ["release", _] | ["release", "savepoint", _] => {
+            Statement::Savepoint(Savepoint::Release(savepoint()?))
         }
-        ["release", s] | ["release", "savepoint", s] if typed::identifier(s) => {
-            Statement::Savepoint(Savepoint::Release(s.to_string()))
-        }
-        ["rollback", "to", s]
-        | ["rollback", "to", "savepoint", s]
-        | ["rollback", "transaction" | "work", "to", s]
-        | ["rollback", "transaction" | "work", "to", "savepoint", s]
-            if typed::identifier(s) =>
-        {
-            Statement::Savepoint(Savepoint::Rollback(s.to_string()))
+        ["rollback", "to", _]
+        | ["rollback", "to", "savepoint", _]
+        | ["rollback", "transaction" | "work", "to", _]
+        | ["rollback", "transaction" | "work", "to", "savepoint", _] => {
+            Statement::Savepoint(Savepoint::Rollback(savepoint()?))
         }
         ["commit"] | ["commit", "transaction" | "work"] => Statement::Commit,
         ["rollback"] | ["rollback", "transaction" | "work"] => Statement::Rollback,
@@ -344,12 +366,12 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
             Statement::Parameter(at(1), true)
         }
-        [
-            "select",
-            "version" | "current_user" | "current_database" | "current_catalog"
-            | "pg_is_in_recovery",
-            ..,
-        ] => typed::parse(sql, &tokens, &spans, boundary)?,
+        ["select", _, ".", name, ..] if typed::Source::session_name(name) => {
+            typed::parse(sql, &tokens, &spans, boundary)?
+        }
+        ["select", name, ..] if typed::Source::session_name(name) => {
+            typed::parse(sql, &tokens, &spans, boundary)?
+        }
         ["select", ..]
             if tokens.iter().enumerate().any(|(i, t)| {
                 numeric::literal(t)

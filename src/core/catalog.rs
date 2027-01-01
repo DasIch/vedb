@@ -546,6 +546,21 @@ fn schema_error(code: &'static str, message: &'static str) -> Diagnostic {
     }
 }
 impl Heap {
+    fn current_schema<'a>(&self, session: &'a Session) -> Option<&'a str> {
+        // Only explicit path entries participate. User schemas currently
+        // grant usage to the owner and administrators.
+        session.path().find(|&name| {
+            matches!(name, "public" | "pg_catalog" | "information_schema")
+                || self
+                    .lookup(
+                        session.database,
+                        &format!(".{name}"),
+                        session.transaction.state.writer(),
+                    )
+                    .is_some_and(|schema| session.can_inspect(schema.owner))
+        })
+    }
+
     /// Resolve under the same heap guard and writer as ordinary table binding.
     /// The relation root survives every rename and is never allocated twice.
     pub(super) fn metadata(
@@ -576,10 +591,8 @@ impl Heap {
         let mut rows = vec![];
         let mut budget = 96 * 1024usize;
         // Driver parameters are text, not prevalidated SQL token spans.
-        let selected = request
-            .text_values
-            .first()
-            .and_then(Option::as_deref)
+        let selected = plan
+            .type_name(request.text_values.first().and_then(Option::as_deref))
             .and_then(|value| {
                 let name = value.trim().to_ascii_lowercase();
                 let (schema, table) = match name.split_once('.') {
@@ -650,6 +663,8 @@ impl Heap {
                             database.clone(),
                             database,
                             Bool(session.replica),
+                            self.current_schema(session)
+                                .map_or(Null, |s| Text(s.into())),
                         ],
                     )?;
                 }

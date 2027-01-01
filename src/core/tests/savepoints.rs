@@ -331,3 +331,23 @@ fn savepoint_names_require_identifiers() {
         }
     }
 }
+
+#[test]
+fn quoted_savepoint_names_round_trip_through_error_cleanup() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "begin").unwrap();
+    for name in ["_pg3_1".to_owned(), "x".repeat(63), "A\";--π".into()] {
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        step(&mut core, &mut session, &format!("savepoint {quoted}")).unwrap();
+        session.fail();
+        let cleanup = session.failed_rollback().unwrap();
+        assert_eq!(cleanup.sql.as_ref(), format!("ROLLBACK TO {quoted}"));
+        step(&mut core, &mut session, &cleanup.sql).unwrap();
+        let release = if name.starts_with('_') { name } else { quoted };
+        step(&mut core, &mut session, &format!("release {release}")).unwrap();
+    }
+    for name in ["x".repeat(64), format!("\"{}\"", "x".repeat(64))] {
+        assert!(sql::parse(&format!("savepoint {name}")).is_err());
+    }
+}

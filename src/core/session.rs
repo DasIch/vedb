@@ -43,7 +43,7 @@ pub(super) struct Transaction {
     pub(super) settings: TransactionSettings,
     pub(super) rewound: bool,
     pub(super) savepoints: Arc<Vec<savepoint::Savepoint>>,
-    pub(super) repeatable: bool,
+    pub(super) isolation: sql::Isolation,
     pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) state: State,
 }
@@ -199,7 +199,9 @@ impl Session {
         if let Some(target) = self.transaction.savepoints.last() {
             return (self.status() == b'E' && !self.transaction.rewound).then(|| sql::Query {
                 phase: sql::Phase::AbortFailed,
-                ..sql::Query::from(format!("ROLLBACK TO {}", target.name).as_str())
+                ..sql::Query::from(
+                    format!("ROLLBACK TO \"{}\"", target.name.replace('"', "\"\"")).as_str(),
+                )
             });
         }
         matches!(self.transaction.state, State::Failed(Some(_))).then(|| self.failed_abort())
@@ -224,7 +226,7 @@ impl Session {
     pub fn fail(&mut self) {
         self.last_commit = None;
         if self.transaction.savepoints.is_empty() {
-            self.transaction.repeatable = false;
+            self.transaction.isolation = sql::Isolation::default();
             self.transaction.snapshot = None;
         }
         if let State::Active(writer) = self.transaction.state {

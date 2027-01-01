@@ -14,7 +14,7 @@ pub(super) enum Bound {
     HeapStats,
     AppliedIndex,
     LastCommit,
-    Begin(bool),
+    Begin(sql::Isolation),
     Savepoint(sql::Savepoint),
     Commit(unlogged::Pending),
     Rollback,
@@ -314,11 +314,19 @@ impl Heap {
                 Bound::Scalar(sql::Value::Text(String::new()), "vedb_blocking_pids".into())
             }
             Statement::Zone(zone, local) => Bound::Zone(zone, local),
+            Statement::ShowIsolation => Bound::Setting(
+                "transaction_isolation",
+                match session.transaction.isolation {
+                    sql::Isolation::ReadCommitted => "read committed",
+                    sql::Isolation::ReadUncommitted => "read uncommitted",
+                    sql::Isolation::RepeatableRead => "repeatable read",
+                },
+            ),
             Statement::ShowZone => Bound::Setting("TimeZone", request.zone.name()),
             Statement::ResetTimeout => Bound::ResetTimeout,
             Statement::Timeout(ms, local) => Bound::Timeout(ms, local),
             Statement::ShowTimeout => Bound::ShowTimeout,
-            Statement::Begin(rr) => Bound::Begin(rr),
+            Statement::Begin(level) => Bound::Begin(level),
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
             Statement::LastCommit => Bound::LastCommit,

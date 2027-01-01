@@ -320,7 +320,10 @@ fn purge_conflict_discards_transaction_and_commit_position() {
     )
     .unwrap();
     step(&mut core, &mut reader, "select * from t").unwrap();
-    assert!(reader.transaction.repeatable && reader.transaction.snapshot.is_some());
+    assert!(
+        reader.transaction.isolation == sql::Isolation::RepeatableRead
+            && reader.transaction.snapshot.is_some()
+    );
     reader.last_commit = Some((
         ArchiveSource {
             cluster: 2,
@@ -334,7 +337,7 @@ fn purge_conflict_discards_transaction_and_commit_position() {
         .unwrap();
     assert_eq!(err.code, "40001");
     assert_eq!(reader.status(), b'E');
-    assert!(!reader.transaction.repeatable);
+    assert!(reader.transaction.isolation == sql::Isolation::ReadCommitted);
     assert!(reader.last_commit.is_none());
     assert!(reader.transaction.snapshot.is_none());
 }

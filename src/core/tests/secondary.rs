@@ -611,7 +611,10 @@ fn secondary_duplicate_clears_previous_statement_context() {
     ] {
         step(&mut core, &mut session, sql).unwrap();
     }
-    assert!(session.transaction.repeatable && session.transaction.snapshot.is_some());
+    assert!(
+        session.transaction.isolation == sql::Isolation::RepeatableRead
+            && session.transaction.snapshot.is_some()
+    );
     session.term = 7;
     session.last_commit = Some((
         ArchiveSource {
@@ -625,7 +628,7 @@ fn secondary_duplicate_clears_previous_statement_context() {
         .unwrap();
     assert_eq!(err.code, "23505");
     assert_eq!(session.status(), b'E');
-    assert!(!session.transaction.repeatable);
+    assert!(session.transaction.isolation == sql::Isolation::ReadCommitted);
     assert!(session.transaction.snapshot.is_none());
     assert!(session.last_commit.is_none());
     assert_eq!(session.term, 0);

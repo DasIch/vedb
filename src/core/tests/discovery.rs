@@ -550,3 +550,92 @@ fn discovery_rejects_cross_schema_parameter_and_non_equality_join() {
         ["t"]
     );
 }
+
+#[test]
+fn session_functions_follow_visible_schemas_and_transactional_path() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    owner.set_login("owner", "db", None);
+    let mut peer = actor(2);
+    let query = "select pg_catalog.version(),current_database(),pg_catalog.current_schema()";
+    for session in [&mut owner, &mut peer] {
+        step(&mut core, session, "set search_path = missing,app,public").unwrap();
+    }
+    let startup = one(step(&mut core, &mut owner, query).unwrap());
+    assert!(startup[0].starts_with("PostgreSQL 18."));
+    assert_eq!(startup[1..], ["db", "public"]);
+    step(&mut core, &mut owner, "begin").unwrap();
+    step(&mut core, &mut owner, "create schema app").unwrap();
+    assert_eq!(one(step(&mut core, &mut owner, query).unwrap())[2], "app");
+    step(&mut core, &mut owner, "commit").unwrap();
+    let schema = "select current_schema()";
+    assert_eq!(one(step(&mut core, &mut peer, schema).unwrap()), ["public"]);
+    for name in ["pg_catalog", "information_schema", "public"] {
+        step(
+            &mut core,
+            &mut owner,
+            &format!("set search_path = {name},app"),
+        )
+        .unwrap();
+        assert_eq!(one(step(&mut core, &mut owner, schema).unwrap()), [name]);
+    }
+    step(&mut core, &mut owner, "set search_path = missing").unwrap();
+    assert_eq!(
+        grouped(step(&mut core, &mut owner, schema).unwrap()).unwrap(),
+        [vec![sql::Scalar::Null]]
+    );
+    for bad in [
+        "select pg_catalog.current_user",
+        "select pg_catalog.current_schema",
+        "select version(),pg_catalog.nope()",
+        "select pg_catalog.version(",
+    ] {
+        assert!(sql::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn driver_literal_lookup_uses_the_named_composite() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for sql in [
+        "create table first_type(i int)",
+        "create table other_type(i int)",
+    ] {
+        step(&mut core, &mut user, sql).unwrap();
+    }
+    let lookup = "select typname from pg_type where oid = to_regtype('first_type')";
+    assert_eq!(
+        one(step(&mut core, &mut user, lookup).unwrap()),
+        ["first_type"]
+    );
+    let mismatch = format!("{lookup} and oid = to_regtype($1)");
+    assert!(sql::parse(&mismatch).is_err());
+    let missing = lookup.replace("first_type", "hstore");
+    assert!(
+        grouped(step(&mut core, &mut user, &missing).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn show_isolation_tracks_the_outer_transaction() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for level in ["read committed", "read uncommitted", "repeatable read"] {
+        step(
+            &mut core,
+            &mut user,
+            &format!("begin isolation level {level}"),
+        )
+        .unwrap();
+        step(&mut core, &mut user, "begin").unwrap();
+        let show = step(&mut core, &mut user, "show transaction isolation level").unwrap();
+        assert_eq!(show.text.as_deref(), Some(level));
+        assert_eq!(show.fields[0].name, "transaction_isolation");
+        step(&mut core, &mut user, "commit").unwrap();
+        let show = step(&mut core, &mut user, "show transaction_isolation").unwrap();
+        assert_eq!(show.text.as_deref(), Some("read committed"));
+    }
+}

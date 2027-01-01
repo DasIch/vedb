@@ -35,7 +35,7 @@ impl Heap {
             _ => current.last_commit,
         };
         let mut snapshot = current.transaction.snapshot.clone();
-        if current.transaction.repeatable
+        if current.transaction.isolation == sql::Isolation::RepeatableRead
             && snapshot.is_none()
             && !matches!(request.phase, sql::Phase::Describe)
             && matches!(
@@ -294,14 +294,14 @@ impl Heap {
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
-            Bound::Begin(rr) => {
+            Bound::Begin(level) => {
                 if matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
                 result.tag = "BEGIN".into();
                 let mut begin = success(session, result, None);
                 if matches!(current.transaction.state, State::Idle) {
-                    begin.session.transaction.repeatable = rr;
+                    begin.session.transaction.isolation = level;
                 }
                 return begin;
             }

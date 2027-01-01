@@ -38,6 +38,14 @@ pub(crate) enum OnCommit {
     Drop,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Isolation {
+    #[default]
+    ReadCommitted,
+    ReadUncommitted,
+    RepeatableRead,
+}
+
 pub(crate) enum Statement {
     Unlogged(Span, Vec<Field>, Option<Constraint>),
     Temporary(Span, Vec<Field>, Option<Constraint>, OnCommit),
@@ -55,12 +63,13 @@ pub(crate) enum Statement {
     Timeout(u32, bool),
     Zone(Option<chrono_tz::Tz>, bool),
     ShowZone,
+    ShowIsolation,
     ResetTimeout,
     ShowTimeout,
     HeapStats,
     AppliedIndex,
     LastCommit,
-    Begin(bool),
+    Begin(Isolation),
     Commit,
     Rollback,
     Partition(Span, Span, i64, i64),

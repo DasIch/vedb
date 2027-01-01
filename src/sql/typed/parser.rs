@@ -165,6 +165,7 @@ impl Parser<'_> {
     fn function_call(&self, at: usize) -> bool {
         self.words.get(at + 1) == Some(&"(")
             && (matches!(self.words[at], "abs" | "round" | "generate_series")
+                || Source::session_name(self.words[at])
                 || self.words[at].starts_with('"'))
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr, Diagnostic> {

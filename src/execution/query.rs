@@ -89,7 +89,8 @@ impl Query {
             | Statement::Zone(..)
             | Statement::ResetTimeout
             | Statement::Timeout(..) => (Kind::Setting, None),
-            Statement::ShowZone
+            Statement::ShowIsolation
+            | Statement::ShowZone
             | Statement::ShowTimeout
             | Statement::Metadata(..)
             | Statement::View(..)
