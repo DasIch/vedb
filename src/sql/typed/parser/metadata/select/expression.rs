@@ -209,6 +209,9 @@ impl Parser<'_> {
         depth: usize,
         params: &mut Vec<Type>,
     ) -> ResultOf<Value> {
+        if self.peek() == "from" {
+            return Err(self.syntax());
+        }
         let span = self.span();
         if self.take("not") {
             return Ok(call(
@@ -354,8 +357,8 @@ impl Parser<'_> {
         if self.catalog_prefix() {
             self.at += 2;
         }
-        self.ident()?;
-        let first = self.words[self.at - 1];
+        let identifier = self.catalog_name()?;
+        let first = identifier.as_ref();
         if self.take("(") {
             let mut args = vec![];
             let mut order = vec![];
@@ -401,10 +404,9 @@ impl Parser<'_> {
             return Ok(value(first, ty, kind));
         }
         let (alias, name) = if self.take(".") {
-            self.ident()?;
-            (Some(first), self.words[self.at - 1])
+            (Some(first), self.catalog_name()?)
         } else {
-            (None, first)
+            (None, identifier)
         };
         let nearest =
             alias.and_then(|a| slots.iter().rev().find(|s| s.alias == a).map(|s| s.level));

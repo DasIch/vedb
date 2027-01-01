@@ -138,7 +138,18 @@ fn depth_check(depth: usize) -> ResultOf<()> {
     Ok(())
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn catalog_name(&mut self) -> ResultOf<std::borrow::Cow<'a, str>> {
+        let word = *self.words.get(self.at).ok_or_else(|| self.syntax())?;
+        if word.starts_with('"') {
+            let raw = &self.sql[self.span()];
+            self.require(word)?;
+            return Ok(raw[1..raw.len() - 1].replace("\"\"", "\"").into());
+        }
+        self.ident()?;
+        Ok(word.into())
+    }
+
     pub(super) fn catalog_select(&mut self, outer: &[Slot], depth: usize) -> ResultOf<Select> {
         let mut params = vec![];
         let mut query = self.bind_select(outer, depth, &mut params)?;
@@ -245,13 +256,7 @@ impl Parser<'_> {
         let projection = self.list(|p| {
             let mut v = p.catalog_expr(&slots, depth, params, 0)?;
             if p.take("as") {
-                v.field.name = p
-                    .words
-                    .get(p.at)
-                    .ok_or_else(|| p.syntax())?
-                    .trim_matches('"')
-                    .into();
-                p.at += 1;
+                v.field.name = p.catalog_name()?.into_owned();
             }
             Ok(v)
         })?;

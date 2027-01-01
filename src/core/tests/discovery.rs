@@ -1377,3 +1377,18 @@ fn catalog_parameters_and_multitoken_operators_consume_exactly_their_tokens() {
         );
     }
 }
+
+#[test]
+fn catalog_missing_operand_reports_from_at_the_clause_boundary() {
+    for (sql, position) in [
+        ("select v.x + from (select 1 as x) v", 14),
+        ("select v.x + $1 + from (select 1 as x) v", 19),
+    ] {
+        let err = sql::Query::prepare(sql, None).err().unwrap();
+        assert_eq!((err.code, err.position), ("42601", position), "{sql}");
+    }
+    let sql =
+        r#"select "from" + v."From", "a""b" from (select 1 as "from", 2 as "From", 3 as "a""b") v"#;
+    let set = step(&mut Core::default(), &mut Session::default(), sql).unwrap();
+    assert_eq!(one(set), ["3", "3"]);
+}
