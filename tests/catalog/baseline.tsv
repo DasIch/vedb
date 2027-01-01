@@ -1,5 +1,6 @@
 missing-column 42703	r pg_catalog.pg_attribute	attlen:smallint, atttypmod:integer, attndims:smallint, attbyval:boolean, attalign:"char", attstorage:"char", attcompression:"char", attnotnull:boolean, atthasdef:boolean, atthasmissing:boolean, attidentity:"char", attgenerated:"char", attisdropped:boolean, attislocal:boolean, attinhcount:smallint, attcollation:oid, attstattarget:smallint, attacl:aclitem[], attoptions:text[], attfdwoptions:text[], attmissingval:anyarray
 missing-column 42703	r pg_catalog.pg_class	reloftype:oid, relowner:oid, relam:oid, relfilenode:oid, reltablespace:oid, relpages:integer, reltuples:real, relallvisible:integer, relallfrozen:integer, reltoastrelid:oid, relhasindex:boolean, relisshared:boolean, relpersistence:"char", relnatts:smallint, relchecks:smallint, relhasrules:boolean, relhastriggers:boolean, relhassubclass:boolean, relrowsecurity:boolean, relforcerowsecurity:boolean, relispopulated:boolean, relispartition:boolean, relrewrite:oid, relfrozenxid:xid, relminmxid:xid, relacl:aclitem[], reloptions:text[], relpartbound:pg_node_tree
+missing-column 42703	r pg_catalog.pg_database	datdba:oid, datlocprovider:"char", dathasloginevt:boolean, datconnlimit:integer, datfrozenxid:xid, datminmxid:xid, dattablespace:oid, datcollate:text, datctype:text, datlocale:text, daticurules:text, datcollversion:text, datacl:aclitem[]
 missing-column 42703	r pg_catalog.pg_namespace	nspowner:oid, nspacl:aclitem[]
 missing-column 42703	r pg_catalog.pg_publication	oid:oid, pubowner:oid, pubinsert:boolean, pubupdate:boolean, pubdelete:boolean, pubtruncate:boolean, pubviaroot:boolean, pubgencols:"char"
 missing-column 42703	r pg_catalog.pg_type	typowner:oid, typlen:smallint, typbyval:boolean, typtype:"char", typcategory:"char", typispreferred:boolean, typisdefined:boolean, typsubscript:regproc, typelem:oid, typinput:regproc, typoutput:regproc, typreceive:regproc, typsend:regproc, typmodin:regproc, typmodout:regproc, typanalyze:regproc, typalign:"char", typstorage:"char", typnotnull:boolean, typbasetype:oid, typtypmod:integer, typndims:integer, typcollation:oid, typdefaultbin:pg_node_tree, typdefault:text, typacl:aclitem[]
@@ -16,13 +17,11 @@ missing-relation 42P01	r pg_catalog.pg_am	oid:oid, amname:name, amhandler:regpro
 missing-relation 42P01	r pg_catalog.pg_amop	oid:oid, amopfamily:oid, amoplefttype:oid, amoprighttype:oid, amopstrategy:smallint, amoppurpose:"char", amopopr:oid, amopmethod:oid, amopsortfamily:oid
 missing-relation 42P01	r pg_catalog.pg_amproc	oid:oid, amprocfamily:oid, amproclefttype:oid, amprocrighttype:oid, amprocnum:smallint, amproc:regproc
 missing-relation 42P01	r pg_catalog.pg_attrdef	oid:oid, adrelid:oid, adnum:smallint, adbin:pg_node_tree
-missing-relation 42P01	r pg_catalog.pg_auth_members	oid:oid, roleid:oid, member:oid, grantor:oid, admin_option:boolean, inherit_option:boolean, set_option:boolean
 missing-relation 42P01	r pg_catalog.pg_authid	oid:oid, rolname:name, rolsuper:boolean, rolinherit:boolean, rolcreaterole:boolean, rolcreatedb:boolean, rolcanlogin:boolean, rolreplication:boolean, rolbypassrls:boolean, rolconnlimit:integer, rolpassword:text, rolvaliduntil:timestamp with time zone
 missing-relation 42P01	r pg_catalog.pg_cast	oid:oid, castsource:oid, casttarget:oid, castfunc:oid, castcontext:"char", castmethod:"char"
 missing-relation 42P01	r pg_catalog.pg_collation	oid:oid, collname:name, collnamespace:oid, collowner:oid, collprovider:"char", collisdeterministic:boolean, collencoding:integer, collcollate:text, collctype:text, colllocale:text, collicurules:text, collversion:text
 missing-relation 42P01	r pg_catalog.pg_constraint	oid:oid, conname:name, connamespace:oid, contype:"char", condeferrable:boolean, condeferred:boolean, conenforced:boolean, convalidated:boolean, conrelid:oid, contypid:oid, conindid:oid, conparentid:oid, confrelid:oid, confupdtype:"char", confdeltype:"char", confmatchtype:"char", conislocal:boolean, coninhcount:smallint, connoinherit:boolean, conperiod:boolean, conkey:smallint[], confkey:smallint[], conpfeqop:oid[], conppeqop:oid[], conffeqop:oid[], confdelsetcols:smallint[], conexclop:oid[], conbin:pg_node_tree
 missing-relation 42P01	r pg_catalog.pg_conversion	oid:oid, conname:name, connamespace:oid, conowner:oid, conforencoding:integer, contoencoding:integer, conproc:regproc, condefault:boolean
-missing-relation 42P01	r pg_catalog.pg_database	oid:oid, datname:name, datdba:oid, encoding:integer, datlocprovider:"char", datistemplate:boolean, datallowconn:boolean, dathasloginevt:boolean, datconnlimit:integer, datfrozenxid:xid, datminmxid:xid, dattablespace:oid, datcollate:text, datctype:text, datlocale:text, daticurules:text, datcollversion:text, datacl:aclitem[]
 missing-relation 42P01	r pg_catalog.pg_db_role_setting	setdatabase:oid, setrole:oid, setconfig:text[]
 missing-relation 42P01	r pg_catalog.pg_default_acl	oid:oid, defaclrole:oid, defaclnamespace:oid, defaclobjtype:"char", defaclacl:aclitem[]
 missing-relation 42P01	r pg_catalog.pg_depend	classid:oid, objid:oid, objsubid:integer, refclassid:oid, refobjid:oid, refobjsubid:integer, deptype:"char"
@@ -205,7 +204,9 @@ missing-relation 42P01	v pg_catalog.pg_user_mappings	umid:oid, srvid:oid, srvnam
 missing-relation 42P01	v pg_catalog.pg_views	schemaname:name, viewname:name, viewowner:name, definition:text
 missing-relation 42P01	v pg_catalog.pg_wait_events	type:text, name:text, description:text
 pass	r pg_catalog.pg_attribute	attrelid:oid, attname:name, atttypid:oid, attnum:smallint
+pass	r pg_catalog.pg_auth_members	oid:oid, roleid:oid, member:oid, grantor:oid, admin_option:boolean, inherit_option:boolean, set_option:boolean
 pass	r pg_catalog.pg_class	oid:oid, relname:name, relnamespace:oid, reltype:oid, relkind:"char", relreplident:"char"
+pass	r pg_catalog.pg_database	oid:oid, datname:name, encoding:integer, datistemplate:boolean, datallowconn:boolean
 pass	r pg_catalog.pg_namespace	oid:oid, nspname:name
 pass	r pg_catalog.pg_publication	pubname:name, puballtables:boolean
 pass	r pg_catalog.pg_type	oid:oid, typname:name, typnamespace:oid, typdelim:"char", typrelid:oid, typarray:oid

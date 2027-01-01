@@ -513,6 +513,33 @@ to read a user table with the same name.
   including SQL literals. Backend identities and query text stay local
   to SQL and never become telemetry dimensions.
 
+## Inspect login roles
+
+Under [ADR 022](adr/022-access-control.md), authenticated SQL sessions can
+inspect the names and capabilities of the logins in the cluster registry
+at authentication. Reconnect after replacing the registry. `pg_roles.oid`
+uses the external numeric ID. Values outside the OID range fail discovery
+with 54000. No password material enters the catalog. A local listener
+without authentication reports no registry roles.
+
+`rolsuper` and `rolcreatedb` indicate the VEDB SQL administrator, who can
+bypass table checks and manage databases. Even an administrator needs a
+separate replication login. Only an explicit publication binding sets
+`rolreplication`. Streaming requires the primary, the postgres database and
+current SELECT privileges on every published table. Registry administration
+remains external, so `rolcreaterole` is false.
+
+`pg_auth_members` has the PostgreSQL 18 fields and zero rows. The registry
+does not support inherited memberships. For MEMBER, USAGE and SET,
+`pg_has_role` returns true only for the same identity. This lookup cannot
+switch roles. `pg_database` lists postgres and live databases by name and
+the same OID used for monitoring. All allow connections, use UTF8 and
+are ordinary databases. `has_database_privilege` recognizes CONNECT,
+TEMPORARY (TEMP) and CREATE. All configured logins may connect, create
+temporary tables and create schemas. Both functions accept names or OIDs
+and default the requesting role to the current user. Grant options and
+lists of privileges remain unsupported.
+
 ## Initialize the SQLAlchemy PostgreSQL dialect
 
 The [startup comparison](../tests/diff_startup.py) uses SQLAlchemy 2.0.59

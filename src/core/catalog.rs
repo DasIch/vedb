@@ -621,6 +621,12 @@ impl Heap {
             }
             Ok(16384 + 3 * root as i64)
         };
+        let finish = |mut rows: Vec<(Option<sql::Scalar>, sql::Row)>| {
+            if plan.order.is_some() {
+                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            rows.into_iter().map(|(_, row)| row).collect()
+        };
         let mut emit = |schema: &str, mut row: sql::Row| -> Result<(), Diagnostic> {
             if plan.joined {
                 row.extend([row[2].clone(), Text(schema.into())]);
@@ -649,7 +655,12 @@ impl Heap {
         };
         if matches!(
             plan.source,
-            Source::Publication | Source::Slots | Source::Roles | Source::Session
+            Source::Publication
+                | Source::Slots
+                | Source::Roles
+                | Source::Members
+                | Source::Databases
+                | Source::Session
         ) {
             match plan.source {
                 Source::Session => {
@@ -678,23 +689,53 @@ impl Heap {
                         ],
                     )?;
                 }
-                Source::Roles => {
-                    if let (Some(role), Some(name)) = (session.role, &session.login) {
-                        let oid = u32::try_from(role.0.get())
-                            .map_err(|_| fail("54000", "role OID range exhausted"))?;
+                // Registry entries have no inherited memberships.
+                Source::Members => {}
+                Source::Databases => {
+                    for (name, id) in self.namespaces.databases() {
+                        let oid = u32::try_from(id.0)
+                            .ok()
+                            .and_then(|n| n.checked_add(1))
+                            .ok_or_else(|| fail("54000", "database OID range exhausted"))?;
                         emit(
                             "",
                             vec![
                                 Integer(i64::from(oid)),
-                                Text(name.to_string()),
-                                Bool(session.admin),
+                                Text(name.into()),
                                 Bool(true),
                                 Bool(false),
-                                Bool(session.admin),
-                                Bool(true),
-                                Bool(session.publication.is_some()),
+                                Integer(6),
                             ],
                         )?;
+                    }
+                }
+                Source::Roles => {
+                    let mut role_row =
+                        |role: RoleId, name: &str, admin: bool, replication: bool| {
+                            let oid = u32::try_from(role.0.get())
+                                .map_err(|_| fail("54000", "role OID range exhausted"))?;
+                            emit(
+                                "",
+                                vec![
+                                    Integer(i64::from(oid)),
+                                    Text(name.into()),
+                                    Bool(admin),
+                                    Bool(true),
+                                    Bool(false),
+                                    Bool(admin),
+                                    Bool(true),
+                                    Bool(replication),
+                                ],
+                            )
+                        };
+                    if session.roles.is_empty() {
+                        if let (Some(role), Some(name)) = (session.role, &session.login) {
+                            role_row(role, name, session.admin, session.publication.is_some())?;
+                        }
+                    } else {
+                        for role in session.roles.iter() {
+                            role_row(role.id, &role.name, role.admin, role.replication)?;
+                        }
                     }
                 }
                 Source::Publication => {
@@ -736,7 +777,7 @@ impl Heap {
                 }
                 _ => unreachable!(),
             }
-            return Ok(rows.into_iter().map(|(_, row)| row).collect());
+            return Ok(finish(rows));
         }
         if plan.source == Source::Namespace {
             emit("public", vec![Integer(2200), Text("public".into())])?;
@@ -882,15 +923,14 @@ impl Heap {
                 | Source::Publication
                 | Source::Slots
                 | Source::Roles
+                | Source::Members
+                | Source::Databases
                 | Source::Session => {
                     unreachable!()
                 }
             }
         }
-        if plan.order.is_some() {
-            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
-        Ok(rows.into_iter().map(|(_, row)| row).collect())
+        Ok(finish(rows))
     }
 }
 

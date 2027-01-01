@@ -1,6 +1,15 @@
 use super::*;
+/// Public attributes copied from the registry at authentication.
+pub struct LoginRole {
+    pub id: RoleId,
+    pub name: String,
+    pub admin: bool,
+    pub replication: bool,
+}
+
 #[derive(Default)]
 pub struct Session {
+    pub(super) roles: Arc<[LoginRole]>,
     pub(crate) slot_active: bool,
     pub(crate) login: Option<Arc<str>>,
     pub(crate) database_name: Option<Arc<str>>,
@@ -53,6 +62,7 @@ impl Session {
     pub(super) fn with_transaction(&self, transaction: Transaction) -> Self {
         Self {
             transaction,
+            roles: self.roles.clone(),
             login: self.login.clone(),
             database_name: self.database_name.clone(),
             publication: self.publication.clone(),
@@ -68,6 +78,7 @@ impl Session {
         Self {
             transaction: Default::default(),
             last_commit: None,
+            roles: self.roles.clone(),
             login: self.login.clone(),
             database_name: self.database_name.clone(),
             publication: self.publication.clone(),
@@ -185,6 +196,10 @@ impl Session {
         self.login = Some(user.into());
         self.database_name = Some(database.into());
         self.publication = publication;
+    }
+
+    pub fn set_roles(&mut self, roles: Arc<[LoginRole]>) {
+        self.roles = roles;
     }
 
     pub fn authenticated(mut self, role: RoleId) -> Self {

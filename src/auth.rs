@@ -24,6 +24,7 @@ use tokio_rustls::{
 use vedb::RoleId;
 
 pub struct Identity {
+    pub roles: Arc<[vedb::LoginRole]>,
     pub role: RoleId,
     pub admin: bool,
     pub publication: Option<Arc<vedb::Publication>>,
@@ -240,23 +241,26 @@ impl Auth {
         }))
     }
 
-    async fn lookup(&self, user: &str) -> io::Result<Login> {
+    async fn snapshot(&self) -> io::Result<BTreeMap<String, Login>> {
         let permit = self.reads.clone().acquire_owned().await.unwrap();
-        let (path, cluster, user) = (self.registry.clone(), self.cluster, user.to_owned());
+        let (path, cluster) = (self.registry.clone(), self.cluster);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            registry(&path, cluster)?.remove(&user).ok_or_else(invalid)
+            registry(&path, cluster)
         })
         .await
         .map_err(|_| invalid())?
     }
 
     pub async fn resolve(&self, name: &str) -> Option<RoleId> {
-        self.lookup(name).await.ok().map(|login| login.id)
+        self.snapshot().await.ok()?.get(name).map(|login| login.id)
     }
 
     pub async fn authenticate(&self, conn: &mut Connection, user: &str) -> io::Result<Identity> {
-        let login = self.lookup(user).await;
+        let login = self
+            .snapshot()
+            .await
+            .and_then(|mut users| users.remove(user).ok_or_else(invalid));
         send(
             conn,
             b'R',
@@ -326,7 +330,8 @@ impl Auth {
             .map_err(|_| invalid())?;
         let login = login?;
         // A rotation during a handshake must invalidate the old challenge.
-        if self.lookup(user).await? != login {
+        let snapshot = self.snapshot().await?;
+        if snapshot.get(user) != Some(&login) {
             return Err(invalid());
         }
         send(
@@ -336,6 +341,15 @@ impl Auth {
         )
         .await?;
         Ok(Identity {
+            roles: snapshot
+                .into_iter()
+                .map(|(name, entry)| vedb::LoginRole {
+                    id: entry.id,
+                    name,
+                    admin: entry.admin,
+                    replication: entry.publication.is_some(),
+                })
+                .collect(),
             role: login.id,
             admin: login.admin,
             publication: login.publication,
@@ -521,6 +535,20 @@ pub(crate) mod tests {
                 .unwrap()
                 .replace("\n9 manager", " replication:vedb_2:pub:t=16384\n9 manager");
             fs::write(file, registry).unwrap();
+            let roles = sql(
+                &mut command(),
+                "SELECT oid,rolname,rolcreatedb,rolreplication FROM pg_roles ORDER BY oid",
+            );
+            assert_eq!(roles.stdout, b"7|app|f|f\n8|reader|f|t\n9|manager|t|f\n");
+            let check = include_str!("../tests/debezium/login.sql")
+                .lines()
+                .next()
+                .unwrap();
+            assert_eq!(
+                sql(command().args(["-U", "reader"]), check).stdout,
+                b"t|t|f|f|f|f\n"
+            );
+            assert_eq!(sql(&mut command(), check).stdout, b"t|f|f|f|f|f\n");
             for (login, query) in [
                 ("manager", "SELECT * FROM vedb_create_logical_slot()"),
                 ("reader", "SELECT * FROM vedb_slot_snapshot()"),

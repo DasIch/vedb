@@ -11,6 +11,8 @@ pub(crate) enum Source {
     Publication,
     Slots,
     Roles,
+    Members,
+    Databases,
     Types,
     Tables,
     Columns,
@@ -58,6 +60,22 @@ impl Source {
                 ("wal_status", Text),
                 ("two_phase", Bool),
                 ("invalidation_reason", Text),
+            ],
+            Self::Members => &[
+                ("oid", Oid),
+                ("roleid", Oid),
+                ("member", Oid),
+                ("grantor", Oid),
+                ("admin_option", Bool),
+                ("inherit_option", Bool),
+                ("set_option", Bool),
+            ],
+            Self::Databases => &[
+                ("oid", Oid),
+                ("datname", Name),
+                ("datallowconn", Bool),
+                ("datistemplate", Bool),
+                ("encoding", Int4),
             ],
             Self::Roles => &[
                 ("oid", Oid),
@@ -121,6 +139,8 @@ impl Source {
                 "pg_publication" => Self::Publication,
                 "pg_replication_slots" => Self::Slots,
                 "pg_roles" => Self::Roles,
+                "pg_auth_members" => Self::Members,
+                "pg_database" => Self::Databases,
                 "pg_namespace" => Self::Namespace,
                 "pg_type" => Self::Types,
                 "pg_attribute" => Self::Attribute,
@@ -474,24 +494,6 @@ impl Parser<'_> {
         }
         if self.take("where") {
             loop {
-                // The external login registry has no inherited memberships.
-                if source == Source::Roles && self.take("pg_has_role") {
-                    self.require("(")?;
-                    let name = self.catalog_literal()?;
-                    self.require(",")?;
-                    self.require("oid")?;
-                    self.require(",")?;
-                    if !self.catalog_literal()?.eq_ignore_ascii_case("member") {
-                        return Err(error("0A000", "expected role membership test"));
-                    }
-                    self.require(")")?;
-                    plan.filters
-                        .push(Filter::Values(1, vec![Scalar::Text(name)]));
-                    if self.take("and") {
-                        continue;
-                    }
-                    break;
-                }
                 let slot = resolve(self.column_name()?)?;
                 let regex = self.catalog_operator()?;
                 let ty = columns[slot].2;
