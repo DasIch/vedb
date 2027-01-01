@@ -1947,7 +1947,7 @@ fn discovery_sql_aliases_and_composite_io_contracts() {
     );
     assert_eq!(
         one(run(
-            "select typname from pg_type where typinput='int4in' and typoutput='int4out'"
+            "select typname from pg_type where typinput='int4in'::regproc and typoutput='int4out'::regproc"
         )),
         ["int4"]
     );
@@ -1993,4 +1993,37 @@ fn discovery_sql_aliases_and_composite_io_contracts() {
         )),
         ["t", "t", "t", "t", "0", "0", "0"]
     );
+}
+
+#[test]
+fn discovery_oid_alias_inputs_use_declared_and_inferred_types() {
+    let core = Core::default();
+    let user = Session::default();
+    let sql = "select $1::regtype, $2::regproc";
+    for declared in [&[][..], &[2206, 24][..]] {
+        let q = sql::Query::prepare_typed(sql, declared).unwrap().0;
+        assert_eq!(q.catalog_types(), Some(vec![2206, 24]));
+        let result = core
+            .decide(&user, q.bind_texts(&[Some("int4"), Some("\"int4in\"")]), 1)
+            .reply
+            .unwrap();
+        assert_eq!(one(result), ["integer", "int4in"]);
+    }
+    let mut core = core;
+    let mut user = user;
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            r#"select to_regtype('"integer"'),to_regtype('"int4"'),'"int4in"'::regproc"#
+        )
+        .unwrap()),
+        ["NULL", "integer", "int4in"]
+    );
+    for sql in [
+        "select typname from pg_type where typinput='int4in'",
+        "select 'int4'::regtype='int4'",
+    ] {
+        assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, "22P02");
+    }
 }

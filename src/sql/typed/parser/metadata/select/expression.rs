@@ -137,6 +137,13 @@ impl Parser<'_> {
                         })
                         .map_or(Type::Text, |a| a.field.ty)
                 };
+                // PostgreSQL resolves unknown comparison operands against
+                // the OID operators, not the alias input routines.
+                let ty = if matches!(ty, Type::Regtype | Type::Regproc) {
+                    Type::Oid
+                } else {
+                    ty
+                };
                 for arg in &mut args {
                     if let Node::Parameter(i) = arg.kind
                         && self.declared.get(i).copied().flatten().is_none()
@@ -211,6 +218,11 @@ impl Parser<'_> {
         {
             return Err(error("42846", "unsupported OID alias cast"));
         }
+        if let Node::Parameter(i) = v.kind
+            && self.declared.get(i).copied().flatten().is_none()
+        {
+            infer(&mut params[i], ty)?;
+        }
         if registered(ty) {
             let name = if v.field.name == "?column?" {
                 ty.name().into()
@@ -235,11 +247,6 @@ impl Parser<'_> {
                 return Ok(value(ty.name(), ty, Node::Literal(literal)));
             }
             return Ok(value(ty.name(), ty, Node::Cast(Box::new(v))));
-        }
-        if let Node::Parameter(i) = v.kind
-            && self.declared.get(i).copied().flatten().is_none()
-        {
-            infer(&mut params[i], ty)?;
         }
         let name = if v.field.name == "?column?"
             || matches!(&v.kind,Node::Cast(inner) if inner.field.name=="?column?")

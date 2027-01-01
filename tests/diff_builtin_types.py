@@ -45,6 +45,8 @@ def probe_type_projections(shared_targets, extended):
             "select pg_type_is_visible(23), pg_type_is_visible(9999999), pg_type_is_visible(null)",
             "select to_regtype('decimal[]'),to_regtype('varchar(42)'),to_regtype('timestamp(3) with time zone'),to_regtype('numeric(8,-2)[]')",
             "select 'int4'::regtype::int4, 'int4in'::regproc::int4, to_regtype('\"int4\"'), to_regtype('int4[][]')",
+            "select to_regtype('\"integer\"'),to_regtype('\"int4\"'),'\"int4in\"'::regproc",
+            "select typname from pg_type where typinput='int4in'::regproc and typoutput='int4out'::regproc",
             "select oid,proargtypes,prorettype from pg_proc where proname='array_agg' order by oid",
             "select oid,proargtypes from pg_proc where proname='generate_series' and prorettype in (20,23,1700) order by oid",
             "select oid from pg_type where oid in ('int4'::regtype)",
@@ -57,6 +59,8 @@ def probe_type_projections(shared_targets, extended):
         for sql, code in [("select 'abs'::regproc", b"42725"),
                           ("select 'absent'::regproc", b"42883"),
                           ("select 'array_agg'::regproc", b"42725"),
+                          ("select typname from pg_type where typinput='int4in'", b"22P02"),
+                          ("select 'int4'::regtype='int4'", b"22P02"),
                           ("select true::regtype", b"42846"),
                           ("select 'generate_series'::regproc", b"42725"),
                           ("select to_regtype('varchar(bad)')", b"42601"),
@@ -88,6 +92,14 @@ def probe_driver_queries(shared_targets, extended):
             for row in actual[4]:
                 assert row == by_oid[row[index]]
         for conn in [pg, db]:
+            result = conn.prepare(b"", b"select $1::regtype, $2::regproc")
+            assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
+            description = conn.describe_prepared(b"")
+            assert [description.param_type(i) for i in range(description.nparams)] == [2206, 24]
+            for values, formats in [([b"int4", b'"int4in"'], [0, 0]),
+                                    ([n.to_bytes(4, "big") for n in [23, 42]], [1, 1])]:
+                result = conn.exec_prepared(b"", values, formats)
+                assert observe(result)[4] == [[b"integer", b"int4in"]], result.error_message
             result = conn.prepare(b"", b"select format_type($1,$1)")
             assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42P08", result.error_message
             sql = b"select format_type($1,$2),current_schemas($3),pg_type_is_visible($4)"

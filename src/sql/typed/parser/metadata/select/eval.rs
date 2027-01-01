@@ -206,7 +206,14 @@ impl Metadata {
                 .params
                 .iter()
                 .zip(params)
-                .map(|(&ty, v)| cast(v.as_ref().map_or(Null, |s| Text(s.to_string())), ty))
+                .map(|(&ty, v)| {
+                    let value = v.as_ref().map_or(Null, |s| Text(s.to_string()));
+                    if ty == Type::Regtype {
+                        alias(value, ty, Some(&ctx))
+                    } else {
+                        cast(value, ty)
+                    }
+                })
                 .collect::<ResultOf<Row>>()?;
             return select.rows(&ctx, &[]);
         }
@@ -791,41 +798,43 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
     }
     let raw = oid(&value).text();
     let mut text = raw.trim().to_ascii_lowercase();
-    let text = if ty == Type::Regtype {
-        // PostgreSQL array dimensions share one OID, irrespective of rank.
-        if text.ends_with("[]") {
-            text = format!("{}[]", text.trim_end_matches("[]").trim_end());
-        }
-        if raw.contains('"') {
-            let mut quoted = false;
-            for c in raw.chars() {
-                if c == '"' {
-                    quoted = !quoted;
-                } else if quoted && c.is_ascii_uppercase() {
-                    return Err(error("42704", "unknown type"));
-                }
-            }
-            if quoted {
-                return Err(error("42601", "unterminated quoted name"));
-            }
-            let mut parts = vec![];
-            for part in text.split('.') {
-                let base = part.strip_suffix("[]").unwrap_or(part);
-                if let Some(name) = base.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                    && identifier(name)
-                    && name != "char"
-                {
-                    parts.push(format!("{name}{}", &part[base.len()..]));
+    if ty == Type::Regtype && text.ends_with("[]") {
+        text = format!("{}[]", text.trim_end_matches("[]").trim_end());
+    }
+    let quoted_name = text.rsplit('.').next().is_some_and(|s| s.starts_with('"'));
+    if raw.contains('"') {
+        let mut quoted = false;
+        for c in raw.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if quoted && c.is_ascii_uppercase() {
+                return Err(if ty == Type::Regtype {
+                    error("42704", "unknown type")
                 } else {
-                    parts.push(part.to_string());
-                }
+                    error("42883", "unknown function")
+                });
             }
-            text = parts.join(".");
         }
-        Metadata::type_spelling(&text)?
-    } else {
-        text
-    };
+        if quoted {
+            return Err(error("42601", "unterminated quoted name"));
+        }
+        let mut parts = vec![];
+        for part in text.split('.') {
+            let base = part.strip_suffix("[]").unwrap_or(part);
+            if let Some(name) = base.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                && identifier(name)
+                && name != "char"
+            {
+                parts.push(format!("{name}{}", &part[base.len()..]));
+            } else {
+                parts.push(part.to_string());
+            }
+        }
+        text = parts.join(".");
+    }
+    if ty == Type::Regtype {
+        text = Metadata::type_spelling(&text)?;
+    }
     let number = if text == "-" {
         Some(0)
     } else {
@@ -866,7 +875,13 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
             return Ok(row_name(r));
         }
     } else {
-        if let Some(r) = Metadata::builtin_type(&text) {
+        // Quoted names use pg_type.typname, never SQL aliases like integer.
+        let builtin = if quoted_name && !text.contains('.') {
+            Metadata::builtin_type(&format!("pg_catalog.{text}"))
+        } else {
+            Metadata::builtin_type(&text)
+        };
+        if let Some(r) = builtin {
             if let Some(ctx) = ctx
                 && shadowed(ctx, &r[1])?
             {
