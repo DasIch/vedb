@@ -382,3 +382,11 @@ fn only_locking_table_scans_retain_a_home_snapshot() {
     assert!(!Query::from("select * from t").retains_snapshot());
     assert!(Query::from("select * from t for key share").retains_snapshot());
 }
+
+#[test]
+fn parameter_types_alone_do_not_require_a_portal_snapshot() {
+    let (scalar, _, _) = Query::prepare("select $1", Some(23)).unwrap();
+    let (catalog, _, _) = Query::prepare("select v.x from (select $1 as x) v", Some(23)).unwrap();
+    assert!(!scalar.retains_snapshot());
+    assert!(catalog.retains_snapshot());
+}
