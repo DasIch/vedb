@@ -24,7 +24,11 @@ fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
         match key {
             b"user\0" if user.is_some() => return Err(invalid()),
             b"user\0" => user = Some(value),
-            b"replication\0" => replication |= !matches!(value, b"0" | b"false" | b"off"),
+            b"replication\0" => match value {
+                b"database" => replication = true,
+                b"0" | b"false" | b"off" => (),
+                _ => return Err(invalid()),
+            },
             b"database\0" => database = Some(value),
             _ => {}
         }
@@ -84,7 +88,7 @@ pub(super) async fn negotiate(
                     send(&mut conn, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]).await?;
                 }
                 let startup = startup_parameters(bytes)?;
-                if startup.replication {
+                if startup.replication && (auth.is_none() || startup.database != "postgres") {
                     reject(
                         &mut conn,
                         b"SFATAL\0C28000\0Mreplication unavailable on SQL listeners\0\0",
@@ -93,10 +97,19 @@ pub(super) async fn negotiate(
                     return Ok(None);
                 }
                 let role = if let Some(auth) = auth {
-                    let Ok(role) = auth.authenticate(&mut conn, startup.user).await else {
+                    let Ok(mut role) = auth.authenticate(&mut conn, startup.user).await else {
                         reject(&mut conn, b"SFATAL\0C28P01\0Mauthentication failed\0\0").await?;
                         return Ok(None);
                     };
+                    if startup.replication && role.publication.is_none() {
+                        reject(
+                            &mut conn,
+                            b"SFATAL\0C28000\0Mreplication identity required\0\0",
+                        )
+                        .await?;
+                        return Ok(None);
+                    }
+                    role.streaming = startup.replication;
                     Some(role)
                 } else {
                     None

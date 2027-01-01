@@ -27,7 +27,7 @@ pub(super) async fn session(
         return reject(&mut conn, b"SFATAL\0C53300\0Mtoo many connections\0\0").await;
     };
     let admitted = match &*db {
-        Server::Cluster(cluster) => cluster.connect(replica, database).await,
+        Server::Cluster(cluster) => cluster.connect(replica, database.clone()).await,
         Server::Local(local) => Some(local.lock().await.connect(&database)),
     };
     let Some(resolved) = admitted else {
@@ -42,7 +42,31 @@ pub(super) async fn session(
     let Some(mut state) = resolved else {
         return reject(&mut conn, b"SFATAL\0C3D000\0Mdatabase does not exist\0\0").await;
     };
+    let publication = role
+        .as_ref()
+        .and_then(|r| r.publication.clone())
+        .filter(|_| database == "postgres");
+    state.set_login(&user, &database, publication.clone());
     if let Some(identity) = role {
+        if identity.streaming {
+            let Some(publication) = publication.filter(|_| !replica) else {
+                return reject(
+                    &mut conn,
+                    b"SFATAL\0C28000\0Mlogical replication requires primary\0\0",
+                )
+                .await;
+            };
+            let system = auth.as_ref().unwrap().system_id();
+            return replication::serve(
+                conn,
+                &db,
+                state.authenticated(identity.role),
+                &pool,
+                publication,
+                system,
+            )
+            .await;
+        }
         state = if identity.admin {
             state.administrator(identity.role)
         } else {
@@ -125,6 +149,9 @@ async fn messages(
         if extended.skipping && tag != b'S' {
             continue;
         }
+        if let Some(p) = state.publication() {
+            state.set_slot_active(replication::active(p.slot));
+        }
         let result = match tag {
             b'Q' => {
                 let sql = std::ffi::CStr::from_bytes_with_nul(&body)
@@ -134,9 +161,16 @@ async fn messages(
                         io::Error::new(ErrorKind::InvalidData, "invalid query string")
                     })?;
                 ready = true;
-                extended
-                    .simple_query(&mut conn, sql, db, state, &backend, &pool)
-                    .await
+                if state.role().is_some()
+                    && let Some(request) = replication::control(sql, state)
+                {
+                    extended.simple();
+                    replication::execute_control(&mut conn, db, state, request).await
+                } else {
+                    extended
+                        .simple_query(&mut conn, sql, db, state, &backend, &pool)
+                        .await
+                }
             }
             b'S' if body.is_empty() => {
                 ready = true;

@@ -1,6 +1,10 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(crate) slot_active: bool,
+    pub(crate) login: Option<Arc<str>>,
+    pub(crate) database_name: Option<Arc<str>>,
+    pub(crate) publication: Option<Arc<Publication>>,
     pub(super) transaction: Transaction,
     pub(super) temp: Box<temp::Storage>,
     pub(super) search_path: Option<Arc<str>>,
@@ -49,6 +53,9 @@ impl Session {
     pub(super) fn with_transaction(&self, transaction: Transaction) -> Self {
         Self {
             transaction,
+            login: self.login.clone(),
+            database_name: self.database_name.clone(),
+            publication: self.publication.clone(),
             lease: self.lease.clone(),
             search_path: self.search_path.clone(),
             values: self.values.clone(),
@@ -61,6 +68,9 @@ impl Session {
         Self {
             transaction: Default::default(),
             last_commit: None,
+            login: self.login.clone(),
+            database_name: self.database_name.clone(),
+            publication: self.publication.clone(),
             lease: self.lease.clone(),
             search_path: self.search_path.clone(),
             values: self.values.clone(),
@@ -124,6 +134,20 @@ impl Session {
 
     pub fn lock_scope(&self) -> (DatabaseId, Option<(u64, u64)>) {
         (self.database, self.admission)
+    }
+
+    pub fn publication(&self) -> Option<&Publication> {
+        self.publication.as_deref()
+    }
+
+    pub fn set_slot_active(&mut self, active: bool) {
+        self.slot_active = active;
+    }
+
+    pub fn set_login(&mut self, user: &str, database: &str, publication: Option<Arc<Publication>>) {
+        self.login = Some(user.into());
+        self.database_name = Some(database.into());
+        self.publication = publication;
     }
 
     pub fn authenticated(mut self, role: RoleId) -> Self {

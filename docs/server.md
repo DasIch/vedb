@@ -14,7 +14,7 @@ Set environment variables before starting each server.
 By default anyone on the local host can connect without authentication.
 To accept remote connections, configure all three settings below on every
 voter before opening access. Both SQL ports then require TLS and SCRAM.
-SQL ports reject replication requests. Verify table ownership and grants before enabling authentication on existing data.
+Only the primary listener accepts [logical replication](#stream-a-publication) for explicitly provisioned logins. Verify table ownership and grants before enabling authentication on existing data.
 
 | Setting | Contents |
 | --- | --- |
@@ -53,6 +53,62 @@ VEDB-SQL-1 42
 Back up the registry separately. Raft and archive backups do not include
 it. Provision it before starting replacement voters. After a restore,
 update the header for the new cluster.
+
+### Stream a publication
+
+The [PostgreSQL 18 comparison](debezium.md) exercises the wire protocol
+with libpq. Debezium 3.3.2.Final still stops at the role membership
+query using `array_position` before JDBC discovery completes.
+
+[Activate capture](upgrades.md#logical-slots) on all voters and enable
+TLS and SCRAM. Use the same registry on each voter. Reserve a dedicated
+login and permanent, logged tables in the public schema of `postgres`.
+The example uses `int4` columns and FULL replica identity. Exclude
+partitioned tables, numeric columns and table rewrites. The tested schema
+change adds a column with a constant default.
+
+1. As an administrator, grant the login SELECT on each table. Read its
+   OID with `SELECT oid FROM pg_class WHERE relname='cdc_a'`, checking
+   that the name is unambiguous. Drain writers before the first slot.
+   On the primary, use the simple query protocol to run
+   `SELECT * FROM vedb_create_logical_slot()`. Save the returned
+   `slot_name` and `lsn`. Resume writers.
+2. Append a fourth field to the dedicated login's registry line, for
+   example `replication:vedb_123:vedb_pub:cdc_a=16384,cdc_b=16387`.
+   Substitute the returned slot name and actual OIDs. Use lowercase
+   identifiers, up to 64 distinct tables, and one login per slot.
+   Replace the registry atomically. Changes take effect at login.
+   Keep the publication fixed for the lifetime of the slot. Create a
+   fresh slot and snapshot to change its membership. Each poll checks
+   table identities and current SELECT privileges.
+3. On a normal SQL connection as that login, issue the simple query
+   `SELECT * FROM vedb_slot_snapshot()`. This returns the handoff LSN
+   and opens a repeatable read transaction. Copy the tables, commit,
+   and save the copy and position together. Retry incomplete snapshots
+   from the beginning.
+4. Connect to the primary with `replication=database` and the same login.
+   Send `IDENTIFY_SYSTEM` to check the cluster and applied position.
+   Use the returned snapshot position in a simple query like the one below.
+
+```sql
+START_REPLICATION SLOT "vedb_123" LOGICAL 0/7B ("proto_version" '1', "publication_names" 'vedb_pub', "messages" 'true')
+```
+
+The supported syntax uses the quoted names and option order shown above.
+Only pgoutput version 1 with text tuples is available. The final messages
+option is optional. VEDB emits no logical messages. Each transaction uses
+its committed index as the inclusive LSN. The wire transaction ID derives
+from this index and wraps. Timestamps record delivery time. Deduplicate
+by history and transaction LSN. Persist a complete transaction and its
+position before reporting that position as flushed in a standby status
+update. A reconnect from `0/0` resumes after durable feedback. Each
+stream reserves 3 MiB of foreground memory.
+
+After promotion, reconnect to the new primary with the same slot and
+saved position. On expiry, stop the consumer and use an administrator
+connection to issue `SELECT vedb_drop_logical_slot('vedb_123')` with
+the actual slot name. Create another slot and repeat the snapshot.
+Never reuse the old offsets on a restored history.
 
 ### Table privileges
 
