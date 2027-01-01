@@ -2,7 +2,7 @@
 
 **Connector compatibility remains open.** The unmodified PostgreSQL
 connector in Debezium 3.3.2.Final runs against PostgreSQL 18.7. On VEDB
-its replication-role check fails before the initial snapshot. The
+the replication-role check succeeds and type discovery fails before the initial snapshot. The
 [libpq comparison](../tests/debezium/frames.py) exercises the replication
 protocol separately. Follow [Stream a publication](server.md#stream-a-publication)
 for the supported VEDB commands.
@@ -24,6 +24,7 @@ when the process exits.
 ```sh
 ./scripts/doctor --bootstrap --check visibility
 export PATH="$PWD/.venv/bin:$PATH"
+python3 tests/debezium/roles.py
 python3 tests/debezium/frames.py
 python3 tests/debezium/compare.py --only pg
 python3 tests/debezium/compare.py --only vedb
@@ -57,15 +58,29 @@ offsets and stopped after receiving the first of 96 inserts carrying
 vacuum, replayed all 96 rows and consumed 32 updates. Idle timeout and a checkpoint invalidated the slot. The next
 connection reported the invalidation and delivered no records.
 
-On VEDB the connector reaches
-`PostgresConnector.checkLoginReplicationRoles` and encounters
-`unsupported catalog source` on its membership query. It uses
-`array_position(ARRAY(SELECT ...))` with a correlated role membership
-lookup. Subsequent queries in the PostgreSQL trace also depend on
-derived tables, enum aggregation, type casts and JDBC metadata functions
-outside the supported SQL subset. The login can inspect its own role,
-publication and slot. The publication login sees FULL identity on
-configured relation OIDs.
+## Login checks
+
+The PostgreSQL 18.7 statement log captured the [role check](../tests/debezium/login.sql)
+from `PostgresConnector.checkLoginReplicationRoles` without any bind parameters.
+On both servers the stock connector passed this check. The next statement,
+[the type lookup](../tests/debezium/next.sql) in
+`TypeRegistry$SqlTypeMapper.getSqlTypes`, fails on VEDB with
+`unsupported catalog source`. Snapshot and streaming through the connector
+remain open under #96.
+
+The [role comparison](../tests/debezium/roles.py) uses PostgreSQL 18
+`pg_config` and libpq. It checks simple and prepared results, including
+Describe metadata. The login has an empty name array, no inherited AWS
+roles, and a stable server-local OID. Its replication flag follows registry
+changes on reconnect. Both servers reject a SQL-only replication connection
+with 42501. Revoking SELECT leaves the flag true and denies table reads
+with 42501 before and after VEDB promotion. PostgreSQL still permits
+`IDENTIFY_SYSTEM`. VEDB checks the entire publication on each command and
+rejects this one with 55000. See [login roles](postgresql-18.md#inspect-login-roles)
+for how VEDB maps registry capabilities.
+
+The replication login can inspect its publication and slot. It sees FULL
+identity on configured relation OIDs.
 
 ## Publication and slot discovery
 

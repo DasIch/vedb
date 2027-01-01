@@ -48,7 +48,7 @@ mod snapshot;
 use bind::Bound;
 pub(crate) use scan::Rows;
 use scan::Scan;
-pub use session::Session;
+pub use session::{LoginRole, Session};
 use session::{State, Transaction};
 use snapshot::{RewriteVisibility, Snapshot};
 

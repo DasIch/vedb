@@ -39,6 +39,11 @@ impl Change {
 }
 
 impl Namespaces {
+    pub(super) fn databases(&self) -> impl Iterator<Item = (&str, DatabaseId)> {
+        std::iter::once(("postgres", DatabaseId::default()))
+            .chain(self.live.iter().map(|(name, (id, _))| (name.as_str(), *id)))
+    }
+
     pub(super) fn expired(&self, id: DatabaseId) -> bool {
         self.retired.contains(&id)
     }

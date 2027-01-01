@@ -67,6 +67,7 @@ pub(super) async fn session(
             )
             .await;
         }
+        state.set_roles(identity.roles);
         state = if identity.admin {
             state.administrator(identity.role)
         } else {
