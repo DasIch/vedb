@@ -4,6 +4,10 @@ use super::*;
 use crate::{Shared, cancel, query, stream_steps};
 use vedb::sql::simple::{Command, batch};
 
+fn offload_preflight(sql: &str) -> bool {
+    sql.len() >= 16 * 1024 && sql.contains(';')
+}
+
 impl Extended {
     pub async fn simple_query(
         &mut self,
@@ -19,7 +23,7 @@ impl Extended {
         let result = async {
             // The frame credit covers an owned dispatch copy. Await the worker
             // before releasing it, including when a cancellation arrives.
-            let parsed = if sql.len() >= 16 * 1024 && sql.contains(';') {
+            let parsed = if offload_preflight(sql) {
                 let owned = sql.to_owned();
                 tokio::task::spawn_blocking(move || batch(&owned))
                     .await
@@ -137,4 +141,16 @@ impl<I: Iterator<Item = protocol::Step>> Iterator for Pending<I> {
             step => Some(step),
         }
     }
+}
+
+#[test]
+fn preflight_offloads_only_large_queries_with_delimiters() {
+    let mut sql = ";".to_owned();
+    sql.push_str(&" ".repeat(16_382));
+    assert!(!offload_preflight(&sql));
+    sql.push(' ');
+    assert!(offload_preflight(&sql));
+    sql.push(' ');
+    assert!(offload_preflight(&sql));
+    assert!(!offload_preflight(&sql[1..]));
 }

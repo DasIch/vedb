@@ -24,6 +24,7 @@ FOCUS = {
     "src/core/catalog.rs": ("catalog", "collation", "savepoint"),
     "src/core/collation.rs": ("collation",),
     "src/protocol.rs": ("protocol::tests",),
+    "src/extended/simple.rs": ("extended::simple::",),
     "src/extended.rs": ("extended::tests",),
     "src/sql.rs": ("savepoint_names", "key_share", "collation", "syntax"),
     "src/execution/continuation.rs": ("temporary_copy", "unlogged_copy", "batched_update"),
