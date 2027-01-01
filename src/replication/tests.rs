@@ -181,7 +181,9 @@ async fn ready(client: &mut DuplexStream) {
     }
 }
 
+#[derive(Default)]
 struct Window {
+    second_poll: Arc<tokio::sync::Notify>,
     last_poll: Option<Instant>,
     acknowledgments: Vec<u64>,
 }
@@ -193,6 +195,7 @@ impl SlotSource for &mut Window {
             SlotRequest::Stream(_, after) => {
                 if let Some(last) = self.last_poll {
                     assert!(last.elapsed() >= Duration::from_millis(95), "busy poll");
+                    self.second_poll.notify_one();
                 }
                 if after == 10 {
                     self.last_poll = Some(Instant::now());
@@ -229,10 +232,7 @@ async fn exchange(commands: &[&str], expected: &[u8], memory: usize) {
         name: "pub".into(),
         tables: Default::default(),
     });
-    let mut window = Window {
-        last_poll: None,
-        acknowledgments: vec![],
-    };
+    let mut window = Window::default();
     let server = run(
         BufWriter::new(Box::new(socket)),
         &pool,
@@ -301,13 +301,11 @@ async fn pgoutput_suppresses_duplicate_feedback_and_backs_off_when_idle() {
         name: "pub".into(),
         tables: Default::default(),
     });
-    let mut window = Window {
-        last_poll: None,
-        acknowledgments: vec![],
-    };
+    let mut window = Window::default();
+    let second_poll = window.second_poll.clone();
     let mut source = &mut window;
     let probe = async {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        second_poll.notified().await;
         for at in [5u64, 8, 8, 6] {
             let mut status = [0; 34];
             status[0] = b'r';
@@ -387,10 +385,7 @@ async fn pgoutput_rejects_malformed_command_envelopes() {
             name: "pub".into(),
             tables: Default::default(),
         });
-        let mut window = Window {
-            last_poll: None,
-            acknowledgments: vec![],
-        };
+        let mut window = Window::default();
         send(&mut client, tag, body).await.unwrap();
         let server = run(
             BufWriter::new(Box::new(socket)),
