@@ -36,14 +36,14 @@ def snapshot():
     return dict(head=head, snapshot=digest.hexdigest())
 
 
-def baseline_key(request):
+def baseline_key(request, limits):
     # Only the unmodified test inputs affect this screen. The diff base and
     # mutation selection are specific to the subsequent campaigns.
     # Only the digest reaches disk. Different selections share the same screen.
     settings = {k: v for k, v in os.environ.items()
                 if (k.startswith(("CARGO", "HEGEL", "VEDB", "RUST", "PROTOC")) or k == "PATH")
                 and k not in ("VEDB_COVERAGE_BASE", "VEDB_MUTATION_BASE")}
-    identity = [request["head"], request["snapshot"], settings,
+    identity = [request["head"], request["snapshot"], settings, vars(limits),
                 subprocess.check_output(["rustc", "-vV"], text=True),
                 subprocess.check_output(["cargo", "-V"], text=True)]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -67,7 +67,7 @@ def preliminary(request):
     deadline = time.monotonic() + limits.timeout
     directory = JOBS / "baselines"
     directory.mkdir(exist_ok=True)
-    key = baseline_key(request)
+    key = baseline_key(request, limits)
     status = directory / (key + ".json")
     with (directory / (key + ".lock")).open("a") as lock:
         while True:

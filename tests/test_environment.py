@@ -246,6 +246,19 @@ exit 0
         assert json.loads(run(verify, "wait", job, code=124))["state"] == "finished"
     assert calls.read_text().splitlines() == ["mutation-baseline"]
 
+    calls.write_text("")
+    jobs = [run(verify, "start", "--slot", slot, "mutations", *options)
+            for slot, options in [("default", []), ("short", ["--timeout", "30"]),
+                                  ("small", ["--memory-mib", "512"])]]
+    for _ in range(300):
+        if calls.read_text().splitlines().count("mutation-baseline") == 3:
+            break
+        time.sleep(0.01)
+    gate.write_text("0")
+    for job in jobs:
+        run(verify, "wait", job)
+    assert calls.read_text().splitlines().count("mutation-baseline") == 3
+
     for status in (17, 0):
         jobs = start_pair()
         gate.write_text(str(status))

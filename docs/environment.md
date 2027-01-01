@@ -67,7 +67,7 @@ filters. The preliminary test and lock wait share one `--timeout` budget.
 The test uses the campaign's Linux memory limit.
 
 Concurrent mutation campaigns on the same checkout share a preliminary
-Rust test run when source, toolchain, seed and build settings match.
+Rust test run when source, toolchain, seed, build settings and resource limits match.
 The initiating job owns `baseline.log`. Waiters report its path and share
 a failure. A later retry can run a fresh baseline. A source change while
 queued marks the job `superseded`. Each launched campaign still calibrates
