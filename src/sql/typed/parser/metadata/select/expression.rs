@@ -90,6 +90,13 @@ impl Parser<'_> {
                     args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
                 }
             }
+            if op == "any" {
+                let target = element(args[1].field.ty)?;
+                let numeric = |ty: Type| ty.integer() || ty == Type::Oid;
+                if numeric(args[0].field.ty) != numeric(target) {
+                    return Err(error("42883", "incompatible array comparison"));
+                }
+            }
             if matches!(op, "=" | "!=" | "<" | ">" | "in" | "and" | "or") {
                 let ty = if matches!(op, "and" | "or") {
                     Type::Bool
