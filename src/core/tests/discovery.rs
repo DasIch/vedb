@@ -923,3 +923,14 @@ fn catalog_declared_operands_and_group_ownership() {
         );
     }
 }
+
+#[test]
+fn catalog_array_text_distinguishes_null_from_quoted_values() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let sql = "select array['','null',null,'a,b','space here','plain']";
+    assert_eq!(
+        one(step(&mut core, &mut user, sql).unwrap()),
+        [r#"{"","null",NULL,"a,b","space here",plain}"#]
+    );
+}

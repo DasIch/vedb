@@ -685,3 +685,67 @@ fn catalog_binary_input_checks_shape_and_element_width() {
     assert_eq!(binary_catalog_value(&[0, 1], 21).unwrap(), "1");
     assert!(binary_catalog_value(&[0, 1], 23).is_err());
 }
+
+#[test]
+fn catalog_binary_scalars_enforce_postgres_widths() {
+    for (ty, bytes, expected) in [
+        (16, vec![0], "false"),
+        (16, vec![1], "true"),
+        (16, vec![255], "true"),
+        (21, i16::MIN.to_be_bytes().to_vec(), "-32768"),
+        (23, (-42i32).to_be_bytes().to_vec(), "-42"),
+        (20, i64::MAX.to_be_bytes().to_vec(), "9223372036854775807"),
+        (26, u32::MAX.to_be_bytes().to_vec(), "4294967295"),
+    ] {
+        assert_eq!(binary_catalog_value(&bytes, ty).unwrap(), expected);
+        for n in 0..bytes.len() {
+            assert_eq!(
+                binary_catalog_value(&bytes[..n], ty).unwrap_err().code,
+                "22P03"
+            );
+        }
+        let mut long = bytes;
+        long.push(0);
+        assert_eq!(binary_catalog_value(&long, ty).unwrap_err().code, "22P03");
+    }
+}
+
+#[test]
+fn catalog_binary_arrays_preserve_nulls_quoting_and_bounds() {
+    use vedb::sql::{Scalar, Type};
+    let encode = |words: &[i32]| {
+        words
+            .iter()
+            .flat_map(|n| n.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    let data = encode(&[1, 1, 23, 3, 1, 4, -42, -1, 4, 0]);
+    assert_eq!(binary_catalog_value(&data, 1007).unwrap(), "{-42,NULL,0}");
+    assert_eq!(
+        Scalar::Text("{-42,NULL,0}".into()).binary(Type::Int4Array),
+        data
+    );
+    assert_eq!(
+        Scalar::Text("{}".into()).binary(Type::Int4Array),
+        encode(&[0, 0, 23])
+    );
+    assert_eq!(
+        Scalar::Text("2 1".into()).binary(Type::OidVector),
+        encode(&[1, 0, 26, 2, 0, 4, 2, 4, 1])
+    );
+    for (slot, value) in [(0, 2), (1, 2), (2, 26), (3, -1), (3, 257), (4, 0)] {
+        let mut invalid = data.clone();
+        invalid[4 * slot..4 * slot + 4].copy_from_slice(&i32::to_be_bytes(value));
+        assert_eq!(
+            binary_catalog_value(&invalid, 1007).unwrap_err().code,
+            "22P03"
+        );
+    }
+    let mut text = encode(&[1, 1, 25, 4, 1, 0, -1, 4]);
+    text.extend(b"NULL");
+    text.extend(3i32.to_be_bytes());
+    text.extend(b"a,b");
+    let values = binary_catalog_value(&text, 1009).unwrap();
+    assert_eq!(values, r#"{"",NULL,"NULL","a,b"}"#);
+    assert_eq!(Scalar::Text(values).binary(Type::TextArray), text);
+}
