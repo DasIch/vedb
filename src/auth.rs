@@ -465,6 +465,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_reads_the_current_registry_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fixture(dir.path());
+        assert!(auth.resolve("app").await == RoleId::new(7));
+        assert!(auth.resolve("manager").await == RoleId::new(9));
+        assert!(auth.resolve("Reader").await.is_none());
+        let path = dir.path().join("roles");
+        let updated = fs::read_to_string(&path)
+            .unwrap()
+            .replace("8 reader ", "8 analyst ");
+        fs::write(&path, updated).unwrap();
+        assert!(auth.resolve("reader").await.is_none());
+        assert!(auth.resolve("analyst").await == RoleId::new(8));
+        fixtures::registry(dir.path(), "valid", 42);
+        assert!(auth.resolve("app").await.is_none());
+        fs::remove_file(path).unwrap();
+        assert!(auth.resolve("manager").await.is_none());
+    }
+
+    #[tokio::test]
     async fn standalone_handshake() {
         use crate::{Server, listener::listen};
         use fixtures::{client, sql};
