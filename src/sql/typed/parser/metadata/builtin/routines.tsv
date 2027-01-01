@@ -41,6 +41,8 @@
 152	int2mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2mul	f
 153	int2div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2div	f
 154	int4div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4div	f
+155	int2mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2mod	f
+156	int4mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4mod	f
 157	textne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	textne	f
 158	int24eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24eq	f
 159	int42eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42eq	f
@@ -151,6 +153,7 @@
 942	int28mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28mi	f
 943	int28mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28mul	f
 944	char	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	25	18	pg_catalog."char"	t
+945	int8mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 20	20	int8mod	f
 946	text	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	18	25	pg_catalog.text	t
 948	int28div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28div	f
 1046	varcharin	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2275 26 23	1043	varcharin	f
@@ -159,6 +162,7 @@
 1067	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	23 23	23	pg_catalog.generate_series	t
 1068	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	20 20 20	20	pg_catalog.generate_series	t
 1069	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	20 20	20	pg_catalog.generate_series	t
+1079	regclass	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	25	2205	regclass	f
 1081	format_type	11	10	12	1	0	0	f	f	f	f	f	s	s	2	0	26 23	25	format_type	f
 1150	timestamptz_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	1184	timestamptz_in	f
 1151	timestamptz_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1184	2275	timestamptz_out	f
@@ -194,6 +198,8 @@
 1401	varchar	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	19	1043	pg_catalog."varchar"	t
 1402	current_schema	11	10	12	1	0	0	f	f	f	t	f	s	u	0	0		19	"current_schema"	f
 1403	current_schemas	11	10	12	1	0	0	f	f	f	t	f	s	u	1	0	16	1003	current_schemas	f
+1574	nextval	11	10	12	1	0	0	f	f	f	t	f	v	u	1	0	2205	20	nextval	f
+1575	currval	11	10	12	1	0	0	f	f	f	t	f	v	u	1	0	2205	20	currval	f
 1638	oidgt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidgt	f
 1639	oidge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidge	f
 1691	boolle	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	boolle	f
@@ -214,6 +220,7 @@
 1725	numeric_sub	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_sub	f
 1726	numeric_mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_mul	f
 1727	numeric_div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_div	f
+1729	numeric_mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_mod	f
 1740	numeric	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	1700	pg_catalog."numeric"	t
 1744	int4	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	23	pg_catalog.int4	t
 1771	numeric_uminus	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	1700	numeric_uminus	f
@@ -276,6 +283,8 @@
 2145	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	25	25	pg_catalog.min	t
 2146	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	1700	1700	pg_catalog.min	t
 2147	count	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2276	20	pg_catalog.count	t
+2218	regclassin	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	2205	regclassin	f
+2219	regclassout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2205	2275	regclassout	f
 2220	regtypein	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	2206	regtypein	f
 2221	regtypeout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2206	2275	regtypeout	f
 2290	record_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	2249	record_in	f
@@ -326,6 +335,8 @@
 2441	xidsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	28	17	xidsend	f
 2444	regprocrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	24	regprocrecv	f
 2445	regprocsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	24	17	regprocsend	f
+2452	regclassrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	2205	regclassrecv	f
+2453	regclasssend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2205	17	regclasssend	f
 2454	regtyperecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	2206	regtyperecv	f
 2455	regtypesend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2206	17	regtypesend	f
 2460	numeric_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2281 26 23	1700	numeric_recv	f
@@ -355,6 +366,7 @@
 2532	timestamptz_ne_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_ne_timestamp	f
 2557	bool	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	16	pg_catalog.bool	t
 2558	int4	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	16	23	pg_catalog.int4	t
+2706	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 26 25	16	pg_catalog.pg_has_role	t
 2777	anynonarray_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2776	anynonarray_in	f
 2778	anynonarray_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2776	2275	anynonarray_out	f
 2803	count	11	10	12	1	0	0	a	f	f	f	f	i	s	0	0		20	pg_catalog.count	t

@@ -831,7 +831,10 @@ fn alias_name(raw: &str, ty: Type) -> ResultOf<(String, bool)> {
         previous_word = word;
         if quoted {
             let name = &token[1..token.len() - 1];
-            if !identifier(name) {
+            // PostgreSQL array typnames prefix their element with an underscore.
+            if !(identifier(name)
+                || (ty == Type::Regtype && name.strip_prefix('_').is_some_and(identifier)))
+            {
                 return Err(if ty == Type::Regtype {
                     error("42704", "unknown type")
                 } else {

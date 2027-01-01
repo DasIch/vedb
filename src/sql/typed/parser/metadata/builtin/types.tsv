@@ -39,7 +39,9 @@
 1231	_numeric	0	,	0	11	10	-1	f	b	A	f	t	1700	750:array_in	751:array_out	2400:array_recv	2401:array_send	2917:numerictypmodin	2918:numerictypmodout	i	x	f	0	-1	0	0	\N	numeric[]
 1263	_cstring	0	,	0	11	10	-1	f	b	A	f	t	2275	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	cstring[]
 1700	numeric	1231	,	0	11	10	-1	f	b	N	f	t	0	1701:numeric_in	1702:numeric_out	2460:numeric_recv	2461:numeric_send	2917:numerictypmodin	2918:numerictypmodout	i	m	f	0	-1	0	0	\N	numeric
+2205	regclass	2210	,	0	11	10	4	t	b	N	f	t	0	2218:regclassin	2219:regclassout	2452:regclassrecv	2453:regclasssend	0:-	0:-	i	p	f	0	-1	0	0	\N	regclass
 2206	regtype	2211	,	0	11	10	4	t	b	N	f	t	0	2220:regtypein	2221:regtypeout	2454:regtyperecv	2455:regtypesend	0:-	0:-	i	p	f	0	-1	0	0	\N	regtype
+2210	_regclass	0	,	0	11	10	-1	f	b	A	f	t	2205	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	regclass[]
 2211	_regtype	0	,	0	11	10	-1	f	b	A	f	t	2206	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	regtype[]
 2249	record	2287	,	0	11	10	-1	f	p	P	f	t	0	2290:record_in	2291:record_out	2402:record_recv	2403:record_send	0:-	0:-	d	x	f	0	-1	0	0	\N	record
 2275	cstring	1263	,	0	11	10	-2	f	p	P	f	t	0	2292:cstring_in	2293:cstring_out	2500:cstring_recv	2501:cstring_send	0:-	0:-	c	p	f	0	-1	0	0	\N	cstring

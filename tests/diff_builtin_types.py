@@ -35,6 +35,10 @@ def probe_type_projections(shared_targets, extended):
             "select enumlabel,enumsortorder from pg_enum",
             "select rngtypid,rngsubtype,rngcanonical,rngsubdiff from pg_range where rngtypid=23",
             "select oid,proname,proargtypes,prorettype from pg_proc where proname='abs' and prorettype in (20,21,23,1700) order by oid",
+            "select o.oid,o.oprleft,o.oprright,o.oprresult,o.oprcode,p.oid,p.proname,p.proargtypes,p.prorettype from pg_operator o join pg_proc p on o.oprcode=p.oid where o.oprname='%' and o.oprleft in (20,21,23,1700) order by o.oid",
+            "select oid,proname,proargtypes,prorettype from pg_proc where oid in (1574,1575,1729,2706) order by oid",
+            "select oid,typname,typarray,typelem from pg_type where oid in (2205,2210) order by oid",
+            "select to_regtype('\"_int4\"'),to_regtype('pg_catalog.\"_int4\"')",
             "select oid,oprname,oprcode,oprleft,oprright,oprresult from pg_operator where oprleft=23 and oprright=23 and oprname in ('=','<>','<','>','<=','>=','+','-','*','/') order by oid",
             "select p.proname,p.proargtypes from pg_operator o join pg_proc p on o.oprcode=p.oid where o.oid=96",
             "select p.proname from pg_type t join pg_proc p on p.oid=t.typinput where t.oid=23",
@@ -91,7 +95,7 @@ def probe_driver_queries(shared_targets, extended):
         routine_sql = "select oid,oid::regproc from pg_proc"
         reference = dict(fetch(pg, routine_sql, extended)[4])
         routines = fetch(db, routine_sql, extended)[4]
-        assert len(routines) >= 393
+        assert len(routines) >= 405
         for oid, spelling in routines:
             assert reference[oid] == spelling, oid
         for sql in [JDBC, ENUMS]:
@@ -124,7 +128,7 @@ def probe_driver_queries(shared_targets, extended):
             assert observe(result)[4] == [[b"timestamp(2) with time zone", b"{public}", b"t"]]
         for sql, parameters in [(DRIVER, [b"hstore", b"int4", b"hstore", b"23", b"varchar(42)", b"decimal[]",
                                   b"pg_catalog.int[]", b'"int"[]', b"pg_catalog . int4",
-                                  b"timestamp  with time zone", b"int4 [ ]", b"int4[5]", b"int4 ARRAY"]), (ENUMS + " AND t.oid=$1", [b"23"])]:
+                                  b"timestamp  with time zone", b"int4 [ ]", b"int4[5]", b"int4 ARRAY", b'"_int4"', b'pg_catalog."_int4"']), (ENUMS + " AND t.oid=$1", [b"23"])]:
             for conn in [pg, db]:
                 result = conn.prepare(b"", sql.encode())
                 assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
@@ -151,6 +155,7 @@ def probe_composite_links(targets, extended):
                     pg_type_is_visible(t.oid), format_type(t.oid,null),format_type(a.oid,null)
                     from pg_type t join pg_type a on t.typarray=a.oid
                     where t.typname='sample' and a.typelem=t.oid order by format_type(t.oid,null)""",
+                "select to_regtype('\"_sample\"'), to_regtype('east.\"_sample\"'), to_regtype('west.\"_sample\"')",
                 "select to_regtype('sample'),to_regtype('west.sample[]'),to_regtype('east.sample[]')",
             ]:
                 ref = fetch(pg, sql, extended)

@@ -548,15 +548,21 @@ The views cover supported tables in `public` and user schemas. Unqualified
 type lookups follow the session search path. Sequence rows appear in
 `pg_class`. Administrators, owners and roles with SELECT or INSERT can
 discover those tables. This also applies to `information_schema.tables`.
-System objects and general PostgreSQL catalog joins remain outside this
-subset.
+For built-in types, routines, operators, casts and collations, see the
+[PostgreSQL 18 catalog inventory](../tests/catalog/README.md#built-in-type-discovery).
+Routine signatures include dependencies such as `regclass` for `nextval`
+and `currval`. The catalog can describe types that VEDB does not accept
+as stored columns. General PostgreSQL catalog joins remain outside this subset.
 
 `tests/diff_discovery.py` compares the psycopg `TypeInfo.fetch` composite
 type lookup and the table-selection query captured from
 `pg_dump -t public.discovery` against PostgreSQL 18. The lookup accepts
 one text parameter to `to_regtype($1)` or a string literal in its place.
-Both forms resolve table row types. Built-in types such as `int4` still
-return no rows in this lookup. The dump query supports literal
+Both forms resolve table row types, supported built-ins and their arrays.
+For example, `int4` resolves to OID 23 with array OID 1007. The
+[driver tests](../tests/diff_builtin_types.py) also check that the absent
+`hstore` extension returns no rows on the same prepared statement.
+The dump query supports literal
 names in anchored patterns. Both lookups cover a schema-qualified rename
 with a same-named table later in the search path, including rollback and
 commit from a second session. Full dump generation is untested.

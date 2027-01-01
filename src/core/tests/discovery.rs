@@ -2079,3 +2079,45 @@ fn discovery_full_namespace_ambiguity_and_type_syntax() {
         );
     }
 }
+
+#[test]
+fn discovery_remainder_and_sequence_signatures_preserve_type_links() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    assert_eq!(
+        one(run(
+            "select o.oid, o.oprresult, p.oid, p.proname, p.proargtypes, p.prorettype \
+        from pg_operator o join pg_proc p on o.oprcode=p.oid \
+        where o.oprname='%' and o.oprleft=1700 and o.oprright=1700"
+        )),
+        ["1762", "1700", "1729", "numeric_mod", "1700 1700", "1700"]
+    );
+    for (name, id) in [("nextval", "1574"), ("currval", "1575")] {
+        assert_eq!(
+            one(run(&format!(
+                "select oid,proargtypes,prorettype from pg_proc where proname='{name}'"
+            ))),
+            [id, "2205", "20"]
+        );
+    }
+    assert_eq!(
+        one(run(
+            "select oid,typarray from pg_type where typname='regclass'"
+        )),
+        ["2205", "2210"]
+    );
+    assert_eq!(
+        one(run(
+            "select proname,proargtypes from pg_proc where oid=2706"
+        )),
+        ["pg_has_role", "19 26 25"]
+    );
+    run("create table sample(a integer)");
+    assert_eq!(
+        one(run(
+            r#"select to_regtype('"_int4"'),to_regtype('pg_catalog."_int4"'),to_regtype('"_sample"'),to_regtype('public."_sample"')"#
+        )),
+        ["integer[]", "integer[]", "sample[]", "sample[]"]
+    );
+}
