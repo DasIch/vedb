@@ -1,15 +1,20 @@
 """SQLAlchemy bootstrap is its own compatibility boundary, before reflection."""
+import faulthandler
+import random
+import subprocess
+import sys
 import re
 
 import psycopg
 from psycopg import pq
+import pytest
 import sqlalchemy
 
 from comparison import observe
 from sessions import run, session
 
 
-def bootstrap(target, monkeypatch):
+def bootstrap(target):
     # Capture the commands psycopg issues around Cursor.execute as well as
     # dialect SQL. In particular TypeInfo.fetch uses a nested transaction.
     transcript = []
@@ -34,7 +39,7 @@ def bootstrap(target, monkeypatch):
         connect_args=psycopg.conninfo.conninfo_to_dict(target),
     )
     try:
-        with monkeypatch.context() as patch:
+        with pytest.MonkeyPatch.context() as patch:
             patch.setattr(psycopg.Connection, "_exec_command", trace_command)
             patch.setattr(psycopg.Cursor, "execute", trace_query)
             first = engine.connect()
@@ -73,11 +78,13 @@ def replay(conn, statement, params, extended):
         if field[0] == b"version":
             assert re.match(rb"PostgreSQL 18\.\d+ ", rows[0][i])
             rows[0][i] = b"PostgreSQL 18"
+    if error == b"42601":
+        assert int(result.error_field(pq.DiagnosticField.STATEMENT_POSITION)) == len(statement) + 1
     return status, tag, error, fields, rows, conn.transaction_status
 
 
-def test_engine_initialization(targets, monkeypatch):
-    pg, vedb = (bootstrap(target, monkeypatch) for target in targets)
+def engine_initialization(targets, extended):
+    pg, vedb = (bootstrap(target) for target in targets)
     assert pg == vedb
     assert [b" ".join(sql.split()) for sql, _ in pg] == [
         b"BEGIN", b"select pg_catalog.version()", b"select current_schema()",
@@ -88,18 +95,20 @@ def test_engine_initialization(targets, monkeypatch):
         b'RELEASE "_pg3_1"', b"ROLLBACK",
     ]
     assert pg[6][1] == [b"hstore"]
-    for extended in (False, True):
-        with session(targets[0]) as ref, session(targets[1]) as db:
-            for sql, params in pg:
-                expected = replay(ref, sql, params, extended)
-                assert expected[2] is None
-                assert replay(db, sql, params, extended) == expected, (sql, extended)
+    with session(targets[0]) as ref, session(targets[1]) as db:
+        for sql, params in pg:
+            expected = replay(ref, sql, params, extended)
+            assert expected[2] is None
+            assert replay(db, sql, params, extended) == expected, (sql, extended)
 
 
-def test_schema_and_shadowing(targets, extended):
+def schema_and_shadowing(targets, extended):
     with session(targets[0]) as ref, session(targets[1]) as db:
         # A same-named relation and its row type must not hide a function.
         for sql in [
+            b"CREATE SCHEMA postgres", b"SELECT current_schema()",
+            b"SET search_path = public", b"SELECT current_schema()",
+            b"SET search_path = DEFAULT", b"SELECT current_schema()",
             b"CREATE SCHEMA app", b"CREATE TABLE app.version(i int)",
             b"SET search_path = missing, app, pg_catalog",
             b"SELECT pg_catalog.version(), current_database(), current_schema",
@@ -118,7 +127,7 @@ def test_schema_and_shadowing(targets, extended):
             assert replay(db, sql, [], extended) == expected, sql
 
 
-def test_isolation_reports_snapshot_semantics(targets, extended):
+def isolation_reports_snapshot_semantics(targets, extended):
     for target in targets:
         with session(target) as reader, session(target) as writer:
             def read(sql):
@@ -141,3 +150,46 @@ def test_isolation_reports_snapshot_semantics(targets, extended):
                 assert visible() == [[b"1"]] * (i if level == "repeatable read" else i + 1)
                 assert read("ROLLBACK") == b"ROLLBACK"
                 assert read("SHOW transaction_isolation") == b"read committed"
+
+def generated_session_projections(targets, extended):
+    rng = random.Random(285)
+    with session(targets[0]) as ref, session(targets[1]) as db:
+        for _ in range(32):
+            names = rng.choices(["version", "current_schema", "current_database"], k=rng.randint(1, 6))
+            projection = ", ".join(rng.choice(["", "pg_catalog."]) + name + "()" for name in names)
+            sql = ("SELECT " + projection).encode()
+            for statement in [sql, sql[:-1]]:
+                expected = replay(ref, statement, [], extended)
+                assert expected[2] == (None if statement == sql else b"42601")
+                assert replay(db, statement, [], extended) == expected, statement
+
+
+def default_path_locks_public_relation(targets, extended):
+    for target in targets:
+        with session(target) as reader, session(target) as ddl:
+            assert run(reader, "CREATE TABLE public.locked(i int)", extended) == b"CREATE TABLE"
+            assert run(reader, "BEGIN", extended) == b"BEGIN"
+            assert run(reader, "SELECT i FROM locked", extended) == b"SELECT 0"
+            assert run(ddl, "SET lock_timeout = '50ms'", extended) == b"SET"
+            assert run(ddl, "ALTER TABLE public.locked ADD j int DEFAULT 7", extended) == b"55P03"
+            assert run(reader, "ROLLBACK", extended) == b"ROLLBACK"
+
+SCENARIOS = {case.__name__: case for case in (
+    engine_initialization, schema_and_shadowing, isolation_reports_snapshot_semantics,
+    generated_session_projections, default_path_locks_public_relation,
+)}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_startup(targets, extended, scenario):
+    # A libpq call can block inside C. Keep both disposable servers in the
+    # parent fixture so even killing the client leaves teardown intact.
+    protocol = "extended" if extended else "simple"
+    subprocess.run([sys.executable, __file__, scenario, protocol, *targets], timeout=60, check=True)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("The startup comparison requires Python assertions")
+    faulthandler.dump_traceback_later(55)
+    SCENARIOS[sys.argv[1]](sys.argv[3:], sys.argv[2] == "extended")

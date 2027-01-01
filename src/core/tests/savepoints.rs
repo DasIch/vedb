@@ -342,6 +342,7 @@ fn quoted_savepoint_names_round_trip_through_error_cleanup() {
         step(&mut core, &mut session, &format!("savepoint {quoted}")).unwrap();
         session.fail();
         let cleanup = session.failed_rollback().unwrap();
+        assert!(matches!(cleanup.phase, sql::Phase::AbortFailed));
         assert_eq!(cleanup.sql.as_ref(), format!("ROLLBACK TO {quoted}"));
         step(&mut core, &mut session, &cleanup.sql).unwrap();
         let release = if name.starts_with('_') { name } else { quoted };

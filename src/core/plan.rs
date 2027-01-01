@@ -239,7 +239,7 @@ impl Heap {
             }
             Bound::SearchPath(path) => {
                 result.tag = if path.is_some() { "SET" } else { "RESET" }.into();
-                let path = path.unwrap_or_else(|| "public".into());
+                let path = path.unwrap_or_else(|| sql::DEFAULT_SEARCH_PATH.into());
                 let mut change = success(session, result, None);
                 change.session.temp.heap = Arc::downgrade(&core.heap);
                 if matches!(session, State::Idle) {

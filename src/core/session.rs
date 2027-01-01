@@ -105,8 +105,13 @@ impl Session {
             .pending_path
             .as_deref()
             .or(self.search_path.as_deref())
-            .unwrap_or("public")
+            .unwrap_or(sql::DEFAULT_SEARCH_PATH)
             .split(',')
+            .filter_map(|schema| match schema {
+                // Expand after splitting so a login can never inject extra entries.
+                "$user" => self.login.as_deref().filter(|s| sql::typed::identifier(s)),
+                name => Some(name),
+            })
     }
     /// Only a single search-path entry uniquely qualifies an unqualified
     /// lock request without a catalog lookup.

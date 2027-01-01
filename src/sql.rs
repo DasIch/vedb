@@ -14,6 +14,7 @@ pub struct Diagnostic {
 }
 
 pub(crate) type Span = Range<usize>;
+pub(crate) const DEFAULT_SEARCH_PATH: &str = "$user,public";
 
 mod syntax;
 pub(crate) use syntax::{
@@ -179,7 +180,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
                 return Err(diagnostic(sql, &span, "42601", "invalid search path"));
             }
             Statement::SearchPath(Some(if path == ["default"] {
-                "public".into()
+                DEFAULT_SEARCH_PATH.into()
             } else {
                 path.concat()
             }))
@@ -366,10 +367,9 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
             Statement::Parameter(at(1), true)
         }
-        ["select", _, ".", name, ..] if typed::Source::session_name(name) => {
-            typed::parse(sql, &tokens, &spans, boundary)?
-        }
-        ["select", name, ..] if typed::Source::session_name(name) => {
+        ["select", _, ".", name, ..] | ["select", name, ..]
+            if typed::Source::session_name(name) =>
+        {
             typed::parse(sql, &tokens, &spans, boundary)?
         }
         ["select", ..]
