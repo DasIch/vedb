@@ -449,6 +449,21 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
                         )),
                 )
             }),
+        "any" if v[1] != Null => {
+            let items = elements(&v[1], args[1].field.ty)?;
+            // No comparisons means false even for a NULL left operand.
+            if items.is_empty() {
+                Bool(false)
+            } else if v[0] == Null {
+                Null
+            } else if items.contains(&v[0]) {
+                Bool(true)
+            } else if items.contains(&Null) {
+                Null
+            } else {
+                Bool(false)
+            }
+        }
         _ if v.contains(&Null) => Null,
         "in" => Bool(false),
         "and" => Bool(true),
@@ -465,16 +480,6 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
             Integer(a.checked_add(*b).ok_or_else(exhausted)?).cast(Type::Int4, chrono_tz::UTC)?
         }
         "||" => Text(v[0].text() + &v[1].text()),
-        "any" => {
-            let items = elements(&v[1], args[1].field.ty)?;
-            if items.contains(&v[0]) {
-                Bool(true)
-            } else if items.contains(&Null) {
-                Null
-            } else {
-                Bool(false)
-            }
-        }
         "like" | "notlike" => Bool(
             like(
                 &v[0].text(),

@@ -1334,3 +1334,17 @@ fn catalog_nested_aggregates_check_correlated_operands_and_sort_keys() {
     .unwrap();
     assert_eq!(one(set), ["1"]);
 }
+
+#[test]
+fn catalog_any_distinguishes_empty_arrays_from_null_arrays() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let sql = "select v.x=any('{}'::int[]),v.x=any(null::int[]),v.x=any(array[1]),
+        v.x=any(array[1,null]),1=any(null::int[]),1=any('{}'::int[]),
+        1=any(array[1,null]),2=any(array[1,null]),2=any(array[1])
+        from (select null::int as x) v";
+    assert_eq!(
+        one(step(&mut core, &mut user, sql).unwrap()),
+        ["f", "NULL", "NULL", "NULL", "NULL", "f", "t", "NULL", "f"]
+    );
+}
