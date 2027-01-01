@@ -73,7 +73,10 @@ impl Query {
         let syntax = parse(sql)?;
         let error = |message| diagnostic(sql, &syntax.span, "0A000", message);
         let text = matches!(&syntax.statement,Statement::Metadata(plan) if plan.text_count() != 0);
-        if text && !matches!(oid, None | Some(0 | 25 | 1043)) {
+        if text
+            && !matches!(oid, None | Some(0 | 25 | 1043))
+            && !matches!(&syntax.statement,Statement::Metadata(plan) if plan.select.is_some())
+        {
             return Err(error("expected a text parameter"));
         }
         if !text && !matches!(oid, None | Some(0 | 23)) {
@@ -161,6 +164,19 @@ impl Query {
             Ok(Statement::Metadata(plan)) => plan.text_count(),
             _ => 0,
         }
+    }
+
+    pub fn catalog_types(&self) -> Option<Vec<u32>> {
+        let Statement::Metadata(plan) = parse(&self.sql).ok()?.statement else {
+            return None;
+        };
+        Some(
+            plan.select?
+                .params
+                .into_iter()
+                .map(|ty| ty as u32)
+                .collect(),
+        )
     }
 
     pub fn bind_texts(&self, values: &[Option<&str>]) -> Self {

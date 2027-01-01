@@ -376,7 +376,17 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             if tokens.iter().enumerate().any(|(i, t)| {
                 numeric::literal(t)
                     || (t.starts_with('"') && tokens.get(i + 1) == Some(&"("))
-                    || matches!(*t, "round" | "abs" | "generate_series")
+                    || matches!(
+                        *t,
+                        "array"
+                            | "bool_and"
+                            | "unnest"
+                            | "array_agg"
+                            | "json_build_object"
+                            | "round"
+                            | "abs"
+                            | "generate_series"
+                    )
                     || matches!(
                         *t,
                         "from"

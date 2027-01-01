@@ -1,0 +1,335 @@
+use super::*;
+
+pub(super) fn element(ty: Type) -> ResultOf<Type> {
+    use Type::*;
+    Ok(match ty {
+        Int2Vector | Int2Array => Int2,
+        OidVector | OidArray => Oid,
+        Int4Array => Int4,
+        TextArray => Text,
+        NameArray => Name,
+        VarcharArray => Varchar,
+        BoolArray => Bool,
+        _ => return Err(error("42804", "expected an array")),
+    })
+}
+fn array(ty: Type) -> ResultOf<Type> {
+    use Type::*;
+    Ok(match ty {
+        Int2 => Int2Array,
+        Oid => OidArray,
+        Int4 => Int4Array,
+        Text => TextArray,
+        Name => NameArray,
+        Varchar => VarcharArray,
+        Bool => BoolArray,
+        _ => return Err(error("0A000", "unsupported array element")),
+    })
+}
+
+fn value(name: &str, ty: Type, kind: Node) -> Value {
+    Value {
+        field: Field {
+            name: name.into(),
+            ty,
+        },
+        kind,
+    }
+}
+fn call(op: &str, ty: Type, args: Vec<Value>) -> Value {
+    value("?column?", ty, Node::Call(op.into(), args))
+}
+
+impl Parser<'_> {
+    pub(super) fn catalog_expr(
+        &mut self,
+        slots: &[Slot],
+        depth: usize,
+        params: &mut Vec<Type>,
+        min: u8,
+    ) -> ResultOf<Value> {
+        depth_check(depth)?;
+        let mut left = self.catalog_atom(slots, depth + 1, params)?;
+        loop {
+            if self.take(":") {
+                if !self.adjacent(":") {
+                    return Err(self.syntax());
+                }
+                left = self.catalog_cast(left, params)?;
+                continue;
+            }
+            let (prec, op, len) = match &self.words[self.at..] {
+                ["or", ..] => (1, "or", 1),
+                ["and", ..] => (2, "and", 1),
+                ["is", "not", "null", ..] => (3, "notnull", 3),
+                ["is", "null", ..] => (3, "isnull", 2),
+                ["not", "like", ..] => (3, "notlike", 2),
+                ["like", ..] => (3, "like", 1),
+                ["!", "=", ..] | ["<", ">", ..] => (3, "!=", 2),
+                ["=", "any", ..] => (3, "any", 2),
+                ["in", ..] => (3, "in", 1),
+                ["=", ..] => (3, "=", 1),
+                ["<", ..] => (3, "<", 1),
+                [">", ..] => (3, ">", 1),
+                ["|", "|", ..] => (4, "||", 2),
+                ["+", ..] => (5, "+", 1),
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            self.at += len;
+            let mut args = vec![left];
+            if op == "in" {
+                self.require("(")?;
+                args.extend(self.list(|p| p.catalog_expr(slots, depth + 1, params, 0))?);
+                self.require(")")?;
+            } else if !matches!(op, "isnull" | "notnull") {
+                args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
+                if matches!(op, "like" | "notlike") && self.take("escape") {
+                    args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
+                }
+            }
+            left = call(
+                op,
+                match op {
+                    "||" => Type::Text,
+                    "+" => Type::Int4,
+                    _ => Type::Bool,
+                },
+                args,
+            );
+        }
+        Ok(left)
+    }
+
+    fn catalog_cast(&mut self, v: Value, params: &mut [Type]) -> ResultOf<Value> {
+        if self.catalog_prefix() {
+            self.at += 2;
+        }
+        let mut ty = match self.peek() {
+            "varchar" => Type::Varchar,
+            "name" => Type::Name,
+            "oid" => Type::Oid,
+            "int2vector" => Type::Int2Vector,
+            "oidvector" => Type::OidVector,
+            word => Type::parse(word)
+                .ok_or_else(|| diagnostic(self.sql, &self.span(), "42704", "unknown type"))?,
+        };
+        self.at += 1;
+        if self.take("[") {
+            self.require("]")?;
+            ty = array(ty)?;
+        }
+        if let Node::Literal(Scalar::Text(s)) = &v.kind {
+            let literal = eval::cast(Scalar::Text(s.clone()), ty).map_err(|e| {
+                let literal = self.spans[..self.at]
+                    .iter()
+                    .rev()
+                    .find(|r| self.sql[(*r).clone()].starts_with('\''));
+                if let Some(span) = literal {
+                    diagnostic(self.sql, span, e.code, e.message)
+                } else {
+                    e
+                }
+            })?;
+            return Ok(value(ty.name(), ty, Node::Literal(literal)));
+        }
+        if let Node::Parameter(i) = v.kind {
+            params[i] = ty;
+        }
+        let name = if v.field.name == "?column?" {
+            ty.name()
+        } else {
+            &v.field.name
+        };
+        let name = name.to_owned();
+        Ok(value(&name, ty, Node::Cast(Box::new(v))))
+    }
+
+    fn catalog_atom(
+        &mut self,
+        slots: &[Slot],
+        depth: usize,
+        params: &mut Vec<Type>,
+    ) -> ResultOf<Value> {
+        let span = self.span();
+        if self.take("not") {
+            return Ok(call(
+                "not",
+                Type::Bool,
+                vec![self.catalog_expr(slots, depth, params, 3)?],
+            ));
+        }
+        if self.take("case") {
+            self.require("when")?;
+            let test = self.catalog_expr(slots, depth, params, 0)?;
+            self.require("then")?;
+            let yes = self.catalog_expr(slots, depth, params, 0)?;
+            if test.field.ty != Type::Bool {
+                return Err(error("42804", "CASE condition must be boolean"));
+            }
+            let mut ty = yes.field.ty;
+            let no = if self.take("else") {
+                self.catalog_expr(slots, depth, params, 0)?
+            } else {
+                value("?column?", ty, Node::Literal(Scalar::Null))
+            };
+            self.require("end")?;
+            if matches!(yes.kind, Node::Literal(Scalar::Null)) {
+                ty = no.field.ty;
+            }
+            if ty != no.field.ty && !matches!(no.kind, Node::Literal(Scalar::Null)) {
+                return Err(error("42804", "incompatible CASE branches"));
+            }
+            return Ok(value(
+                "case",
+                ty,
+                Node::Call("case".into(), vec![test, yes, no]),
+            ));
+        }
+        if self.take("cast") {
+            self.require("(")?;
+            let v = self.catalog_expr(slots, depth, params, 0)?;
+            self.require("as")?;
+            let v = self.catalog_cast(v, params)?;
+            self.require(")")?;
+            return Ok(v);
+        }
+        if self.take("(") || self.take("exists") || self.take("array") {
+            let op = self.words[self.at - 1];
+            if op == "array" && self.take("[") {
+                let args = if self.take("]") {
+                    vec![]
+                } else {
+                    let a = self.list(|p| p.catalog_expr(slots, depth, params, 0))?;
+                    self.require("]")?;
+                    a
+                };
+                let ty = array(args.first().map_or(Type::Text, |a| a.field.ty))?;
+                return Ok(value("array", ty, Node::Call(op.into(), args)));
+            }
+            if op != "(" {
+                self.require("(")?;
+            }
+            let out = if self.take("select") {
+                let sub = self.bind_select(slots, depth, params)?;
+                if op != "exists" && sub.projection.len() != 1 {
+                    return Err(self.syntax());
+                }
+                let f = &sub.projection[0].field;
+                let (name, ty) = match op {
+                    "exists" => ("exists", Type::Bool),
+                    "array" => ("array", array(f.ty)?),
+                    _ => (f.name.as_str(), f.ty),
+                };
+                let name = name.to_owned();
+                value(&name, ty, Node::Subquery(op.into(), Box::new(sub)))
+            } else if op == "(" {
+                self.catalog_expr(slots, depth, params, 0)?
+            } else {
+                return Err(self.syntax());
+            };
+            self.require(")")?;
+            return Ok(out);
+        }
+        if let Some(raw) = self.peek().strip_prefix('$') {
+            let i = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=64).contains(n))
+                .ok_or_else(|| self.syntax())?
+                - 1;
+            self.at += 1;
+            if i >= params.len() {
+                params.resize(i + 1, Type::Text)
+            }
+            return Ok(value("?column?", params[i], Node::Parameter(i)));
+        }
+        if self.peek().starts_with('\'') {
+            return Ok(value(
+                "?column?",
+                Type::Text,
+                Node::Literal(Scalar::Text(self.catalog_literal()?)),
+            ));
+        }
+        if self.peek().starts_with(|c: char| c.is_ascii_digit()) {
+            return Ok(value(
+                "?column?",
+                Type::Int4,
+                Node::Literal(Scalar::Integer(self.number()?).cast(Type::Int4, chrono_tz::UTC)?),
+            ));
+        }
+        if self.take("null") {
+            return Ok(value("?column?", Type::Text, Node::Literal(Scalar::Null)));
+        }
+        if self.take("true") || self.take("false") {
+            return Ok(value(
+                "?column?",
+                Type::Bool,
+                Node::Literal(Scalar::Bool(self.words[self.at - 1] == "true")),
+            ));
+        }
+        if self.catalog_prefix() {
+            self.at += 2;
+        }
+        self.ident()?;
+        let first = self.words[self.at - 1];
+        if self.take("(") {
+            let mut args = vec![];
+            let mut order = vec![];
+            if !self.take(")") {
+                args = self.list(|p| p.catalog_expr(slots, depth, params, 0))?;
+                order = self.catalog_by("order", slots, depth, params)?;
+                self.require(")")?;
+            }
+            let ty = match (first, args.as_slice()) {
+                ("array_agg", [v]) => array(v.field.ty)?,
+                ("min", [v]) => v.field.ty,
+                ("bool_and", [item]) if item.field.ty == Type::Bool => Type::Bool,
+                ("pg_table_is_visible", [_]) => Type::Bool,
+                ("unnest", [v]) => element(v.field.ty)?,
+                ("generate_subscripts" | "array_position", [_, _]) => Type::Int4,
+                ("json_build_object", _) => Type::Json,
+                _ => {
+                    return Err(diagnostic(
+                        self.sql,
+                        &span,
+                        "42883",
+                        "unknown catalog function",
+                    ));
+                }
+            };
+            let kind = if matches!(first, "array_agg" | "min" | "bool_and") {
+                Node::Aggregate(first.into(), Box::new(args.remove(0)), order)
+            } else {
+                Node::Call(first.into(), args)
+            };
+            return Ok(value(first, ty, kind));
+        }
+        let (alias, name) = if self.take(".") {
+            self.ident()?;
+            (Some(first), self.words[self.at - 1])
+        } else {
+            (None, first)
+        };
+        let mut found = None;
+        for (i, s) in slots.iter().enumerate().rev() {
+            if alias.is_none_or(|a| s.alias == a) && s.field.name == name {
+                if let Some((_, level)) = found {
+                    if level == s.level {
+                        return Err(diagnostic(self.sql, &span, "42702", "ambiguous column"));
+                    }
+                    break;
+                }
+                found = Some((i, s.level));
+            }
+        }
+        let (i, _) =
+            found.ok_or_else(|| diagnostic(self.sql, &span, "42703", "unknown catalog column"))?;
+        Ok(Value {
+            field: slots[i].field.clone(),
+            kind: Node::Column(i),
+        })
+    }
+}

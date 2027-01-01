@@ -40,6 +40,16 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             Type::Bool => 'b',
             Type::Text => 't',
             Type::Bytea => 'x',
+            Type::Json
+            | Type::Int2Vector
+            | Type::OidVector
+            | Type::BoolArray
+            | Type::NameArray
+            | Type::Int2Array
+            | Type::Int4Array
+            | Type::TextArray
+            | Type::VarcharArray
+            | Type::OidArray => return Err(error("0A000", "catalog type cannot be stored")),
         });
         out.push_str(&field.name);
     }
@@ -329,6 +339,16 @@ pub(super) fn decode(
         let (data, rest) = bytes.split_at_checked(size).ok_or(invalid)?;
         bytes = rest;
         row.push(match field.ty {
+            Type::Json
+            | Type::Int2Vector
+            | Type::OidVector
+            | Type::BoolArray
+            | Type::NameArray
+            | Type::Int2Array
+            | Type::Int4Array
+            | Type::TextArray
+            | Type::VarcharArray
+            | Type::OidArray => return Err(invalid),
             Type::Bool => Scalar::Bool(match data[0] {
                 0 => false,
                 1 => true,

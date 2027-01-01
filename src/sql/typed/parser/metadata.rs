@@ -1,6 +1,7 @@
 //! Discovery queries over supported user objects. The namespace join can
 //! be evaluated per row because every admitted relation has one namespace.
 use super::*;
+mod select;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Source {
@@ -190,6 +191,7 @@ enum Regtype {
 }
 
 pub(crate) struct Metadata {
+    pub select: Option<select::Select>,
     regtype: Option<Regtype>,
     pub source: Source,
     pub fields: Vec<Field>,
@@ -200,7 +202,23 @@ pub(crate) struct Metadata {
 }
 
 impl Metadata {
+    pub fn scan(source: Source) -> Self {
+        Self {
+            source,
+            fields: vec![],
+            projection: (0..source.fields().len()).collect(),
+            filters: vec![],
+            regtype: None,
+            joined: false,
+            order: None,
+            select: None,
+        }
+    }
+
     pub fn text_count(&self) -> usize {
+        if let Some(select) = &self.select {
+            return select.params.len();
+        }
         self.filters
             .iter()
             .map(|f| match f {
@@ -275,6 +293,15 @@ impl Parser<'_> {
     }
 
     pub(super) fn metadata(&mut self) -> Result<Option<Statement>, Diagnostic> {
+        if select::applies(self.words) {
+            let select = self.catalog_select(&[], 0)?;
+            let fields = select.fields();
+            return Ok(Some(Statement::Metadata(Box::new(Metadata {
+                fields,
+                select: Some(select),
+                ..Metadata::scan(Source::Session)
+            }))));
+        }
         let Some(from) = self.words.iter().position(|t| *t == "from") else {
             let source = Source::Session;
             let first = self.at + if self.catalog_prefix() { 2 } else { 0 };
@@ -319,6 +346,7 @@ impl Parser<'_> {
                 Ok(index)
             })?;
             return Ok(Some(Statement::Metadata(Box::new(Metadata {
+                select: None,
                 source,
                 fields,
                 projection,
@@ -412,6 +440,7 @@ impl Parser<'_> {
             }
         }
         let mut plan = Metadata {
+            select: None,
             source,
             joined,
             fields: vec![],

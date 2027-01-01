@@ -534,7 +534,7 @@ fn discovery_text_parameter_validates_frame_and_encoding() {
         for end in 0..bytes.len() {
             assert!(Frame(&bytes[..end]).texts(1).is_err());
         }
-        assert_eq!(Frame(&bytes).texts(1).unwrap(), [Some("abc")]);
+        assert_eq!(Frame(&bytes).texts(1).unwrap(), [Some("abc".into())]);
     }
     assert_eq!(
         Frame(&[0, 0, 0, 1, 255, 255, 255, 255]).texts(1).unwrap(),
@@ -664,4 +664,24 @@ async fn discovery_rejects_bad_signatures_and_format_counts() {
             .unwrap(),
         [None, None]
     );
+}
+
+#[test]
+fn catalog_binary_input_checks_shape_and_element_width() {
+    let ints = [1i32, 0, 23, 2, 1, 4, 42, 4, 7];
+    let encoded = ints
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect::<Vec<_>>();
+    for end in 0..encoded.len() {
+        assert!(binary_catalog_value(&encoded[..end], 1007).is_err());
+    }
+    assert_eq!(binary_catalog_value(&encoded, 1007).unwrap(), "{42,7}");
+    assert_eq!(
+        binary_catalog_value(&encoded, 1028).unwrap_err().code,
+        "22P03"
+    );
+    assert_eq!(binary_catalog_value(&[0, 0, 0, 1], 26).unwrap(), "1");
+    assert_eq!(binary_catalog_value(&[0, 1], 21).unwrap(), "1");
+    assert!(binary_catalog_value(&[0, 1], 23).is_err());
 }

@@ -4,6 +4,16 @@ use super::{Diagnostic, numeric::Numeric};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Type {
+    Json = 114,
+    Int2Vector = 22,
+    OidVector = 30,
+    BoolArray = 1000,
+    NameArray = 1003,
+    Int2Array = 1005,
+    Int4Array = 1007,
+    TextArray = 1009,
+    VarcharArray = 1015,
+    OidArray = 1028,
     Char = 18,
     Name = 19,
     Oid = 26,
@@ -55,6 +65,16 @@ impl Type {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Json => "json",
+            Self::Int2Vector => "int2vector",
+            Self::OidVector => "oidvector",
+            Self::BoolArray => "bool[]",
+            Self::NameArray => "name[]",
+            Self::Int2Array => "int2[]",
+            Self::Int4Array => "int4[]",
+            Self::TextArray => "text[]",
+            Self::VarcharArray => "varchar[]",
+            Self::OidArray => "oid[]",
             Self::Char => "char",
             Self::Name => "name",
             Self::Oid => "oid",
@@ -186,7 +206,9 @@ impl Scalar {
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Timestamp(t) => super::temporal::binary(*t),
             Self::Timestamptz(t) => super::temporal::binary(t.naive_utc()),
-            Self::Text(s) => s.as_bytes().to_vec(),
+            Self::Text(s) => self
+                .array_binary(ty)
+                .unwrap_or_else(|| s.as_bytes().to_vec()),
             Self::Bytea(b) => b.clone(),
             Self::Null => vec![],
         }

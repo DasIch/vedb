@@ -225,14 +225,6 @@ fn invalid_discovery_filters_fail_even_with_no_rows() {
             "select c.oid from pg_class c join pg_namespace c on c.relnamespace=c.oid",
             "42712",
         ),
-        (
-            "select c.oid from pg_class c inner join pg_namespace n on c.oid=n.oid",
-            "0A000",
-        ),
-        (
-            "select c.oid from pg_class c join pg_type t on c.oid=t.typrelid",
-            "0A000",
-        ),
         ("select oid::regtype::text from pg_class", "0A000"),
     ] {
         assert_eq!(
@@ -745,4 +737,77 @@ fn session_select_establishes_a_snapshot_only_on_execution() {
     assert!(description.session.transaction.snapshot.is_none());
     step(&mut core, &mut reader, sql).unwrap();
     assert!(reader.transaction.snapshot.is_some());
+}
+
+#[test]
+fn catalog_joins_bind_each_source_before_scanning() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(
+        &mut core,
+        &mut user,
+        "create table sample(a integer,b integer)",
+    )
+    .unwrap();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    assert_eq!(
+        run("select c.oid from pg_class c inner join pg_namespace n on c.oid=n.oid")
+            .pull_rows(&mut [vec![]])
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        one(run(
+            "select t.typname from pg_class c join pg_type t on c.oid=t.typrelid"
+        )),
+        ["sample"]
+    );
+    assert_eq!(
+        one(run(
+            "select array(select a.attname from pg_attribute a where a.attrelid=c.oid order by a.attnum) from pg_class c where c.relname='sample'"
+        )),
+        ["{a,b}"]
+    );
+    assert_eq!(
+        one(run(
+            "select array_agg(v.a order by v.ord), array_agg(v.b order by v.ord), min(v.ord), bool_and(v.a>0) from (select unnest('2 1'::int2vector) as a, unnest('42 43'::oidvector) as b,generate_subscripts('2 1'::int2vector,1) as ord) v"
+        )),
+        ["{2,1}", "{42,43}", "0", "t"]
+    );
+}
+
+#[test]
+fn catalog_parameters_follow_explicit_casts_and_keep_nulls() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create table sample(a integer)").unwrap();
+    let (stmt,_,_)=sql::Query::prepare(
+        "select c.relname from pg_class c join pg_namespace n on c.relnamespace=n.oid
+        where c.relname=$1::varchar and c.relkind=any(array[$2::varchar,$3::varchar,$4::varchar,$5::varchar,$6::varchar])
+        and pg_table_is_visible(c.oid) and n.nspname != $7::varchar", Some(0)).unwrap();
+    assert_eq!(stmt.catalog_types(), Some(vec![1043; 7]));
+    let fetch = |values: &[Option<&str>]| {
+        core.decide(&user, stmt.bind_texts(values), core.applied + 1)
+            .reply
+            .unwrap()
+    };
+    let mut params = ["sample", "p", "f", "m", "v", "r", "pg_catalog"].map(Some);
+    assert_eq!(one(fetch(&params)), ["sample"]);
+    for value in [Some("u"), None] {
+        params[5] = value;
+        assert_eq!(fetch(&params).pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    }
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    assert_eq!(
+        one(run(
+            "select nspname from pg_namespace where nspname not like 'pg/_' || '%' escape '/' and nspname like 'p%'"
+        )),
+        ["public"]
+    );
+    assert_eq!(
+        one(run(
+            "select array_position(array[3,4],4),json_build_object('a',1)"
+        )),
+        ["2", "{\"a\" : 1}"]
+    );
 }
