@@ -235,8 +235,15 @@ impl Query {
         }
     }
     pub fn retains_snapshot(&self) -> bool {
+        // A derived column can require its declared parameter type to bind.
+        if !self.catalog_params.is_empty()
+            && parse_with_types(&self.sql, &self.catalog_params)
+                .is_ok_and(|s| matches!(s.statement, Statement::Metadata(..)))
+        {
+            return true;
+        }
         // A locking portal also retains up to 4096 frozen home handles.
-        parse_with_types(&self.sql, &self.catalog_params).is_ok_and(|s| match s.statement {
+        parse(&self.sql).is_ok_and(|s| match s.statement {
             Statement::Metadata(..) | Statement::View(..) => true,
             Statement::Scan(_, select) => select.key_share,
             _ => false,
