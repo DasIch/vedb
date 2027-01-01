@@ -102,7 +102,9 @@ from this index and wraps. Timestamps record delivery time. Deduplicate
 by history and transaction LSN. Persist a complete transaction and its
 position before reporting that position as flushed in a standby status
 update. A reconnect from `0/0` resumes after durable feedback. Each
-stream reserves 3 MiB of foreground memory.
+stream reserves 3 MiB of foreground memory. Send valid status updates
+at least once every 60 seconds. A stalled stream loses its connection
+and releases its active slot reservation. Its durable position survives.
 
 After promotion, reconnect to the new primary with the same slot and
 saved position. On expiry, stop the consumer and use an administrator

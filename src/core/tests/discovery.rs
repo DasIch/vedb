@@ -438,6 +438,9 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     }
     empty(fetch(&core, &owner, query.bind_texts(&values)));
     let next = core.applied + 1;
+    core.slots.invalidate();
+    let expired = one(fetch(&core, &reader, query.bind_texts(&values)));
+    assert_eq!(&expired[7..], ["NULL", "NULL", "lost", "f", "wal_removed"]);
     let drop = core.decide(&Session::default(), SlotRequest::Drop(id), next);
     core.apply_committed(next, &drop.proposal.unwrap()).unwrap();
     empty(fetch(&core, &reader, query.bind_texts(&values)));

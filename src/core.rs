@@ -33,6 +33,7 @@ mod logical;
 mod pgoutput;
 pub use pgoutput::Publication;
 mod slots;
+pub(crate) use slots::SlotInfo;
 pub use slots::{SlotReply, SlotRequest};
 mod plan;
 mod purge;
@@ -341,10 +342,7 @@ impl Core {
             return self.slot_decision(current, request, index);
         }
         if let Some(p) = &current.publication {
-            query.context.slot_info = self
-                .slot_info(p.slot)
-                .ok()
-                .map(|s| (s.acknowledged, s.restart));
+            query.context.slot_info = self.slots.discovery(p.slot, self.applied);
         }
         self.heap
             .lock()

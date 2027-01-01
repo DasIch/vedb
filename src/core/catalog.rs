@@ -678,12 +678,18 @@ impl Heap {
                     }
                 }
                 Source::Slots => {
-                    if let (Some(p), Some(database), Some((ack, restart))) = (
+                    if let (Some(p), Some(database), Some(info)) = (
                         publication,
                         &session.database_name,
                         request.context.slot_info,
                     ) {
                         let lsn = |n: u64| Text(format!("{:X}/{:X}", n >> 32, n as u32));
+                        let (restart, ack, status, reason) = match info {
+                            SlotInfo::Available { ack, restart } => {
+                                (lsn(restart), lsn(ack), "reserved", Null)
+                            }
+                            SlotInfo::Expired => (Null, Null, "lost", Text("wal_removed".into())),
+                        };
                         emit(
                             "",
                             vec![
@@ -694,11 +700,11 @@ impl Heap {
                                 Bool(false),
                                 Bool(session.slot_active),
                                 Null,
-                                lsn(restart),
-                                lsn(ack),
-                                Text("reserved".into()),
+                                restart,
+                                ack,
+                                Text(status.into()),
                                 Bool(false),
-                                Null,
+                                reason,
                             ],
                         )?;
                     }

@@ -1,6 +1,9 @@
 //! Primary-only logical replication sessions. Slot grants reside in the
 //! TLS login registry, keyed by immutable slot and relation identities.
 use super::*;
+use tokio::time::{Instant, timeout, timeout_at};
+
+const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vedb::{
@@ -172,7 +175,16 @@ pub(super) async fn serve(
             .trim_end_matches(';');
         let info = match read_slot(db, &mut state, SlotRequest::Inspect(p.clone())).await {
             Ok(info) => info,
-            Err(e) => return fatal(&mut conn, e).await,
+            Err(e) => {
+                transaction = false;
+                send(
+                    &mut conn,
+                    b'E',
+                    format!("SERROR\0C55000\0M{e}\0\0").as_bytes(),
+                )
+                .await?;
+                continue;
+            }
         };
         match cmd {
             "BEGIN" if !transaction => {
@@ -234,8 +246,11 @@ pub(super) async fn serve(
                     )
                     .await;
                 };
-                send(&mut conn, b'W', &[0, 0, 0]).await?;
-                conn.flush().await?;
+                timeout(STATUS_TIMEOUT, async {
+                    send(&mut conn, b'W', &[0, 0, 0]).await?;
+                    conn.flush().await
+                })
+                .await??;
                 if let Err(e) = copy(
                     &mut conn,
                     db,
@@ -246,7 +261,7 @@ pub(super) async fn serve(
                 )
                 .await
                 {
-                    return fatal(&mut conn, e).await;
+                    return timeout(Duration::from_secs(5), fatal(&mut conn, e)).await?;
                 }
             }
         }
@@ -258,7 +273,8 @@ async fn fatal(conn: &mut Connection, error: io::Error) -> io::Result<()> {
     if error.kind() != ErrorKind::Other {
         return Err(error);
     }
-    reject(conn, format!("SFATAL\0C55000\0M{error}\0\0").as_bytes()).await
+    reject(conn, format!("SFATAL\0C55000\0M{error}\0\0").as_bytes()).await?;
+    conn.shutdown().await
 }
 
 fn timestamp() -> i64 {
@@ -319,6 +335,56 @@ async fn keepalive(conn: &mut Connection, sent: u64, request: bool) -> io::Resul
     conn.flush().await
 }
 
+async fn wait_peer(
+    conn: &mut Connection,
+    sent: u64,
+    next: Instant,
+    heartbeat: &mut tokio::time::Interval,
+    deadline: Instant,
+) -> io::Result<Peer> {
+    if Instant::now() >= deadline {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    timeout_at(deadline, peer(conn, sent, next, heartbeat)).await?
+}
+
+async fn peer(
+    conn: &mut Connection,
+    sent: u64,
+    next: Instant,
+    heartbeat: &mut tokio::time::Interval,
+) -> io::Result<Peer> {
+    loop {
+        // Only a cancel-safe single-byte read competes with the timers.
+        let tag = tokio::select! {
+            tag=conn.read_u8()=>tag?,
+            _=heartbeat.tick()=>{keepalive(conn,sent,true).await?;continue;}
+            _=tokio::time::sleep_until(next)=>return Ok(Peer::Poll),
+        };
+        let body = payload(conn, 38).await?;
+        if tag == b'c' && body.is_empty() {
+            send(conn, b'c', &[]).await?;
+            send(conn, b'C', b"COPY 0\0").await?;
+            conn.flush().await?;
+            return Ok(Peer::Done);
+        }
+        if tag != b'd' {
+            return Err(io::Error::other("expected CopyData"));
+        }
+        let (flush, reply) = feedback(&body, sent)?;
+        if reply {
+            keepalive(conn, sent, false).await?;
+        }
+        return Ok(Peer::Status(flush));
+    }
+}
+
+enum Peer {
+    Poll,
+    Done,
+    Status(u64),
+}
+
 async fn copy(
     conn: &mut Connection,
     db: &Server,
@@ -329,48 +395,59 @@ async fn copy(
 ) -> io::Result<()> {
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.tick().await;
-    let mut next = tokio::time::Instant::now();
+    let mut next = Instant::now();
+    // Polling and outgoing traffic never renew the consumer's lease.
+    let mut deadline = next + STATUS_TIMEOUT;
     loop {
-        // Only the single-byte tag read competes with the timers. Once
-        // consumed, read the whole status frame before polling again.
-        let tag = tokio::select! {
-            tag = conn.read_u8() => tag?,
-            _ = heartbeat.tick() => {
-                keepalive(conn, sent, true).await?;
-                continue;
-            }
-            _ = tokio::time::sleep_until(next) => {
+        match wait_peer(conn, sent, next, &mut heartbeat, deadline).await? {
+            Peer::Done => return Ok(()),
+            Peer::Poll => {
                 let slot = read_slot(db, state, SlotRequest::Stream(p.clone(), sent)).await?;
                 let idle = slot.through == sent;
                 if !slot.batches.is_empty() {
-                    tokio::time::timeout(Duration::from_secs(60), transaction(conn, &slot, p)).await??;
+                    timeout_at(deadline, transaction(conn, &slot, p)).await??;
                 }
                 sent = slot.through;
-                next = tokio::time::Instant::now();
+                next = Instant::now();
                 if idle {
                     next += Duration::from_millis(100);
                 }
-                continue;
             }
-        };
-        let body = tokio::time::timeout(Duration::from_secs(30), payload(conn, 38)).await??;
-        if tag == b'c' && body.is_empty() {
-            send(conn, b'c', &[]).await?;
-            return send(conn, b'C', b"COPY 0\0").await;
+            Peer::Status(flush) => {
+                deadline = Instant::now() + STATUS_TIMEOUT;
+                if flush > ack {
+                    db.execute_in(state, SlotRequest::Feedback(p.clone(), flush))
+                        .await
+                        .map_err(|e| io::Error::other(e.message))?;
+                    ack = flush;
+                }
+            }
         }
-        if tag != b'd' {
-            return Err(io::Error::other("expected CopyData"));
+    }
+}
+
+#[tokio::test]
+async fn pgoutput_stalled_consumer_releases_slot() {
+    for capacity in [1, 1024] {
+        let (socket, _silent) = tokio::io::duplex(capacity);
+        let mut conn: Connection = BufWriter::new(Box::new(socket));
+        let mut heartbeat = tokio::time::interval(Duration::from_millis(10));
+        let id = 212;
+        let result = async {
+            let _guard = Active::acquire(id).unwrap();
+            let start = Instant::now();
+            wait_peer(
+                &mut conn,
+                1,
+                start + Duration::from_secs(1),
+                &mut heartbeat,
+                start + Duration::from_millis(40),
+            )
+            .await
         }
-        let (flush, reply) = feedback(&body, sent)?;
-        if flush > ack {
-            db.execute_in(state, SlotRequest::Feedback(p.clone(), flush))
-                .await
-                .map_err(|e| io::Error::other(e.message))?;
-            ack = flush;
-        }
-        if reply {
-            keepalive(conn, sent, false).await?;
-        }
+        .await;
+        assert!(result.is_err_and(|e| e.kind() == ErrorKind::TimedOut));
+        assert!(Active::acquire(id).is_some());
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 /// any lock grants or row selections from an earlier execution.
 #[derive(Clone, Default)]
 pub(crate) struct ExecutionContext {
-    pub(crate) slot_info: Option<(u64, u64)>,
+    pub(crate) slot_info: Option<crate::core::SlotInfo>,
     pub(crate) unique_keys: Arc<[(usize, i64)]>,
     pub(crate) probe: bool,
     pub(crate) update_count: Option<usize>,

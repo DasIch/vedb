@@ -67,7 +67,27 @@ impl Input {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SlotInfo {
+    Available { ack: u64, restart: u64 },
+    Expired,
+}
+
 impl Slots {
+    pub(super) fn discovery(&self, id: u64, applied: u64) -> Option<SlotInfo> {
+        Some(match *self.consumers.get(&id)? {
+            Some(ack) => SlotInfo::Available {
+                ack,
+                restart: self
+                    .inputs
+                    .iter()
+                    .find(|i| i.needed(ack))
+                    .map_or(applied + 1, |i| i.index),
+            },
+            None => SlotInfo::Expired,
+        })
+    }
+
     fn frontier(&self) -> Option<u64> {
         self.consumers.values().flatten().copied().min()
     }
