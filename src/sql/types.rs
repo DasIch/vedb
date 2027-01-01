@@ -4,6 +4,17 @@ use super::{Diagnostic, numeric::Numeric};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Type {
+    Regtype = 2206,
+    Json = 114,
+    Int2Vector = 22,
+    OidVector = 30,
+    BoolArray = 1000,
+    NameArray = 1003,
+    Int2Array = 1005,
+    Int4Array = 1007,
+    TextArray = 1009,
+    VarcharArray = 1015,
+    OidArray = 1028,
     Char = 18,
     Name = 19,
     Oid = 26,
@@ -25,6 +36,7 @@ impl Type {
     pub fn size(self) -> i16 {
         match self {
             Self::Bool | Self::Char => 1,
+            Self::Regtype => 4,
             Self::Name => 64,
             Self::Int2 => 2,
             Self::Int4 | Self::Oid | Self::Xid => 4,
@@ -57,6 +69,17 @@ impl Type {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Regtype => "regtype",
+            Self::Json => "json",
+            Self::Int2Vector => "int2vector",
+            Self::OidVector => "oidvector",
+            Self::BoolArray => "bool[]",
+            Self::NameArray => "name[]",
+            Self::Int2Array => "int2[]",
+            Self::Int4Array => "int4[]",
+            Self::TextArray => "text[]",
+            Self::VarcharArray => "varchar[]",
+            Self::OidArray => "oid[]",
             Self::Char => "char",
             Self::Name => "name",
             Self::Oid => "oid",
@@ -184,8 +207,23 @@ impl Scalar {
 
     /// The caller encodes NULL separately. The binder guarantees the width.
     pub fn binary(&self, ty: Type) -> Vec<u8> {
+        if matches!(self, Self::Text(_))
+            && let Some(data) = self.array_binary(ty)
+        {
+            return data;
+        }
         match self {
             Self::Bool(b) => vec![*b as u8],
+            Self::Text(name) if ty == Type::Regtype => match name.as_str() {
+                "integer" => 23u32,
+                "smallint" => 21,
+                "bigint" => 20,
+                "boolean" => 16,
+                "oid" => 26,
+                _ => 25,
+            }
+            .to_be_bytes()
+            .to_vec(),
             Self::Numeric(n) => n.binary(),
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Timestamp(t) => super::temporal::binary(*t),

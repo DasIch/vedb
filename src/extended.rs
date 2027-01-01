@@ -44,6 +44,60 @@ fn missing_portal() -> Diagnostic {
     error("34000", "portal does not exist")
 }
 
+fn binary_catalog_value(data: &[u8], ty: u32) -> Result<String, Diagnostic> {
+    let bad = || error("22P03", "invalid binary catalog parameter");
+    Ok(match ty {
+        16 if data.len() == 1 => (data[0] != 0).to_string(),
+        21 => i16::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
+        23 => i32::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
+        26 => u32::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
+        20 => i64::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
+        1005 | 1007 | 1009 | 1015 | 1028 => {
+            let mut array = Frame(data);
+            let dim = array.int()?;
+            let flags = array.int()?;
+            let element = array.int()? as u32;
+            let expected = match ty {
+                1005 => 21,
+                1007 => 23,
+                1009 => 25,
+                1015 => 1043,
+                _ => 26,
+            };
+            if !(0..=1).contains(&dim) || !(0..=1).contains(&flags) || element != expected {
+                return Err(bad());
+            }
+            let mut values = vec![];
+            if dim == 1 {
+                let n = array.int()?;
+                if !(0..=256).contains(&n) || array.int()? != 1 {
+                    return Err(bad());
+                }
+                for _ in 0..n {
+                    let len = array.int()?;
+                    if len == -1 {
+                        values.push("NULL".into());
+                        continue;
+                    }
+                    let item = array.bytes(usize::try_from(len).map_err(|_| bad())?)?;
+                    values.push(if matches!(element, 25 | 1043) {
+                        let s = std::str::from_utf8(item).map_err(|_| bad())?;
+                        if s.contains('\0') {
+                            return Err(bad());
+                        }
+                        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+                    } else {
+                        binary_catalog_value(item, element)?
+                    });
+                }
+            }
+            array.finish()?;
+            format!("{{{}}}", values.join(","))
+        }
+        _ => return Err(bad()),
+    })
+}
+
 struct Frame<'a>(&'a [u8]);
 impl<'a> Frame<'a> {
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], Diagnostic> {
@@ -72,21 +126,44 @@ impl<'a> Frame<'a> {
             _ => Err(malformed()),
         }
     }
-    fn texts(&mut self, count: usize) -> Result<Vec<Option<&'a str>>, Diagnostic> {
+    #[cfg(test)]
+    fn texts(&mut self, count: usize) -> Result<Vec<Option<String>>, Diagnostic> {
+        self.catalog_values(&vec![25; count])
+    }
+
+    fn catalog_values(&mut self, types: &[u32]) -> Result<Vec<Option<String>>, Diagnostic> {
+        let count = types.len();
         let formats = usize::from(self.short()?);
         if formats > 1 && formats != count {
             return Err(malformed());
         }
-        // Both encodings carry UTF-8 bytes for text and varchar.
+        let mut codes = vec![];
         for _ in 0..formats {
-            if self.short()? > 1 {
+            let code = self.short()?;
+            codes.push(code);
+            if code > 1 {
                 return Err(error("22023", "invalid format code"));
             }
         }
         if usize::from(self.short()?) != count {
             return Err(malformed());
         }
-        (0..count).map(|_| self.text_value()).collect()
+        types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| {
+                let binary = codes.get(if formats == 1 { 0 } else { i }) == Some(&1);
+                if !binary || matches!(ty, 19 | 25 | 1043) {
+                    return Ok(self.text_value()?.map(str::to_owned));
+                }
+                let n = self.int()?;
+                if n == -1 {
+                    return Ok(None);
+                }
+                let data = self.bytes(usize::try_from(n).map_err(|_| malformed())?)?;
+                binary_catalog_value(data, ty).map(Some)
+            })
+            .collect()
     }
 
     fn text_value(&mut self) -> Result<Option<&'a str>, Diagnostic> {
@@ -296,7 +373,7 @@ impl Extended {
                 let name = frame.string()?;
                 let sql = frame.string()?;
                 let declared = frame.short()?;
-                if declared > 3 {
+                if declared > 64 {
                     return Err(error("0A000", "too many parameters").into());
                 }
                 let mut types = (0..declared)
@@ -309,13 +386,41 @@ impl Extended {
                     return Err(error("42P05", "duplicate prepared statement").into());
                 }
                 let credit = retain(pool, body.len(), false)?;
-                let (query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
+                let (mut query, kind, parameter) = Query::prepare_typed(sql, &types)?;
                 let count = query.text_count();
                 if count == 0 {
                     if declared > 1 {
                         return Err(error("0A000", "only one integer parameter supported").into());
                     }
                     types.clear();
+                } else if let Some(inferred) = query.catalog_types() {
+                    if types.len() > count {
+                        return Err(malformed().into());
+                    }
+                    types.resize(count, 0);
+                    for (oid, default) in types.iter_mut().zip(inferred) {
+                        if *oid == 0 {
+                            *oid = default;
+                        }
+                        if !matches!(
+                            *oid,
+                            16 | 19
+                                | 20
+                                | 21
+                                | 23
+                                | 25
+                                | 26
+                                | 1043
+                                | 1005
+                                | 1007
+                                | 1009
+                                | 1015
+                                | 1028
+                        ) {
+                            return Err(error("0A000", "unsupported catalog parameter type").into());
+                        }
+                    }
+                    query.declare_catalog_types(&types)?;
                 } else {
                     if types.len() > count || types.iter().any(|oid| !matches!(oid, 0 | 25 | 1043))
                     {
@@ -365,12 +470,9 @@ impl Extended {
                     return Err(error("25P02", "current transaction is aborted").into());
                 }
                 let (value, bound) = if !statement.text_types.is_empty() {
-                    (
-                        None,
-                        statement
-                            .query
-                            .bind_texts(&frame.texts(statement.text_types.len())?),
-                    )
+                    let values = frame.catalog_values(&statement.text_types)?;
+                    let refs = values.iter().map(Option::as_deref).collect::<Vec<_>>();
+                    (None, statement.query.bind_texts(&refs))
                 } else {
                     let value = frame.parameter(statement.parameter)?;
                     (value, statement.query.bind(value))

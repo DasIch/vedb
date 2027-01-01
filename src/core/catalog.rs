@@ -582,6 +582,16 @@ impl Heap {
         if matches!(request.phase, sql::Phase::Describe) {
             return Ok(vec![]);
         }
+        if let Some(select) = &plan.select {
+            return select.execute(
+                &request.text_values,
+                |source| self.metadata(session, request, &sql::typed::Metadata::scan(source)),
+                |name, oid| {
+                    self.resolve_parts(session, None, name)
+                        .is_some_and(|(_, b)| oid == 16384 + 3 * b.relation.1 as i64)
+                },
+            );
+        }
         let publication = session
             .publication
             .as_deref()
@@ -730,6 +740,11 @@ impl Heap {
         }
         if plan.source == Source::Namespace {
             emit("public", vec![Integer(2200), Text("public".into())])?;
+            emit("pg_catalog", vec![Integer(11), Text("pg_catalog".into())])?;
+            emit(
+                "information_schema",
+                vec![Integer(13207), Text("information_schema".into())],
+            )?;
         }
         for ((db, name), versions) in &self.catalog.names {
             if *db != session.database {

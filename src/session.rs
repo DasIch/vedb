@@ -289,13 +289,20 @@ async fn cancel_waiting_query_returns_credits_and_keeps_transaction() {
     crate::protocol::within(
         std::time::Duration::from_secs(10),
         "waiting query cancellation",
-        cancel_waiting_query(),
+        async {
+            for sql in [
+                b"select 1\0".as_slice(),
+                b"select c.relname from pg_class c join pg_namespace n on c.relnamespace=n.oid\0",
+            ] {
+                cancel_waiting_query(sql).await;
+            }
+        },
     )
     .await;
 }
 
 #[cfg(test)]
-async fn cancel_waiting_query() {
+async fn cancel_waiting_query(sql: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let local = Arc::new(Mutex::new(Database::open(dir.path()).unwrap()));
     let db = Arc::new(Server::Local(local.clone()));
@@ -326,7 +333,7 @@ async fn cancel_waiting_query() {
     assert_eq!(conn.read_u8().await.unwrap(), b'Z');
     assert_eq!(payload(&mut conn, 1024).await.unwrap(), b"T");
     let guard = local.lock().await;
-    send(&mut conn, b'Q', b"select 1\0").await.unwrap();
+    send(&mut conn, b'Q', sql).await.unwrap();
     conn.flush().await.unwrap();
     crate::protocol::within(std::time::Duration::from_secs(5), "cancellation", async {
         while pool.available_permits() == 1 << 20 {

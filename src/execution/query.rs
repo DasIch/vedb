@@ -29,6 +29,7 @@ impl Query {
 pub struct Query {
     pub(crate) slot: Option<crate::SlotRequest>,
     pub(crate) context: ExecutionContext,
+    pub(crate) catalog_params: Arc<[Option<Type>]>,
     pub(crate) text_values: Arc<[Option<Arc<str>>]>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
@@ -44,6 +45,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             sql: sql.as_ref().into(),
             zone: Default::default(),
             context: Default::default(),
+            catalog_params: Default::default(),
             text_values: Default::default(),
             grantee: None,
             infer_insert: false,
@@ -70,10 +72,20 @@ pub enum Kind {
 impl Query {
     /// Check the admitted parameter signature before catalog resolution.
     pub fn prepare(sql: &str, oid: Option<u32>) -> Result<(Self, Kind, bool), Diagnostic> {
-        let syntax = parse(sql)?;
+        Self::prepare_typed(sql, oid.as_slice())
+    }
+
+    pub fn prepare_typed(sql: &str, oids: &[u32]) -> Result<(Self, Kind, bool), Diagnostic> {
+        let oid = oids.first().copied();
+        let mut initial = Self::from(sql);
+        initial.declare_catalog_types(oids)?;
+        let syntax = parse_with_types(sql, &initial.catalog_params)?;
         let error = |message| diagnostic(sql, &syntax.span, "0A000", message);
         let text = matches!(&syntax.statement,Statement::Metadata(plan) if plan.text_count() != 0);
-        if text && !matches!(oid, None | Some(0 | 25 | 1043)) {
+        if text
+            && !matches!(oid, None | Some(0 | 25 | 1043))
+            && !matches!(&syntax.statement,Statement::Metadata(plan) if plan.select.is_some())
+        {
             return Err(error("expected a text parameter"));
         }
         if !text && !matches!(oid, None | Some(0 | 23)) {
@@ -142,6 +154,7 @@ impl Query {
                 slot: None,
                 context: Default::default(),
                 zone: Default::default(),
+                catalog_params: initial.catalog_params,
                 text_values: Default::default(),
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
@@ -157,19 +170,78 @@ impl Query {
     }
 
     pub fn text_count(&self) -> usize {
-        match parse(&self.sql).map(|s| s.statement) {
+        match parse_with_types(&self.sql, &self.catalog_params).map(|s| s.statement) {
             Ok(Statement::Metadata(plan)) => plan.text_count(),
             _ => 0,
         }
     }
 
+    pub fn declare_catalog_types(&mut self, oids: &[u32]) -> Result<(), Diagnostic> {
+        use Type::*;
+        self.catalog_params = oids
+            .iter()
+            .map(|&oid| {
+                if oid == 0 {
+                    return Ok(None);
+                }
+                [
+                    Bool,
+                    Name,
+                    Int8,
+                    Int2,
+                    Int4,
+                    Text,
+                    Oid,
+                    Varchar,
+                    Int2Array,
+                    Int4Array,
+                    TextArray,
+                    VarcharArray,
+                    OidArray,
+                ]
+                .into_iter()
+                .find(|ty| *ty as u32 == oid)
+                .map(Some)
+                .ok_or(Diagnostic {
+                    code: "0A000",
+                    message: "unsupported catalog parameter",
+                    position: 0,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+    pub fn catalog_types(&self) -> Option<Vec<u32>> {
+        let Statement::Metadata(plan) = parse_with_types(&self.sql, &self.catalog_params)
+            .ok()?
+            .statement
+        else {
+            return None;
+        };
+        Some(
+            plan.select?
+                .params
+                .into_iter()
+                .map(|ty| ty as u32)
+                .collect(),
+        )
+    }
+
     pub fn bind_texts(&self, values: &[Option<&str>]) -> Self {
         Self {
+            catalog_params: self.catalog_params.clone(),
             text_values: values.iter().map(|v| v.map(Arc::from)).collect(),
             ..self.bind(None)
         }
     }
     pub fn retains_snapshot(&self) -> bool {
+        // A derived column can require its declared parameter type to bind.
+        if !self.catalog_params.is_empty()
+            && parse_with_types(&self.sql, &self.catalog_params)
+                .is_ok_and(|s| matches!(s.statement, Statement::Metadata(..)))
+        {
+            return true;
+        }
         // A locking portal also retains up to 4096 frozen home handles.
         parse(&self.sql).is_ok_and(|s| match s.statement {
             // Monitoring rows acquire their own credit in ResultSet::observe.
@@ -179,7 +251,7 @@ impl Query {
         })
     }
     pub fn references_relation(&self) -> bool {
-        parse(&self.sql).is_ok_and(|s| {
+        parse_with_types(&self.sql, &self.catalog_params).is_ok_and(|s| {
             matches!(
                 s.statement,
                 Statement::Insert(..)
@@ -211,7 +283,9 @@ impl Query {
         #[cfg(test)]
         if let Some(offset) = self.context.update_count
             && matches!(
-                parse(&self.sql).unwrap().statement,
+                parse_with_types(&self.sql, &self.catalog_params)
+                    .unwrap()
+                    .statement,
                 Statement::CopyFromTemp(..)
             )
         {
@@ -247,7 +321,9 @@ impl Query {
     /// The actual operation binds again under the granted lock.
     pub fn before_wait(&self) -> Option<Self> {
         matches!(
-            parse(&self.sql).ok()?.statement,
+            parse_with_types(&self.sql, &self.catalog_params)
+                .ok()?
+                .statement,
             Statement::Lock(..)
                 | Statement::Drop(..)
                 | Statement::Collation(..)
@@ -263,7 +339,10 @@ impl Query {
 
     /// Resolve named roles in the SQL shell, never during replay.
     pub fn target_role(&self) -> Option<String> {
-        if let Statement::Access(access) = parse(&self.sql).ok()?.statement {
+        if let Statement::Access(access) = parse_with_types(&self.sql, &self.catalog_params)
+            .ok()?
+            .statement
+        {
             access.role
         } else {
             None
@@ -281,6 +360,7 @@ impl Query {
             slot: None,
             context: Default::default(),
             zone: Default::default(),
+            catalog_params: Default::default(),
             text_values: Default::default(),
             grantee: None,
             infer_insert: self.infer_insert,
@@ -302,4 +382,12 @@ impl Query {
 fn only_locking_table_scans_retain_a_home_snapshot() {
     assert!(!Query::from("select * from t").retains_snapshot());
     assert!(Query::from("select * from t for key share").retains_snapshot());
+}
+
+#[test]
+fn parameter_types_alone_do_not_require_a_portal_snapshot() {
+    let (scalar, _, _) = Query::prepare("select $1", Some(23)).unwrap();
+    let (catalog, _, _) = Query::prepare("select v.x from (select $1 as x) v", Some(23)).unwrap();
+    assert!(!scalar.retains_snapshot());
+    assert!(catalog.retains_snapshot());
 }

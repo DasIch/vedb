@@ -535,7 +535,7 @@ impl Heap {
             .local_zone
             .or(current.transaction.settings.pending_zone)
             .unwrap_or(current.zone);
-        let result = sql::parse(&request.sql)
+        let result = sql::parse_with_types(&request.sql, &request.catalog_params)
             .and_then(|syntax| self.bind(current, &request, syntax, &mut values, index))
             .and_then(|statement| {
                 let mut next = self.plan(core, current, statement, &request, index);

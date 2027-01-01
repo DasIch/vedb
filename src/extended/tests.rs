@@ -534,7 +534,7 @@ fn discovery_text_parameter_validates_frame_and_encoding() {
         for end in 0..bytes.len() {
             assert!(Frame(&bytes[..end]).texts(1).is_err());
         }
-        assert_eq!(Frame(&bytes).texts(1).unwrap(), [Some("abc")]);
+        assert_eq!(Frame(&bytes).texts(1).unwrap(), [Some("abc".into())]);
     }
     assert_eq!(
         Frame(&[0, 0, 0, 1, 255, 255, 255, 255]).texts(1).unwrap(),
@@ -606,7 +606,7 @@ async fn discovery_binds_mixed_text_formats_in_position_order() {
         (b'E',b"\0\0\0\0\0"),
         (b'S',b""),
     ]).await;
-    assert_eq!(read(&mut c, b"CZ1t").await, b"\0\x02\0\0\x04\x13\0\0\0\x19");
+    assert_eq!(read(&mut c, b"CZ1t").await, b"\0\x02\0\0\x04\x13\0\0\0\x13");
     assert_eq!(read(&mut c, b"T2D").await, b"\0\x01\0\0\0\x01t");
     assert_eq!(read(&mut c, b"CZ").await, b"I");
     write(&mut c, &[(b'X', b"")]).await;
@@ -664,4 +664,203 @@ async fn discovery_rejects_bad_signatures_and_format_counts() {
             .unwrap(),
         [None, None]
     );
+}
+
+#[test]
+fn catalog_binary_input_checks_shape_and_element_width() {
+    let ints = [1i32, 0, 23, 2, 1, 4, 42, 4, 7];
+    let encoded = ints
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect::<Vec<_>>();
+    for end in 0..encoded.len() {
+        assert!(binary_catalog_value(&encoded[..end], 1007).is_err());
+    }
+    assert_eq!(binary_catalog_value(&encoded, 1007).unwrap(), "{42,7}");
+    assert_eq!(
+        binary_catalog_value(&encoded, 1028).unwrap_err().code,
+        "22P03"
+    );
+    assert_eq!(binary_catalog_value(&[0, 0, 0, 1], 26).unwrap(), "1");
+    assert_eq!(binary_catalog_value(&[0, 1], 21).unwrap(), "1");
+    assert!(binary_catalog_value(&[0, 1], 23).is_err());
+}
+
+#[test]
+fn catalog_binary_scalars_enforce_postgres_widths() {
+    for (ty, bytes, expected) in [
+        (16, vec![0], "false"),
+        (16, vec![1], "true"),
+        (16, vec![255], "true"),
+        (21, i16::MIN.to_be_bytes().to_vec(), "-32768"),
+        (23, (-42i32).to_be_bytes().to_vec(), "-42"),
+        (20, i64::MAX.to_be_bytes().to_vec(), "9223372036854775807"),
+        (26, u32::MAX.to_be_bytes().to_vec(), "4294967295"),
+    ] {
+        assert_eq!(binary_catalog_value(&bytes, ty).unwrap(), expected);
+        for n in 0..bytes.len() {
+            assert_eq!(
+                binary_catalog_value(&bytes[..n], ty).unwrap_err().code,
+                "22P03"
+            );
+        }
+        let mut long = bytes;
+        long.push(0);
+        assert_eq!(binary_catalog_value(&long, ty).unwrap_err().code, "22P03");
+    }
+}
+
+#[test]
+fn catalog_binary_arrays_preserve_nulls_quoting_and_bounds() {
+    use vedb::sql::{Scalar, Type};
+    let encode = |words: &[i32]| {
+        words
+            .iter()
+            .flat_map(|n| n.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    let data = encode(&[1, 1, 23, 3, 1, 4, -42, -1, 4, 0]);
+    assert_eq!(binary_catalog_value(&data, 1007).unwrap(), "{-42,NULL,0}");
+    assert_eq!(
+        Scalar::Text("{-42,NULL,0}".into()).binary(Type::Int4Array),
+        data
+    );
+    assert_eq!(
+        Scalar::Text("{}".into()).binary(Type::Int4Array),
+        encode(&[0, 0, 23])
+    );
+    assert_eq!(
+        Scalar::Text("2 1".into()).binary(Type::OidVector),
+        encode(&[1, 0, 26, 2, 0, 4, 2, 4, 1])
+    );
+    for (slot, value) in [(0, 2), (1, 2), (2, 26), (3, -1), (3, 257), (4, 0)] {
+        let mut invalid = data.clone();
+        invalid[4 * slot..4 * slot + 4].copy_from_slice(&i32::to_be_bytes(value));
+        assert_eq!(
+            binary_catalog_value(&invalid, 1007).unwrap_err().code,
+            "22P03"
+        );
+    }
+    let mut text = encode(&[1, 1, 25, 4, 1, 0, -1, 4]);
+    text.extend(b"NULL");
+    text.extend(3i32.to_be_bytes());
+    text.extend(b"a,b");
+    let values = binary_catalog_value(&text, 1009).unwrap();
+    assert_eq!(values, r#"{"",NULL,"NULL","a,b"}"#);
+    assert_eq!(Scalar::Text(values).binary(Type::TextArray), text);
+}
+
+#[test]
+fn mixed_catalog_bind_decodes_binary_values_and_nulls_at_their_slots() {
+    let mut bytes = vec![0, 3, 0, 1, 0, 0, 0, 1, 0, 3];
+    bytes.extend(4i32.to_be_bytes());
+    bytes.extend(42i32.to_be_bytes());
+    bytes.extend(1i32.to_be_bytes());
+    bytes.push(b'x');
+    bytes.extend((-1i32).to_be_bytes());
+    for end in 0..bytes.len() {
+        assert!(Frame(&bytes[..end]).catalog_values(&[23, 25, 16]).is_err());
+    }
+    let mut frame = Frame(&bytes);
+    assert_eq!(
+        frame.catalog_values(&[23, 25, 16]).unwrap(),
+        [Some("42".into()), Some("x".into()), None]
+    );
+    frame.finish().unwrap();
+    let encode = |words: &[i32]| {
+        words
+            .iter()
+            .flat_map(|n| n.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut small = encode(&[1, 0, 21, 1, 1, 2]);
+    small.extend((-3i16).to_be_bytes());
+    assert_eq!(binary_catalog_value(&small, 1005).unwrap(), "{-3}");
+    let mut varchar = encode(&[1, 0, 1043, 1, 1, 1]);
+    varchar.push(0);
+    assert_eq!(
+        binary_catalog_value(&varchar, 1015).unwrap_err().code,
+        "22P03"
+    );
+    *varchar.last_mut().unwrap() = b'a';
+    assert_eq!(binary_catalog_value(&varchar, 1015).unwrap(), r#"{"a"}"#);
+    assert!(Query::prepare_typed("select $1 from (select 1 as x) v", &[99999]).is_err());
+    assert!(
+        Query::prepare("select 1", None)
+            .unwrap()
+            .0
+            .catalog_types()
+            .is_none()
+    );
+}
+
+#[test]
+fn catalog_bind_single_binary_format_applies_to_every_parameter() {
+    let mut bytes = vec![0, 1, 0, 1, 0, 2];
+    for n in [42i32, -3] {
+        bytes.extend(4i32.to_be_bytes());
+        bytes.extend(n.to_be_bytes());
+    }
+    assert_eq!(
+        Frame(&bytes).catalog_values(&[23, 23]).unwrap(),
+        [Some("42".into()), Some("-3".into())]
+    );
+}
+
+#[tokio::test]
+async fn catalog_parse_limits_and_inference_preserve_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        vedb::Database::open(dir.path()).unwrap(),
+    ))));
+    let (mut c, task) = connect(db, Arc::new(Semaphore::new(1 << 20))).await;
+    for (count, last, code) in [
+        (65u16, 65, None),
+        (64, 64, Some(b"1Z".as_slice())),
+        (2, 1, None),
+        (1, 2, Some(b"1Z")),
+    ] {
+        let mut frame =
+            format!("\0select ${last}::int from (select 1 as x) v where v.x=$1\0").into_bytes();
+        frame.extend(count.to_be_bytes());
+        for _ in 0..count {
+            frame.extend(23u32.to_be_bytes())
+        }
+        write(&mut c, &[(b'P', &frame), (b'S', b"")]).await;
+        if let Some(tags) = code {
+            assert_eq!(read(&mut c, tags).await, b"I");
+        } else {
+            let reply = read(&mut c, b"E").await;
+            let state = if count == 65 { b"C0A000" } else { b"C08P01" };
+            assert!(reply.windows(6).any(|s| s == state));
+            assert_eq!(read(&mut c, b"Z").await, b"I");
+        }
+    }
+    write(&mut c, &[(b'X', b"")]).await;
+    session_exit(task).await.unwrap();
+}
+
+#[test]
+fn catalog_bind_keeps_per_parameter_formats_after_a_binary_null() {
+    // All four parameters have the same type. Only their format codes
+    // determine whether the payload is a decimal string or a network integer.
+    let mut bytes = vec![0, 4, 0, 0, 0, 1, 0, 1, 0, 0, 0, 4];
+    bytes.extend(2i32.to_be_bytes());
+    bytes.extend(b"17");
+    bytes.extend((-1i32).to_be_bytes());
+    bytes.extend(4i32.to_be_bytes());
+    bytes.extend((-42i32).to_be_bytes());
+    bytes.extend(1i32.to_be_bytes());
+    bytes.push(b'0');
+    let mut frame = Frame(&bytes);
+    assert_eq!(
+        frame.catalog_values(&[23; 4]).unwrap(),
+        [
+            Some("17".into()),
+            None,
+            Some("-42".into()),
+            Some("0".into())
+        ]
+    );
+    frame.finish().unwrap();
 }

@@ -144,6 +144,10 @@ pub(crate) fn relation_parts(text: &str) -> (Option<&str>, &str) {
 }
 
 pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
+    parse_with_types(sql, &[])
+}
+
+pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<Syntax, Diagnostic> {
     let lower = sql.to_ascii_lowercase();
     let mut spans = scan::tokens(sql)?;
     let mut boundary = sql.len();
@@ -316,7 +320,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
             "table" | "sequence" | "unlogged" | "temp" | "temporary",
             ..,
         ]
-        | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary)?,
+        | ["insert", "into", ..] => typed::parse(sql, &tokens, &spans, boundary, declared)?,
         [
             "alter",
             "table",
@@ -398,13 +402,23 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["select", _, ".", name, ..] | ["select", name, ..]
             if typed::Source::session_name(name) =>
         {
-            typed::parse(sql, &tokens, &spans, boundary)?
+            typed::parse(sql, &tokens, &spans, boundary, declared)?
         }
         ["select", ..]
             if tokens.iter().enumerate().any(|(i, t)| {
                 numeric::literal(t)
                     || (t.starts_with('"') && tokens.get(i + 1) == Some(&"("))
-                    || matches!(*t, "round" | "abs" | "generate_series")
+                    || matches!(
+                        *t,
+                        "array"
+                            | "bool_and"
+                            | "unnest"
+                            | "array_agg"
+                            | "json_build_object"
+                            | "round"
+                            | "abs"
+                            | "generate_series"
+                    )
                     || matches!(
                         *t,
                         "from"
@@ -430,7 +444,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
                     )
             }) =>
         {
-            typed::parse(sql, &tokens, &spans, boundary)?
+            typed::parse(sql, &tokens, &spans, boundary, declared)?
         }
         ["select", ..] => Statement::Scalar(expression::parse(sql, &spans[1..], boundary)?),
         _ => return Err(unsupported(&span)),
