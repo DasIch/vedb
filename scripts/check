@@ -9,6 +9,13 @@ if [[ -z ${CI:-} ]]; then
 fi
 export PYTHONDONTWRITEBYTECODE=1
 # Mutation runs have their own smaller, repeatable Hegel campaign.
+if [[ ${1:-} == mutation-baseline ]]; then
+    export HEGEL_TEST_CASES=${HEGEL_TEST_CASES:-100}
+    export HEGEL_SEED=${HEGEL_SEED:-42}
+    # A cheap unmodified-tree screen. cargo-mutants still calibrates every job.
+    exec cargo test --locked --lib --bins --test=startup -- --skip \
+        database::cluster::tests::batched_recovery::recycled_batches
+fi
 if [[ ${1:-} == mutations ]]; then
     shift
     exec ./scripts/mutations quick "$@"
@@ -65,7 +72,11 @@ coverage() {
     # CI passes an empty base for pushes to main, where only the overall floor applies.
     base=${VEDB_COVERAGE_BASE-$(git merge-base origin/main HEAD)}
     mkdir -p target
-    bash tests/archive.sh cargo llvm-cov --locked --lcov \
+    local profile=()
+    if [[ -z ${CI:-} && $OSTYPE == darwin* ]]; then
+        profile=(--profile local-coverage)
+    fi
+    bash tests/archive.sh cargo llvm-cov --locked --lcov "${profile[@]}" \
         --output-path target/coverage.info -- --include-ignored --test-threads=1
     python3 .github/coverage.py target/coverage.info "$base"
 }

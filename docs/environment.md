@@ -59,11 +59,37 @@ check reports the active ID. Wait for that ID before retrying. Check the
 command and seed. If `changed` is true the source or HEAD changed during
 the check. Verify the proposed revision separately before publication.
 
-For independent fault experiments in the same checkout use
+For independent fault experiments use
 `./scripts/verify start --slot replay-a mutations --group src/core/bind.rs`.
 Named slots have separate compilation directories, locks and reports.
-Keep the checkout and its target directory until all checks finish.
-The supervisor is local to this machine and does not survive a reboot.
+Concurrent mutation campaigns on the same checkout share a preliminary
+Rust test run when source, toolchain, seed and build settings match.
+The initiating job owns `baseline.log`. Waiters report its path and share
+a failure. A later retry can run a fresh baseline. A source change while
+queued marks the job `superseded`. Each launched campaign still calibrates
+its own timeout on an unmutated copy.
+
+For a Rust publication candidate, fetch the target and use a stable
+checkout. Both checks start under one supervisor.
+
+```sh
+id=$(./scripts/verify start publication)
+./scripts/verify wait "$id"
+```
+
+The supervisor logs the coverage and adaptive mutation IDs as they start.
+Its result includes both IDs in `children`. Use `status` on either ID for
+the log path. Both jobs must pass on unchanged inputs. The mutation report
+is in `target/mutations/slots/publication/quick/report.json`. Both checks
+default to the merge base with `origin/main`. For another target set
+`VEDB_COVERAGE_BASE` and `VEDB_MUTATION_BASE` to its merge base before
+launch. Keep the checkout and target directory until all checks finish.
+
+Local macOS coverage uses Cargo profile `local-coverage` to optimize the
+instrumented VEDB package at level 1. The default unoptimized build twice
+exceeded the ten-second psql deadline during the archive test's 96
+inserts. This profile retains the deadline, archive workload and coverage
+floors. CI uses its regular test profile.
 
 ## Schedule shared resources
 

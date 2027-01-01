@@ -15,15 +15,24 @@ verify that both the glossary and UML diagram reflect the change.
 
 For issue work, compare the proposed head with the full goal and acceptance test. Complete all independently achievable requirements before publication. Keep related commits in one PR. A partial PR requires a concrete reason for separate delivery, such as a prerequisite rollout or an explicitly requested split.
 
-For Rust production changes, start [focused mutations](../../../docs/testing.md#mutation-testing)
-with `./scripts/check mutations` as soon as the feature compiles. Run again
-on the proposed head against the intended target. Include uncovered risk
-areas using `--group` or `--all`. Give the reviewers the report and links to
-any failed jobs on earlier revisions.
+For Rust production changes, start [durable verification](../../../docs/environment.md#keep-checks-running-across-handoffs)
+when the change compiles. Use the quick mutation sample during development.
+On the proposed head run `./scripts/verify start publication` against the
+intended target. Require a successful adaptive [mutation campaign](../../../docs/testing.md#mutation-testing)
+and coverage on unchanged inputs. Resolve failing checks before publishing.
+If coverage cannot run locally, record the command, concrete environment
+blocker and remaining CI check. In that case run
+`./scripts/verify start mutations --publication` separately if needed.
+
+Give reviewers the run IDs, coverage totals, selection report, evidence for
+any omitted risks and earlier failed jobs. Use `--group` or `--all` for gaps.
 
 ## 2. Review
 
-Run the [code review](../code-review/SKILL.md) on the intended target and committed head, including for drafts. Resolve findings within scope and repeat the review after changes. If the review cannot reach **Ready**, report the remaining issues and stop before publication.
+Run the [code review](../code-review/SKILL.md) on the intended target and
+committed head, including for drafts. Resolve findings within scope. For
+follow-ups apply its [incremental review criteria](../code-review/SKILL.md#incremental-review).
+Publish only when both passes are Ready on the proposed head.
 
 ## 3. Write
 
@@ -44,7 +53,9 @@ Use [the watcher](../../../docs/pr-checks.md) on published heads while other
 work continues. Investigate completed failures as they arrive. Collect
 remaining diagnostics before replacing a head when a push would cancel
 them. Recheck the head after updates. Respect explicit requests to stop
-at publication.
+at publication. Only when the user explicitly authorizes a squash merge
+after green checks, use the [pinned merge](../../../docs/pr-checks.md#merge-a-reviewed-head)
+with the reviewed head and target SHAs. Reassess the next PR after each merge.
 
 Report the highest supported stage and any remaining checks.
 

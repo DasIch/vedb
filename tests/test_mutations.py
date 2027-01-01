@@ -170,6 +170,12 @@ pub fn b() -> bool { true }
         out = self.root / "target/mutations/quick"
         report = json.loads((out / "report.json").read_text())
         self.assertEqual(len(report["caught"]), 2)
+        self.assertEqual(report["reach"]["functions"], {"selected": 2, "total": 2})
+        journal = out / "mutants.out/progress.jsonl"
+        observed = {json.loads(line)["mutation"] for line in journal.read_text().splitlines()}
+        self.assertEqual(observed, {"baseline", *report["selected"]})
+        self.assertIn("Selected 2 of 2", self.invoke(*check, "--publication", "--list"))
+        self.invoke(*check, "--publication", "--limit", "1", ok=False)
         logs = "".join(p.read_text() for p in (out / "mutants.out/log").glob("*.log"))
         self.assertEqual(logs.count("VEDB_FOCUS secondary"), 2)
         self.assertEqual(logs.count("VEDB_BROAD_FALLBACK"), 1)
@@ -249,9 +255,12 @@ if fault in sys.argv and (fault == "--skip" or "--skip" not in sys.argv):
     assert run("adapter-error") == [focus, ordinary, final]
     for path, pattern in [("core/overflow.rs", "overflow_values::"),
                           ("core/tuple.rs", "overflow_values::"),
-                          ("core/new.rs", "core::"), ("sql/new.rs", "sql::")]:
+                          ("core/new.rs", "core::"), ("sql/new.rs", "sql::"),
+                          ("sql/typed/parser/metadata/select.rs", "core::tests::discovery"),
+                          ("sql/typed/parser/metadata/select/eval.rs", "core::tests::discovery"),
+                          ("sql/typed/parser/other.rs", "syntax")]:
         target = tmp_path / "src" / path
-        target.parent.mkdir(exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         bind.rename(target)
         assert len(run(pattern)) == 1
         target.rename(bind)
@@ -259,6 +268,73 @@ if fault in sys.argv and (fault == "--skip" or "--skip" not in sys.argv):
     assert run() == [ordinary, final]
     recovery.unlink()
     assert run() == ["test --lib"]
+
+
+def test_publication_selection():
+    names = [f"src/sql.rs:{i}:4: replace + with * in parse" for i in range(100)]
+    branches = [
+        "src/sql.rs:101:4: replace == with != in parse",
+        "src/sql.rs:102:5: delete match arm null in parse",
+        "src/sql.rs:103:5: delete ! in parse",
+        "src/sql.rs:104:5: replace match guard cond with false in parse",
+        "src/sql.rs:105:4: replace scan -> i32 with 0",
+        "src/sql.rs:106:4: replace + with * in resolve",
+    ]
+    assert mutations.publication_sample(names[:20]) == names[:20]
+    inventory = names + branches
+    selected = mutations.publication_sample(inventory)
+    assert selected == mutations.publication_sample(inventory)
+    assert set(branches) <= set(selected) <= set(inventory)
+    assert 24 <= len(set(selected)) == len(selected) < len(inventory)
+    reach = mutations.reach(inventory, selected)
+    assert reach["functions"] == {"selected": 3, "total": 3}
+    assert reach["sites"] == {"selected": len(selected), "total": len(inventory)}
+
+
+def test_trial_journal_before_timeout(tmp_path, capsys):
+    results = tmp_path / "mutants.out"
+    progress = mutations.Progress(results)
+    name = "src/sql.rs:11:6: delete ! in parse"
+    script = """from pathlib import Path
+import time
+logs = Path("mutants.out/log")
+logs.mkdir(parents=True)
+(logs / 'src__sql.log').write_text('\\n*** %s\\n')
+while True:
+    time.sleep(1)
+""" % name
+    with unittest.TestCase().assertRaises(subprocess.TimeoutExpired):
+        mutations.bounded.run([sys.executable, "-c", script], cwd=tmp_path, timeout=1,
+                              progress=progress)
+    assert json.loads((results / "progress.jsonl").read_text())["mutation"] == name
+    assert "VEDB_MUTATION_PROGRESS " in capsys.readouterr().out
+
+
+class LinuxLimits(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux process tree accounting")
+    def test_runaway_mutant_hits_memory_limit_and_kills_its_process_group(self):
+        # The worker is in a separate process group, as with cargo-mutants.
+        with tempfile.TemporaryDirectory() as work:
+            child = """import os, time
+from pathlib import Path
+Path('worker').write_text(str(os.getpid()))
+data = bytearray(48 * 1024**2)
+while True:
+    time.sleep(1)
+"""
+            launch = """import subprocess, sys
+subprocess.run([sys.executable, '-c', sys.argv[1]], process_group=0)
+"""
+            with self.assertRaises(mutations.bounded.MemoryLimitExceeded):
+                mutations.bounded.run([sys.executable, "-c", launch, child],
+                                      cwd=work, timeout=10, memory_mib=40)
+            pid = (Path(work) / "worker").read_text()
+            status = Path("/proc") / pid / "stat"
+            try:
+                state = status.read_text().rsplit(") ", 1)[1][0]
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            self.assertEqual(state, "Z")
 
 
 if __name__ == "__main__":

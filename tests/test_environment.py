@@ -178,3 +178,89 @@ exit 1
         assert Path(result["log"]).read_text().strip() == expected
         assert json.loads(run(verify, "status", ident, code=17)) == result
     assert "slot" in run(verify, "start", "--slot", "../escape", "mutations", code=1)
+
+
+def test_shared_baseline_and_publication(tmp_path):
+    import json
+    import shutil
+    import time
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    verify = shutil.copy(ROOT / "scripts/verify", scripts)
+    check = scripts / "check"
+    check.write_text("""#!/bin/sh
+echo "$@" >> target/calls
+if [ "$1" = mutation-baseline ]; then
+    for i in $(seq 1 400); do
+        if [ -e target/go ]; then exit "$(cat target/go)"; fi
+        sleep 0.02
+    done
+    exit 97
+fi
+if [ "$1" = coverage ]; then
+    for i in $(seq 1 400); do
+        if grep -q '^mutations --publication' target/calls; then exit 0; fi
+        sleep 0.02
+    done
+    exit 98
+fi
+exit 0
+""")
+    check.chmod(0o755)
+    (tmp_path / "Cargo.toml").touch()
+    (tmp_path / ".gitignore").write_text("/target/\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def run(*cmd, code=0):
+        proc = subprocess.run(cmd, cwd=tmp_path, env=env, timeout=20, text=True, capture_output=True)
+        assert proc.returncode == code, proc
+        return proc.stdout.strip() if not code else proc.stderr + proc.stdout
+
+    run("git", "init", "-q")
+    run("git", "add", ".")
+    run("git", "-c", "user.email=t@example.org", "-c", "user.name=test",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "test")
+    run("git", "update-ref", "refs/remotes/origin/main", "HEAD")
+    calls = tmp_path / "target/calls"
+    gate = tmp_path / "target/go"
+
+    def start_pair():
+        gate.unlink(missing_ok=True)
+        calls.write_text("")
+        one = run(verify, "start", "mutations")
+        two = run(verify, "start", "--slot", "second", "mutations", "--group", "src/sql")
+        for _ in range(300):
+            if calls.read_text():
+                return one, two
+            time.sleep(0.01)
+        pytest.fail("No baseline started")
+
+    calls.parent.mkdir()
+    for status in (17, 0):
+        jobs = start_pair()
+        gate.write_text(str(status))
+        for job in jobs:
+            result = json.loads(run(verify, "wait", job, code=status))
+            assert not result["changed"]
+        lines = calls.read_text().splitlines()
+        assert lines.count("mutation-baseline") == 1
+        assert len(lines) == (1 if status else 3)
+
+    jobs = start_pair()
+    (tmp_path / "Cargo.toml").write_text("# newer edit")
+    gate.write_text("0")
+    for job in jobs:
+        assert json.loads(run(verify, "wait", job, code=1))["state"] == "superseded"
+    assert calls.read_text().splitlines() == ["mutation-baseline"]
+
+    calls.write_text("")
+    job = run(verify, "start", "publication")
+    result = json.loads(run(verify, "wait", job))
+    assert result["base"] == result["head"]
+    assert set(result["children"]) == {"mutations", "coverage"}
+    assert sorted(calls.read_text().splitlines()) == [
+        "coverage", "mutation-baseline", "mutations --publication --slot publication"]
+    env["VEDB_MUTATION_BASE"] = "a" * 40
+    env["VEDB_COVERAGE_BASE"] = "b" * 40
+    assert "single full merge-base" in run(verify, "start", "publication", code=1)

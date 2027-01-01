@@ -32,6 +32,7 @@ FOCUS = {
     "src/sql/locking.rs": ("key_share", "queue_upgrades", "collation", "lock_action"),
     "src/sql/typed.rs": ("primary_point", "key_share", "collation", "typed::tests"),
     "src/sql/typed/collation.rs": ("collation",),
+    "src/sql/typed/parser/metadata": ("core::tests::discovery",),
     "src/sql/typed/parser": ("syntax", "key_share", "collation", "join_diagnostics"),
     "src/core/overflow.rs": ("overflow_values::", "checkpoint_reserves_one_full_update"),
     "src/core/tuple.rs": ("overflow_values::", "typed_", "tuple::"),

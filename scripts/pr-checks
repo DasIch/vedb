@@ -4,6 +4,8 @@ import argparse
 from collections import Counter, deque
 from functools import lru_cache
 import json
+import os
+import selectors
 from pathlib import Path
 import re
 import shlex
@@ -50,6 +52,12 @@ def required_jobs():
     }
 
 
+def runner_failure(text):
+    if re.search(r"runner (?:has )?received a shutdown signal|runner lost communication|"
+                 r"lost (?:contact|communication) with (?:the )?runner", text, re.I):
+        return "runner-interrupted"
+
+
 def diagnostics(log):
     """Parse both REST job logs and gh's tab-prefixed fallback."""
     result = dict(merge=None, base=None, seed=None, cases=None, shard=None,
@@ -62,6 +70,18 @@ def diagnostics(log):
         if not line:
             continue
         tail.append(line[:300])
+        if runner_failure(line):
+            result["infrastructure"] = "runner-interrupted"
+        if line.startswith("VEDB_MUTATION_PROGRESS "):
+            try:
+                progress = json.loads(line.split(" ", 1)[1])
+                name = progress["mutation"]
+                if isinstance(name, str) and (name == "baseline" or LOCATION.fullmatch(name)):
+                    result["last_mutation"] = name
+                    if progress["state"] in ("deadline", "memory"):
+                        result["limit"] = progress["state"]
+            except (ValueError, KeyError, TypeError):
+                pass
         for key, value in re.findall(
             r"\b(HEGEL_SEED|HEGEL_TEST_CASES|VEDB_MUTATION_(?:BASE|MERGE|SHARD))[=:]\s*([\w/]+)", line
         ):
@@ -146,6 +166,39 @@ def mutation_summary(report, path):
     return summary
 
 
+def recurring(report, directory):
+    """Count distinct prior jobs for this PR, including interrupted trials."""
+    def sites(data):
+        names = data.get("survivors", []) + data.get("timeouts", [])
+        if data.get("infrastructure") or data.get("limit"):
+            names.append(data.get("last_mutation", ""))
+        return {match[1] + ":" + match[2] for name in names
+                if (match := LOCATION.fullmatch(name))}
+
+    current = sites(report)
+    repeats = Counter()
+    if current:
+        for path in directory.glob("*.json"):
+            if not path.stem.isdecimal() or path.stem == str(report["job"]):
+                continue
+            try:
+                earlier = json.loads(path.read_text())
+                if earlier.get("pr") == report["pr"]:
+                    repeats.update(current & sites(earlier))
+            except (OSError, ValueError, TypeError):
+                continue
+    return repeats
+
+
+def annotations(job, deadline):
+    try:
+        text = gh("api", "repos/{owner}/{repo}/check-runs/" + job + "/annotations",
+                  "--jq", ".[].message", deadline=deadline)
+        return runner_failure(text)
+    except (OSError, subprocess.SubprocessError, DeadlineExpired):
+        return None
+
+
 def details(check, name, number, head, directory, deadline):
     url = check.get("detailsUrl") or check.get("targetUrl") or ""
     result = {"name": name, "state": check.get("conclusion") or check.get("state"), "url": url}
@@ -156,7 +209,14 @@ def details(check, name, number, head, directory, deadline):
         except DeadlineExpired:
             return dict(result, log_error="Watch deadline reached")
         except (OSError, subprocess.SubprocessError, ValueError):
-            return dict(result, log_error="Failed to fetch job log")
+            result["log_error"] = "Failed to fetch job log"
+            if name.startswith("mutations (") and (kind := annotations(job[2], deadline)):
+                result["infrastructure"] = kind
+            return result
+        if result["state"] != "SUCCESS" and not report.get("infrastructure") and not (
+                report["survivors"] or report["timeouts"] or report.get("limit")):
+            if name.startswith("mutations (") and (kind := annotations(job[2], deadline)):
+                report["infrastructure"] = kind
         excerpt = report.pop("excerpt")
         if name.startswith("mutations ("):
             path = directory / f"{job[2]}.json"
@@ -166,6 +226,13 @@ def details(check, name, number, head, directory, deadline):
             if not path.exists():
                 save(path, report)
             result.update(mutation_summary(report, path))
+            if result["state"] != "SUCCESS":
+                result.update({k: report[k] for k in ("infrastructure", "limit", "last_mutation")
+                               if k in report})
+                if repeats := recurring(report, directory):
+                    result["prior_jobs_by_location"] = repeats
+                if not (result["groups"] or "infrastructure" in result or "limit" in result):
+                    result["excerpt"] = excerpt
         else:
             result["excerpt"] = excerpt
         if report["seed"]:
@@ -173,9 +240,19 @@ def details(check, name, number, head, directory, deadline):
     return result
 
 
-def snapshot(number, required, directory, deadline):
+def snapshot(number, required, directory, deadline, *, events=None, pin=None):
     data = json.loads(gh("pr", "view", str(number), "--json",
-                         "headRefOid,mergeable,statusCheckRollup,url", deadline=deadline))
+                         "headRefOid,mergeable,statusCheckRollup,url,baseRefName,baseRefOid,state,isDraft",
+                         deadline=deadline))
+    if events:
+        events.attach(data["url"])
+    if pin:
+        head, base = pin
+        if (data["headRefOid"] != head or data["baseRefOid"] != base or
+                data["baseRefName"] != "main" or data["state"] != "OPEN" or data["isDraft"]):
+            raise ValueError("Merge refused: reviewed head, main target or PR state changed")
+        if len(data["statusCheckRollup"]) >= 100:
+            raise ValueError("Merge refused: check list may be truncated")
     repo = data["url"].rsplit("/pull/", 1)[0]
     result = {"pr": number, "head": data["headRefOid"], "mergeable": data["mergeable"],
               "pending": [], "passed": [], "failed": []}
@@ -191,7 +268,7 @@ def snapshot(number, required, directory, deadline):
         if trusted:
             missing.discard(name)
         group = classify(check)
-        if trusted and name in required and check.get("conclusion") in ("NEUTRAL", "SKIPPED"):
+        if (pin or (trusted and name in required)) and check.get("conclusion") in ("NEUTRAL", "SKIPPED"):
             group = "failed"
         if group == "failed":
             if trusted:
@@ -211,7 +288,72 @@ def snapshot(number, required, directory, deadline):
     return result
 
 
-def monitor(numbers, watch, required=(), directory=REPORTS, timeout=7200):
+class Events:
+    """Wake on suite, head or PR changes. Refresh individual shards on a timer."""
+    def __init__(self):
+        self.selector = selectors.DefaultSelector()
+        self.listeners = {}
+
+    def attach(self, url):
+        if url in self.listeners or not url.startswith("https://github.com/"):
+            return
+        command = ["gh", "event", "listen", "--resource", url, "--follow"]
+        for event in ("check_suite.status.changed", "head.changed", "state.changed"):
+            command.extend(["--event", f"com.github.pull_request.{event}.v1"])
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        self.listeners[url] = proc
+        self.selector.register(proc.stdout, selectors.EVENT_READ)
+
+    def wait(self, seconds):
+        if not self.selector.get_map():
+            time.sleep(seconds)
+            return
+        for key, _ in self.selector.select(seconds):
+            if not os.read(key.fd, 65536):
+                # Older gh or an unavailable event stream. Retain timed refresh.
+                self.selector.unregister(key.fileobj)
+
+    def close(self):
+        for proc in self.listeners.values():
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        self.selector.close()
+
+
+def merge_checked(number, pin, directory, deadline):
+    # Re-read trusted checks on the exact reviewed pair. GitHub enforces the
+    # head again at merge time. Never use an override or queue a later merge.
+    result = snapshot(number, required_jobs(), directory, deadline, pin=pin)
+    if (result["mergeable"] != "MERGEABLE" or result["failed"] or result["pending"]
+            or result.get("missing") or result.get("awaiting_checks")):
+        raise ValueError("Merge refused: checks or mergeability changed")
+    if gh("api", "repos/{owner}/{repo}/git/ref/heads/main", "--jq", ".object.sha",
+          deadline=deadline).strip() != pin[1]:
+        raise ValueError("Merge refused: main advanced")
+    # The REST merge endpoint rejects a changed head and cannot enable auto-merge.
+    merged = json.loads(gh("api", "--method", "PUT", f"repos/{{owner}}/{{repo}}/pulls/{number}/merge",
+                           "-f", f"sha={pin[0]}", "-f", "merge_method=squash", deadline=deadline))
+    if merged.get("merged") is not True:
+        raise ValueError("GitHub refused the merge")
+    final = json.loads(gh("pr", "view", str(number), "--json", "state,headRefOid,mergeCommit",
+                          deadline=deadline))
+    if (final["state"] != "MERGED" or final["headRefOid"] != pin[0] or not final.get("mergeCommit")
+            or final["mergeCommit"]["oid"] != merged.get("sha")):
+        raise ValueError("Merge not confirmed. Inspect the PR before retrying")
+    print(json.dumps([dict(pr=number, head=pin[0], merged=final["mergeCommit"]["oid"])]), flush=True)
+
+
+def monitor(numbers, watch, required=(), directory=REPORTS, timeout=7200, *, events=None, pin=None):
+    if pin and (len(numbers) != 1 or set(required) != required_jobs() or
+                not all(re.fullmatch(SHA, sha) for sha in pin)):
+        raise ValueError("Merge requires one PR, both full SHAs and the complete required matrix")
     previous = None
     deadline = time.monotonic() + timeout
     while True:
@@ -220,7 +362,7 @@ def monitor(numbers, watch, required=(), directory=REPORTS, timeout=7200):
             try:
                 if time.monotonic() >= deadline:
                     raise DeadlineExpired
-                batch.append(snapshot(number, required, directory, deadline))
+                batch.append(snapshot(number, required, directory, deadline, events=events, pin=pin))
             except DeadlineExpired:
                 # Preserve finished diagnostics even when a later lookup stalls.
                 for remaining in numbers[index:]:
@@ -238,12 +380,22 @@ def monitor(numbers, watch, required=(), directory=REPORTS, timeout=7200):
         if any("error" in pr for pr in batch):
             return 2
         pending = any(pr["pending"] or pr.get("missing") or pr.get("awaiting_checks") for pr in batch)
+        if pin and batch[0]["mergeable"] == "UNKNOWN":
+            pending = True
         remaining = deadline - time.monotonic()
         if not watch or not pending or remaining <= 0:
             if any(pr["failed"] for pr in batch):
                 return 1
-            return 8 if pending else 0
-        time.sleep(min(30, remaining))
+            if pending:
+                return 8
+            if pin:
+                try:
+                    merge_checked(numbers[0], pin, directory, deadline)
+                except (OSError, ValueError, DeadlineExpired, subprocess.SubprocessError) as error:
+                    print(json.dumps([dict(pr=numbers[0], error=str(error) or "Merge deadline reached")]))
+                    return 2
+            return 0
+        (events.wait if events else time.sleep)(min(30, remaining))
 
 
 def history(directory):
@@ -276,7 +428,9 @@ if __name__ == "__main__":
         epilog="Exit codes: 0 passed, 1 failed, 2 lookup or usage error, 8 pending or missing checks.",
     )
     parser.add_argument("numbers", type=int, nargs="*", metavar="PR")
-    parser.add_argument("--watch", action="store_true", help="Poll every 30 seconds")
+    parser.add_argument("--watch", action="store_true", help="Watch events and refresh shard results every 30 seconds")
+    parser.add_argument("--merge-head", metavar="SHA", help="Authorize squash merge of this exact reviewed head")
+    parser.add_argument("--target-sha", metavar="SHA", help="Require this reviewed main commit for merge")
     parser.add_argument("--timeout", type=int, default=7200, help="Watch deadline in seconds")
     parser.add_argument("--require", action="append", metavar="NAME",
                         help="Override current required job names, repeat once per job")
@@ -285,6 +439,11 @@ if __name__ == "__main__":
     parser.add_argument("--classify", nargs=3, metavar=("JOB", "FINDING", "KIND"))
     parser.add_argument("--reason")
     args = parser.parse_args()
+    pin = None
+    if args.merge_head is not None or args.target_sha is not None:
+        if not (args.merge_head and args.target_sha and len(args.numbers) == 1 and not args.require):
+            parser.error("Use --merge-head and --target-sha with one PR and the default checks")
+        pin = (args.merge_head, args.target_sha)
     try:
         if sum(map(bool, (args.numbers, args.history, args.classify))) != 1:
             parser.error("Choose PR numbers, --history, or --classify")
@@ -295,7 +454,13 @@ if __name__ == "__main__":
         else:
             if min(args.numbers) < 1 or args.timeout < 1:
                 parser.error("Expected positive PR numbers and timeout")
-            raise SystemExit(monitor(list(dict.fromkeys(args.numbers)), args.watch,
-                                     args.require or required_jobs(), args.reports, args.timeout))
+            events = Events() if args.watch else None
+            try:
+                raise SystemExit(monitor(list(dict.fromkeys(args.numbers)), args.watch,
+                                         args.require or required_jobs(), args.reports, args.timeout,
+                                         events=events, pin=pin))
+            finally:
+                if events:
+                    events.close()
     except (OSError, ValueError) as error:
         parser.error(str(error))
