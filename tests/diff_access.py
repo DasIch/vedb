@@ -1,15 +1,19 @@
 """Compare table access through authenticated libpq sessions before and after transfer."""
 from contextlib import ExitStack
+from datetime import datetime
 import os
 from pathlib import Path
 import random
+import signal
 import socket
+import sys
 import subprocess
 import tempfile
 import time
 
+import pytest
 from psycopg import pq
-from comparison import extended_result as observe
+from comparison import extended_result as observe, observe as result_data
 
 
 BINARY = Path("target/debug/vedb").resolve()
@@ -37,8 +41,40 @@ def compare(pg, clients, sql, *, prepared=False):
     return expected[2]
 
 
+ACTIVITY = ("datid datname pid leader_pid usesysid usename application_name client_addr "
+            "client_hostname client_port backend_start xact_start query_start state_change "
+            "wait_event_type wait_event state backend_xid backend_xmin query_id query backend_type")
+LOCKS = ("locktype database relation page tuple virtualxid transactionid classid objid objsubid "
+         "virtualtransaction pid mode granted fastpath waitstart")
 
-def diagnose(endpoint, holder, waiter, observer, restricted):
+
+def monitoring_row(conn, columns, pid):
+    names = columns.split()
+    view = "pg_stat_activity" if columns == ACTIVITY else "pg_locks"
+    condition = "" if columns == ACTIVITY else " AND locktype='relation'"
+    sql = (f"SELECT {','.join(names)} FROM pg_catalog.{view} "
+           f"WHERE pid={pid}{condition} LIMIT 2").encode()
+    prepared = conn.prepare(b"", sql)
+    assert prepared.status == pq.ExecStatus.COMMAND_OK, (sql, prepared.error_message)
+    descriptor = conn.describe_prepared(b"")
+    assert descriptor.status == pq.ExecStatus.COMMAND_OK, descriptor.error_message
+    fields = result_data(descriptor)[3]
+    assert [field[0].decode() for field in fields] == names
+    simple = result_data(conn.exec_(sql))
+    extended = result_data(conn.exec_params(sql, []))
+    assert simple == extended, (sql, simple, extended)
+    status, _, code, actual, rows = simple
+    assert status == pq.ExecStatus.TUPLES_OK and not code and fields == actual, (sql, simple)
+    row, = rows
+    assert int(row[names.index("pid")]) == pid
+    return fields, dict(zip(names, row, strict=True))
+
+
+def instant(value):
+    return datetime.fromisoformat(value.decode())
+
+
+def diagnose(endpoint, holder, waiter, observer, restricted, *, reference):
     from sessions import finish, send, run
 
     def rows(conn, query):
@@ -57,7 +93,20 @@ def diagnose(endpoint, holder, waiter, observer, restricted):
         return row
 
     a, b = holder.backend_pid, waiter.backend_pid
+    empty = b"SELECT usename FROM pg_stat_activity WHERE pid=0 LIMIT 1"
+    for result in (observer.exec_(empty), observer.exec_params(empty, [])):
+        assert result.status == pq.ExecStatus.TUPLES_OK and not result.ntuples
+        assert result.fname(0) == b"usename" and result.ftype(0) == 19
+    for view in ("pg_stat_activity", "pg_locks"):
+        bad = f"SELECT absent_field FROM {view} LIMIT 1".encode()
+        for result in (observer.exec_(bad), observer.exec_params(bad, [])):
+            assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42703"
+    relation = run(observer, "SELECT oid FROM pg_class WHERE relname='t'")
+    assert int(relation) > 0
+    assert run(observer, f"SELECT state FROM pg_stat_activity WHERE pid={observer.backend_pid}") == b"active"
     assert run(holder, "BEGIN") == b"BEGIN"
+    _, begin = monitoring_row(observer, ACTIVITY, a)
+    assert begin["state"] == b"idle in transaction"
     assert run(holder, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE") == b"LOCK TABLE"
     send(waiter, "SELECT * FROM t", True)
     try:
@@ -77,6 +126,55 @@ def diagnose(endpoint, holder, waiter, observer, restricted):
         assert result.splitlines() == [str(b).encode(), b"relation"], result
         data = [(activity(conn, a), activity(conn, b), locks(conn, a), locks(conn, b))
                 for conn in [observer, restricted]]
+        identities = {}
+        waits = set()
+        for conn in (observer, restricted):
+            for pid in (a, b):
+                fields, session = monitoring_row(conn, ACTIVITY, pid)
+                lock_fields, lock = monitoring_row(conn, LOCKS, pid)
+                assert session["datid"] == lock["database"] == begin["datid"]
+                assert int(session["datid"]) > 0 and lock["relation"] == relation
+                assert session["datname"] == b"postgres"
+                assert session["application_name"] == b"access"
+                identities.setdefault(pid, session["usesysid"])
+                assert identities[pid] == session["usesysid"] and int(identities[pid]) > 0
+                assert lock["granted"] == (b"t" if pid == a else b"f")
+                assert lock["fastpath"] == b"f"
+                assert (lock["waitstart"] is None) == (pid == a)
+                if pid == b:
+                    waits.add(lock["waitstart"])
+                if reference:
+                    assert lock["virtualtransaction"]
+                else:
+                    assert lock["virtualtransaction"] is None
+                if conn == restricted and pid == b:
+                    assert session["query"] == b"<insufficient privilege>"
+                    assert all(session[k] is None for k in ACTIVITY.split()[7:]
+                               if k not in ("query", "backend_xid", "backend_xmin")), session
+                else:
+                    assert session["backend_type"] == b"client backend"
+                    assert instant(session["backend_start"]) <= instant(session["xact_start"])
+                    assert instant(session["xact_start"]) <= instant(session["query_start"])
+                    assert instant(session["query_start"]) <= instant(session["state_change"])
+                    if pid == a:
+                        assert session["xact_start"] == begin["xact_start"]
+                    else:
+                        assert instant(lock["waitstart"]) >= instant(session["query_start"])
+                    if reference:  # Unix socket fixture
+                        assert session["client_addr"] is None and session["client_port"] == b"-1"
+                    else:
+                        assert session["client_addr"] == b"127.0.0.1"
+                        assert 0 < int(session["client_port"]) <= 65535
+                if not reference:
+                    assert session["backend_xid"] is session["backend_xmin"] is None
+                for field in ("pid", "datid", "usesysid", "client_addr", "client_port",
+                              "backend_start", "xact_start", "query_start", "state_change",
+                              "backend_xid", "backend_xmin"):
+                    session.pop(field)
+                for field in ("pid", "database", "relation", "virtualtransaction", "waitstart"):
+                    lock.pop(field)
+                data.append((fields, lock_fields, session, lock))
+        assert identities[a] != identities[b] and len(waits) == 1
     finally:
         cancel = waiter.cancel_conn()
         cancel.blocking()
@@ -86,12 +184,23 @@ def diagnose(endpoint, holder, waiter, observer, restricted):
     assert locks(observer, a) == [(b"AccessExclusiveLock", b"t")]
     assert run(holder, "COMMIT") == b"COMMIT"
     assert not locks(observer, a)
+    for pid in (a, b):
+        _, idle = monitoring_row(observer, ACTIVITY, pid)
+        assert idle["state"] == b"idle" and idle["xact_start"] is None
+        assert idle["wait_event_type"] == b"Client"
+    gone = restricted.backend_pid
+    assert run(restricted, "BEGIN") == b"BEGIN"
+    assert run(restricted, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE") == b"LOCK TABLE"
+    assert locks(observer, gone) == [(b"AccessExclusiveLock", b"t")]
+    restricted.finish()
+    wait(lambda: not rows(observer, f"SELECT pid FROM pg_stat_activity WHERE pid={gone}"))
+    assert not locks(observer, gone)
     return data
 
 
 def exercise(root, postgres, connections):
     def connect(target, user, database="postgres"):
-        conn = pq.PGconn.connect(f"{target} user={user} dbname={database} connect_timeout=3".encode())
+        conn = pq.PGconn.connect(f"{target} user={user} dbname={database} application_name=access connect_timeout=3".encode())
         connections.callback(conn.finish)
         assert conn.status == pq.ConnStatus.OK, conn.error_message
         return conn
@@ -204,8 +313,9 @@ def exercise(root, postgres, connections):
     for sql in (b"ALTER TABLE t RENAME TO renamed", b"ALTER TABLE renamed RENAME TO t"):
         assert compare(pg_owner, [owner], sql) is None
         discovery()
-    expected = diagnose(postgres, pg_owner, pg_reader, pg, connect(postgres, "app"))
-    actual = diagnose(target(leader), owner, readers[0], admin, connect(target(leader), "app"))
+    expected = diagnose(postgres, pg_owner, pg_reader, pg, connect(postgres, "app"), reference=True)
+    actual = diagnose(target(leader), owner, readers[0], admin,
+                      connect(target(leader), "app"), reference=False)
     assert actual == expected, (actual, expected)
     for conn in [pg_reader, *readers]:
         assert conn.prepare(b"scan", scan).status == pq.ExecStatus.COMMAND_OK
@@ -292,7 +402,29 @@ def exercise(root, postgres, connections):
     namespace_round(target(follower))
 
 
+def supervise(arguments, timeout):
+    # Synchronous libpq calls can stall before a poll loop gets control.
+    # Keep the disposable voters in the worker's process group for cleanup.
+    with subprocess.Popen([sys.executable, *arguments], start_new_session=True) as child:
+        try:
+            status = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            raise
+        assert status == 0, f"access schedule exited with status {status}"
+
+
+def test_silent_worker():
+    with pytest.raises(subprocess.TimeoutExpired):
+        supervise(["-c", "import time; time.sleep(30)"], 0.1)
+
+
 def test_access(targets):
     postgres, _ = targets
-    with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
-        exercise(Path(work), postgres, stack)
+    with tempfile.TemporaryDirectory() as work:
+        supervise([__file__, work, postgres], 180)
+
+
+if __name__ == "__main__":
+    with ExitStack() as stack:
+        exercise(Path(sys.argv[1]), sys.argv[2], stack)

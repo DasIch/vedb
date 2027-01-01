@@ -157,6 +157,18 @@ impl Session {
         !self.replica || matches!(mode, sql::Mode::AccessShare | sql::Mode::RowShare)
     }
 
+    pub fn database_name(&self) -> Option<&str> {
+        self.database_name.as_deref()
+    }
+
+    pub fn database_oid(&self) -> Option<u32> {
+        u32::try_from(self.database.0).ok()?.checked_add(1)
+    }
+
+    pub fn role_oid(&self) -> Option<u32> {
+        self.role.and_then(|id| u32::try_from(id.0.get()).ok())
+    }
+
     pub fn lock_scope(&self) -> (DatabaseId, Option<(u64, u64)>) {
         (self.database, self.admission)
     }
@@ -296,4 +308,24 @@ impl State {
             Self::Active(id) | Self::Failed(id) => *id,
         }
     }
+}
+
+#[test]
+fn monitoring_snapshot_preserves_login_across_database_recreation() {
+    // Recreating a database changes its incarnation even if the login and
+    // database names are unchanged. Only the database OID should change.
+    for (incarnation, expected) in [(41, 42), (73, 74)] {
+        let mut session =
+            Session::new(DatabaseId(incarnation)).authenticated(RoleId::new(17).unwrap());
+        session.set_login("analyst", "reports", None);
+        assert_eq!(session.database_name(), Some("reports"));
+        assert_eq!(session.database_oid(), Some(expected));
+        assert_eq!(session.role_oid(), Some(17));
+    }
+
+    // Exhausted OID ranges must never alias a live database or role.
+    let outside = Session::new(DatabaseId(u32::MAX.into()))
+        .authenticated(RoleId::new(u64::from(u32::MAX) + 1).unwrap());
+    assert_eq!(outside.database_oid(), None);
+    assert_eq!(outside.role_oid(), None);
 }

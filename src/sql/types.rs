@@ -7,6 +7,8 @@ pub enum Type {
     Char = 18,
     Name = 19,
     Oid = 26,
+    Xid = 28,
+    Inet = 869,
     Varchar = 1043,
     Bool = 16,
     Bytea = 17,
@@ -25,7 +27,7 @@ impl Type {
             Self::Bool | Self::Char => 1,
             Self::Name => 64,
             Self::Int2 => 2,
-            Self::Int4 | Self::Oid => 4,
+            Self::Int4 | Self::Oid | Self::Xid => 4,
             Self::Int8 | Self::Timestamp | Self::Timestamptz => 8,
             _ => -1,
         }
@@ -58,6 +60,8 @@ impl Type {
             Self::Char => "char",
             Self::Name => "name",
             Self::Oid => "oid",
+            Self::Xid => "xid",
+            Self::Inet => "inet",
             Self::Varchar => "character varying",
             Self::Bool => "bool",
             Self::Bytea => "bytea",
@@ -186,6 +190,13 @@ impl Scalar {
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Timestamp(t) => super::temporal::binary(*t),
             Self::Timestamptz(t) => super::temporal::binary(t.naive_utc()),
+            Self::Text(s) if ty == Type::Inet => {
+                // Activity exposes only host addresses, never networks.
+                match s.parse::<std::net::IpAddr>().expect("socket address") {
+                    std::net::IpAddr::V4(ip) => [&[2, 32, 0, 4][..], &ip.octets()].concat(),
+                    std::net::IpAddr::V6(ip) => [&[3, 128, 0, 16][..], &ip.octets()].concat(),
+                }
+            }
             Self::Text(s) => s.as_bytes().to_vec(),
             Self::Bytea(b) => b.clone(),
             Self::Null => vec![],
@@ -214,6 +225,7 @@ impl Scalar {
             (Self::Numeric(n), ty) if ty.integer() => {
                 return Self::Integer(n.integer()?).cast(ty, zone);
             }
+            (Self::Text(s), Type::Name) => Self::Text(s),
             (Self::Text(s), Type::Bytea) => Self::Bytea(bytea(&s)?),
             (Self::Text(s), Type::Bool) => {
                 let s = s.trim_ascii().to_ascii_lowercase();

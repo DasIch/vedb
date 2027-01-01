@@ -24,13 +24,28 @@ pub struct Manager {
     changes: watch::Sender<()>,
 }
 
+fn now() -> graph::Instant {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    chrono::DateTime::from_timestamp_micros(elapsed.as_micros() as i64)
+        .unwrap()
+        .with_timezone(&chrono_tz::UTC)
+}
+
 impl Default for Manager {
     fn default() -> Self {
         Self {
-            graph: Arc::default(),
+            graph: Arc::new(Mutex::new(Graph::new(now))),
             changes: watch::channel(()).0,
         }
     }
+}
+
+pub struct Client {
+    pub user: String,
+    pub application: String,
+    pub peer: std::net::SocketAddr,
 }
 
 pub struct Locks {
@@ -73,12 +88,12 @@ impl Locks {
         query
     }
 
-    pub fn register(&self, state: &Session, user: String) {
+    pub fn register(&self, state: &Session, client: Client) {
         self.manager
             .graph
             .lock()
             .unwrap()
-            .register(self.owner, state, user);
+            .register(self.owner, state, client);
     }
 
     pub fn active(&self, state: &Session, query: &Query) {
@@ -450,12 +465,29 @@ impl Locks {
                     .join(","),
             );
         }
-        if let Err(error) = set.observe(|view| {
-            self.manager
+        if let Err(error) = set.observe(state, |view| {
+            let mut rows = self
+                .manager
                 .graph
                 .lock()
                 .unwrap()
-                .snapshot(view, state, scope)
+                .snapshot(view, state, scope)?;
+            if matches!(view, vedb::sql::View::Locks) {
+                use vedb::sql::Scalar::{Integer, Text};
+                let roots =
+                    state.lock_relation_oids(rows.iter().filter_map(|row| match row.last() {
+                        Some(Text(name)) => Some(name.as_str()),
+                        _ => None,
+                    }))?;
+                for row in &mut rows {
+                    if let Some(Text(name)) = row.last()
+                        && let Some(Some(id)) = roots.get(name)
+                    {
+                        row[2] = Integer((*id).into());
+                    }
+                }
+            }
+            Ok(rows)
         }) {
             state.fail();
             self.release_failed(db, state).await?;

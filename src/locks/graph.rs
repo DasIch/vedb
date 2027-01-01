@@ -108,11 +108,11 @@ impl Grants {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Owner(pub u32);
 
-#[derive(Default)]
 pub struct Graph {
+    clock: Box<dyn FnMut() -> Instant + Send>,
     sessions: BTreeMap<Owner, Activity>,
     held: BTreeMap<Owner, Grants>,
-    queue: Vec<(Owner, Key, Mode)>,
+    queue: Vec<(Owner, Key, Mode, Option<Instant>)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -123,7 +123,23 @@ pub enum Outcome {
     Full,
 }
 
+#[cfg(test)]
+impl Default for Graph {
+    fn default() -> Self {
+        Self::new(|| chrono::DateTime::UNIX_EPOCH.with_timezone(&chrono_tz::UTC))
+    }
+}
+
 impl Graph {
+    pub(super) fn new(clock: impl FnMut() -> Instant + Send + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
+            sessions: BTreeMap::new(),
+            held: BTreeMap::new(),
+            queue: Vec::new(),
+        }
+    }
+
     fn conflicts(&self, owner: Owner, key: &Key, mode: Mode) -> bool {
         self.held.get(&owner).is_some_and(|held| match key.1 {
             Resource::Row(page, slot) => held
@@ -137,10 +153,10 @@ impl Graph {
     }
 
     pub fn blockers(&self, scope: Scope, owner: Owner) -> BTreeSet<Owner> {
-        let Some((_, key, mode)) = self
+        let Some((_, key, mode, _)) = self
             .queue
             .iter()
-            .find(|(id, key, _)| *id == owner && key.0 == scope)
+            .find(|(id, key, _, _)| *id == owner && key.0 == scope)
         else {
             return BTreeSet::new();
         };
@@ -153,7 +169,7 @@ impl Graph {
             .queue
             .iter()
             .take_while(|(id, ..)| *id != owner)
-            .filter(|(_, table, m)| table == key && m.conflicts(*mode))
+            .filter(|(_, table, m, _)| table == key && m.conflicts(*mode))
             .map(|(id, ..)| *id);
         granted.chain(ahead).collect()
     }
@@ -161,7 +177,7 @@ impl Graph {
     fn in_scope(&self, owner: Owner, scope: Scope) -> bool {
         self.queue
             .iter()
-            .any(|(id, key, _)| *id == owner && key.0 == scope)
+            .any(|(id, key, _, _)| *id == owner && key.0 == scope)
     }
 
     pub(super) fn record_private(&mut self, owner: Owner, scope: Scope, name: &str) {
@@ -217,9 +233,11 @@ impl Graph {
             let index = self
                 .queue
                 .iter()
-                .position(|(_, table, m)| table == key && self.conflicts(owner, key, *m))
+                .position(|(_, table, m, _)| table == key && self.conflicts(owner, key, *m))
                 .unwrap_or(self.queue.len());
-            self.queue.insert(index, (owner, key.clone(), mode));
+            let waitstart = matches!(key.1, Resource::Relation(_)).then(&mut self.clock);
+            self.queue
+                .insert(index, (owner, key.clone(), mode, waitstart));
         }
         let blockers = self.blockers(key.0, owner);
         if blockers.is_empty() {
@@ -259,23 +277,36 @@ impl Graph {
     }
 }
 
+pub(super) type Instant = chrono::DateTime<chrono_tz::Tz>;
+
 struct Activity {
     scope: Scope,
     role: Option<RoleId>,
-    user: String,
+    client: super::Client,
+    user_oid: Option<u32>,
+    backend_start: Instant,
+    xact_start: Option<Instant>,
+    query_start: Option<Instant>,
+    state_change: Instant,
     state: &'static str,
     query: String,
 }
 
 impl Graph {
-    pub fn register(&mut self, owner: Owner, state: &Session, user: String) {
+    pub fn register(&mut self, owner: Owner, state: &Session, client: super::Client) {
         let (database, epoch) = state.lock_scope();
+        let start = (self.clock)();
         self.sessions.insert(
             owner,
             Activity {
                 scope: Scope(database, epoch),
                 role: state.role(),
-                user,
+                client,
+                user_oid: state.role_oid(),
+                backend_start: start,
+                xact_start: None,
+                query_start: None,
+                state_change: start,
                 state: "idle",
                 query: String::new(),
             },
@@ -285,6 +316,10 @@ impl Graph {
     pub fn active(&mut self, owner: Owner, scope: Scope, sql: &str) {
         if let Some(session) = self.sessions.get_mut(&owner) {
             session.scope = scope;
+            let start = (self.clock)();
+            session.xact_start.get_or_insert(start);
+            session.query_start = Some(start);
+            session.state_change = start;
             session.state = "active";
             session.query.clear();
             session.query.push_str(&sql[..sql.floor_char_boundary(256)]);
@@ -293,6 +328,12 @@ impl Graph {
 
     pub fn idle(&mut self, owner: Owner, state: &Session) {
         if let Some(session) = self.sessions.get_mut(&owner) {
+            if state.status() != b'T' {
+                session.xact_start = None;
+            }
+            if session.state == "active" {
+                session.state_change = (self.clock)();
+            }
             session.state = match state.status() {
                 b'T' => "idle in transaction",
                 b'E' => "idle in transaction (aborted)",
@@ -316,6 +357,8 @@ impl Graph {
     ) -> Result<Vec<Row>, Diagnostic> {
         use Scalar::*;
         let pid = |id: Owner| Integer(id.0.into());
+        let oid = |value: Option<u32>| value.map_or(Null, |v| Integer(v.into()));
+        let database = oid(observer.database_oid());
         let mut rows = Vec::new();
         match view {
             View::Activity => {
@@ -326,7 +369,7 @@ impl Graph {
                     let visible = observer.can_inspect(session.role);
                     let (kind, event) = if !visible {
                         (Null, Null)
-                    } else if self.queue.iter().any(|(id, key, _)| {
+                    } else if self.queue.iter().any(|(id, key, _, _)| {
                         *id == owner && key.0 == scope && matches!(key.1, Resource::Relation(_))
                     }) {
                         (Text("Lock".into()), Text("relation".into()))
@@ -335,26 +378,42 @@ impl Graph {
                     } else {
                         (Null, Null)
                     };
+                    let client = &session.client;
+                    let public = |value| if visible { value } else { Null };
                     rows.push(vec![
+                        database.clone(),
+                        observer
+                            .database_name()
+                            .map_or(Null, |name| Text(name.into())),
                         pid(owner),
-                        Text(session.user.clone()),
-                        if visible {
-                            Text(session.state.into())
-                        } else {
-                            Null
-                        },
+                        Null, // leader_pid
+                        oid(session.user_oid),
+                        Text(client.user.clone()),
+                        Text(client.application.clone()),
+                        public(Text(client.peer.ip().to_string())),
+                        Null, // client_hostname
+                        public(Integer(client.peer.port().into())),
+                        public(Timestamptz(session.backend_start)),
+                        public(session.xact_start.map_or(Null, Timestamptz)),
+                        public(session.query_start.map_or(Null, Timestamptz)),
+                        public(Timestamptz(session.state_change)),
                         kind,
                         event,
+                        public(Text(session.state.into())),
+                        Null,
+                        Null,
+                        Null, // backend_xid, backend_xmin, query_id
                         Text(if visible {
                             session.query.clone()
                         } else {
                             "<insufficient privilege>".into()
                         }),
+                        public(Text("client backend".into())),
                     ]);
                 }
             }
             View::Locks => {
-                let mut record = |owner: Owner, key: &Key, mode: Mode, granted: bool| {
+                let mut record = |owner: Owner, key: &Key, mode: Mode, wait: Option<Instant>| {
                     let Resource::Relation(name) = &key.1 else {
                         return Ok(());
                     };
@@ -370,22 +429,34 @@ impl Graph {
                     }
                     rows.push(vec![
                         Text("relation".into()),
-                        Text(name.clone()),
+                        database.clone(),
+                        Null, // relation resolved after dropping the graph guard
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
                         pid(owner),
                         Text(format!("{mode:?}Lock")),
-                        Bool(granted),
+                        Bool(wait.is_none()),
+                        Bool(false),
+                        wait.map_or(Null, Timestamptz),
+                        Text(name.clone()),
                     ]);
                     Ok(())
                 };
                 for (&owner, grants) in &self.held {
                     for (key, modes) in &grants.tables {
                         for &mode in modes {
-                            record(owner, key, mode, true)?;
+                            record(owner, key, mode, None)?;
                         }
                     }
                 }
-                for (owner, key, mode) in &self.queue {
-                    record(*owner, key, *mode, false)?;
+                for (owner, key, mode, start) in &self.queue {
+                    record(*owner, key, *mode, *start)?;
                 }
             }
         }

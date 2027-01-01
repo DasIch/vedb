@@ -475,16 +475,40 @@ to read a user table with the same name.
 
 * `pg_locks` lists granted and waiting table locks with `locktype='relation'`.
   The VEDB extension `vedb_relation` gives the lock key as a table name.
-  Relation OIDs, row waits and private name reservations are outside this
-  subset. More than 256 table locks before filtering returns `54000`.
-* `pg_stat_activity` reports up to 128 client sessions. PIDs are int4,
-  `granted` is boolean and other fields including `usename` use text.
-  `query` shows up to 256 UTF-8 bytes of the current or last dispatched
+  `relation` matches the current `pg_class.oid` when exactly one table has
+  that basename in the database. Shared lock keys discard schema names, so
+  an ambiguous or missing binding returns NULL. Row waits and private name
+  reservations are omitted. More than 256 table locks before filtering
+  returns `54000`. Resolving lock identities visits at most 4,096 catalog
+  names and matching versions combined before returning `54000`. Each
+  monitoring snapshot reserves 512 KiB until its result is released.
+* `waitstart` records entry into the queue and is NULL for granted locks.
+  All locks use the same path, so `fastpath` is false. VEDB has no PostgreSQL
+  virtual transaction IDs, so `virtualtransaction` is NULL. Relation locks
+  have NULL `page`, `tuple`, `virtualxid`, `transactionid`, `classid`, `objid`
+  and `objsubid`.
+* `pg_stat_activity` reports up to 128 client sessions. `datname` and
+  `usename` have type `name`. `datid` and `pg_locks.database` both use the
+  database incarnation number plus one. `usesysid` is the authenticated
+  role ID or NULL on an unauthenticated listener. IDs outside the OID
+  range return NULL.
+* `backend_start` records session registration. `query_start` and
+  `state_change` track dispatch and state transitions. `xact_start` spans
+  an active statement or open transaction and clears on completion or
+  abort. `query` shows up to 256 UTF-8 bytes of the current or last dispatched
   statement. Sessions awaiting a new query report a client read wait.
   Table waiters show `Lock` and `relation`.
+* `backend_type` is `client backend`. `application_name` comes from startup
+  and is limited to 63 UTF-8 bytes. `client_addr` and `client_port` identify
+  the TCP peer. VEDB does no reverse DNS lookup, has no parallel workers,
+  and exposes neither PostgreSQL transaction IDs nor query fingerprints.
+  Consequently `client_hostname`, `leader_pid`, `backend_xid`, `backend_xmin`
+  and `query_id` return NULL.
 * All observers see table locks, PIDs and login names. Administrators and
-  sessions of the same role see full activity. Other roles see NULL state
-  and wait fields and `<insufficient privilege>` for query text. On a
+  sessions of the same role see full activity. Other roles see database,
+  role and application identifiers, NULL client addresses, ports, times,
+  state, backend type and wait fields, and `<insufficient privilege>` for
+  query text. On a
   listener without authentication all clients share access to activity,
   including SQL literals. Backend identities and query text stay local
   to SQL and never become telemetry dimensions.

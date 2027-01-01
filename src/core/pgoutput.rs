@@ -100,7 +100,7 @@ impl Publication {
     }
 }
 
-fn catalog_oid(root: u64) -> Option<u32> {
+pub(super) fn catalog_oid(root: u64) -> Option<u32> {
     let n = u32::try_from(root).ok()?;
     (n <= (u32::MAX - 16386) / 3).then(|| 16384 + 3 * n)
 }

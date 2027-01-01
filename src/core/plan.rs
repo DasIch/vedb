@@ -327,7 +327,11 @@ impl Heap {
             Bound::View(view, plan) => {
                 result.tag = "SELECT".into();
                 result.rows = Rows::View(Some(view), Box::new(plan), Vec::new().into_iter());
-                return success(session, result, None);
+                let mut next = success(session, result, None);
+                if matches!(view, sql::View::Locks) {
+                    next.session.temp.heap = Arc::downgrade(&core.heap);
+                }
+                return next;
             }
             Bound::Single(plan) => {
                 result.tag = "SELECT".into();

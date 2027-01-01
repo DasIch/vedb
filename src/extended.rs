@@ -200,8 +200,8 @@ pub struct Extended {
 }
 
 // Charge keys, nodes, metadata and the retained SQL plus parser scratch.
-// View portals also retain up to 128 activity or 256 lock rows including
-// bounded names, SQL and mode strings. Reserve this space before Bind.
+// ResultSet::observe separately admits monitoring snapshots before capture
+// on both the simple and extended paths.
 // Closing a statement cannot release its credit while a portal references it.
 fn retain(
     pool: &Arc<Semaphore>,

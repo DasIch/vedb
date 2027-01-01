@@ -172,7 +172,8 @@ impl Query {
     pub fn retains_snapshot(&self) -> bool {
         // A locking portal also retains up to 4096 frozen home handles.
         parse(&self.sql).is_ok_and(|s| match s.statement {
-            Statement::Metadata(..) | Statement::View(..) => true,
+            // Monitoring rows acquire their own credit in ResultSet::observe.
+            Statement::Metadata(..) => true,
             Statement::Scan(_, select) => select.key_share,
             _ => false,
         })
