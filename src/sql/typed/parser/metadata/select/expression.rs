@@ -58,7 +58,8 @@ impl Parser<'_> {
                 left = self.catalog_cast(left, params)?;
                 continue;
             }
-            let (prec, op, len) = match &self.words[self.at..] {
+            let remaining = &self.words[self.at..];
+            let (prec, op, len) = match remaining {
                 ["or", ..] => (1, "or", 1),
                 ["and", ..] => (2, "and", 1),
                 ["is", "not", "null", ..] => (3, "notnull", 3),
@@ -79,7 +80,9 @@ impl Parser<'_> {
                 break;
             }
             let operator = self.span();
-            self.at += len;
+            for word in &remaining[..len] {
+                self.require(word)?;
+            }
             let mut args = vec![left];
             if op == "in" {
                 self.require("(")?;
@@ -306,14 +309,16 @@ impl Parser<'_> {
             self.require(")")?;
             return Ok(out);
         }
-        if let Some(raw) = self.peek().strip_prefix('$') {
+        if let Some(&word) = self.words.get(self.at)
+            && let Some(raw) = word.strip_prefix('$')
+        {
             let i = raw
                 .parse::<usize>()
                 .ok()
                 .filter(|n| (1..=64).contains(n))
                 .ok_or_else(|| self.syntax())?
                 - 1;
-            self.at += 1;
+            self.require(word)?;
             if i >= params.len() {
                 params.resize(i + 1, Type::Text)
             }

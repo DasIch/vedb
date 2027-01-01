@@ -1352,3 +1352,28 @@ fn catalog_any_distinguishes_empty_arrays_from_null_arrays() {
         ["f", "NULL", "NULL", "NULL", "NULL", "f", "t", "NULL", "f"]
     );
 }
+
+#[test]
+fn catalog_parameters_and_multitoken_operators_consume_exactly_their_tokens() {
+    let sql = "select v.x + $1 + $2, $3 || $4 is not null from (select 1 as x) v";
+    let (query, _, _) = sql::Query::prepare_typed(sql, &[23, 23, 25, 25]).unwrap();
+    let core = Core::default();
+    let values = [Some("2"), Some("3"), Some("a"), Some("b")];
+    let reply = core
+        .decide(
+            &Session::default(),
+            query.bind_texts(&values),
+            core.applied + 1,
+        )
+        .reply
+        .unwrap();
+    assert_eq!(one(reply), ["6", "t"]);
+    for bad in ["v.x + $1 +", "$1 ||", "$1 is not"] {
+        let sql = format!("select ({bad}) from (select 1 as x) v");
+        assert_eq!(
+            sql::Query::prepare(&sql, None).err().unwrap().code,
+            "42601",
+            "{sql}"
+        );
+    }
+}
