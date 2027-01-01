@@ -9,7 +9,7 @@ import time
 from psycopg import pq
 
 from compare import KEYS, ddl, invalidate, large, postgres, purge, setup
-from discovery import discover
+from discovery import discover, reject_lsn_casts
 from voters import execute, voters
 
 
@@ -191,6 +191,7 @@ def run(root, db, port, password, reference=None):
             assert db.execute(f"SELECT vedb_drop_logical_slot('{slot}')") == "t"
             reply = execute(conn, query)
             assert reply.status == pq.ExecStatus.TUPLES_OK and reply.ntuples == 0
+            reject_lsn_casts(conn)
     return first + replay
 
 

@@ -55,7 +55,7 @@ impl Parser<'_> {
                 if !self.adjacent(":") {
                     return Err(self.syntax());
                 }
-                left = self.catalog_cast(left, params)?;
+                left = self.catalog_cast(left, params, self.at - 2)?;
                 continue;
             }
             let remaining = &self.words[self.at..];
@@ -153,7 +153,7 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    fn catalog_cast(&mut self, v: Value, params: &mut [Type]) -> ResultOf<Value> {
+    fn catalog_cast(&mut self, v: Value, params: &mut [Type], at: usize) -> ResultOf<Value> {
         if self.catalog_prefix() {
             self.at += 2;
         }
@@ -171,6 +171,14 @@ impl Parser<'_> {
         if self.take("[") {
             self.require("]")?;
             ty = array(ty)?;
+        }
+        if v.field.ty == Type::PgLsn && !matches!(ty, Type::Text | Type::Name | Type::Varchar) {
+            return Err(diagnostic(
+                self.sql,
+                &self.spans[at],
+                "42846",
+                "cannot cast type pg_lsn",
+            ));
         }
         if let Node::Literal(Scalar::Text(s)) = &v.kind {
             let literal = eval::cast(Scalar::Text(s.clone()), ty).map_err(|e| {
@@ -248,10 +256,11 @@ impl Parser<'_> {
             ));
         }
         if self.take("cast") {
+            let at = self.at - 1;
             self.require("(")?;
             let v = self.catalog_expr(slots, depth, params, 0)?;
             self.require("as")?;
-            let v = self.catalog_cast(v, params)?;
+            let v = self.catalog_cast(v, params, at)?;
             self.require(")")?;
             return Ok(v);
         }

@@ -79,7 +79,16 @@ def position(value):
     return (int(high, 16) << 32) + int(low, 16)
 
 
+def reject_lsn_casts(conn):
+    for target in ("boolean", "integer"):
+        query = f"SELECT restart_lsn::{target} FROM pg_replication_slots".encode()
+        result = exchange(conn, conn.send_prepare, b"", query)
+        assert result.status == pq.ExecStatus.FATAL_ERROR
+        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42846", result.error_message
+
+
 def discover(conn, cluster, slot, *, active=False, expired=False, saved=None):
+    reject_lsn_casts(conn)
     pub = probe(conn, "pg_publication", PUBLICATION, "pubname", "vedb_pub")
     assert pub["pubname"] == b"vedb_pub" and pub["pubgencols"] == b"n"
     assert pub["puballtables"] == pub["pubviaroot"] == b"f"

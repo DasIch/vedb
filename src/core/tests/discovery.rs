@@ -341,6 +341,39 @@ fn qualified_rename_overrides_search_path_and_keeps_the_source_schema() {
 }
 
 #[test]
+fn logical_positions_retain_both_unsigned_halves() {
+    let high = sql::Scalar::Lsn(0xfedc_ba98_0000_000a);
+    assert_eq!(high.text(), "FEDCBA98/A");
+    assert_eq!(sql::Type::PgLsn.size(), 8);
+    assert_eq!(sql::Type::PgLsn.name(), "pg_lsn");
+    assert_eq!(
+        high.binary(sql::Type::PgLsn),
+        [254, 220, 186, 152, 0, 0, 0, 10]
+    );
+    assert!(sql::Scalar::Lsn(u32::MAX.into()) < sql::Scalar::Lsn(1 << 32));
+}
+
+#[test]
+fn logical_position_casts_reject_wrong_wire_types_at_prepare() {
+    for expr in [
+        "restart_lsn::boolean",
+        "restart_lsn::integer",
+        "cast(two_phase_at as bigint)",
+    ] {
+        let sql = format!("select {expr} from pg_replication_slots");
+        let err = sql::Query::prepare(&sql, None).err().unwrap();
+        assert_eq!(
+            (err.code, err.position),
+            ("42846", if expr.starts_with("cast") { 8 } else { 19 })
+        );
+    }
+    for ty in ["text", "name", "varchar"] {
+        let sql = format!("select restart_lsn::{ty} from pg_replication_slots");
+        sql::Query::prepare(&sql, None).unwrap();
+    }
+}
+
+#[test]
 fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     let mut core = Core::default();
     core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
@@ -1453,17 +1486,4 @@ fn catalog_function_binding_rejects_unknown_names_and_wrong_argument_types() {
         let err = sql::Query::prepare(&sql, None).err().unwrap();
         assert_eq!((err.code, err.position), ("42883", 8), "{sql}");
     }
-}
-
-#[test]
-fn logical_positions_retain_both_unsigned_halves() {
-    let high = sql::Scalar::Lsn(0xfedc_ba98_0000_000a);
-    assert_eq!(high.text(), "FEDCBA98/A");
-    assert_eq!(sql::Type::PgLsn.size(), 8);
-    assert_eq!(sql::Type::PgLsn.name(), "pg_lsn");
-    assert_eq!(
-        high.binary(sql::Type::PgLsn),
-        [254, 220, 186, 152, 0, 0, 0, 10]
-    );
-    assert!(sql::Scalar::Lsn(u32::MAX.into()) < sql::Scalar::Lsn(1 << 32));
 }

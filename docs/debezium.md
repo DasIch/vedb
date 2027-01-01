@@ -75,7 +75,10 @@ They check simple and prepared results, including empty results, Describe,
 unknown-column SQLSTATE `42703`, binary LSNs and changes in slot activity.
 Clients that read `SELECT *` by position must adopt the PostgreSQL 18
 column order. The LSN columns now have type `pg_lsn` and `catalog_xmin`
-has type `xid`. Use column names across upgrades.
+has type `xid`. Use column names across upgrades. The former text
+predicate `WHERE restart_lsn = '0/A'` now returns SQLSTATE `0A000`.
+Read the position and compare it in the client until VEDB supports
+`pg_lsn` predicates.
 
 * Registry publications have no catalog identity or owning SQL role.
   `oid` and `pubowner` are NULL. VEDB publishes explicit tables and
