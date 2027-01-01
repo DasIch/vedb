@@ -503,7 +503,7 @@ fn discovery_checks_role_scope_and_projection_limits() {
         "select rolname from pg_roles where pg_has_role('cdc',oid,'member') and rolname='cdc'";
     assert_eq!(one(step(&mut core, &mut reader, roles).unwrap()), ["cdc"]);
     for sql in [
-        roles.replace("'member'", "'usage'"),
+        roles.replace("'member'", "'usage', 1"),
         "select version(), unknown".into(),
     ] {
         assert!(sql::Query::prepare(&sql, None).is_err());
@@ -531,13 +531,14 @@ fn discovery_checks_role_scope_and_projection_limits() {
             .unwrap(),
         Some(0)
     );
-    let mut wrong = step(
+    let wrong = step(
         &mut core,
         &mut reader,
         &roles.replace("'cdc',oid", "'other',oid"),
     )
+    .err()
     .unwrap();
-    assert_eq!(wrong.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    assert_eq!(wrong.code, "42704");
     assert_eq!(
         one(step(
             &mut core,
@@ -1488,6 +1489,109 @@ fn catalog_function_binding_rejects_unknown_names_and_wrong_argument_types() {
         let sql = format!("select {call} from (select 1 as x) v");
         let err = sql::Query::prepare(&sql, None).err().unwrap();
         assert_eq!((err.code, err.position), ("42883", 8), "{sql}");
+    }
+}
+
+#[test]
+fn discovery_distinguishes_login_capabilities_from_role_membership() {
+    let mut core = Core::default();
+    let mut reader = actor(2);
+    reader.set_login("cdc", "postgres", None);
+    reader.set_roles(Arc::new([
+        LoginRole {
+            id: RoleId::new(1).unwrap(),
+            name: "admin".into(),
+            admin: true,
+            replication: false,
+        },
+        LoginRole {
+            id: RoleId::new(2).unwrap(),
+            name: "cdc".into(),
+            admin: false,
+            replication: true,
+        },
+    ]));
+    let login = include_str!("../../../tests/debezium/login.sql")
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(
+        one(step(&mut core, &mut reader, login).unwrap()),
+        ["t", "t", "f", "f", "f", "f"]
+    );
+    for (sql, expected) in [
+        (
+            "select pg_has_role(current_user, 'admin', 'member'),pg_has_role('admin','usage'),pg_has_role(2::oid,2::oid,'set')",
+            vec!["f", "f", "t"],
+        ),
+        (
+            "select oid,rolname,rolcreatedb,rolreplication from pg_roles where pg_has_role('admin',oid,'member')",
+            vec!["1", "admin", "t", "f"],
+        ),
+        (
+            "select oid,datname,datallowconn,datistemplate,encoding from pg_database where datname=current_database()",
+            vec!["1", "postgres", "t", "f", "6"],
+        ),
+        (
+            "select has_database_privilege('postgres','CONNECT'),has_database_privilege(2::oid,1::oid,'temp'),has_database_privilege('cdc','postgres','create')",
+            vec!["t", "t", "t"],
+        ),
+        (
+            "select pg_has_role(41::oid,'member'),has_database_privilege(41::oid,'connect') is null,pg_has_role(41::oid,1::oid,'member'),pg_has_role(41::oid,41::oid,'usage')",
+            vec!["f", "t", "f", "t"],
+        ),
+        (
+            "select pg_has_role('admin',current_user,'SET'),pg_has_role('cdc',2::oid,'USAGE'),pg_has_role(41::oid,42::oid,'member')",
+            vec!["f", "t", "f"],
+        ),
+        (
+            "select has_database_privilege('postgres','TEMPORARY'),has_database_privilege(999999::oid,'postgres','connect'),has_database_privilege(null::oid,'connect') is null",
+            vec!["t", "t", "t"],
+        ),
+        (
+            "select pg_has_role(null,'member') is null, cast(1 as bool) is true, cast(0 as bool) is true",
+            vec!["t", "t", "f"],
+        ),
+    ] {
+        assert_eq!(
+            one(step(&mut core, &mut reader, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))),
+            expected,
+            "{sql}"
+        );
+    }
+    for (sql, code) in [
+        ("select pg_has_role('missing','member')", "42704"),
+        (
+            "select has_database_privilege('missing','connect')",
+            "3D000",
+        ),
+        (
+            "select has_database_privilege('missing','postgres','connect')",
+            "42704",
+        ),
+        ("select pg_has_role('missing','admin','member')", "42704"),
+        ("select pg_has_role(41::oid,41::oid,'invalid')", "22023"),
+        ("select pg_has_role('admin','invalid')", "22023"),
+        ("select pg_has_role(true,'member')", "42883"),
+        ("select pg_has_role('member') from pg_roles", "42883"),
+        ("select pg_has_role('cdc',true,'member')", "42883"),
+        ("select has_database_privilege('postgres',1::oid)", "42883"),
+        (
+            "select has_database_privilege('cdc','postgres',false)",
+            "42883",
+        ),
+        (
+            "select has_database_privilege('postgres','select')",
+            "22023",
+        ),
+        ("select rolpassword from pg_roles", "42703"),
+        ("select oid is true from pg_roles", "42804"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut reader, sql).err().unwrap().code,
+            code,
+            "{sql}"
+        );
     }
 }
 

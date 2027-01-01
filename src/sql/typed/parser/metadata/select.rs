@@ -31,6 +31,8 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "bool_and"
                 | "array_agg"
                 | "unnest"
+                | "pg_has_role"
+                | "has_database_privilege"
                 | "array_position"
                 | "generate_subscripts"
                 | "format_type"
@@ -49,6 +51,8 @@ pub(super) fn applies(words: &[&str]) -> bool {
                     matches!(
                         *w,
                         "join"
+                            | "current_user"
+                            | "current_database"
                             | "case"
                             | "like"
                             | "exists"

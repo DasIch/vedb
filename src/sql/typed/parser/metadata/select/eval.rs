@@ -529,6 +529,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
             }
             Text(format!("{{{}}}", pairs.join(", ")))
         }
+        "istrue" => Bool(v[0] == Bool(true)),
         "isnull" => Bool(v[0] == Null),
         "notnull" => Bool(v[0] != Null),
         "and" if v.contains(&Bool(false)) => Bool(false),
@@ -565,6 +566,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
             }
         }
         _ if v.contains(&Null) => Null,
+        "pg_has_role" | "has_database_privilege" => privilege(ctx, op, v)?,
         "in" | "notin" => Bool(op == "notin"),
         "to_regtype" => to_regtype(v[0].clone(), ctx)?,
         "pg_type_is_visible" => {
@@ -688,6 +690,59 @@ fn like(s: &str, pattern: &str, escape: &str, ctx: &Context) -> ResultOf<bool> {
     Ok(matched[chars.len()])
 }
 
+// Use the same non-secret login snapshot as pg_roles. Name lookups fail
+// for unknown objects. Membership compares OIDs even for absent roles.
+fn privilege(ctx: &Context, op: &str, values: &[Scalar]) -> ResultOf<Scalar> {
+    let (user, object, privilege) = match values {
+        [object, privilege] => (
+            (ctx.scan)(Metadata::scan(Source::Session))?
+                .into_iter()
+                .next()
+                .and_then(|row| row.get(1).cloned())
+                .ok_or_else(exhausted)?,
+            object,
+            privilege,
+        ),
+        [user, object, privilege] => (user.clone(), object, privilege),
+        _ => unreachable!(),
+    };
+    if user == Null {
+        return Ok(Null);
+    }
+    let roles = (ctx.scan)(Metadata::scan(Source::Roles))?;
+    let lookup = |rows: &[Row], key: &Scalar, code| {
+        ctx.charge(rows.len())?;
+        let column = usize::from(!matches!(key, Integer(_)));
+        match rows.iter().position(|row| row.get(column) == Some(key)) {
+            None if column == 1 => Err(error(code, "unknown catalog name")),
+            index => Ok(index),
+        }
+    };
+    let role_oid = |key: &Scalar| {
+        if let Integer(oid) = key {
+            return Ok(Integer(*oid));
+        }
+        let row = lookup(&roles, key, "42704")?.ok_or_else(exhausted)?;
+        Ok(roles[row][0].clone())
+    };
+    let user_oid = role_oid(&user)?;
+    let mode = privilege.text().to_ascii_lowercase();
+    if op == "pg_has_role" {
+        let target = role_oid(object)?;
+        if matches!(mode.as_str(), "member" | "usage" | "set") {
+            return Ok(Bool(user_oid == target));
+        }
+    } else {
+        let databases = (ctx.scan)(Metadata::scan(Source::Databases))?;
+        if lookup(&databases, object, "3D000")?.is_none() {
+            return Ok(Null);
+        }
+        if matches!(mode.as_str(), "connect" | "temp" | "temporary" | "create") {
+            return Ok(Bool(true));
+        }
+    }
+    Err(error("22023", "unrecognized privilege type"))
+}
 // Stream bootstrap rows through the joins. Only a group or the final
 // projection can retain them, and is charged against the snapshot budget.
 struct Rows<'a> {

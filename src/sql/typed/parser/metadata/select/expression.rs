@@ -82,6 +82,7 @@ impl Parser<'_> {
                 ["or", ..] => (1, "or", 1),
                 ["and", ..] => (2, "and", 1),
                 ["is", "not", "null", ..] => (3, "notnull", 3),
+                ["is", "true", ..] => (3, "istrue", 2),
                 ["is", "null", ..] => (3, "isnull", 2),
                 ["not", "like", ..] => (3, "notlike", 2),
                 ["like", ..] => (3, "like", 1),
@@ -107,11 +108,14 @@ impl Parser<'_> {
                 self.require(word)?;
             }
             let mut args = vec![left];
+            if op == "istrue" && args[0].field.ty != Type::Bool {
+                return Err(error("42804", "expected boolean"));
+            }
             if matches!(op, "in" | "notin") {
                 self.require("(")?;
                 args.extend(self.list(|p| p.catalog_expr(slots, depth + 1, params, 0))?);
                 self.require(")")?;
-            } else if !matches!(op, "isnull" | "notnull") {
+            } else if !matches!(op, "isnull" | "notnull" | "istrue") {
                 args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
                 if matches!(op, "like" | "notlike") && self.take("escape") {
                     args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
@@ -428,6 +432,9 @@ impl Parser<'_> {
                 Node::Literal(Scalar::Bool(self.words[self.at - 1] == "true")),
             ));
         }
+        if self.take("current_user") {
+            return Ok(value("current_user", Type::Name, Node::Session(1)));
+        }
         if self.catalog_prefix() {
             self.at += 2;
         }
@@ -505,6 +512,26 @@ impl Parser<'_> {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
                 ("bool_and", [item]) if item.field.ty == Type::Bool => Type::Bool,
+                ("pg_has_role" | "has_database_privilege", [objects @ .., privilege])
+                    if matches!(objects, [_] | [_, _])
+                        && objects.iter().all(|arg| {
+                            matches!(
+                                arg.field.ty,
+                                Type::Text
+                                    | Type::Varchar
+                                    | Type::Name
+                                    | Type::Oid
+                                    | Type::Int4
+                                    | Type::Int2
+                            )
+                        })
+                        && matches!(
+                            privilege.field.ty,
+                            Type::Text | Type::Varchar | Type::Name
+                        ) =>
+                {
+                    Type::Bool
+                }
                 ("pg_table_is_visible" | "pg_type_is_visible", [_]) => Type::Bool,
                 ("current_schemas", [_]) => Type::NameArray,
                 ("format_type", [_, _]) => Type::Text,

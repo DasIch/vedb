@@ -111,7 +111,7 @@ pub(super) async fn negotiate(
                     if startup.replication && role.publication.is_none() {
                         reject(
                             &mut conn,
-                            b"SFATAL\0C28000\0Mreplication identity required\0\0",
+                            b"SFATAL\0C42501\0Mreplication identity required\0\0",
                         )
                         .await?;
                         return Ok(None);
