@@ -1,0 +1,57 @@
+16	bool	1000	,	0	11	10	1	t	b	B	t	t	0	1242:boolin	1243:boolout	2436:boolrecv	2437:boolsend	0:-	0:-	c	p	f	0	-1	0	0	\N	boolean
+17	bytea	1001	,	0	11	10	-1	f	b	U	f	t	0	1244:byteain	31:byteaout	2412:bytearecv	2413:byteasend	0:-	0:-	i	x	f	0	-1	0	0	\N	bytea
+18	char	1002	,	0	11	10	1	t	b	Z	f	t	0	1245:charin	33:charout	2434:charrecv	2435:charsend	0:-	0:-	c	p	f	0	-1	0	0	\N	"char"
+19	name	1003	,	0	11	10	64	f	b	S	f	t	18	34:namein	35:nameout	2422:namerecv	2423:namesend	0:-	0:-	c	p	f	0	-1	0	950	\N	name
+20	int8	1016	,	0	11	10	8	t	b	N	f	t	0	460:int8in	461:int8out	2408:int8recv	2409:int8send	0:-	0:-	d	p	f	0	-1	0	0	\N	bigint
+21	int2	1005	,	0	11	10	2	t	b	N	f	t	0	38:int2in	39:int2out	2404:int2recv	2405:int2send	0:-	0:-	s	p	f	0	-1	0	0	\N	smallint
+22	int2vector	1006	,	0	11	10	-1	f	b	A	f	t	21	40:int2vectorin	41:int2vectorout	2410:int2vectorrecv	2411:int2vectorsend	0:-	0:-	i	p	f	0	-1	0	0	\N	int2vector
+23	int4	1007	,	0	11	10	4	t	b	N	f	t	0	42:int4in	43:int4out	2406:int4recv	2407:int4send	0:-	0:-	i	p	f	0	-1	0	0	\N	integer
+24	regproc	1008	,	0	11	10	4	t	b	N	f	t	0	44:regprocin	45:regprocout	2444:regprocrecv	2445:regprocsend	0:-	0:-	i	p	f	0	-1	0	0	\N	regproc
+25	text	1009	,	0	11	10	-1	f	b	S	t	t	0	46:textin	47:textout	2414:textrecv	2415:textsend	0:-	0:-	i	x	f	0	-1	0	100	\N	text
+26	oid	1028	,	0	11	10	4	t	b	N	t	t	0	1798:oidin	1799:oidout	2418:oidrecv	2419:oidsend	0:-	0:-	i	p	f	0	-1	0	0	\N	oid
+28	xid	1011	,	0	11	10	4	t	b	U	f	t	0	50:xidin	51:xidout	2440:xidrecv	2441:xidsend	0:-	0:-	i	p	f	0	-1	0	0	\N	xid
+30	oidvector	1013	,	0	11	10	-1	f	b	A	f	t	26	54:oidvectorin	55:oidvectorout	2420:oidvectorrecv	2421:oidvectorsend	0:-	0:-	i	p	f	0	-1	0	0	\N	oidvector
+114	json	199	,	0	11	10	-1	f	b	U	f	t	0	321:json_in	322:json_out	323:json_recv	324:json_send	0:-	0:-	i	x	f	0	-1	0	0	\N	json
+199	_json	0	,	0	11	10	-1	f	b	A	f	t	114	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	json[]
+700	float4	1021	,	0	11	10	4	t	b	N	f	t	0	200:float4in	201:float4out	2424:float4recv	2425:float4send	0:-	0:-	i	p	f	0	-1	0	0	\N	real
+869	inet	1041	,	0	11	10	-1	f	b	I	t	t	0	910:inet_in	911:inet_out	2496:inet_recv	2497:inet_send	0:-	0:-	i	m	f	0	-1	0	0	\N	inet
+1000	_bool	0	,	0	11	10	-1	f	b	A	f	t	16	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	boolean[]
+1001	_bytea	0	,	0	11	10	-1	f	b	A	f	t	17	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	bytea[]
+1002	_char	0	,	0	11	10	-1	f	b	A	f	t	18	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	"char"[]
+1003	_name	0	,	0	11	10	-1	f	b	A	f	t	19	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	950	\N	name[]
+1005	_int2	0	,	0	11	10	-1	f	b	A	f	t	21	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	smallint[]
+1006	_int2vector	0	,	0	11	10	-1	f	b	A	f	t	22	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	int2vector[]
+1007	_int4	0	,	0	11	10	-1	f	b	A	f	t	23	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	integer[]
+1008	_regproc	0	,	0	11	10	-1	f	b	A	f	t	24	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	regproc[]
+1009	_text	0	,	0	11	10	-1	f	b	A	f	t	25	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	100	\N	text[]
+1011	_xid	0	,	0	11	10	-1	f	b	A	f	t	28	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	xid[]
+1013	_oidvector	0	,	0	11	10	-1	f	b	A	f	t	30	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	oidvector[]
+1015	_varchar	0	,	0	11	10	-1	f	b	A	f	t	1043	750:array_in	751:array_out	2400:array_recv	2401:array_send	2915:varchartypmodin	2916:varchartypmodout	i	x	f	0	-1	0	100	\N	character varying[]
+1016	_int8	0	,	0	11	10	-1	f	b	A	f	t	20	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	bigint[]
+1021	_float4	0	,	0	11	10	-1	f	b	A	f	t	700	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	real[]
+1028	_oid	0	,	0	11	10	-1	f	b	A	f	t	26	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	oid[]
+1041	_inet	0	,	0	11	10	-1	f	b	A	f	t	869	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	inet[]
+1043	varchar	1015	,	0	11	10	-1	f	b	S	f	t	0	1046:varcharin	1047:varcharout	2432:varcharrecv	2433:varcharsend	2915:varchartypmodin	2916:varchartypmodout	i	x	f	0	-1	0	100	\N	character varying
+1114	timestamp	1115	,	0	11	10	8	t	b	D	f	t	0	1312:timestamp_in	1313:timestamp_out	2474:timestamp_recv	2475:timestamp_send	2905:timestamptypmodin	2906:timestamptypmodout	d	p	f	0	-1	0	0	\N	timestamp without time zone
+1115	_timestamp	0	,	0	11	10	-1	f	b	A	f	t	1114	750:array_in	751:array_out	2400:array_recv	2401:array_send	2905:timestamptypmodin	2906:timestamptypmodout	d	x	f	0	-1	0	0	\N	timestamp without time zone[]
+1184	timestamptz	1185	,	0	11	10	8	t	b	D	t	t	0	1150:timestamptz_in	1151:timestamptz_out	2476:timestamptz_recv	2477:timestamptz_send	2907:timestamptztypmodin	2908:timestamptztypmodout	d	p	f	0	-1	0	0	\N	timestamp with time zone
+1185	_timestamptz	0	,	0	11	10	-1	f	b	A	f	t	1184	750:array_in	751:array_out	2400:array_recv	2401:array_send	2907:timestamptztypmodin	2908:timestamptztypmodout	d	x	f	0	-1	0	0	\N	timestamp with time zone[]
+1231	_numeric	0	,	0	11	10	-1	f	b	A	f	t	1700	750:array_in	751:array_out	2400:array_recv	2401:array_send	2917:numerictypmodin	2918:numerictypmodout	i	x	f	0	-1	0	0	\N	numeric[]
+1263	_cstring	0	,	0	11	10	-1	f	b	A	f	t	2275	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	cstring[]
+1700	numeric	1231	,	0	11	10	-1	f	b	N	f	t	0	1701:numeric_in	1702:numeric_out	2460:numeric_recv	2461:numeric_send	2917:numerictypmodin	2918:numerictypmodout	i	m	f	0	-1	0	0	\N	numeric
+2205	regclass	2210	,	0	11	10	4	t	b	N	f	t	0	2218:regclassin	2219:regclassout	2452:regclassrecv	2453:regclasssend	0:-	0:-	i	p	f	0	-1	0	0	\N	regclass
+2206	regtype	2211	,	0	11	10	4	t	b	N	f	t	0	2220:regtypein	2221:regtypeout	2454:regtyperecv	2455:regtypesend	0:-	0:-	i	p	f	0	-1	0	0	\N	regtype
+2210	_regclass	0	,	0	11	10	-1	f	b	A	f	t	2205	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	regclass[]
+2211	_regtype	0	,	0	11	10	-1	f	b	A	f	t	2206	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	0	\N	regtype[]
+2249	record	2287	,	0	11	10	-1	f	p	P	f	t	0	2290:record_in	2291:record_out	2402:record_recv	2403:record_send	0:-	0:-	d	x	f	0	-1	0	0	\N	record
+2275	cstring	1263	,	0	11	10	-2	f	p	P	f	t	0	2292:cstring_in	2293:cstring_out	2500:cstring_recv	2501:cstring_send	0:-	0:-	c	p	f	0	-1	0	0	\N	cstring
+2276	any	0	,	0	11	10	4	t	p	P	f	t	0	2294:any_in	2295:any_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	"any"
+2277	anyarray	0	,	0	11	10	-1	f	p	P	f	t	0	2296:anyarray_in	2297:anyarray_out	2502:anyarray_recv	2503:anyarray_send	0:-	0:-	d	x	f	0	-1	0	0	\N	anyarray
+2281	internal	0	,	0	11	10	8	t	p	P	f	t	0	2304:internal_in	2305:internal_out	0:-	0:-	0:-	0:-	d	p	f	0	-1	0	0	\N	internal
+2283	anyelement	0	,	0	11	10	4	t	p	P	f	t	0	2312:anyelement_in	2313:anyelement_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	anyelement
+2287	_record	0	,	0	11	10	-1	f	p	P	f	t	2249	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	record[]
+2776	anynonarray	0	,	0	11	10	4	t	p	P	f	t	0	2777:anynonarray_in	2778:anynonarray_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	anynonarray
+3220	pg_lsn	3221	,	0	11	10	8	t	b	U	f	t	0	3229:pg_lsn_in	3230:pg_lsn_out	3238:pg_lsn_recv	3239:pg_lsn_send	0:-	0:-	d	p	f	0	-1	0	0	\N	pg_lsn
+3221	_pg_lsn	0	,	0	11	10	-1	f	b	A	f	t	3220	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_lsn[]
+5077	anycompatible	0	,	0	11	10	4	t	p	P	f	t	0	5086:anycompatible_in	5087:anycompatible_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	anycompatible
+5078	anycompatiblearray	0	,	0	11	10	-1	f	p	P	f	t	0	5088:anycompatiblearray_in	5089:anycompatiblearray_out	5090:anycompatiblearray_recv	5091:anycompatiblearray_send	0:-	0:-	d	x	f	0	-1	0	0	\N	anycompatiblearray

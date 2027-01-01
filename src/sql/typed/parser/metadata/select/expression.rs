@@ -27,6 +27,18 @@ fn array(ty: Type) -> ResultOf<Type> {
     })
 }
 
+fn infer(slot: &mut Option<Type>, ty: Type) -> ResultOf<()> {
+    if slot.is_some_and(|earlier| earlier != ty) {
+        return Err(error("42P08", "inconsistent types deduced for parameter"));
+    }
+    *slot = Some(ty);
+    Ok(())
+}
+
+fn numeric(ty: Type) -> bool {
+    ty.integer() || matches!(ty, Type::Oid | Type::Regproc | Type::Regtype | Type::Float4)
+}
+
 fn value(name: &str, ty: Type, kind: Node) -> Value {
     Value {
         field: Field {
@@ -36,7 +48,7 @@ fn value(name: &str, ty: Type, kind: Node) -> Value {
         kind,
     }
 }
-fn call(op: &str, ty: Type, args: Vec<Value>) -> Value {
+pub(super) fn call(op: &str, ty: Type, args: Vec<Value>) -> Value {
     value("?column?", ty, Node::Call(op.into(), args))
 }
 
@@ -45,12 +57,19 @@ impl Parser<'_> {
         &mut self,
         slots: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
         min: u8,
     ) -> ResultOf<Value> {
         depth_check(depth)?;
         let mut left = self.catalog_atom(slots, depth + 1, params)?;
         loop {
+            if self.take("[") {
+                let index = self.catalog_expr(slots, depth + 1, params, 0)?;
+                self.require("]")?;
+                let ty = element(left.field.ty)?;
+                left = call("subscript", ty, vec![left, index]);
+                continue;
+            }
             if self.take(":") {
                 if !self.adjacent(":") {
                     return Err(self.syntax());
@@ -69,12 +88,16 @@ impl Parser<'_> {
                 ["like", ..] => (3, "like", 1),
                 ["!", "=", ..] | ["<", ">", ..] => (3, "!=", 2),
                 ["=", "any", ..] => (3, "any", 2),
+                ["not", "in", ..] => (3, "notin", 2),
+                ["<", "=", ..] => (3, "<=", 2),
+                [">", "=", ..] => (3, ">=", 2),
                 ["in", ..] => (3, "in", 1),
                 ["=", ..] => (3, "=", 1),
                 ["<", ..] => (3, "<", 1),
                 [">", ..] => (3, ">", 1),
                 ["|", "|", ..] => (4, "||", 2),
                 ["+", ..] => (5, "+", 1),
+                ["-", ..] => (5, "-", 1),
                 _ => break,
             };
             if prec < min {
@@ -88,7 +111,7 @@ impl Parser<'_> {
             if op == "istrue" && args[0].field.ty != Type::Bool {
                 return Err(error("42804", "expected boolean"));
             }
-            if op == "in" {
+            if matches!(op, "in" | "notin") {
                 self.require("(")?;
                 args.extend(self.list(|p| p.catalog_expr(slots, depth + 1, params, 0))?);
                 self.require(")")?;
@@ -100,12 +123,14 @@ impl Parser<'_> {
             }
             if op == "any" {
                 let target = element(args[1].field.ty)?;
-                let numeric = |ty: Type| ty.integer() || ty == Type::Oid;
                 if numeric(args[0].field.ty) != numeric(target) {
                     return Err(error("42883", "incompatible array comparison"));
                 }
             }
-            if matches!(op, "=" | "!=" | "<" | ">" | "in" | "and" | "or") {
+            if matches!(
+                op,
+                "=" | "!=" | "<" | ">" | "<=" | ">=" | "in" | "notin" | "and" | "or"
+            ) {
                 let ty = if matches!(op, "and" | "or") {
                     Type::Bool
                 } else {
@@ -116,18 +141,24 @@ impl Parser<'_> {
                         })
                         .map_or(Type::Text, |a| a.field.ty)
                 };
+                // PostgreSQL resolves unknown comparison operands against
+                // the OID operators, not the alias input routines.
+                let ty = if matches!(ty, Type::Regtype | Type::Regproc) {
+                    Type::Oid
+                } else {
+                    ty
+                };
                 for arg in &mut args {
                     if let Node::Parameter(i) = arg.kind
                         && self.declared.get(i).copied().flatten().is_none()
                     {
-                        params[i] = ty;
+                        infer(&mut params[i], ty)?;
                         arg.field.ty = ty;
                     }
                     if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut arg.kind {
                         *v = eval::cast(v.clone(), ty)?;
                         arg.field.ty = ty;
                     }
-                    let numeric = |ty: Type| ty.integer() || ty == Type::Oid;
                     if !matches!(op, "and" | "or")
                         && ((arg.field.ty == Type::Bool) != (ty == Type::Bool)
                             || numeric(arg.field.ty) != numeric(ty))
@@ -148,7 +179,7 @@ impl Parser<'_> {
                 op,
                 match op {
                     "||" => Type::Text,
-                    "+" => Type::Int4,
+                    "+" | "-" => Type::Int4,
                     _ => Type::Bool,
                 },
                 args,
@@ -157,7 +188,12 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    fn catalog_cast(&mut self, v: Value, params: &mut [Type], at: usize) -> ResultOf<Value> {
+    fn catalog_cast(
+        &mut self,
+        v: Value,
+        params: &mut [Option<Type>],
+        at: usize,
+    ) -> ResultOf<Value> {
         if self.catalog_prefix() {
             self.at += 2;
         }
@@ -166,6 +202,7 @@ impl Parser<'_> {
             "name" => Type::Name,
             "oid" => Type::Oid,
             "regtype" => Type::Regtype,
+            "regproc" => Type::Regproc,
             "int2vector" => Type::Int2Vector,
             "oidvector" => Type::OidVector,
             word => Type::parse(word)
@@ -184,6 +221,33 @@ impl Parser<'_> {
                 "cannot cast type pg_lsn",
             ));
         }
+        let registered = |t| matches!(t, Type::Regtype | Type::Regproc);
+        let strings = |t| matches!(t, Type::Text | Type::Varchar | Type::Name);
+        if (registered(ty)
+            && !(strings(v.field.ty)
+                || v.field.ty.integer()
+                || matches!(v.field.ty, Type::Oid)
+                || ty == v.field.ty))
+            || (registered(v.field.ty)
+                && !(strings(ty)
+                    || matches!(ty, Type::Int4 | Type::Int8 | Type::Oid)
+                    || ty == v.field.ty))
+        {
+            return Err(error("42846", "unsupported OID alias cast"));
+        }
+        if let Node::Parameter(i) = v.kind
+            && self.declared.get(i).copied().flatten().is_none()
+        {
+            infer(&mut params[i], ty)?;
+        }
+        if registered(ty) {
+            let name = if v.field.name == "?column?" {
+                ty.name().into()
+            } else {
+                v.field.name.clone()
+            };
+            return Ok(value(&name, ty, Node::Cast(Box::new(v))));
+        }
         if let Node::Literal(Scalar::Text(s)) = &v.kind {
             let literal = eval::cast(Scalar::Text(s.clone()), ty).map_err(|e| {
                 let literal = self.spans[..self.at]
@@ -201,12 +265,9 @@ impl Parser<'_> {
             }
             return Ok(value(ty.name(), ty, Node::Cast(Box::new(v))));
         }
-        if let Node::Parameter(i) = v.kind
-            && self.declared.get(i).copied().flatten().is_none()
+        let name = if v.field.name == "?column?"
+            || matches!(&v.kind,Node::Cast(inner) if inner.field.name=="?column?")
         {
-            params[i] = ty;
-        }
-        let name = if v.field.name == "?column?" {
             ty.name()
         } else {
             &v.field.name
@@ -219,7 +280,7 @@ impl Parser<'_> {
         &mut self,
         slots: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
     ) -> ResultOf<Value> {
         if self.peek() == "from" {
             return Err(self.syntax());
@@ -336,12 +397,16 @@ impl Parser<'_> {
                 - 1;
             self.require(word)?;
             if i >= params.len() {
-                params.resize(i + 1, Type::Text)
+                params.resize(i + 1, None)
             }
             if let Some(Some(ty)) = self.declared.get(i) {
-                params[i] = *ty;
+                params[i] = Some(*ty);
             }
-            return Ok(value("?column?", params[i], Node::Parameter(i)));
+            return Ok(value(
+                "?column?",
+                params[i].unwrap_or(Type::Text),
+                Node::Parameter(i),
+            ));
         }
         if self.peek().starts_with('\'') {
             return Ok(value(
@@ -350,7 +415,7 @@ impl Parser<'_> {
                 Node::Literal(Scalar::Text(self.catalog_literal()?)),
             ));
         }
-        if self.peek().starts_with(|c: char| c.is_ascii_digit()) {
+        if self.peek() == "-" || self.peek().starts_with(|c: char| c.is_ascii_digit()) {
             return Ok(value(
                 "?column?",
                 Type::Int4,
@@ -395,6 +460,54 @@ impl Parser<'_> {
             {
                 return Ok(value(name, ty, Node::Session(i)));
             }
+            // Resolve unknown literals and parameters before Describe. Accept
+            // only implicit conversions to the admitted function signatures.
+            let expected: &[Type] = match first {
+                "pg_type_is_visible" => &[Type::Oid],
+                "current_schemas" => &[Type::Bool],
+                "format_type" => &[Type::Oid, Type::Int4],
+                "to_regtype" => &[Type::Text],
+                "array_upper" | "array_lower" if args.len() == 2 => {
+                    if element(args[0].field.ty).is_err() {
+                        return Err(diagnostic(self.sql, &span, "42883", "expected array"));
+                    }
+                    &[args[0].field.ty, Type::Int4]
+                }
+                _ => &[],
+            };
+            for (arg, &target) in args.iter_mut().zip(expected) {
+                match &mut arg.kind {
+                    Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) => {
+                        *v = eval::cast(v.clone(), target)?;
+                        arg.field.ty = target;
+                    }
+                    Node::Parameter(i) if self.declared.get(*i).copied().flatten().is_none() => {
+                        infer(&mut params[*i], target)?;
+                        arg.field.ty = target;
+                    }
+                    _ if arg.field.ty == target
+                        || matches!(
+                            (arg.field.ty, target),
+                            (
+                                Type::Int2
+                                    | Type::Int4
+                                    | Type::Int8
+                                    | Type::Regtype
+                                    | Type::Regproc,
+                                Type::Oid
+                            ) | (Type::Int2, Type::Int4)
+                                | (Type::Name | Type::Varchar, Type::Text)
+                        ) => {}
+                    _ => {
+                        return Err(diagnostic(
+                            self.sql,
+                            &span,
+                            "42883",
+                            "incompatible catalog function arguments",
+                        ));
+                    }
+                }
+            }
             let ty = match (first, args.as_slice()) {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
@@ -419,7 +532,11 @@ impl Parser<'_> {
                 {
                     Type::Bool
                 }
-                ("pg_table_is_visible", [_]) => Type::Bool,
+                ("pg_table_is_visible" | "pg_type_is_visible", [_]) => Type::Bool,
+                ("current_schemas", [_]) => Type::NameArray,
+                ("format_type", [_, _]) => Type::Text,
+                ("to_regtype", [_]) => Type::Regtype,
+                ("array_upper" | "array_lower", [_, _]) => Type::Int4,
                 ("unnest", [v]) => element(v.field.ty)?,
                 ("generate_subscripts" | "array_position", [_, _]) => Type::Int4,
                 ("json_build_object", _) => Type::Json,

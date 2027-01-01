@@ -579,13 +579,35 @@ impl Heap {
         if plan.text_count() != 0 && matches!(request.phase, sql::Phase::Simple) {
             return Err(fail("42P02", "missing parameter"));
         }
+        // pg_catalog precedes the search path unless explicitly positioned.
+        let precedes_catalog = |schema: &str| {
+            let path: Vec<_> = session.path(self).collect();
+            path.contains(&"pg_catalog")
+                && path
+                    .into_iter()
+                    .take_while(|s| *s != "pg_catalog")
+                    .any(|s| s == schema)
+        };
+        // A driver casting regtype to unqualified text can instead bind a
+        // preceding user composite. Reject that cast during Describe too.
+        if plan.unqualified_text
+            && let Some((key, binding)) = self.resolve_parts(session, None, "text")
+            && !binding.descriptor.starts_with("!@0/")
+            && precedes_catalog(key.split_once('.').map_or("public", |(schema, _)| schema))
+        {
+            return Err(fail("42846", "cannot cast regtype to a composite type"));
+        }
         if matches!(request.phase, sql::Phase::Describe) {
             return Ok(vec![]);
         }
-        if let Some(select) = &plan.select {
-            return select.execute(
+        if plan.select.is_some() || plan.resolves_type() {
+            return plan.execute_catalog(
                 &request.text_values,
-                |source| self.metadata(session, request, &sql::typed::Metadata::scan(source)),
+                session
+                    .path(self)
+                    .filter(|s| self.schema_visible(session, s))
+                    .collect(),
+                |scan| self.metadata(session, request, &scan),
                 |name, oid| {
                     self.resolve_parts(session, None, name)
                         .is_some_and(|(_, b)| oid == 16384 + 3 * b.relation.1 as i64)
@@ -598,23 +620,6 @@ impl Heap {
             .filter(|_| session.database == DatabaseId::default());
         let mut rows = vec![];
         let mut budget = 96 * 1024usize;
-        // Driver parameters are text, not prevalidated SQL token spans.
-        let selected = plan
-            .type_name(request.text_values.first().and_then(Option::as_deref))
-            .and_then(|value| {
-                let name = value.trim().to_ascii_lowercase();
-                let (schema, table) = match name.split_once('.') {
-                    Some((schema, table)) => (Some(schema.trim()), table.trim()),
-                    None => (None, name.as_str()),
-                };
-                if schema.is_some_and(|s| !sql::typed::identifier(s))
-                    || !sql::typed::identifier(table)
-                {
-                    return None;
-                }
-                self.resolve_parts(session, schema, table)
-                    .map(|(_, b)| b.relation)
-            });
         let oid_for = |root: usize| {
             if root > (u32::MAX as usize - 16386) / 3 {
                 return Err(fail("54000", "catalog OID range exhausted"));
@@ -642,7 +647,7 @@ impl Heap {
                 .map(|v| {
                     std::mem::size_of::<sql::Scalar>()
                         + match v {
-                            Text(s) => s.len(),
+                            Text(s) | sql::Scalar::Registered(_, s) => s.len(),
                             _ => 0,
                         }
                 })
@@ -804,6 +809,10 @@ impl Heap {
             }
             return Ok(finish(rows));
         }
+        // A joined scan borrows immutable bootstrap rows directly.
+        if plan.inventory_only() {
+            return Ok(vec![]);
+        }
         if plan.source == Source::Namespace {
             emit("public", vec![Integer(2200), Text("public".into())])?;
             emit("pg_catalog", vec![Integer(11), Text("pg_catalog".into())])?;
@@ -837,9 +846,7 @@ impl Heap {
                 }
                 continue;
             }
-            if plan.source == Source::Namespace
-                || (plan.resolves_type() && selected != Some(binding.relation))
-            {
+            if plan.source == Source::Namespace {
                 continue;
             }
             let sequence = binding.descriptor.starts_with("!@0/");
@@ -884,25 +891,32 @@ impl Heap {
                         ),
                     ],
                 )?,
-                Source::Types => emit(
-                    schema,
-                    vec![
-                        Integer(oid + 2),
-                        table(),
-                        Integer(oid + 1),
-                        Text(",".into()),
-                        Integer(oid),
-                        Integer(namespace),
-                        if self
-                            .resolve_parts(session, None, table_name)
-                            .is_some_and(|(_, visible)| visible.relation == binding.relation)
-                        {
-                            table()
-                        } else {
-                            Text(format!("{schema}.{table_name}"))
-                        },
-                    ],
-                )?,
+                Source::Types => {
+                    let display = if self
+                        .resolve_parts(session, None, table_name)
+                        .is_some_and(|(_, visible)| visible.relation == binding.relation)
+                        && (sql::typed::Metadata::builtin_type(table_name).is_none()
+                            || precedes_catalog(schema))
+                    {
+                        table_name.into()
+                    } else {
+                        format!("{schema}.{table_name}")
+                    };
+                    let owner = binding
+                        .owner
+                        .map_or(Ok(10), |role| u32::try_from(role.0.get()))
+                        .map_err(|_| fail("54000", "role OID range exhausted"))?;
+                    let types = sql::typed::Metadata::composite(
+                        oid,
+                        namespace,
+                        i64::from(owner),
+                        table_name,
+                        &display,
+                    );
+                    for row in types {
+                        emit(schema, row)?;
+                    }
+                }
                 Source::Tables => emit(
                     schema,
                     vec![namespace_name(), table(), Text("BASE TABLE".into())],
@@ -944,7 +958,13 @@ impl Heap {
                         }
                     }
                 }
-                Source::Namespace
+                Source::Routines
+                | Source::Operators
+                | Source::Casts
+                | Source::Collations
+                | Source::Enums
+                | Source::Ranges
+                | Source::Namespace
                 | Source::Publication
                 | Source::Slots
                 | Source::Roles

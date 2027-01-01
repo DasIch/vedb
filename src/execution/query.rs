@@ -192,6 +192,8 @@ impl Query {
                     Int4,
                     Text,
                     Oid,
+                    Regproc,
+                    Regtype,
                     Varchar,
                     Int2Array,
                     Int4Array,

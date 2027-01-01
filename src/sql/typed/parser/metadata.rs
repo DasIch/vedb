@@ -1,6 +1,7 @@
 //! Discovery queries over supported user objects. The namespace join can
 //! be evaluated per row because every admitted relation has one namespace.
 use super::*;
+mod builtin;
 mod select;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -14,6 +15,12 @@ pub(crate) enum Source {
     Members,
     Databases,
     Types,
+    Routines,
+    Operators,
+    Casts,
+    Collations,
+    Enums,
+    Ranges,
     Tables,
     Columns,
     Attribute,
@@ -108,14 +115,13 @@ impl Source {
                 ("rolreplication", Bool),
             ],
             Self::Namespace => &[("oid", Oid), ("nspname", Name)],
-            Self::Types => &[
-                ("oid", Oid),
-                ("typname", Name),
-                ("typarray", Oid),
-                ("typdelim", Char),
-                ("typrelid", Oid),
-                ("typnamespace", Oid),
-            ],
+            Self::Types
+            | Self::Routines
+            | Self::Operators
+            | Self::Casts
+            | Self::Collations
+            | Self::Enums
+            | Self::Ranges => self.inventory_fields(),
             Self::Tables => &[
                 ("table_schema", Name),
                 ("table_name", Name),
@@ -163,6 +169,12 @@ impl Source {
                 "pg_database" => Self::Databases,
                 "pg_namespace" => Self::Namespace,
                 "pg_type" => Self::Types,
+                "pg_proc" => Self::Routines,
+                "pg_operator" => Self::Operators,
+                "pg_cast" => Self::Casts,
+                "pg_collation" => Self::Collations,
+                "pg_enum" => Self::Enums,
+                "pg_range" => Self::Ranges,
                 "pg_attribute" => Self::Attribute,
                 _ => return None,
             },
@@ -233,6 +245,7 @@ enum Regtype {
 pub(crate) struct Metadata {
     pub select: Option<select::Select>,
     regtype: Option<Regtype>,
+    pub unqualified_text: bool,
     pub source: Source,
     pub fields: Vec<Field>,
     projection: Vec<usize>,
@@ -246,9 +259,10 @@ impl Metadata {
         Self {
             source,
             fields: vec![],
-            projection: (0..source.fields().len()).collect(),
+            projection: (0..source.fields().len() + usize::from(source == Source::Types)).collect(),
             filters: vec![],
             regtype: None,
+            unqualified_text: false,
             joined: false,
             order: None,
             select: None,
@@ -392,6 +406,7 @@ impl Parser<'_> {
                 projection,
                 filters: vec![],
                 regtype: None,
+                unqualified_text: false,
                 joined: false,
                 order: None,
             }))));
@@ -400,6 +415,7 @@ impl Parser<'_> {
             return Ok(None);
         };
         let star = matches!(source, Source::Slots | Source::Publication) && self.take("*");
+        let mut unqualified_text = false;
         let projection = if star {
             vec![]
         } else {
@@ -407,9 +423,15 @@ impl Parser<'_> {
                 let column = p.column_name()?;
                 let regtype = p.take(":");
                 if regtype {
-                    for part in [":", "regtype", ":", ":", "text"] {
+                    for part in [":", "regtype", ":", ":"] {
                         p.require(part)?;
                     }
+                    if p.catalog_prefix() {
+                        p.at += 2;
+                    } else {
+                        unqualified_text = true;
+                    }
+                    p.require("text")?;
                 }
                 let alias = if p.take("as") {
                     Some(p.sql[p.ident()?].to_ascii_lowercase())
@@ -487,6 +509,7 @@ impl Parser<'_> {
             projection: vec![],
             filters: vec![],
             regtype: None,
+            unqualified_text,
             order: None,
         };
         if star {

@@ -1,0 +1,421 @@
+31	byteaout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	17	2275	byteaout	f
+33	charout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	18	2275	charout	f
+34	namein	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	19	namein	f
+35	nameout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	19	2275	nameout	f
+38	int2in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	21	int2in	f
+39	int2out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	21	2275	int2out	f
+40	int2vectorin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	22	int2vectorin	f
+41	int2vectorout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	22	2275	int2vectorout	f
+42	int4in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	23	int4in	f
+43	int4out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	2275	int4out	f
+44	regprocin	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	24	regprocin	f
+45	regprocout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	24	2275	regprocout	f
+46	textin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	25	textin	f
+47	textout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	25	2275	textout	f
+50	xidin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	28	xidin	f
+51	xidout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	28	2275	xidout	f
+54	oidvectorin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	30	oidvectorin	f
+55	oidvectorout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	30	2275	oidvectorout	f
+56	boollt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	boollt	f
+57	boolgt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	boolgt	f
+60	booleq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	booleq	f
+62	nameeq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 19	16	nameeq	f
+63	int2eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 21	16	int2eq	f
+64	int2lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 21	16	int2lt	f
+65	int4eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 23	16	int4eq	f
+66	int4lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 23	16	int4lt	f
+67	texteq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	texteq	f
+77	int4	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	18	23	pg_catalog.int4	t
+78	char	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	18	pg_catalog."char"	t
+84	boolne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	boolne	f
+89	version	11	10	12	1	0	0	f	f	f	t	f	s	s	0	0		25	version	f
+141	int4mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4mul	f
+144	int4ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 23	16	int4ne	f
+145	int2ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 21	16	int2ne	f
+146	int2gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 21	16	int2gt	f
+147	int4gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 23	16	int4gt	f
+148	int2le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 21	16	int2le	f
+149	int4le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 23	16	int4le	f
+150	int4ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 23	16	int4ge	f
+151	int2ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 21	16	int2ge	f
+152	int2mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2mul	f
+153	int2div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2div	f
+154	int4div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4div	f
+155	int2mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2mod	f
+156	int4mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4mod	f
+157	textne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	textne	f
+158	int24eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24eq	f
+159	int42eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42eq	f
+160	int24lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24lt	f
+161	int42lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42lt	f
+162	int24gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24gt	f
+163	int42gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42gt	f
+164	int24ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24ne	f
+165	int42ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42ne	f
+166	int24le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24le	f
+167	int42le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42le	f
+168	int24ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 23	16	int24ge	f
+169	int42ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 21	16	int42ge	f
+170	int24mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 23	23	int24mul	f
+171	int42mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 21	23	int42mul	f
+172	int24div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 23	23	int24div	f
+173	int42div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 21	23	int42div	f
+176	int2pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2pl	f
+177	int4pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4pl	f
+178	int24pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 23	23	int24pl	f
+179	int42pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 21	23	int42pl	f
+180	int2mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 21	21	int2mi	f
+181	int4mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 23	23	int4mi	f
+182	int24mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 23	23	int24mi	f
+183	int42mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 21	23	int42mi	f
+184	oideq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oideq	f
+185	oidne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidne	f
+200	float4in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	700	float4in	f
+201	float4out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	700	2275	float4out	f
+212	int4um	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	23	int4um	f
+213	int2um	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	21	21	int2um	f
+240	nameeqtext	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 25	16	nameeqtext	f
+241	namelttext	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 25	16	namelttext	f
+242	nameletext	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 25	16	nameletext	f
+243	namegetext	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 25	16	namegetext	f
+244	namegttext	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 25	16	namegttext	f
+245	namenetext	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 25	16	namenetext	f
+247	texteqname	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 19	16	texteqname	f
+248	textltname	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 19	16	textltname	f
+249	textlename	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 19	16	textlename	f
+250	textgename	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 19	16	textgename	f
+251	textgtname	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 19	16	textgtname	f
+252	textnename	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 19	16	textnename	f
+313	int4	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	21	23	pg_catalog.int4	t
+314	int2	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	21	pg_catalog.int2	t
+321	json_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	114	json_in	f
+322	json_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	114	2275	json_out	f
+323	json_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	114	json_recv	f
+324	json_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	114	17	json_send	f
+406	text	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	19	25	pg_catalog.text	t
+407	name	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	25	19	pg_catalog.name	t
+460	int8in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	20	int8in	f
+461	int8out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	2275	int8out	f
+462	int8um	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	20	int8um	f
+463	int8pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 20	20	int8pl	f
+464	int8mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 20	20	int8mi	f
+465	int8mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 20	20	int8mul	f
+466	int8div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 20	20	int8div	f
+467	int8eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 20	16	int8eq	f
+468	int8ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 20	16	int8ne	f
+469	int8lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 20	16	int8lt	f
+470	int8gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 20	16	int8gt	f
+471	int8le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 20	16	int8le	f
+472	int8ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 20	16	int8ge	f
+474	int84eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 23	16	int84eq	f
+475	int84ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 23	16	int84ne	f
+476	int84lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 23	16	int84lt	f
+477	int84gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 23	16	int84gt	f
+478	int84le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 23	16	int84le	f
+479	int84ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 23	16	int84ge	f
+480	int4	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	23	pg_catalog.int4	t
+481	int8	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	20	pg_catalog.int8	t
+655	namelt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 19	16	namelt	f
+656	namele	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 19	16	namele	f
+657	namegt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 19	16	namegt	f
+658	namege	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 19	16	namege	f
+659	namene	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	19 19	16	namene	f
+669	varchar	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	1043 23 16	1043	pg_catalog."varchar"	t
+714	int2	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	21	pg_catalog.int2	t
+716	oidlt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidlt	f
+717	oidle	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidle	f
+730	text	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	869	25	pg_catalog.text	t
+740	text_lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	text_lt	f
+741	text_le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	text_le	f
+742	text_gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	text_gt	f
+743	text_ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	25 25	16	text_ge	f
+750	array_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	2277	array_in	f
+751	array_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2277	2275	array_out	f
+754	int8	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	21	20	pg_catalog.int8	t
+837	int82pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 21	20	int82pl	f
+838	int82mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 21	20	int82mi	f
+839	int82mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 21	20	int82mul	f
+840	int82div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 21	20	int82div	f
+841	int28pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28pl	f
+850	textlike	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	25 25	16	textlike	f
+851	textnlike	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	25 25	16	textnlike	f
+852	int48eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 20	16	int48eq	f
+853	int48ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 20	16	int48ne	f
+854	int48lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 20	16	int48lt	f
+855	int48gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 20	16	int48gt	f
+856	int48le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 20	16	int48le	f
+857	int48ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	23 20	16	int48ge	f
+858	namelike	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	19 25	16	namelike	f
+859	namenlike	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	19 25	16	namenlike	f
+861	current_database	11	10	12	1	0	0	f	f	f	t	f	s	s	0	0		19	current_database	f
+910	inet_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	869	inet_in	f
+911	inet_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	869	2275	inet_out	f
+942	int28mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28mi	f
+943	int28mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28mul	f
+944	char	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	25	18	pg_catalog."char"	t
+945	int8mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 20	20	int8mod	f
+946	text	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	18	25	pg_catalog.text	t
+948	int28div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20	int28div	f
+1046	varcharin	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2275 26 23	1043	varcharin	f
+1047	varcharout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1043	2275	varcharout	f
+1066	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	23 23 23	23	pg_catalog.generate_series	t
+1067	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	23 23	23	pg_catalog.generate_series	t
+1068	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	20 20 20	20	pg_catalog.generate_series	t
+1069	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	20 20	20	pg_catalog.generate_series	t
+1079	regclass	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	25	2205	regclass	f
+1081	format_type	11	10	12	1	0	0	f	f	f	f	f	s	s	2	0	26 23	25	format_type	f
+1150	timestamptz_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	1184	timestamptz_in	f
+1151	timestamptz_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1184	2275	timestamptz_out	f
+1152	timestamptz_eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1184 1184	16	timestamptz_eq	f
+1153	timestamptz_ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1184 1184	16	timestamptz_ne	f
+1154	timestamptz_lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1184 1184	16	timestamptz_lt	f
+1155	timestamptz_le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1184 1184	16	timestamptz_le	f
+1156	timestamptz_ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1184 1184	16	timestamptz_ge	f
+1157	timestamptz_gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1184 1184	16	timestamptz_gt	f
+1191	generate_subscripts	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	2277 23 16	23	pg_catalog.generate_subscripts	t
+1192	generate_subscripts	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	2277 23	23	pg_catalog.generate_subscripts	t
+1242	boolin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	16	boolin	f
+1243	boolout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	16	2275	boolout	f
+1244	byteain	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	17	byteain	f
+1245	charin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	18	charin	f
+1258	textcat	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	25 25	25	textcat	f
+1274	int84pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 23	20	int84pl	f
+1275	int84mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 23	20	int84mi	f
+1276	int84mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 23	20	int84mul	f
+1277	int84div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	20 23	20	int84div	f
+1278	int48pl	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 20	20	int48pl	f
+1279	int48mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 20	20	int48mi	f
+1280	int48mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 20	20	int48mul	f
+1281	int48div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 20	20	int48div	f
+1287	oid	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	26	oid	f
+1288	int8	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	26	20	pg_catalog.int8	t
+1312	timestamp_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	1114	timestamp_in	f
+1313	timestamp_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1114	2275	timestamp_out	f
+1396	abs	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	20	pg_catalog.abs	t
+1397	abs	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	23	pg_catalog.abs	t
+1398	abs	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	21	21	pg_catalog.abs	t
+1400	name	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	1043	19	pg_catalog.name	t
+1401	varchar	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	19	1043	pg_catalog."varchar"	t
+1402	current_schema	11	10	12	1	0	0	f	f	f	t	f	s	u	0	0		19	"current_schema"	f
+1403	current_schemas	11	10	12	1	0	0	f	f	f	t	f	s	u	1	0	16	1003	current_schemas	f
+1574	nextval	11	10	12	1	0	0	f	f	f	t	f	v	u	1	0	2205	20	nextval	f
+1575	currval	11	10	12	1	0	0	f	f	f	t	f	v	u	1	0	2205	20	currval	f
+1638	oidgt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidgt	f
+1639	oidge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidge	f
+1691	boolle	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	boolle	f
+1692	boolge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	16 16	16	boolge	f
+1701	numeric_in	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2275 26 23	1700	numeric_in	f
+1702	numeric_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	2275	numeric_out	f
+1703	numeric	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 23	1700	pg_catalog."numeric"	t
+1705	abs	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	1700	pg_catalog.abs	t
+1707	round	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 23	1700	pg_catalog.round	t
+1708	round	11	10	14	1	0	0	f	f	f	t	f	i	s	1	0	1700	1700	pg_catalog.round	t
+1718	numeric_eq	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	16	numeric_eq	f
+1719	numeric_ne	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	16	numeric_ne	f
+1720	numeric_gt	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	16	numeric_gt	f
+1721	numeric_ge	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	16	numeric_ge	f
+1722	numeric_lt	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	16	numeric_lt	f
+1723	numeric_le	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	16	numeric_le	f
+1724	numeric_add	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_add	f
+1725	numeric_sub	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_sub	f
+1726	numeric_mul	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_mul	f
+1727	numeric_div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_div	f
+1729	numeric_mod	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1700 1700	1700	numeric_mod	f
+1740	numeric	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	1700	pg_catalog."numeric"	t
+1744	int4	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	23	pg_catalog.int4	t
+1771	numeric_uminus	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	1700	numeric_uminus	f
+1779	int8	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	20	pg_catalog.int8	t
+1781	numeric	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	20	1700	pg_catalog."numeric"	t
+1782	numeric	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	21	1700	pg_catalog."numeric"	t
+1783	int2	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	21	pg_catalog.int2	t
+1798	oidin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	26	oidin	f
+1799	oidout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	26	2275	oidout	f
+1850	int28eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 20	16	int28eq	f
+1851	int28ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 20	16	int28ne	f
+1852	int28lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 20	16	int28lt	f
+1853	int28gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 20	16	int28gt	f
+1854	int28le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 20	16	int28le	f
+1855	int28ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	21 20	16	int28ge	f
+1856	int82eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 21	16	int82eq	f
+1857	int82ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 21	16	int82ne	f
+1858	int82lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 21	16	int82lt	f
+1859	int82gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 21	16	int82gt	f
+1860	int82le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 21	16	int82le	f
+1861	int82ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	20 21	16	int82ge	f
+1910	int8up	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	20	int8up	f
+1911	int2up	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	21	21	int2up	f
+1912	int4up	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	23	int4up	f
+1915	numeric_uplus	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	1700	numeric_uplus	f
+1948	byteaeq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	17 17	16	byteaeq	f
+1949	bytealt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	17 17	16	bytealt	f
+1950	byteale	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	17 17	16	byteale	f
+1951	byteagt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	17 17	16	byteagt	f
+1952	byteage	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	17 17	16	byteage	f
+1953	byteane	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	17 17	16	byteane	f
+1961	timestamp	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1114 23	1114	pg_catalog."timestamp"	t
+1967	timestamptz	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	1184 23	1184	pg_catalog.timestamptz	t
+2005	bytealike	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	17 17	16	bytealike	f
+2006	byteanlike	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	17 17	16	byteanlike	f
+2011	byteacat	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	17 17	17	byteacat	f
+2027	timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1184	1114	pg_catalog."timestamp"	t
+2028	timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1114	1184	pg_catalog.timestamptz	t
+2051	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2277	2277	pg_catalog.min	t
+2052	timestamp_eq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1114 1114	16	timestamp_eq	f
+2053	timestamp_ne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1114 1114	16	timestamp_ne	f
+2054	timestamp_lt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1114 1114	16	timestamp_lt	f
+2055	timestamp_le	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1114 1114	16	timestamp_le	f
+2056	timestamp_ge	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1114 1114	16	timestamp_ge	f
+2057	timestamp_gt	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	1114 1114	16	timestamp_gt	f
+2079	pg_table_is_visible	11	10	12	10	0	0	f	f	f	t	f	s	s	1	0	26	16	pg_table_is_visible	f
+2080	pg_type_is_visible	11	10	12	10	0	0	f	f	f	t	f	s	s	1	0	26	16	pg_type_is_visible	f
+2091	array_lower	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	2277 23	23	array_lower	f
+2092	array_upper	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	2277 23	23	array_upper	f
+2107	sum	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	20	1700	pg_catalog.sum	t
+2108	sum	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	23	20	pg_catalog.sum	t
+2109	sum	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	21	20	pg_catalog.sum	t
+2114	sum	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	1700	1700	pg_catalog.sum	t
+2131	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	20	20	pg_catalog.min	t
+2132	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	23	23	pg_catalog.min	t
+2133	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	21	21	pg_catalog.min	t
+2134	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	26	26	pg_catalog.min	t
+2142	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	1114	1114	pg_catalog.min	t
+2143	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	1184	1184	pg_catalog.min	t
+2145	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	25	25	pg_catalog.min	t
+2146	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	1700	1700	pg_catalog.min	t
+2147	count	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2276	20	pg_catalog.count	t
+2218	regclassin	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	2205	regclassin	f
+2219	regclassout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2205	2275	regclassout	f
+2220	regtypein	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	2206	regtypein	f
+2221	regtypeout	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2206	2275	regtypeout	f
+2250	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 25 25	16	pg_catalog.has_database_privilege	t
+2251	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 26 25	16	pg_catalog.has_database_privilege	t
+2252	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 25 25	16	pg_catalog.has_database_privilege	t
+2253	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 26 25	16	pg_catalog.has_database_privilege	t
+2254	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	25 25	16	pg_catalog.has_database_privilege	t
+2255	has_database_privilege	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	26 25	16	pg_catalog.has_database_privilege	t
+2290	record_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	2249	record_in	f
+2291	record_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2249	2275	record_out	f
+2292	cstring_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2275	cstring_in	f
+2293	cstring_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2275	cstring_out	f
+2294	any_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2276	any_in	f
+2295	any_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2276	2275	any_out	f
+2296	anyarray_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2277	anyarray_in	f
+2297	anyarray_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2277	2275	anyarray_out	f
+2304	internal_in	11	10	12	1	0	0	f	f	f	f	f	i	s	1	0	2275	2281	internal_in	f
+2305	internal_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	2275	internal_out	f
+2312	anyelement_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2283	anyelement_in	f
+2313	anyelement_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2283	2275	anyelement_out	f
+2331	unnest	11	10	12	1	100	0	f	f	f	t	t	i	s	1	0	2277	2283	pg_catalog.unnest	t
+2335	array_agg	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2776	2277	pg_catalog.array_agg	t
+2400	array_recv	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2281 26 23	2277	array_recv	f
+2401	array_send	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2277	17	array_send	f
+2402	record_recv	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2281 26 23	2249	record_recv	f
+2403	record_send	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2249	17	record_send	f
+2404	int2recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	21	int2recv	f
+2405	int2send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	21	17	int2send	f
+2406	int4recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	23	int4recv	f
+2407	int4send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	17	int4send	f
+2408	int8recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	20	int8recv	f
+2409	int8send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	20	17	int8send	f
+2410	int2vectorrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	22	int2vectorrecv	f
+2411	int2vectorsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	22	17	int2vectorsend	f
+2412	bytearecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	17	bytearecv	f
+2413	byteasend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	17	17	byteasend	f
+2414	textrecv	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2281	25	textrecv	f
+2415	textsend	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	25	17	textsend	f
+2418	oidrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	26	oidrecv	f
+2419	oidsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	26	17	oidsend	f
+2420	oidvectorrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	30	oidvectorrecv	f
+2421	oidvectorsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	30	17	oidvectorsend	f
+2422	namerecv	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2281	19	namerecv	f
+2423	namesend	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	19	17	namesend	f
+2424	float4recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	700	float4recv	f
+2425	float4send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	700	17	float4send	f
+2432	varcharrecv	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2281 26 23	1043	varcharrecv	f
+2433	varcharsend	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1043	17	varcharsend	f
+2434	charrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	18	charrecv	f
+2435	charsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	18	17	charsend	f
+2436	boolrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	16	boolrecv	f
+2437	boolsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	16	17	boolsend	f
+2440	xidrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	28	xidrecv	f
+2441	xidsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	28	17	xidsend	f
+2444	regprocrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	24	regprocrecv	f
+2445	regprocsend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	24	17	regprocsend	f
+2452	regclassrecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	2205	regclassrecv	f
+2453	regclasssend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2205	17	regclasssend	f
+2454	regtyperecv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	2206	regtyperecv	f
+2455	regtypesend	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2206	17	regtypesend	f
+2460	numeric_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2281 26 23	1700	numeric_recv	f
+2461	numeric_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1700	17	numeric_send	f
+2474	timestamp_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2281 26 23	1114	timestamp_recv	f
+2475	timestamp_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1114	17	timestamp_send	f
+2476	timestamptz_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2281 26 23	1184	timestamptz_recv	f
+2477	timestamptz_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1184	17	timestamptz_send	f
+2496	inet_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	869	inet_recv	f
+2497	inet_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	869	17	inet_send	f
+2500	cstring_recv	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2281	2275	cstring_recv	f
+2501	cstring_send	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2275	17	cstring_send	f
+2502	anyarray_recv	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2281	2277	anyarray_recv	f
+2503	anyarray_send	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2277	17	anyarray_send	f
+2517	bool_and	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	16	16	bool_and	f
+2520	timestamp_lt_timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1114 1184	16	timestamp_lt_timestamptz	f
+2521	timestamp_le_timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1114 1184	16	timestamp_le_timestamptz	f
+2522	timestamp_eq_timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1114 1184	16	timestamp_eq_timestamptz	f
+2523	timestamp_gt_timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1114 1184	16	timestamp_gt_timestamptz	f
+2524	timestamp_ge_timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1114 1184	16	timestamp_ge_timestamptz	f
+2525	timestamp_ne_timestamptz	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1114 1184	16	timestamp_ne_timestamptz	f
+2527	timestamptz_lt_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_lt_timestamp	f
+2528	timestamptz_le_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_le_timestamp	f
+2529	timestamptz_eq_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_eq_timestamp	f
+2530	timestamptz_gt_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_gt_timestamp	f
+2531	timestamptz_ge_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_ge_timestamp	f
+2532	timestamptz_ne_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_ne_timestamp	f
+2557	bool	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	16	pg_catalog.bool	t
+2558	int4	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	16	23	pg_catalog.int4	t
+2705	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 19 25	16	pg_catalog.pg_has_role	t
+2706	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 26 25	16	pg_catalog.pg_has_role	t
+2707	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 19 25	16	pg_catalog.pg_has_role	t
+2708	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 26 25	16	pg_catalog.pg_has_role	t
+2709	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	19 25	16	pg_catalog.pg_has_role	t
+2710	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	26 25	16	pg_catalog.pg_has_role	t
+2777	anynonarray_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	2776	anynonarray_in	f
+2778	anynonarray_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2776	2275	anynonarray_out	f
+2803	count	11	10	12	1	0	0	a	f	f	f	f	i	s	0	0		20	pg_catalog.count	t
+2905	timestamptypmodin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1263	23	timestamptypmodin	f
+2906	timestamptypmodout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	2275	timestamptypmodout	f
+2907	timestamptztypmodin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1263	23	timestamptztypmodin	f
+2908	timestamptztypmodout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	2275	timestamptztypmodout	f
+2915	varchartypmodin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1263	23	varchartypmodin	f
+2916	varchartypmodout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	2275	varchartypmodout	f
+2917	numerictypmodin	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1263	23	numerictypmodin	f
+2918	numerictypmodout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	2275	numerictypmodout	f
+2971	text	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	16	25	pg_catalog.text	t
+3200	json_build_object	11	10	12	1	0	2276	f	f	f	f	f	s	s	1	0	2276	114	pg_catalog.json_build_object	t
+3201	json_build_object	11	10	12	1	0	0	f	f	f	f	f	s	s	0	0		114	pg_catalog.json_build_object	t
+3229	pg_lsn_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	3220	pg_lsn_in	f
+3230	pg_lsn_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	3220	2275	pg_lsn_out	f
+3238	pg_lsn_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	3220	pg_lsn_recv	f
+3239	pg_lsn_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	3220	17	pg_lsn_send	f
+3259	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	1700 1700 1700	1700	pg_catalog.generate_series	t
+3260	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	1700 1700	1700	pg_catalog.generate_series	t
+3277	array_position	11	10	12	1	0	0	f	f	f	f	f	i	s	2	0	5078 5077	23	pg_catalog.array_position	t
+3278	array_position	11	10	12	1	0	0	f	f	f	f	f	i	s	3	0	5078 5077 23	23	pg_catalog.array_position	t
+3493	to_regtype	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	25	2206	to_regtype	f
+3565	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	869	869	pg_catalog.min	t
+3810	pg_is_in_recovery	11	10	12	1	0	0	f	f	f	t	f	v	s	0	0		16	pg_is_in_recovery	f
+4053	array_agg	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2277	2277	pg_catalog.array_agg	t
+4190	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	3220	3220	pg_catalog.min	t
+5086	anycompatible_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	5077	anycompatible_in	f
+5087	anycompatible_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	5077	2275	anycompatible_out	f
+5088	anycompatiblearray_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	5078	anycompatiblearray_in	f
+5089	anycompatiblearray_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	5078	2275	anycompatiblearray_out	f
+5090	anycompatiblearray_recv	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2281	5078	anycompatiblearray_recv	f
+5091	anycompatiblearray_send	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	5078	17	anycompatiblearray_send	f
+6367	bytea	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	21	17	pg_catalog.bytea	t
+6368	bytea	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	17	pg_catalog.bytea	t
+6369	bytea	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	20	17	pg_catalog.bytea	t
+6370	int2	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	17	21	pg_catalog.int2	t
+6371	int4	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	17	23	pg_catalog.int4	t
+6372	int8	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	17	20	pg_catalog.int8	t
+6374	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2249	2249	pg_catalog.min	t
+6396	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	17	17	pg_catalog.min	t

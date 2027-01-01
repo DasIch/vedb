@@ -5,13 +5,23 @@ mod eval;
 mod expression;
 
 pub(super) fn applies(words: &[&str]) -> bool {
-    if words.contains(&"operator") {
-        return false;
-    }
     let catalog = words
         .iter()
         .enumerate()
         .any(|(i, w)| matches!(*w, "from" | "join") && Source::from(&words[i + 1..]).is_some());
+    if catalog
+        && (words.iter().any(|w| {
+            matches!(
+                *w,
+                "pg_proc" | "pg_enum" | "pg_range" | "pg_operator" | "pg_cast" | "pg_collation"
+            )
+        }) || (words.contains(&"pg_type") && !words.contains(&"to_regtype")))
+    {
+        return true;
+    }
+    if words.contains(&"operator") {
+        return false;
+    }
     let nested = words.iter().filter(|w| **w == "select").count() > 1;
     let functions = words.iter().any(|w| {
         matches!(
@@ -25,9 +35,15 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "has_database_privilege"
                 | "array_position"
                 | "generate_subscripts"
+                | "format_type"
+                | "pg_type_is_visible"
+                | "current_schemas"
+                | "array_upper"
+                | "array_lower"
+                | "regproc"
         )
     });
-    (!words.contains(&"from") && words.contains(&"regtype"))
+    (!words.contains(&"from") && (words.contains(&"regtype") || words.contains(&"to_regtype")))
         || (catalog
             && (nested
                 || (words.contains(&":") && !words.contains(&"regtype"))
@@ -62,6 +78,7 @@ pub(super) struct Slot {
 }
 enum Input {
     Table(Source),
+    Series(Value, Value),
     Derived(Box<Select>),
 }
 struct Join {
@@ -91,6 +108,7 @@ pub(crate) struct Select {
     group: Vec<Value>,
     order: Vec<Value>,
     projection: Vec<Value>,
+    distinct: bool,
     pub params: Vec<Type>,
 }
 
@@ -158,7 +176,10 @@ impl<'a> Parser<'a> {
         let mut params = vec![];
         let mut query = self.bind_select(outer, depth, &mut params)?;
 
-        query.params = params;
+        query.params = params
+            .into_iter()
+            .map(|t| t.unwrap_or(Type::Text))
+            .collect();
         Ok(query)
     }
 
@@ -166,9 +187,18 @@ impl<'a> Parser<'a> {
         &mut self,
         outer: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
     ) -> ResultOf<Select> {
         depth_check(depth)?;
+        let distinct = if self.take("distinct") {
+            self.require("on")?;
+            self.require("(")?;
+            let name = self.catalog_name()?.into_owned();
+            self.require(")")?;
+            Some(name)
+        } else {
+            None
+        };
         let start = self.at;
         let mut nesting = 0;
         let mut end = self.words.len();
@@ -195,6 +225,9 @@ impl<'a> Parser<'a> {
         let mut joins = vec![];
         if self.take("from") {
             loop {
+                if joins.len() >= 16 {
+                    return Err(error("54000", "too many catalog joins"));
+                }
                 let left = !joins.is_empty() && self.take("left");
                 if !joins.is_empty() {
                     if left {
@@ -204,7 +237,24 @@ impl<'a> Parser<'a> {
                     }
                     self.require("join")?;
                 }
-                let (input, fields, default) = if self.take("(") {
+                let (input, mut fields, default) = if self.take("generate_series") {
+                    self.require("(")?;
+                    let first = self.catalog_expr(&[], depth, params, 0)?;
+                    self.require(",")?;
+                    let last = self.catalog_expr(&[], depth, params, 0)?;
+                    self.require(")")?;
+                    if first.field.ty != Type::Int4 || last.field.ty != Type::Int4 {
+                        return Err(error("42883", "expected integer series bounds"));
+                    }
+                    (
+                        Input::Series(first, last),
+                        vec![Field {
+                            name: "generate_series".into(),
+                            ty: Type::Int4,
+                        }],
+                        "generate_series",
+                    )
+                } else if self.take("(") {
                     self.require("select")?;
                     let sub = self.bind_select(&[], depth + 1, params)?;
                     self.require(")")?;
@@ -232,6 +282,10 @@ impl<'a> Parser<'a> {
                 if slots[outer.len()..].iter().any(|s| s.alias == alias) {
                     return Err(error("42712", "duplicate table name"));
                 }
+                if matches!(input, Input::Series(..)) && self.take("(") {
+                    fields[0].name = self.catalog_name()?.into_owned();
+                    self.require(")")?;
+                }
                 let width = fields.len();
                 slots.extend(fields.into_iter().map(|field| Slot {
                     alias: alias.clone(),
@@ -240,6 +294,29 @@ impl<'a> Parser<'a> {
                 }));
                 let on = if joins.is_empty() {
                     None
+                } else if self.take("using") {
+                    self.require("(")?;
+                    let key = self.catalog_name()?;
+                    self.require(")")?;
+                    let split = slots.len() - width;
+                    let mut keys = vec![];
+                    for range in [outer.len()..split, split..slots.len()] {
+                        let mut matches = range.filter(|&i| slots[i].field.name == key);
+                        let i = matches
+                            .next()
+                            .ok_or_else(|| error("42703", "unknown USING column"))?;
+                        if matches.next().is_some() {
+                            return Err(error("42702", "ambiguous USING column"));
+                        }
+                        keys.push(Value {
+                            field: slots[i].field.clone(),
+                            kind: Node::Column(i),
+                        });
+                    }
+                    if keys[0].field.ty != keys[1].field.ty {
+                        return Err(error("42883", "incompatible USING columns"));
+                    }
+                    Some(expression::call("=", Type::Bool, keys))
                 } else {
                     self.require("on")?;
                     Some(self.catalog_expr(&slots, depth, params, 0)?)
@@ -276,7 +353,25 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let group = self.catalog_by("group", &slots, depth, params)?;
+        let group = if self.take("group") {
+            self.require("by")?;
+            self.list(|p| {
+                let name = p.peek();
+                if !slots.iter().any(|s| s.field.name == name)
+                    && let Some(v) = projection.iter().find(|v| v.field.name == name)
+                    && let Node::Column(i) = v.kind
+                {
+                    p.at += 1;
+                    return Ok(Value {
+                        field: v.field.clone(),
+                        kind: Node::Column(i),
+                    });
+                }
+                p.catalog_expr(&slots, depth, params, 0)
+            })?
+        } else {
+            vec![]
+        };
         let order = self.catalog_by("order", &slots, depth, params)?;
         if let Some(predicate) = &filter
             && predicate.field.ty != Type::Bool
@@ -301,7 +396,18 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if let Some(key) = &distinct
+            && !order
+                .first()
+                .is_some_and(|v| matches!(v.kind, Node::Column(_)) && v.field.name == *key)
+        {
+            return Err(error(
+                "42P10",
+                "DISTINCT ON must match first ORDER BY column",
+            ));
+        }
         Ok(Select {
+            distinct: distinct.is_some(),
             joins,
             filter,
             group,
@@ -315,7 +421,7 @@ impl<'a> Parser<'a> {
         word: &str,
         slots: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
     ) -> ResultOf<Vec<Value>> {
         if !self.take(word) {
             return Ok(vec![]);
