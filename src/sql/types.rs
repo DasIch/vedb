@@ -200,15 +200,18 @@ impl Scalar {
 
     /// The caller encodes NULL separately. The binder guarantees the width.
     pub fn binary(&self, ty: Type) -> Vec<u8> {
+        if matches!(self, Self::Text(_))
+            && let Some(data) = self.array_binary(ty)
+        {
+            return data;
+        }
         match self {
             Self::Bool(b) => vec![*b as u8],
             Self::Numeric(n) => n.binary(),
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Timestamp(t) => super::temporal::binary(*t),
             Self::Timestamptz(t) => super::temporal::binary(t.naive_utc()),
-            Self::Text(s) => self
-                .array_binary(ty)
-                .unwrap_or_else(|| s.as_bytes().to_vec()),
+            Self::Text(s) => s.as_bytes().to_vec(),
             Self::Bytea(b) => b.clone(),
             Self::Null => vec![],
         }
