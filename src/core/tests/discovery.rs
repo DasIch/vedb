@@ -877,3 +877,49 @@ fn catalog_derived_types_are_bound_before_projection() {
     assert_eq!(result.pull_rows(&mut row).unwrap(), Some(1));
     assert_eq!(row[0][0].binary(sql::Type::Int2), 42i16.to_be_bytes());
 }
+
+#[test]
+fn catalog_declared_operands_and_group_ownership() {
+    for (sql, code) in [
+        (
+            "select v.x from (select 1 as x) v where v.x='1'::text",
+            "42883",
+        ),
+        (
+            "select v.x from (select 1 as x) v where '1'::varchar=v.x",
+            "42883",
+        ),
+        (
+            "select (select v.x), min(v.x) from (select 1 as x) v",
+            "42803",
+        ),
+        (
+            "select (select (select v.x)), min(v.x) from (select 1 as x) v",
+            "42803",
+        ),
+    ] {
+        assert_eq!(
+            sql::Query::prepare(sql, None).err().unwrap().code,
+            code,
+            "{sql}"
+        )
+    }
+    for predicate in ["v.x", "v.x=true", "true=v.x"] {
+        let text = format!("select v.x from (select $1 as x) v where {predicate}");
+        let (query, _, _) = sql::Query::prepare_typed(&text, &[16]).unwrap();
+        assert_eq!(query.catalog_types(), Some(vec![16]));
+        assert!(query.retains_snapshot());
+        let core = Core::default();
+        assert_eq!(
+            one(core
+                .decide(
+                    &Session::default(),
+                    query.bind_texts(&[Some("t")]),
+                    core.applied + 1
+                )
+                .reply
+                .unwrap()),
+            ["t"]
+        );
+    }
+}

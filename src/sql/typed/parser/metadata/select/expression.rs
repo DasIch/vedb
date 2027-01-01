@@ -104,16 +104,14 @@ impl Parser<'_> {
                 } else {
                     args.iter()
                         .find(|a| {
-                            !matches!(
-                                a.kind,
-                                Node::Parameter(_) | Node::Literal(Scalar::Text(_) | Scalar::Null)
-                            )
+                            !matches!(a.kind,Node::Literal(Scalar::Text(_) | Scalar::Null))
+                                && !matches!(a.kind,Node::Parameter(i) if self.declared.get(i).copied().flatten().is_none())
                         })
                         .map_or(Type::Text, |a| a.field.ty)
                 };
                 for arg in &mut args {
                     if let Node::Parameter(i) = arg.kind
-                        && i >= self.declared.len()
+                        && self.declared.get(i).copied().flatten().is_none()
                     {
                         params[i] = ty;
                         arg.field.ty = ty;
@@ -122,8 +120,10 @@ impl Parser<'_> {
                         *v = eval::cast(v.clone(), ty)?;
                         arg.field.ty = ty;
                     }
+                    let numeric = |ty: Type| ty.integer() || ty == Type::Oid;
                     if !matches!(op, "and" | "or")
-                        && (arg.field.ty == Type::Bool) != (ty == Type::Bool)
+                        && ((arg.field.ty == Type::Bool) != (ty == Type::Bool)
+                            || numeric(arg.field.ty) != numeric(ty))
                     {
                         return Err(diagnostic(
                             self.sql,
@@ -181,10 +181,13 @@ impl Parser<'_> {
                     e
                 }
             })?;
-            return Ok(value(ty.name(), ty, Node::Literal(literal)));
+            if !matches!(literal, Scalar::Text(_)) {
+                return Ok(value(ty.name(), ty, Node::Literal(literal)));
+            }
+            return Ok(value(ty.name(), ty, Node::Cast(Box::new(v))));
         }
         if let Node::Parameter(i) = v.kind
-            && i >= self.declared.len()
+            && self.declared.get(i).copied().flatten().is_none()
         {
             params[i] = ty;
         }
@@ -313,6 +316,9 @@ impl Parser<'_> {
             self.at += 1;
             if i >= params.len() {
                 params.resize(i + 1, Type::Text)
+            }
+            if let Some(Some(ty)) = self.declared.get(i) {
+                params[i] = *ty;
             }
             return Ok(value("?column?", params[i], Node::Parameter(i)));
         }

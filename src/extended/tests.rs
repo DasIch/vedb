@@ -606,7 +606,7 @@ async fn discovery_binds_mixed_text_formats_in_position_order() {
         (b'E',b"\0\0\0\0\0"),
         (b'S',b""),
     ]).await;
-    assert_eq!(read(&mut c, b"CZ1t").await, b"\0\x02\0\0\x04\x13\0\0\0\x19");
+    assert_eq!(read(&mut c, b"CZ1t").await, b"\0\x02\0\0\x04\x13\0\0\0\x13");
     assert_eq!(read(&mut c, b"T2D").await, b"\0\x01\0\0\0\x01t");
     assert_eq!(read(&mut c, b"CZ").await, b"I");
     write(&mut c, &[(b'X', b"")]).await;

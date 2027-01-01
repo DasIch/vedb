@@ -29,7 +29,7 @@ impl Query {
 pub struct Query {
     pub(crate) slot: Option<crate::SlotRequest>,
     pub(crate) context: ExecutionContext,
-    pub(crate) catalog_params: Arc<[Type]>,
+    pub(crate) catalog_params: Arc<[Option<Type>]>,
     pub(crate) text_values: Arc<[Option<Arc<str>>]>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
@@ -72,7 +72,14 @@ pub enum Kind {
 impl Query {
     /// Check the admitted parameter signature before catalog resolution.
     pub fn prepare(sql: &str, oid: Option<u32>) -> Result<(Self, Kind, bool), Diagnostic> {
-        let syntax = parse(sql)?;
+        Self::prepare_typed(sql, oid.as_slice())
+    }
+
+    pub fn prepare_typed(sql: &str, oids: &[u32]) -> Result<(Self, Kind, bool), Diagnostic> {
+        let oid = oids.first().copied();
+        let mut initial = Self::from(sql);
+        initial.declare_catalog_types(oids)?;
+        let syntax = parse_with_types(sql, &initial.catalog_params)?;
         let error = |message| diagnostic(sql, &syntax.span, "0A000", message);
         let text = matches!(&syntax.statement,Statement::Metadata(plan) if plan.text_count() != 0);
         if text
@@ -147,7 +154,7 @@ impl Query {
                 slot: None,
                 context: Default::default(),
                 zone: Default::default(),
-                catalog_params: Default::default(),
+                catalog_params: initial.catalog_params,
                 text_values: Default::default(),
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
@@ -163,7 +170,7 @@ impl Query {
     }
 
     pub fn text_count(&self) -> usize {
-        match parse(&self.sql).map(|s| s.statement) {
+        match parse_with_types(&self.sql, &self.catalog_params).map(|s| s.statement) {
             Ok(Statement::Metadata(plan)) => plan.text_count(),
             _ => 0,
         }
@@ -174,6 +181,9 @@ impl Query {
         self.catalog_params = oids
             .iter()
             .map(|&oid| {
+                if oid == 0 {
+                    return Ok(None);
+                }
                 [
                     Bool,
                     Name,
@@ -191,6 +201,7 @@ impl Query {
                 ]
                 .into_iter()
                 .find(|ty| *ty as u32 == oid)
+                .map(Some)
                 .ok_or(Diagnostic {
                     code: "0A000",
                     message: "unsupported catalog parameter",
@@ -201,7 +212,10 @@ impl Query {
         Ok(())
     }
     pub fn catalog_types(&self) -> Option<Vec<u32>> {
-        let Statement::Metadata(plan) = parse(&self.sql).ok()?.statement else {
+        let Statement::Metadata(plan) = parse_with_types(&self.sql, &self.catalog_params)
+            .ok()?
+            .statement
+        else {
             return None;
         };
         Some(
@@ -222,14 +236,14 @@ impl Query {
     }
     pub fn retains_snapshot(&self) -> bool {
         // A locking portal also retains up to 4096 frozen home handles.
-        parse(&self.sql).is_ok_and(|s| match s.statement {
+        parse_with_types(&self.sql, &self.catalog_params).is_ok_and(|s| match s.statement {
             Statement::Metadata(..) | Statement::View(..) => true,
             Statement::Scan(_, select) => select.key_share,
             _ => false,
         })
     }
     pub fn references_relation(&self) -> bool {
-        parse(&self.sql).is_ok_and(|s| {
+        parse_with_types(&self.sql, &self.catalog_params).is_ok_and(|s| {
             matches!(
                 s.statement,
                 Statement::Insert(..)
@@ -261,7 +275,9 @@ impl Query {
         #[cfg(test)]
         if let Some(offset) = self.context.update_count
             && matches!(
-                parse(&self.sql).unwrap().statement,
+                parse_with_types(&self.sql, &self.catalog_params)
+                    .unwrap()
+                    .statement,
                 Statement::CopyFromTemp(..)
             )
         {
@@ -297,7 +313,9 @@ impl Query {
     /// The actual operation binds again under the granted lock.
     pub fn before_wait(&self) -> Option<Self> {
         matches!(
-            parse(&self.sql).ok()?.statement,
+            parse_with_types(&self.sql, &self.catalog_params)
+                .ok()?
+                .statement,
             Statement::Lock(..)
                 | Statement::Drop(..)
                 | Statement::Collation(..)
@@ -313,7 +331,10 @@ impl Query {
 
     /// Resolve named roles in the SQL shell, never during replay.
     pub fn target_role(&self) -> Option<String> {
-        if let Statement::Access(access) = parse(&self.sql).ok()?.statement {
+        if let Statement::Access(access) = parse_with_types(&self.sql, &self.catalog_params)
+            .ok()?
+            .statement
+        {
             access.role
         } else {
             None

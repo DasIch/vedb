@@ -119,7 +119,7 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
     parse_with_types(sql, &[])
 }
 
-pub(crate) fn parse_with_types(sql: &str, declared: &[Type]) -> Result<Syntax, Diagnostic> {
+pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<Syntax, Diagnostic> {
     let lower = sql.to_ascii_lowercase();
     let mut spans = scan::tokens(sql)?;
     let mut boundary = sql.len();

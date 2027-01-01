@@ -386,7 +386,7 @@ impl Extended {
                     return Err(error("42P05", "duplicate prepared statement").into());
                 }
                 let credit = retain(pool, body.len(), false)?;
-                let (mut query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
+                let (mut query, kind, parameter) = Query::prepare_typed(sql, &types)?;
                 let count = query.text_count();
                 if count == 0 {
                     if declared > 1 {

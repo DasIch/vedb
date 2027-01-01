@@ -224,3 +224,29 @@ def test_derived_bind_and_grouping(targets):
             ]:
                 result = conn.exec_params(sql, [])
                 assert result.error_field(pq.DiagnosticField.SQLSTATE) == code
+
+
+def test_explicit_types_and_outer_grouping(targets):
+    for target in targets:
+        with session(target) as conn:
+            for typ in ("text", "varchar"):
+                for predicate in (f"v.x='1'::{typ}", f"cast('1' as {typ})=v.x"):
+                    sql = f"select v.x from (select 1 as x) v where {predicate}"
+                    for result in (conn.exec_(sql.encode()), conn.exec_params(sql.encode(), [])):
+                        assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42883", sql
+            for sub in ("select v.x", "select (select v.x)", "select 1 where v.x=1"):
+                sql = f"select ({sub}), min(v.x) from (select 1 as x) v".encode()
+                result = conn.exec_params(sql, [])
+                assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42803"
+                assert conn.exec_(sql + b" group by v.x").ntuples == 1
+            for predicate in (b"v.x", b"v.x=true", b"true=v.x"):
+                sql = b"select v.x from (select $1 as x) v where " + predicate
+                assert conn.prepare(b"", sql, [16]).status == pq.ExecStatus.COMMAND_OK
+                assert conn.describe_prepared(b"").ftype(0) == 16
+                assert conn.exec_prepared(b"", [b"t"]).get_value(0, 0) == b"t"
+                assert conn.exec_prepared(b"", [b"f"]).ntuples == 0
+            sql = (b"select relname from pg_class c join pg_namespace n on n.oid=c.relnamespace "
+                   b"where c.relname=$2 and n.nspname=$1")
+            assert conn.prepare(b"", sql, [1043, 0]).status == pq.ExecStatus.COMMAND_OK
+            desc = conn.describe_prepared(b"")
+            assert [desc.param_type(i) for i in range(2)] == [1043, 19]

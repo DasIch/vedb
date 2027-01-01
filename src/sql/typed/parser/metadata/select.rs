@@ -91,13 +91,28 @@ pub(crate) struct Select {
 }
 
 impl Value {
-    fn grouped(&self, group: &[Value]) -> bool {
+    fn grouped(&self, group: &[Value], local: &std::ops::Range<usize>, nested: bool) -> bool {
         match &self.kind {
-            Node::Column(i) => group
+            Node::Column(i) => {
+                !local.contains(i)
+                    || group
+                        .iter()
+                        .any(|key| matches!(key.kind,Node::Column(j) if *i==j))
+            }
+            Node::Cast(a) => a.grouped(group, local, nested),
+            Node::Call(_, args) => args.iter().all(|arg| arg.grouped(group, local, nested)),
+            Node::Subquery(_, sub) => sub
+                .projection
                 .iter()
-                .any(|key| matches!(key.kind,Node::Column(j) if *i==j)),
-            Node::Cast(a) => a.grouped(group),
-            Node::Call(_, args) => args.iter().all(|arg| arg.grouped(group)),
+                .chain(&sub.filter)
+                .chain(&sub.group)
+                .chain(&sub.order)
+                .chain(sub.joins.iter().filter_map(|j| j.on.as_ref()))
+                .all(|expr| expr.grouped(group, local, true)),
+            Node::Aggregate(_, arg, order) if nested => {
+                arg.grouped(group, local, true)
+                    && order.iter().all(|expr| expr.grouped(group, local, true))
+            }
             _ => true,
         }
     }
@@ -125,9 +140,9 @@ fn depth_check(depth: usize) -> ResultOf<()> {
 
 impl Parser<'_> {
     pub(super) fn catalog_select(&mut self, outer: &[Slot], depth: usize) -> ResultOf<Select> {
-        let mut params = self.declared.to_vec();
+        let mut params = vec![];
         let mut query = self.bind_select(outer, depth, &mut params)?;
-        params[..self.declared.len()].copy_from_slice(self.declared);
+
         query.params = params;
         Ok(query)
     }
@@ -263,8 +278,8 @@ impl Parser<'_> {
             ));
         }
         if projection.iter().any(Value::aggregate) || !group.is_empty() {
-            for v in &projection {
-                if !v.grouped(&group) {
+            for v in projection.iter().chain(&order) {
+                if !v.grouped(&group, &(outer.len()..slots.len()), false) {
                     return Err(diagnostic(
                         self.sql,
                         &self.spans[start],
