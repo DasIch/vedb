@@ -30,6 +30,7 @@ pub enum Type {
     Numeric = 1700,
     Timestamp = 1114,
     Timestamptz = 1184,
+    PgLsn = 3220,
 }
 
 impl Type {
@@ -40,7 +41,7 @@ impl Type {
             Self::Name => 64,
             Self::Int2 => 2,
             Self::Int4 | Self::Oid | Self::Xid => 4,
-            Self::Int8 | Self::Timestamp | Self::Timestamptz => 8,
+            Self::Int8 | Self::Timestamp | Self::Timestamptz | Self::PgLsn => 8,
             _ => -1,
         }
     }
@@ -84,6 +85,7 @@ impl Type {
             Self::Name => "name",
             Self::Oid => "oid",
             Self::Xid => "xid",
+            Self::PgLsn => "pg_lsn",
             Self::Inet => "inet",
             Self::Varchar => "character varying",
             Self::Bool => "bool",
@@ -115,6 +117,7 @@ pub enum Scalar {
     Timestamptz(chrono::DateTime<chrono_tz::Tz>),
     Text(String),
     Bytea(Vec<u8>),
+    Lsn(u64),
 }
 
 pub type Row = Vec<Scalar>;
@@ -188,6 +191,7 @@ impl Scalar {
     pub fn text(&self) -> String {
         match self {
             Self::Null => "NULL".into(),
+            Self::Lsn(n) => format!("{:X}/{:X}", n >> 32, *n as u32),
             Self::Bool(v) => if *v { "t" } else { "f" }.into(),
             Self::Integer(n) => n.to_string(),
             Self::Numeric(n) => n.text(),
@@ -214,6 +218,7 @@ impl Scalar {
         }
         match self {
             Self::Bool(b) => vec![*b as u8],
+            Self::Lsn(n) => n.to_be_bytes().to_vec(),
             Self::Text(name) if ty == Type::Regtype => match name.as_str() {
                 "integer" => 23u32,
                 "smallint" => 21,
