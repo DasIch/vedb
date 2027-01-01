@@ -170,32 +170,57 @@ fn elements(v: &Scalar, ty: Type) -> ResultOf<Row> {
     Ok(out)
 }
 
-impl Select {
-    pub fn execute(
+impl Metadata {
+    pub fn execute_catalog(
         &self,
         params: &[Option<Arc<str>>],
         path: Vec<&str>,
         scan: impl Fn(Source) -> ResultOf<Vec<Row>>,
         visible: impl Fn(&str, i64) -> bool,
     ) -> ResultOf<Vec<Row>> {
-        let params = self
-            .params
-            .iter()
-            .zip(params)
-            .map(|(&ty, v)| cast(v.as_ref().map_or(Null, |s| Text(s.to_string())), ty))
-            .collect::<ResultOf<Row>>()?;
-        self.rows(
-            &Context {
-                params,
-                path,
-                scan: &scan,
-                visible: &visible,
-                remaining: Cell::new(96 * 1024),
-            },
-            &[],
-        )
+        let mut ctx = Context {
+            params: vec![],
+            path,
+            scan: &scan,
+            visible: &visible,
+            remaining: Cell::new(96 * 1024),
+        };
+        if let Some(select) = &self.select {
+            ctx.params = select
+                .params
+                .iter()
+                .zip(params)
+                .map(|(&ty, v)| cast(v.as_ref().map_or(Null, |s| Text(s.to_string())), ty))
+                .collect::<ResultOf<Row>>()?;
+            return select.rows(&ctx, &[]);
+        }
+        // The direct prepared driver lookup shares the scalar resolver, including
+        // numeric OIDs, schema precedence, typmods and array display names.
+        let Some(name) = self.type_name(params.first().and_then(Option::as_deref)) else {
+            return Ok(vec![]);
+        };
+        let Scalar::Registered(id, display) = to_regtype(Text(name.into()), &ctx)? else {
+            return Ok(vec![]);
+        };
+        let matches = |r: &&Row| r[0] == Integer(i64::from(id));
+        let mut row = if let Some(row) = Source::Types.inventory().iter().find(matches) {
+            row.clone()
+        } else if let Some(row) = scan(Source::Types)?.iter().find(matches) {
+            row.clone()
+        } else {
+            return Ok(vec![]);
+        };
+        if !self.matches(&row, params) {
+            return Ok(vec![]);
+        }
+        *row.last_mut().unwrap() = Text(display);
+        let projected = self.project(&row);
+        ctx.retain(&projected)?;
+        Ok(vec![projected])
     }
+}
 
+impl Select {
     fn rows(&self, ctx: &Context, outer: &[Scalar]) -> ResultOf<Vec<Row>> {
         let mut inputs = vec![];
         for join in &self.joins {
@@ -477,10 +502,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         }
         _ if v.contains(&Null) => Null,
         "in" | "notin" => Bool(op == "notin"),
-        "to_regtype" => match alias(v[0].clone(), Type::Regtype, Some(ctx)) {
-            Err(e) if e.code == "42704" => Null,
-            x => x?,
-        },
+        "to_regtype" => to_regtype(v[0].clone(), ctx)?,
         "pg_type_is_visible" => {
             let id = oid(&v[0]);
             if let Some(r) = Source::Types.inventory().iter().find(|r| r[0] == id) {
@@ -678,9 +700,21 @@ fn shadowed(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
         .any(|r| r[1] == *name && !r.last().unwrap().text().contains('.')))
 }
 
+fn to_regtype(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
+    match alias(value, Type::Regtype, Some(ctx)) {
+        Err(e) if e.code == "42704" => Ok(Null),
+        x => x,
+    }
+}
+
 fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
     if let Some(row) = Source::Types.inventory().iter().find(|r| r[0] == *id) {
         let display = row.last().unwrap();
+        if row[1].text().starts_with('_')
+            && let Some(element) = type_display(ctx, &row[13])?
+        {
+            return Ok(Some(format!("{element}[]")));
+        }
         if row[1] == *display && shadowed(ctx, &row[1])? {
             return Ok(Some(format!("pg_catalog.{}", display.text())));
         }
@@ -699,6 +733,11 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
         return Ok(Null);
     }
     let text = oid(&value).text().trim().to_ascii_lowercase();
+    let text = if ty == Type::Regtype {
+        Metadata::type_spelling(&text)?
+    } else {
+        text
+    };
     let number = if text == "-" {
         Some(0)
     } else {

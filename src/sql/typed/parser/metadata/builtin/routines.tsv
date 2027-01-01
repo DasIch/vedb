@@ -155,6 +155,10 @@
 948	int28div	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	21 20	20
 1046	varcharin	11	10	12	1	0	0	f	f	f	t	f	i	s	3	0	2275 26 23	1043
 1047	varcharout	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	1043	2275
+1066	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	23 23 23	23
+1067	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	23 23	23
+1068	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	20 20 20	20
+1069	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	20 20	20
 1081	format_type	11	10	12	1	0	0	f	f	f	f	f	s	s	2	0	26 23	25
 1150	timestamptz_in	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	2275 26 23	1184
 1151	timestamptz_out	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	1184	2275
@@ -362,6 +366,8 @@
 2971	text	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	16	25
 3200	json_build_object	11	10	12	1	0	2276	f	f	f	f	f	s	s	1	0	2276	114
 3201	json_build_object	11	10	12	1	0	0	f	f	f	f	f	s	s	0	0		114
+3259	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	1700 1700 1700	1700
+3260	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	1700 1700	1700
 3277	array_position	11	10	12	1	0	0	f	f	f	f	f	i	s	2	0	5078 5077	23
 3278	array_position	11	10	12	1	0	0	f	f	f	f	f	i	s	3	0	5078 5077 23	23
 3493	to_regtype	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	25	2206

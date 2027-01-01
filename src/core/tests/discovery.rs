@@ -1788,3 +1788,80 @@ fn discovery_alias_membership_and_signatures() {
         ["timestamp(3) with time zone", "{east,pg_catalog}"]
     );
 }
+
+#[test]
+fn discovery_driver_uses_scalar_resolution_and_checks_modifiers() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for sql in [
+        "create schema east",
+        "create table east.text(v int)",
+        "set search_path=east,pg_catalog",
+    ] {
+        step(&mut core, &mut user, sql).unwrap();
+    }
+    let driver = "select oid,oid::regtype::text as spelling from pg_type where oid=to_regtype($1)";
+    let prepared = sql::Query::prepare(driver, None).unwrap().0;
+    for (name, oid, display) in [
+        ("pg_catalog.text[]", "1009", "pg_catalog.text[]"),
+        ("23", "23", "integer"),
+        ("varchar(42)", "1043", "character varying"),
+        ("decimal[]", "1231", "numeric[]"),
+        ("numeric(8,-2)[]", "1231", "numeric[]"),
+        (
+            "timestamp(3) with time zone",
+            "1184",
+            "timestamp with time zone",
+        ),
+    ] {
+        let q = prepared.bind_texts(&[Some(name)]);
+        assert_eq!(
+            one(core.decide(&user, q, core.applied + 1).reply.unwrap()),
+            [oid, display]
+        );
+        let sql = format!("select to_regtype('{name}'), format_type({oid},null)");
+        assert_eq!(
+            one(step(&mut core, &mut user, &sql).unwrap()),
+            [display, display]
+        );
+    }
+    for (name, code) in [
+        ("text(1)", "42601"),
+        ("varchar(0)", "22023"),
+        ("varchar(-1)", "42601"),
+        ("varchar(42", "42601"),
+        ("varchar()", "42601"),
+        ("varchar(x)", "42601"),
+        ("varchar(1)abc", "42601"),
+        ("numeric(1001)", "22023"),
+        ("numeric(x)", "22P02"),
+        ("numeric(1,2,3)", "22023"),
+        ("numeric(1,1001)", "22023"),
+        ("varchar)", "42601"),
+    ] {
+        let q = prepared.bind_texts(&[Some(name)]);
+        assert_eq!(
+            core.decide(&user, q, core.applied + 1)
+                .reply
+                .err()
+                .unwrap()
+                .code,
+            code,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        sql::Query::prepare("select format_type($1,$1)", None)
+            .err()
+            .unwrap()
+            .code,
+        "42P08"
+    );
+    assert_eq!(
+        step(&mut core, &mut user, "select 'generate_series'::regproc")
+            .err()
+            .unwrap()
+            .code,
+        "42725"
+    );
+}

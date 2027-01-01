@@ -582,8 +582,8 @@ impl Heap {
         if matches!(request.phase, sql::Phase::Describe) {
             return Ok(vec![]);
         }
-        if let Some(select) = &plan.select {
-            return select.execute(
+        if plan.select.is_some() || plan.resolves_type() {
+            return plan.execute_catalog(
                 &request.text_values,
                 session
                     .path(self)
@@ -611,36 +611,6 @@ impl Heap {
                     .take_while(|s| *s != "pg_catalog")
                     .any(|s| s == schema)
         };
-        // Driver parameters are text, not prevalidated SQL token spans.
-        let requested = plan.type_name(request.text_values.first().and_then(Option::as_deref));
-        let mut builtin = requested.and_then(sql::typed::Metadata::builtin_type);
-        let array = requested.is_some_and(|s| {
-            s.trim().ends_with("[]") || s.rsplit('.').next().is_some_and(|n| n.starts_with('_'))
-        });
-        let selected = requested.and_then(|value| {
-            let name = value.trim().to_ascii_lowercase();
-            let (schema, table) = match name.split_once('.') {
-                Some((schema, table)) => (Some(schema.trim()), table.trim()),
-                None => (None, name.as_str()),
-            };
-            let table = table
-                .strip_suffix("[]")
-                .or_else(|| table.strip_prefix('_'))
-                .unwrap_or(table);
-            if schema.is_some_and(|s| !sql::typed::identifier(s)) || !sql::typed::identifier(table)
-            {
-                return None;
-            }
-            self.resolve_parts(session, schema, table).map(|(key, b)| {
-                if builtin
-                    .is_some_and(|r| r[1].text() == table || r[1].text() == format!("_{table}"))
-                    && precedes_catalog(key.split_once('.').map_or("public", |(s, _)| s))
-                {
-                    builtin = None;
-                }
-                b.relation
-            })
-        });
         let oid_for = |root: usize| {
             if root > (u32::MAX as usize - 16386) / 3 {
                 return Err(fail("54000", "catalog OID range exhausted"));
@@ -768,9 +738,6 @@ impl Heap {
         if plan.inventory_only() {
             return Ok(vec![]);
         }
-        if let Some(row) = builtin {
-            emit("pg_catalog", row.clone())?;
-        }
         if plan.source == Source::Namespace {
             emit("public", vec![Integer(2200), Text("public".into())])?;
             emit("pg_catalog", vec![Integer(11), Text("pg_catalog".into())])?;
@@ -804,10 +771,7 @@ impl Heap {
                 }
                 continue;
             }
-            if plan.source == Source::Namespace
-                || (plan.resolves_type()
-                    && (builtin.is_some() || selected != Some(binding.relation)))
-            {
+            if plan.source == Source::Namespace {
                 continue;
             }
             let sequence = binding.descriptor.starts_with("!@0/");
@@ -874,10 +838,8 @@ impl Heap {
                         table_name,
                         &display,
                     );
-                    for (i, row) in types.into_iter().enumerate() {
-                        if !plan.resolves_type() || i == usize::from(array) {
-                            emit(schema, row)?;
-                        }
+                    for row in types {
+                        emit(schema, row)?;
                     }
                 }
                 Source::Tables => emit(

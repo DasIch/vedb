@@ -169,6 +169,67 @@ impl Source {
 }
 
 impl Metadata {
+    // Typmods constrain stored values but never change the resolved type OID.
+    // Validate them before discarding them, including the suffix of timestamp(p).
+    pub(super) fn type_spelling(name: &str) -> Result<String, Diagnostic> {
+        let syntax = || error("42601", "invalid type modifier");
+        let bad = || error("22023", "type modifier out of range");
+        let Some((base, tail)) = name.split_once('(') else {
+            if name.contains(')') {
+                return Err(syntax());
+            }
+            return Ok(name.to_owned());
+        };
+        let (modifier, suffix) = tail.split_once(')').ok_or_else(syntax)?;
+        let base = base.trim_end();
+        let kind = base.strip_prefix("pg_catalog.").unwrap_or(base);
+        let suffix = suffix.trim();
+        let zone = suffix.strip_suffix("[]").unwrap_or(suffix).trim_end();
+        if !zone.is_empty()
+            && !(kind == "timestamp" && matches!(zone, "with time zone" | "without time zone"))
+        {
+            return Err(syntax());
+        }
+        let modifier = modifier.trim();
+        if modifier.is_empty() {
+            return Err(syntax());
+        }
+        match kind {
+            "varchar" | "character varying" | "timestamp" | "timestamptz" => {
+                let length = modifier.parse::<i32>().map_err(|_| syntax())?;
+                if length < 0 {
+                    return Err(syntax());
+                }
+                if matches!(kind, "varchar" | "character varying")
+                    && !(1..=10485760).contains(&length)
+                {
+                    return Err(bad());
+                }
+            }
+            "decimal" | "numeric" => {
+                let mut values = modifier.split(',').map(|v| {
+                    v.trim()
+                        .parse::<i32>()
+                        .map_err(|_| error("22P02", "invalid numeric modifier"))
+                });
+                let precision = values.next().unwrap()?;
+                let scale = values.next().transpose()?.unwrap_or(0);
+                if values.next().is_some()
+                    || !(1..=1000).contains(&precision)
+                    || !(-1000..=1000).contains(&scale)
+                {
+                    return Err(bad());
+                }
+            }
+            _ => return Err(syntax()),
+        }
+        Ok(if zone.is_empty() {
+            format!("{base}{suffix}")
+        } else {
+            format!("{base} {suffix}")
+        })
+    }
+
     pub(crate) fn builtin_type(name: &str) -> Option<&'static Row> {
         let name = name.trim().to_ascii_lowercase();
         let schema = name.strip_prefix("pg_catalog.");
@@ -187,6 +248,7 @@ impl Metadata {
             "int" => "int4",
             "int[]" => "_int4",
             "decimal" => "numeric",
+            "decimal[]" => "_numeric",
             "timestamp with time zone" => "timestamptz",
             _ => bare,
         };

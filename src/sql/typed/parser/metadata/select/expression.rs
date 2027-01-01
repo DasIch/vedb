@@ -27,6 +27,14 @@ fn array(ty: Type) -> ResultOf<Type> {
     })
 }
 
+fn infer(slot: &mut Option<Type>, ty: Type) -> ResultOf<()> {
+    if slot.is_some_and(|earlier| earlier != ty) {
+        return Err(error("42P08", "inconsistent types deduced for parameter"));
+    }
+    *slot = Some(ty);
+    Ok(())
+}
+
 fn numeric(ty: Type) -> bool {
     ty.integer() || matches!(ty, Type::Oid | Type::Regproc | Type::Regtype | Type::Float4)
 }
@@ -49,7 +57,7 @@ impl Parser<'_> {
         &mut self,
         slots: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
         min: u8,
     ) -> ResultOf<Value> {
         depth_check(depth)?;
@@ -133,7 +141,7 @@ impl Parser<'_> {
                     if let Node::Parameter(i) = arg.kind
                         && self.declared.get(i).copied().flatten().is_none()
                     {
-                        params[i] = ty;
+                        infer(&mut params[i], ty)?;
                         arg.field.ty = ty;
                     }
                     if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut arg.kind {
@@ -169,7 +177,7 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    fn catalog_cast(&mut self, v: Value, params: &mut [Type]) -> ResultOf<Value> {
+    fn catalog_cast(&mut self, v: Value, params: &mut [Option<Type>]) -> ResultOf<Value> {
         if self.catalog_prefix() {
             self.at += 2;
         }
@@ -217,7 +225,7 @@ impl Parser<'_> {
         if let Node::Parameter(i) = v.kind
             && self.declared.get(i).copied().flatten().is_none()
         {
-            params[i] = ty;
+            infer(&mut params[i], ty)?;
         }
         let name = if v.field.name == "?column?" {
             ty.name()
@@ -232,7 +240,7 @@ impl Parser<'_> {
         &mut self,
         slots: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
     ) -> ResultOf<Value> {
         if self.peek() == "from" {
             return Err(self.syntax());
@@ -348,12 +356,16 @@ impl Parser<'_> {
                 - 1;
             self.require(word)?;
             if i >= params.len() {
-                params.resize(i + 1, Type::Text)
+                params.resize(i + 1, None)
             }
             if let Some(Some(ty)) = self.declared.get(i) {
-                params[i] = *ty;
+                params[i] = Some(*ty);
             }
-            return Ok(value("?column?", params[i], Node::Parameter(i)));
+            return Ok(value(
+                "?column?",
+                params[i].unwrap_or(Type::Text),
+                Node::Parameter(i),
+            ));
         }
         if self.peek().starts_with('\'') {
             return Ok(value(
@@ -426,7 +438,7 @@ impl Parser<'_> {
                         arg.field.ty = target;
                     }
                     Node::Parameter(i) if self.declared.get(*i).copied().flatten().is_none() => {
-                        params[*i] = target;
+                        infer(&mut params[*i], target)?;
                         arg.field.ty = target;
                     }
                     _ if arg.field.ty == target

@@ -43,6 +43,8 @@ def probe_type_projections(shared_targets, extended):
             "select 'int4'::regtype, 'pg_catalog.int4in'::regproc, 'integer[]'::regtype, to_regtype('absent')",
             "select format_type(23,null),format_type(1007,-1),format_type(1184,2),format_type(1043,13),format_type(1700,655366)",
             "select pg_type_is_visible(23), pg_type_is_visible(9999999), pg_type_is_visible(null)",
+            "select to_regtype('decimal[]'),to_regtype('varchar(42)'),to_regtype('timestamp(3) with time zone'),to_regtype('numeric(8,-2)[]')",
+            "select oid,proargtypes from pg_proc where proname='generate_series' and prorettype in (20,23,1700) order by oid",
             "select oid from pg_type where oid in ('int4'::regtype)",
             "select oid from pg_type where typinput=any(array[42::oid,null])",
             "select typinput in (42,null),typinput not in (0,null),typinput=any(array[0::oid,null]) from pg_type where oid=23",
@@ -52,6 +54,11 @@ def probe_type_projections(shared_targets, extended):
             assert fetch(pg, sql, extended) == fetch(db, sql, extended), sql
         for sql, code in [("select 'abs'::regproc", b"42725"),
                           ("select 'absent'::regproc", b"42883"),
+                          ("select 'generate_series'::regproc", b"42725"),
+                          ("select to_regtype('varchar(bad)')", b"42601"),
+                          ("select to_regtype('varchar(0)')", b"22023"),
+                          ("select to_regtype('int4(2)')", b"42601"),
+                          ("select to_regtype('numeric(1001,8)')", b"22023"),
                           ("select current_schemas(1)", b"42883"),
                           ("select format_type(true,null)", b"42883"),
                           ("select format_type(23,false)", b"42883"),
@@ -77,6 +84,8 @@ def probe_driver_queries(shared_targets, extended):
             for row in actual[4]:
                 assert row == by_oid[row[index]]
         for conn in [pg, db]:
+            result = conn.prepare(b"", b"select format_type($1,$1)")
+            assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42P08", result.error_message
             sql = b"select format_type($1,$2),current_schemas($3),pg_type_is_visible($4)"
             result = conn.prepare(b"", sql)
             assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
@@ -84,7 +93,7 @@ def probe_driver_queries(shared_targets, extended):
             assert [description.param_type(i) for i in range(description.nparams)] == [26, 23, 16, 26]
             result = conn.exec_prepared(b"", [b"1184", b"2", b"false", b"23"])
             assert observe(result)[4] == [[b"timestamp(2) with time zone", b"{public}", b"t"]]
-        for sql, parameters in [(DRIVER, [b"hstore", b"int4", b"hstore"]), (ENUMS + " AND t.oid=$1", [b"23"])]:
+        for sql, parameters in [(DRIVER, [b"hstore", b"int4", b"hstore", b"23", b"varchar(42)", b"decimal[]"]), (ENUMS + " AND t.oid=$1", [b"23"])]:
             for conn in [pg, db]:
                 result = conn.prepare(b"", sql.encode())
                 assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
@@ -145,6 +154,8 @@ def probe_explicit_catalog_position(targets):
             for query in [
                 "select pg_type_is_visible(23), pg_type_is_visible(25), format_type(23,null),format_type(25,null),'pg_catalog.text'::regtype,'int4'::regtype",
                 "select typtype from pg_type where oid=to_regtype('int4')",
+                "select format_type(1009,null), to_regtype('pg_catalog.text[]')",
+                DRIVER.replace("$1", "'pg_catalog.text[]'"),
                 "select to_regtype('int4[]'),to_regtype('integer[]'),to_regtype('east.int4[]')",
                 "select typname from pg_type where oid=to_regtype('int4[]')",
             ]:

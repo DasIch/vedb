@@ -172,7 +172,10 @@ impl<'a> Parser<'a> {
         let mut params = vec![];
         let mut query = self.bind_select(outer, depth, &mut params)?;
 
-        query.params = params;
+        query.params = params
+            .into_iter()
+            .map(|t| t.unwrap_or(Type::Text))
+            .collect();
         Ok(query)
     }
 
@@ -180,7 +183,7 @@ impl<'a> Parser<'a> {
         &mut self,
         outer: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
     ) -> ResultOf<Select> {
         depth_check(depth)?;
         let distinct = if self.take("distinct") {
@@ -414,7 +417,7 @@ impl<'a> Parser<'a> {
         word: &str,
         slots: &[Slot],
         depth: usize,
-        params: &mut Vec<Type>,
+        params: &mut Vec<Option<Type>>,
     ) -> ResultOf<Vec<Value>> {
         if !self.take(word) {
             return Ok(vec![]);
