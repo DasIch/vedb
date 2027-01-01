@@ -37,7 +37,10 @@ fn parse_lsn(txt: &str) -> Option<u64> {
             .then(|| u32::from_str_radix(s, 16).ok())
             .flatten()
     };
-    Some((u64::from(word(a)?) << 32) | u64::from(word(b)?))
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&word(a)?.to_be_bytes());
+    bytes[4..].copy_from_slice(&word(b)?.to_be_bytes());
+    Some(u64::from_be_bytes(bytes))
 }
 
 fn start(cmd: &str, p: &Publication) -> Option<u64> {
@@ -635,3 +638,6 @@ async fn pgoutput_only_reserves_stream_memory_during_copy() {
         (CONTROL_BYTES + COPY_BYTES) as usize
     );
 }
+
+#[cfg(test)]
+mod tests;
