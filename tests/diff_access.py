@@ -4,11 +4,14 @@ from datetime import datetime
 import os
 from pathlib import Path
 import random
+import signal
 import socket
+import sys
 import subprocess
 import tempfile
 import time
 
+import pytest
 from psycopg import pq
 from comparison import extended_result as observe, observe as result_data
 
@@ -399,7 +402,29 @@ def exercise(root, postgres, connections):
     namespace_round(target(follower))
 
 
+def supervise(arguments, timeout):
+    # Synchronous libpq calls can stall before a poll loop gets control.
+    # Keep the disposable voters in the worker's process group for cleanup.
+    with subprocess.Popen([sys.executable, *arguments], start_new_session=True) as child:
+        try:
+            status = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            raise
+        assert status == 0, f"access schedule exited with status {status}"
+
+
+def test_silent_worker():
+    with pytest.raises(subprocess.TimeoutExpired):
+        supervise(["-c", "import time; time.sleep(30)"], 0.1)
+
+
 def test_access(targets):
     postgres, _ = targets
-    with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
-        exercise(Path(work), postgres, stack)
+    with tempfile.TemporaryDirectory() as work:
+        supervise([__file__, work, postgres], 180)
+
+
+if __name__ == "__main__":
+    with ExitStack() as stack:
+        exercise(Path(sys.argv[1]), sys.argv[2], stack)

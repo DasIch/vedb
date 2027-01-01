@@ -11,7 +11,7 @@ pub struct Output {
 }
 pub struct ResultSet {
     pub slot: Option<Box<crate::SlotReply>>,
-    // A suspended portal retains the table image after lock processing.
+    // A suspended portal retains the local table image or monitoring snapshot.
     pub(crate) temp_credit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 
     pub fields: Vec<Field>,
@@ -136,10 +136,13 @@ impl ResultSet {
     /// Capture the listener-local view after ordinary admission and binding.
     pub fn observe(
         &mut self,
+        state: &crate::Session,
         snapshot: impl FnOnce(crate::sql::View) -> Result<Vec<Row>, Diagnostic>,
     ) -> Result<(), Diagnostic> {
         if let crate::core::Rows::View(Some(view), _, rows) = &mut self.rows {
+            let credit = state.monitoring_credit()?;
             *rows = snapshot(*view)?.into_iter();
+            self.temp_credit = Some(credit);
         }
         Ok(())
     }
@@ -345,8 +348,10 @@ fn resumed_spills_watch_the_current_execute() {
     ] {
         let mut result = db.execute(query).unwrap();
         assert_eq!(result.workspace_bytes(), kib * 1024, "{query}");
+        let mut state = crate::Session::default();
+        state.set_temp_pool(std::sync::Arc::new(tokio::sync::Semaphore::new(512 * 1024)));
         result
-            .observe(|_| {
+            .observe(&state, |_| {
                 Ok((0..129)
                     .map(|pid| {
                         vec![
@@ -383,5 +388,48 @@ fn resumed_spills_watch_the_current_execute() {
         assert_eq!(result.pull_rows(&mut row).unwrap(), Some(1));
         active.send_replace(true);
         assert_eq!(result.pull_rows(&mut row).unwrap_err().code, "57014");
+    }
+}
+
+#[test]
+fn monitoring_credit_precedes_capture_and_lives_with_rows() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = crate::Database::open(dir.path()).unwrap();
+    for view in ["pg_stat_activity", "pg_locks"] {
+        let mut result = db
+            .execute(format!("select pid from {view}").as_str())
+            .unwrap();
+        let mut state = crate::Session::default();
+        let pool = Arc::new(Semaphore::new(512 * 1024 - 1));
+        state.set_temp_pool(pool.clone());
+        assert_eq!(
+            result
+                .observe(&state, |_| panic!("capture before admission"))
+                .unwrap_err()
+                .code,
+            "53300"
+        );
+        pool.add_permits(1);
+        assert!(
+            result
+                .observe(&state, |_| Err(Diagnostic {
+                    code: "54000",
+                    message: "limit",
+                    position: 0
+                }))
+                .is_err()
+        );
+        assert_eq!(pool.available_permits(), 512 * 1024);
+        result
+            .observe(&state, |_| {
+                assert_eq!(pool.available_permits(), 0);
+                Ok(vec![])
+            })
+            .unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        drop(result);
+        assert_eq!(pool.available_permits(), 512 * 1024);
     }
 }

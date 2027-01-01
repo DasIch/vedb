@@ -206,6 +206,19 @@ impl Session {
         self.temp.embedded = Arc::downgrade(pool);
     }
 
+    pub(crate) fn monitoring_credit(&self) -> Result<Arc<OwnedSemaphorePermit>, Diagnostic> {
+        // At most 256 lock rows with 17 Scalars, 3 strings and a row header
+        // each. Allow another 128 KiB for the bounded name set and OID map.
+        // 128 activity rows with 22 Scalars and 256-byte queries fit as well.
+        self.temp
+            .pool
+            .clone()
+            .ok_or_else(|| error("53300", "monitoring pool unavailable"))?
+            .try_acquire_many_owned(512 * 1024)
+            .map(Arc::new)
+            .map_err(|_| error("53300", "monitoring snapshot memory exhausted"))
+    }
+
     pub fn set_temp_pool(&mut self, pool: Arc<Semaphore>) {
         self.temp.pool = Some(pool);
     }

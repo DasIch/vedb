@@ -479,7 +479,9 @@ to read a user table with the same name.
   that basename in the database. Shared lock keys discard schema names, so
   an ambiguous or missing binding returns NULL. Row waits and private name
   reservations are omitted. More than 256 table locks before filtering
-  returns `54000`.
+  returns `54000`. Resolving lock identities visits at most 4,096 catalog
+  names and matching versions combined before returning `54000`. Each
+  monitoring snapshot reserves 512 KiB until its result is released.
 * `waitstart` records entry into the queue and is NULL for granted locks.
   All locks use the same path, so `fastpath` is false. VEDB has no PostgreSQL
   virtual transaction IDs, so `virtualtransaction` is NULL. Relation locks

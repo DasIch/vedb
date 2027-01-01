@@ -200,16 +200,18 @@ pub struct Extended {
 }
 
 // Charge keys, nodes, metadata and the retained SQL plus parser scratch.
-// View portals also retain up to 128 activity or 256 lock rows including
-// bounded names, SQL and mode strings. Reserve this space before Bind.
+// ResultSet::observe separately admits monitoring snapshots before capture
+// on both the simple and extended paths.
 // Closing a statement cannot release its credit while a portal references it.
 fn retain(
     pool: &Arc<Semaphore>,
     bytes: usize,
-    snapshot: u32,
+    snapshot: bool,
 ) -> Result<OwnedSemaphorePermit, Diagnostic> {
     pool.clone()
-        .try_acquire_many_owned(16 * 1024 + 8 * bytes as u32 + snapshot)
+        .try_acquire_many_owned(
+            16 * 1024 + 8 * bytes as u32 + if snapshot { 128 * 1024 } else { 0 },
+        )
         .map_err(|_| error("53300", "extended query memory exhausted"))
 }
 
@@ -306,7 +308,7 @@ impl Extended {
                 } else if self.statements.contains_key(name) {
                     return Err(error("42P05", "duplicate prepared statement").into());
                 }
-                let credit = retain(pool, body.len(), 0)?;
+                let credit = retain(pool, body.len(), false)?;
                 let (query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
                 let count = query.text_count();
                 if count == 0 {
@@ -392,7 +394,7 @@ impl Extended {
                 let credit = retain(
                     pool,
                     name.len() + statement.sql_bytes,
-                    statement.query.snapshot_bytes(),
+                    statement.query.retains_snapshot(),
                 )?;
                 // PostgreSQL freezes a SELECT's statement snapshot at Bind.
                 let result = if statement.kind == Kind::Read {

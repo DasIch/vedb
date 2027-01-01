@@ -24,10 +24,19 @@ pub struct Manager {
     changes: watch::Sender<()>,
 }
 
+fn now() -> graph::Instant {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    chrono::DateTime::from_timestamp_micros(elapsed.as_micros() as i64)
+        .unwrap()
+        .with_timezone(&chrono_tz::UTC)
+}
+
 impl Default for Manager {
     fn default() -> Self {
         Self {
-            graph: Arc::default(),
+            graph: Arc::new(Mutex::new(Graph::new(now))),
             changes: watch::channel(()).0,
         }
     }
@@ -456,7 +465,7 @@ impl Locks {
                     .join(","),
             );
         }
-        if let Err(error) = set.observe(|view| {
+        if let Err(error) = set.observe(state, |view| {
             let mut rows = self
                 .manager
                 .graph
@@ -469,7 +478,7 @@ impl Locks {
                     state.lock_relation_oids(rows.iter().filter_map(|row| match row.last() {
                         Some(Text(name)) => Some(name.as_str()),
                         _ => None,
-                    }));
+                    }))?;
                 for row in &mut rows {
                     if let Some(Text(name)) = row.last()
                         && let Some(Some(id)) = roots.get(name)

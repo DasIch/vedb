@@ -108,8 +108,8 @@ impl Grants {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Owner(pub u32);
 
-#[derive(Default)]
 pub struct Graph {
+    clock: Box<dyn FnMut() -> Instant + Send>,
     sessions: BTreeMap<Owner, Activity>,
     held: BTreeMap<Owner, Grants>,
     queue: Vec<(Owner, Key, Mode, Option<Instant>)>,
@@ -123,7 +123,23 @@ pub enum Outcome {
     Full,
 }
 
+#[cfg(test)]
+impl Default for Graph {
+    fn default() -> Self {
+        Self::new(|| chrono::DateTime::UNIX_EPOCH.with_timezone(&chrono_tz::UTC))
+    }
+}
+
 impl Graph {
+    pub(super) fn new(clock: impl FnMut() -> Instant + Send + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
+            sessions: BTreeMap::new(),
+            held: BTreeMap::new(),
+            queue: Vec::new(),
+        }
+    }
+
     fn conflicts(&self, owner: Owner, key: &Key, mode: Mode) -> bool {
         self.held.get(&owner).is_some_and(|held| match key.1 {
             Resource::Row(page, slot) => held
@@ -219,7 +235,7 @@ impl Graph {
                 .iter()
                 .position(|(_, table, m, _)| table == key && self.conflicts(owner, key, *m))
                 .unwrap_or(self.queue.len());
-            let waitstart = matches!(key.1, Resource::Relation(_)).then(now);
+            let waitstart = matches!(key.1, Resource::Relation(_)).then(&mut self.clock);
             self.queue
                 .insert(index, (owner, key.clone(), mode, waitstart));
         }
@@ -261,16 +277,7 @@ impl Graph {
     }
 }
 
-type Instant = chrono::DateTime<chrono_tz::Tz>;
-
-fn now() -> Instant {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    chrono::DateTime::from_timestamp_micros(elapsed.as_micros() as i64)
-        .unwrap()
-        .with_timezone(&chrono_tz::UTC)
-}
+pub(super) type Instant = chrono::DateTime<chrono_tz::Tz>;
 
 struct Activity {
     scope: Scope,
@@ -288,7 +295,7 @@ struct Activity {
 impl Graph {
     pub fn register(&mut self, owner: Owner, state: &Session, client: super::Client) {
         let (database, epoch) = state.lock_scope();
-        let start = now();
+        let start = (self.clock)();
         self.sessions.insert(
             owner,
             Activity {
@@ -309,7 +316,7 @@ impl Graph {
     pub fn active(&mut self, owner: Owner, scope: Scope, sql: &str) {
         if let Some(session) = self.sessions.get_mut(&owner) {
             session.scope = scope;
-            let start = now();
+            let start = (self.clock)();
             session.xact_start.get_or_insert(start);
             session.query_start = Some(start);
             session.state_change = start;
@@ -325,7 +332,7 @@ impl Graph {
                 session.xact_start = None;
             }
             if session.state == "active" {
-                session.state_change = now();
+                session.state_change = (self.clock)();
             }
             session.state = match state.status() {
                 b'T' => "idle in transaction",

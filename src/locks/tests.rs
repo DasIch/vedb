@@ -386,3 +386,71 @@ fn non_key_upgrade_preserves_neighbors_and_allows_key_share() {
     assert_eq!(graph.acquire(b, &row(3), Exclusive), Granted);
     assert_eq!(graph.acquire(b, &row(1), Exclusive), Waiting);
 }
+
+#[test]
+fn monitoring_timestamps_follow_dispatch_wait_and_transaction_boundaries() {
+    use vedb::sql::{Scalar::*, View};
+    let instant = |tick| {
+        chrono::DateTime::from_timestamp_micros(tick)
+            .unwrap()
+            .with_timezone(&chrono_tz::UTC)
+    };
+    let at = |tick| Timestamptz(instant(tick));
+    let mut tick = 0;
+    let mut graph = Graph::new(move || {
+        tick += 1;
+        instant(tick)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut state = db.connect("postgres").unwrap();
+    let owner = Owner(1);
+    let holder = Owner(2);
+    let scope = Scope(DatabaseId::default(), None);
+    let key = Key::relation(scope, "t".into());
+    let times = |graph: &Graph, state: &Session| {
+        graph.snapshot(View::Activity, state, scope).unwrap()[0][10..14].to_vec()
+    };
+    graph.register(
+        owner,
+        &state,
+        super::Client {
+            user: "one".into(),
+            application: String::new(),
+            peer: "127.0.0.1:42".parse().unwrap(),
+        },
+    );
+    assert_eq!(times(&graph, &state), [at(1), Null, Null, at(1)]);
+    graph.active(owner, scope, "BEGIN");
+    db.execute_in(&mut state, "BEGIN").unwrap();
+    graph.idle(owner, &state);
+    assert_eq!(times(&graph, &state), [at(1), at(2), at(2), at(3)]);
+    assert_eq!(
+        graph.acquire(holder, &key, Mode::AccessExclusive),
+        Outcome::Granted
+    );
+    graph.active(owner, scope, "select * from t");
+    assert_eq!(times(&graph, &state), [at(1), at(2), at(5), at(5)]);
+    for _ in 0..2 {
+        assert_eq!(
+            graph.acquire(owner, &key, Mode::AccessShare),
+            Outcome::Waiting
+        );
+        let rows = graph.snapshot(View::Locks, &state, scope).unwrap();
+        assert_eq!(rows[0][15], Null);
+        assert_eq!(rows[1][15], at(6));
+    }
+    assert!(graph.release(holder));
+    assert_eq!(
+        graph.acquire(owner, &key, Mode::AccessShare),
+        Outcome::Granted
+    );
+    assert_eq!(
+        graph.snapshot(View::Locks, &state, scope).unwrap()[0][15],
+        Null
+    );
+    graph.active(owner, scope, "COMMIT");
+    db.execute_in(&mut state, "COMMIT").unwrap();
+    graph.idle(owner, &state);
+    assert_eq!(times(&graph, &state), [at(1), Null, at(7), at(8)]);
+}

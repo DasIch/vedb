@@ -942,43 +942,92 @@ impl Heap {
     }
 }
 
+const LOCK_CATALOG_BUDGET: usize = 4096;
+
 impl Session {
     /// Relation grants use a shared basename across schemas. Resolve only
     /// unique visible bindings, after releasing the listener graph mutex.
     pub fn lock_relation_oids<'a>(
         &self,
         names: impl Iterator<Item = &'a str>,
-    ) -> BTreeMap<String, Option<u32>> {
+    ) -> Result<BTreeMap<String, Option<u32>>, Diagnostic> {
         let mut roots = BTreeMap::new();
         let Some(heap) = self.temp.heap.upgrade() else {
-            return roots;
+            return Ok(roots);
         };
         let names = names.collect::<BTreeSet<_>>();
         if names.is_empty() {
-            return roots;
+            return Ok(roots);
         }
         let viewer = self.transaction.state.writer();
+        let mut budget = LOCK_CATALOG_BUDGET;
+        let mut visit = || {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| schema_error("54000", "lock catalog lookup exceeds work budget"))?;
+            Ok::<_, Diagnostic>(())
+        };
         let heap = heap.lock().unwrap();
         for ((db, name), versions) in heap.catalog.names.range((self.database, String::new())..) {
             if *db != self.database {
                 break;
             }
+            visit()?;
             let base = name.rsplit('.').next().unwrap();
             if name.starts_with('.') || !names.contains(base) {
                 continue;
             }
-            if let Some(binding) = versions
-                .iter()
-                .rev()
-                .find(|version| heap.visible_version(version.writer, viewer))
-                .and_then(|version| version.row.as_ref())
-            {
-                roots
-                    .entry(base.to_owned())
-                    .and_modify(|oid| *oid = None)
-                    .or_insert_with(|| pgoutput::catalog_oid(binding.relation.1 as u64));
+            for version in versions.iter().rev() {
+                visit()?;
+                if !heap.visible_version(version.writer, viewer) {
+                    continue;
+                }
+                if let Some(binding) = &version.row {
+                    roots
+                        .entry(base.to_owned())
+                        .and_modify(|oid| *oid = None)
+                        .or_insert_with(|| pgoutput::catalog_oid(binding.relation.1 as u64));
+                }
+                break;
             }
         }
-        roots
+        Ok(roots)
     }
+}
+
+#[test]
+fn lock_catalog_budget_counts_names_and_hidden_versions() {
+    let core = Core::default();
+    let mut session = Session::default();
+    session.temp.heap = Arc::downgrade(&core.heap);
+    let key = (session.database, "t".to_string());
+    core.heap.lock().unwrap().transactions.begin(1);
+    let add = |count| {
+        let mut heap = core.heap.lock().unwrap();
+        let versions = heap.catalog.names.entry(key.clone()).or_default();
+        versions.extend((0..count).map(|_| Version {
+            writer: Some(1),
+            row: None,
+        }));
+    };
+    add(LOCK_CATALOG_BUDGET - 1);
+    let lookup = || session.lock_relation_oids(["t"].into_iter());
+    assert!(lookup().unwrap().is_empty());
+    add(1);
+    assert_eq!(lookup().unwrap_err().code, "54000");
+    let mut heap = core.heap.lock().unwrap();
+    heap.catalog.names.clear();
+    for i in 0..LOCK_CATALOG_BUDGET {
+        heap.catalog.names.insert(
+            (session.database, format!("n{i}")),
+            vec![Version {
+                writer: None,
+                row: None,
+            }],
+        );
+    }
+    drop(heap);
+    assert!(lookup().unwrap().is_empty());
+    add(1);
+    assert_eq!(lookup().unwrap_err().code, "54000");
 }
