@@ -19,7 +19,7 @@ FOCUS = {
     "src/core/session.rs": ("savepoint", "snapshot", "expiration_discards"),
     "src/core/transactions.rs": ("finish_writer",),
     "src/execution/statement.rs": ("temporary_copy", "unlogged_copy", "batched_update"),
-    "src/execution/locking.rs": ("key_share", "queue_upgrades", "collation", "lock_action"),
+    "src/execution/locking.rs": ("symmetric_modes", "key_share", "queue_upgrades", "collation", "lock_action"),
     "src/core/savepoint.rs": ("savepoint",),
     "src/core/catalog.rs": ("catalog", "collation", "savepoint"),
     "src/core/collation.rs": ("collation",),
@@ -53,7 +53,7 @@ FOCUS = {
     "src/database.rs": ("secondary_standalone",),
     "src/journal": ("journal", "recycling_smoke"),
     "src/voter": ("voter::", "recycling_smoke"),
-    "src/core.rs": ("secondary",),
+    "src/core.rs": ("secondary", "snapshot_bounds_track"),
     # Prefer the module's unit tests to cluster simulations for new files.
     "src/core/": ("core::",),
     "src/sql/": ("sql::",),

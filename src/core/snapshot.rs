@@ -149,3 +149,29 @@ impl Heap {
             && pin.is_none_or(|s| s.includes(page, slot))
     }
 }
+
+#[test]
+fn snapshot_bounds_track_only_autocommit_appends() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    tests::step(&mut core, &mut session, "create table t(v int)").unwrap();
+    let pin = core.heap.lock().unwrap().pin_snapshot(&core).unwrap();
+
+    // Replaying the same slots at a newer LSN does not append a row.
+    let page = catalog::empty_page(2, "t", "v");
+    core.apply_committed(
+        2,
+        &Command::Image(session.database, 0, &page, None).encode(),
+    )
+    .unwrap();
+    assert!(pin.includes(0, 0));
+
+    // Provisional inserts use writer visibility, leaving the bound unchanged.
+    for sql in ["begin", "insert into t values(1)", "commit"] {
+        tests::step(&mut core, &mut session, sql).unwrap();
+    }
+    assert!(pin.includes(0, 0));
+    tests::step(&mut core, &mut session, "insert into t values(2)").unwrap();
+    assert!(pin.includes(0, 0));
+    assert!(!pin.includes(0, 1));
+}

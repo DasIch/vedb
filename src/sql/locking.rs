@@ -111,6 +111,7 @@ mod tests {
         ]
         .map(|m| {
             let query = Query::from(&format!("LOCK TABLE a IN {m} MODE"));
+            assert!(query.lock_action(false).is_none());
             let Some(Action::Acquire(_, mode, false)) = query.lock_action(true) else {
                 panic!()
             };

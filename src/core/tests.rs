@@ -23,7 +23,11 @@ use super::*;
 use crate::test_limits::query_steps;
 use hegel::{TestCase, generators as gs};
 
-fn step(core: &mut Core, session: &mut Session, sql: &str) -> Result<Output, Diagnostic> {
+pub(super) fn step(
+    core: &mut Core,
+    session: &mut Session,
+    sql: &str,
+) -> Result<Output, Diagnostic> {
     let index = core.applied + 1;
     let decision = core.decide(session, sql, index);
     if let Some(redo) = decision.proposal {
