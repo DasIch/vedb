@@ -36,8 +36,113 @@ def snapshot():
     return dict(head=head, snapshot=digest.hexdigest())
 
 
+def baseline_key(request, limits):
+    # Only the unmodified test inputs affect this screen. The diff base and
+    # mutation selection are specific to the subsequent campaigns.
+    # Only the digest reaches disk. Different selections share the same screen.
+    settings = {k: v for k, v in os.environ.items()
+                if (k.startswith(("CARGO", "HEGEL", "VEDB", "RUST", "PROTOC")) or k == "PATH")
+                and k not in ("VEDB_COVERAGE_BASE", "VEDB_MUTATION_BASE")}
+    identity = [request["head"], request["snapshot"], settings, vars(limits),
+                subprocess.check_output(["rustc", "-vV"], text=True),
+                subprocess.check_output(["cargo", "-V"], text=True)]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def stale(request):
+    return any(request[k] != value for k, value in snapshot().items())
+
+
+def preliminary(request):
+    sys.dont_write_bytecode = True
+    import bounded
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("--memory-mib", type=int, default=os.getenv("VEDB_MUTATION_MEMORY_MIB", "4096"))
+    limits, _ = parser.parse_known_args(request["command"][2:])
+    if limits.timeout < 1 or limits.memory_mib < 1:
+        print("Baseline limits must be positive")
+        return 2
+    deadline = time.monotonic() + limits.timeout
+    directory = JOBS / "baselines"
+    directory.mkdir(exist_ok=True)
+    key = baseline_key(request, limits)
+    status = directory / (key + ".json")
+    with (directory / (key + ".lock")).open("a") as lock:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("Timed out waiting for shared baseline")
+                return 124
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(remaining, 0.1))
+        if stale(request):
+            return 1
+        if status.exists():
+            result = json.loads(status.read_text())
+            # Concurrent waiters see the same failure. A later retry is fresh.
+            if result["finished"] >= request["started"]:
+                print("Shared baseline from", result["log"], flush=True)
+                return result["exit"]
+        log = JOBS / request["id"] / "baseline.log"
+        print("Checking unmodified sources in", log, flush=True)
+        with log.open("w") as stream:
+            try:
+                code = bounded.run(["./scripts/check", "mutation-baseline"],
+                                   timeout=deadline - time.monotonic(), memory_mib=limits.memory_mib,
+                                   stdout=stream, stderr=subprocess.STDOUT, check=False).returncode
+            except (subprocess.TimeoutExpired, bounded.MemoryLimitExceeded) as error:
+                print(error, file=stream)
+                code = 124 if isinstance(error, subprocess.TimeoutExpired) else 1
+        if not stale(request):
+            write(status, dict(log=str(log), exit=code, finished=time.time()))
+        return code
+
+
+def publication(request):
+    # Each child retains normal slot ownership, durable logs and seed.
+    children = {}
+    failed = False
+    commands = {"coverage": ["coverage"],
+                "mutations": ["--slot", "publication", "mutations", "--publication"]}
+    for name, cmd in commands.items():
+        if stale(request):
+            failed = True
+            break
+        proc = subprocess.run([sys.executable, __file__, "start", *cmd],
+                              stdout=subprocess.PIPE, text=True)
+        if proc.returncode:
+            failed = True
+            continue
+        child = proc.stdout.strip()
+        children[name] = child
+        print("Started", *cmd, child, flush=True)
+    for child in children.values():
+        result = subprocess.run([sys.executable, __file__, "wait", child, "--timeout", "86400"],
+                                stdout=subprocess.PIPE, text=True)
+        print(result.stdout.strip(), flush=True)
+        if result.returncode:
+            failed = True
+            continue
+        evidence = json.loads(result.stdout)
+        if evidence["changed"] or any(evidence[k] != request[k] for k in ("head", "snapshot", "seed")):
+            failed = True
+    return int(failed), children
+
+
 def start(args):
+    if args.check == "publication" or (args.check == "mutations" and "--publication" in args.options):
+        if os.getenv("VEDB_MUTATION_FILE") or os.getenv("VEDB_MUTATION_SHARD"):
+            raise SystemExit("Unset VEDB_MUTATION_FILE and VEDB_MUTATION_SHARD for publication")
     command = ["./scripts/check", args.check, *args.options]
+    if args.check == "publication":
+        if args.options:
+            raise SystemExit("publication runs coverage and adaptive mutations without extra options")
+        command = ["./scripts/verify", "start", "publication"]
     key = args.check
     if args.slot:
         if args.check != "mutations" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", args.slot):
@@ -46,6 +151,14 @@ def start(args):
         command.extend(["--slot", args.slot])
     if any(opt.startswith("--slot") for opt in args.options):
         raise SystemExit("Put --slot before mutations")
+    base = None
+    if args.check == "publication":
+        base = os.environ.get("VEDB_COVERAGE_BASE") or os.environ.get("VEDB_MUTATION_BASE")
+        if not base:
+            base = subprocess.check_output(["git", "merge-base", "origin/main", "HEAD"], text=True).strip()
+        if not re.fullmatch(r"[a-f0-9]{40}", base) or any(
+                os.environ.get(key, base) != base for key in ("VEDB_COVERAGE_BASE", "VEDB_MUTATION_BASE")):
+            raise SystemExit("Publication requires a single full merge-base SHA")
     JOBS.mkdir(parents=True, exist_ok=True)
     with (JOBS / (key + ".lock")).open("a+") as lock:
         try:
@@ -59,9 +172,11 @@ def start(args):
         lock.write(job.name + "\n")
         lock.flush()
         env = os.environ.copy()
-        env.setdefault("HEGEL_SEED", "42" if args.check == "mutations" else str(secrets.randbits(32)))
-        write(job / "request.json", dict(command=command, **snapshot(), slot=key,
-                                         seed=env["HEGEL_SEED"], started=time.time()))
+        if base:
+            env.update(VEDB_COVERAGE_BASE=base, VEDB_MUTATION_BASE=base)
+        env.setdefault("HEGEL_SEED", "42" if args.check in ("mutations", "publication") else str(secrets.randbits(32)))
+        write(job / "request.json", dict(command=command, id=job.name, **snapshot(), slot=key,
+                                         seed=env["HEGEL_SEED"], base=base, started=time.time()))
         # The detached supervisor inherits the locked descriptor and owns the
         # result. Losing a worker terminal or a waiting client cannot cancel it.
         with (job / "output.log").open("w") as log:
@@ -107,9 +222,24 @@ def main():
     if sys.argv[1:2] == ["_run"]:
         job = JOBS / sys.argv[2]
         request = json.loads((job / "request.json").read_text())
-        code = subprocess.call(request["command"])
-        changed = any(request[k] != value for k, value in snapshot().items())
-        write(job / "result.json", dict(state="finished", changed=changed,
+        command = request["command"]
+        children = {}
+        code = 0
+        if request["slot"] == "publication":
+            code, children = publication(request)
+        else:
+            if command[1] == "mutations" and "--list" not in command and Path("Cargo.toml").exists():
+                code = preliminary(request)
+                if stale(request):
+                    write(job / "result.json", dict(state="superseded", changed=True,
+                                                    exit=1, finished=time.time()))
+                    return
+            if not code:
+                code = subprocess.call(command)
+        changed = stale(request)
+        if changed and children:
+            code = 1
+        write(job / "result.json", dict(state="finished", changed=changed, children=children,
                                         exit=code if code >= 0 else 128 - code, finished=time.time()))
         return
     parser = argparse.ArgumentParser(description=__doc__)
@@ -117,7 +247,7 @@ def main():
     launch = actions.add_parser("start")
     launch.add_argument("--slot")
     launch.add_argument("check", choices=["quality", "test", "visibility", "differential",
-                                         "coverage", "mutations", "pressure", "all"])
+                                         "coverage", "mutations", "publication", "pressure", "all"])
     launch.add_argument("options", nargs=argparse.REMAINDER)
     for name in ("wait", "status"):
         watch = actions.add_parser(name)

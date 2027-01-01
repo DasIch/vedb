@@ -125,6 +125,27 @@ across runs. These measurements exclude the network and client.
 
 ## Mutation testing
 
+Use `./scripts/check mutations` for a six-candidate development sample.
+Before publication use [paired verification](environment.md#keep-checks-running-across-handoffs).
+Preview its selection with `./scripts/check mutations --publication --list`.
+Up to 24 candidates run in full. Above that the sample includes each
+represented function, then prioritizes different conditions and match
+arms before other variants. Its budget is the function count plus the
+integer square root of the inventory, with a minimum of 24. Rust field
+deletions can expand the final selection. The report's `reach` counts
+selected and available function names per file and mutation sites per
+file, line and column. These measures describe candidate selection.
+Use the separate coverage result for executed lines. CI still runs the
+entire changed inventory.
+
+Each campaign mirrors trial headers to `mutants.out/progress.jsonl` and
+the console. Linux workers sample aggregate resident memory every 100 ms,
+including descendants in separate Cargo process groups. In-place trials
+run serially. The default ceiling is 4096 MiB per worker, including build
+and baseline. Override with `--memory-mib` or `VEDB_MUTATION_MEMORY_MIB`.
+An overrun terminates the worker tree and fails the campaign. Sampling
+can miss brief spikes and counts shared resident pages for each process.
+
 Start with `./scripts/doctor --bootstrap --check mutations` in a new
 worktree. Run the first sample when the changed Rust code compiles. Keep
 implementing or reviewing while it runs. The runner takes a private
@@ -168,7 +189,9 @@ The 100-row `recycled_batches` stress case remains in ordinary Rust tests,
 CI baselines, exhaustive campaigns, replay and `--broad` controls.
 
 For each mutation the [Cargo adapter](../scripts/mutation-cargo) runs
-matching component tests first. Overflow and tuple changes start with
+matching component tests first. Catalog metadata parsing starts with
+`core::tests::discovery` before the general parser fallback.
+Overflow and tuple changes start with
 storage tests. Otherwise unmapped core and SQL files start with their
 module tests. A failing assertion can end the trial. After a successful
 focused pass, the ordinary pass skips the same filters to avoid duplicate

@@ -252,3 +252,109 @@ def test_deadline_prevents_another_poll(monkeypatch):
     monkeypatch.setattr(checks.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
     assert checks.monitor([3], True, timeout=4) == 8
     assert calls == [4]
+
+
+def test_interrupted_trial_and_recurring_location(monkeypatch, tmp_path):
+    checks.job_details.cache_clear()
+    trial = "src/sql.rs:78:3: replace += with -= in Parser::next"
+    progress = json.dumps(dict(state="active", mutation=trial))
+    monkeypatch.setattr(checks, "gh", lambda *a, **k:
+                        f"VEDB_MUTATION_PROGRESS {progress}\n##[error]The runner has received a shutdown signal.")
+    job = run(conclusion="FAILURE") | dict(name="mutations (6)", workflowName="Mutation testing")
+    first = checks.details(job, job["name"], 298, "a", tmp_path, 100)
+    assert first["infrastructure"] == "runner-interrupted"
+    assert first["last_mutation"] == trial and not first["groups"]
+    job["detailsUrl"] += "1"
+    second = checks.details(job, job["name"], 298, "b", tmp_path, 100)
+    assert second["prior_jobs_by_location"] == {"src/sql.rs:78": 1}
+    limits = checks.diagnostics("VEDB_MUTATION_PROGRESS " + json.dumps(
+        dict(state="memory", mutation=trial)))
+    assert limits["limit"] == "memory" and "infrastructure" not in limits
+
+
+def test_lost_runner_without_log(monkeypatch, tmp_path):
+    checks.job_details.cache_clear()
+
+    def gh(*args, deadline):
+        if any("/annotations" in a for a in args):
+            return "The hosted runner lost communication with the server."
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(checks, "gh", gh)
+    job = run(conclusion="FAILURE") | dict(name="mutations (1)", workflowName="Mutation testing")
+    info = checks.details(job, job["name"], 298, "a", tmp_path, 10)
+    assert info["infrastructure"] == "runner-interrupted" and info["log_error"]
+
+
+def test_listener_wakes_on_events_and_handles_unsupported_cli(monkeypatch, tmp_path):
+    import os
+    fake = tmp_path / "gh"
+    fake.write_text("#!/bin/sh\necho \"$@\"\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    listener = checks.Events()
+    try:
+        listener.attach("https://github.com/DasIch/vedb/pull/298")
+        listener.wait(3)
+        listener.wait(3)
+        assert not listener.selector.get_map()
+        sleeps = []
+        monkeypatch.setattr(checks.time, "sleep", sleeps.append)
+        listener.wait(7)
+        assert sleeps == [7]
+    finally:
+        listener.close()
+
+
+@pytest.mark.parametrize("case", ["green", "head", "target", "draft", "red", "pending", "missing",
+                                  "skipped", "conflict", "moved", "no-pin", "changed-check", "refused"])
+def test_merge_only_verified_pair(monkeypatch, tmp_path, case):
+    head, base = "a" * 40, "b" * 40
+    required = checks.required_jobs()
+    jobs = [run() | dict(name=name, workflowName="Mutation testing" if name.startswith("mutations") else "CI",
+                        detailsUrl=f"https://github.com/DasIch/vedb/actions/runs/10/job/{i}")
+            for i, name in enumerate(sorted(required))]
+    data = json.loads(pr(head, *jobs)) | dict(baseRefName="main", baseRefOid=base, state="OPEN", isDraft=False)
+    if case == "head":
+        data["headRefOid"] = "c" * 40
+    if case == "target":
+        data["baseRefOid"] = "c" * 40
+    if case == "draft":
+        data["isDraft"] = True
+    if case == "conflict":
+        data["mergeable"] = "CONFLICTING"
+    rollup = data["statusCheckRollup"]
+    if case == "red":
+        rollup[0]["conclusion"] = "FAILURE"
+    if case == "pending":
+        rollup[0]["status"] = "IN_PROGRESS"
+    if case == "missing":
+        rollup.pop()
+    if case == "skipped":
+        rollup[0]["conclusion"] = "SKIPPED"
+    writes = []
+    views = []
+
+    def gh(*args, deadline):
+        if args[:2] == ("pr", "view"):
+            if "mergeCommit" in args[-1]:
+                return json.dumps(dict(headRefOid=head, state="MERGED", mergeCommit=dict(oid="d"*40)))
+            if case == "changed-check" and views:
+                rollup[0]["conclusion"] = "FAILURE"
+            views.append(1)
+            return json.dumps(data)
+        if "PUT" in args:
+            writes.append(args)
+            assert f"sha={head}" in args and "merge_method=squash" in args
+            return json.dumps(dict(merged=case != "refused", sha="d"*40))
+        if "git/ref/heads/main" in args[1]:
+            return "c"*40 if case == "moved" else base
+        return "1 mutant tested in 3s: 1 caught"
+
+    monkeypatch.setattr(checks, "gh", gh)
+    pin = None if case == "no-pin" else (head, base)
+    code = checks.monitor([298], False, required, tmp_path, pin=pin)
+    assert (code == 0) == (case in ("green", "no-pin"))
+    assert len(writes) == int(case in ("green", "refused"))
+    with pytest.raises(ValueError):
+        checks.monitor([298], False, {"quality"}, tmp_path, pin=(head, base))

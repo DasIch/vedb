@@ -44,3 +44,10 @@ join-bench = []
 scan-bench = []
 # Requires an isolated cgroup and dedicated volume.
 data-io-bench = []
+
+# Keep the instrumented archive batch within its normal psql deadline on macOS.
+[profile.local-coverage]
+inherits = "test"
+
+[profile.local-coverage.package.vedb]
+opt-level = 1

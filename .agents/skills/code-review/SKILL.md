@@ -15,6 +15,25 @@ For committed changes, record the target, merge base and head SHAs separately. U
 
 Collect the originating request, linked issue, acceptance criteria and relevant design docs where available. Discover applicable AGENTS.md files, contributing guides, coding standards, README, CI and lint settings. Review vedb as a server. Internal crate visibility alone creates no external compatibility or documentation requirement.
 
+## Incremental review
+
+Keep the target, merge base, reviewed head, requirements, findings and
+supporting checks for each pass. For a follow-up, first verify
+`git merge-base --is-ancestor PREVIOUS HEAD_SHA`. Use incremental review
+only when the target, merge base and requirements are unchanged, both
+previous passes are available and the change is confined to tests or
+documentation that preserves the reviewed behavior. Otherwise review the
+full proposed diff. Always review production changes, architectural changes,
+test infrastructure, changed gates and rewritten history in full.
+
+Give each reviewer the evidence from their own pass and
+`git diff PREVIOUS HEAD_SHA`. Verify that assertions and fixtures still
+exercise each affected invariant. Revisit every earlier finding, including
+accepted exceptions. Rerun affected checks and fault controls. Identify
+which earlier evidence still applies and why. Escalate to a full review
+when the scope is uncertain. Record a fresh verdict for each pass on
+HEAD_SHA before declaring Ready.
+
 ## Independent reviews
 
 Run two read-only reviews in parallel with fresh-context agents when supported. If all supported slots are busy, queue the reviews until slots free up. When independent agents are unavailable, perform separate passes and disclose that limitation. Give each reviewer the scope, diff commands, commit list, project rules, findings criteria and only their own assignment. Trace changed behavior through callers, tests and failure paths.

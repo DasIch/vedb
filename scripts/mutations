@@ -76,6 +76,51 @@ def sample(names, limit):
     return result
 
 
+def mutation_site(name):
+    """Group variants at one source position, retaining the enclosing function."""
+    path, line, column, change = name.split(":", 3)
+    change = change.strip()
+    function = re.match(r"replace (.+?) -> ", change)
+    symbol = function[1] if function else change.rpartition(" in ")[2]
+    return (path, symbol), (path, line, column), change
+
+
+def publication_sample(names):
+    """Prefer a fault in each function and each distinct branch over more variants."""
+    if len(names) <= 24:
+        return names
+    # Cover all changed functions even when there are more than the budget.
+    # Within each function spread the remaining trials across branch families.
+    functions = {}
+    families = {}
+    for name in names:
+        function, _, change = mutation_site(name)
+        branch = re.match(r"delete match arm|replace match guard|delete !|"
+                          r"replace (?:&&|[|][|]|==|!=|[<>]=?) with ", change)
+        if branch:
+            families.setdefault((function, branch[0]), name)
+        if function not in functions or (branch and not functions[function][0]):
+            functions[function] = (bool(branch), name)
+    chosen = dict.fromkeys(name for _, name in functions.values())
+    budget = min(len(names), max(24, len(chosen) + int(len(names) ** 0.5)))
+    for pool in (families.values(), names):
+        if len(chosen) >= budget:
+            break
+        remaining = [name for name in pool if name not in chosen]
+        chosen.update(dict.fromkeys(sample(remaining, budget - len(chosen))))
+    return list(chosen)
+
+
+def reach(inventory, selected):
+    """Selection metrics, not runtime line coverage or a mutation score."""
+    result = {}
+    for key, index in (("functions", 0), ("sites", 1)):
+        available = {mutation_site(n)[index] for n in inventory}
+        chosen = {mutation_site(n)[index] for n in selected}
+        result[key] = dict(selected=len(chosen), total=len(available))
+    return result
+
+
 def selection(names, work, diff):
     # Rust regex literals, never options or shell code from a downloaded log.
     escaped = [re.sub(r"([\\.^$|?*+(){}\[\]])", r"\\\1", name) for name in names]
@@ -135,6 +180,40 @@ def plan_shard(count, index, slots):
     return f"{index}/{active}" if 0 <= index < active else None
 
 
+class Progress:
+    """Mirror each trial's header before its test can stall or kill a runner."""
+    def __init__(self, results):
+        self.results = results
+        self.directory = results / "log"
+        self.original = self.directory.stat().st_ino if self.directory.exists() else None
+        self.seen = set()
+        self.active = "baseline"
+
+    def __call__(self):
+        # cargo-mutants rotates mutants.out before starting a new campaign.
+        try:
+            if self.directory.stat().st_ino == self.original:
+                return
+        except FileNotFoundError:
+            return
+        for path in sorted(set(self.directory.glob("*.log")) - self.seen,
+                           key=lambda path: path.stat().st_mtime_ns):
+            with path.open(errors="replace") as log:
+                header = log.readline().strip() or log.readline().strip()
+            if header.startswith("*** "):
+                self.seen.add(path)
+                self.active = header[4:]
+                self.record("active")
+
+    def record(self, state, **data):
+        item = dict(state=state, mutation=self.active, time=time.time(), **data)
+        line = json.dumps(item, separators=(",", ":"))
+        print("VEDB_MUTATION_PROGRESS " + line, flush=True)
+        if self.results.is_dir():
+            with (self.results / "progress.jsonl").open("a") as out:
+                print(line, file=out)
+
+
 def run(args, work, temp):
     started = time.monotonic()
     env = os.environ.copy()
@@ -174,7 +253,7 @@ def run(args, work, temp):
         print("VEDB_MUTATION_BASE=" + base)
     print(f"VEDB_MUTATION_MERGE={revision} VEDB_MUTATION_SHARD={shard}")
     print(f"HEGEL_SEED={seed} HEGEL_TEST_CASES={cases}", flush=True)
-    env.update(HEGEL_SEED=seed, HEGEL_TEST_CASES=cases)
+    env.update(HEGEL_SEED=seed, HEGEL_TEST_CASES=cases, VEDB_MUTATION_MEMORY_MIB=str(args.memory_mib))
     if not ci:
         build = OUT.parent / "mutation-build" if not args.slot else OUT / "build"
         env.update(CARGO_TARGET_DIR=str(build), CARGO_BUILD_BUILD_DIR=str(build))
@@ -188,6 +267,7 @@ def run(args, work, temp):
     names = inventory(cmd)
     if args.mode == "replay" and set(wanted) != set(names):
         sys.exit(f"Replay differs from requested set: {sorted(set(wanted) ^ set(names))}")
+    candidates = names
     total = len(names)
     if args.plan_shard:
         position = plan_shard(total, *args.plan_shard)
@@ -201,8 +281,10 @@ def run(args, work, temp):
         wanted = [n for n in names if n.startswith(args.group)]
         if not wanted:
             sys.exit("No matching mutation group")
-        if not args.all:
-            wanted = sample(wanted, args.limit)
+        if args.publication:
+            wanted = publication_sample(wanted)
+        elif not args.all:
+            wanted = sample(wanted, args.limit or 6)
         if len(wanted) != total:
             if shard:
                 sys.exit("Select a sample or a shard, not both")
@@ -211,6 +293,8 @@ def run(args, work, temp):
             if not set(wanted) <= set(names):
                 sys.exit("Mutation filter omitted selected candidates")
     print(f"Selected {len(names)} of {total} candidates", flush=True)
+    scope = reach(candidates, names)
+    print("Mutation selection " + json.dumps(scope), file=sys.stderr, flush=True)
     if args.list:
         print("\n".join(names))
         return 0
@@ -220,7 +304,7 @@ def run(args, work, temp):
     if not names:
         print("No mutants to test")
         summary.parent.mkdir(parents=True, exist_ok=True)
-        summary.write_text(json.dumps(dict(merge=revision, base=base, total=total, selected=[],
+        summary.write_text(json.dumps(dict(merge=revision, base=base, total=total, reach=scope, selected=[],
                                            seed=seed, cases=int(cases), exit=0)))
         return 0
     cache = None
@@ -232,12 +316,20 @@ def run(args, work, temp):
                 print(f"Reused successful local results: {summary}")
                 return 0
     print(f"Results: {target}/mutants.out", flush=True)
-    result = bounded.run([*cmd, "--in-place", "--output", str(target), "--caught"],
-                         cwd=work, env=env, timeout=args.timeout, check=False)
-    report = dict(key=cache, merge=revision, base=base, seed=seed, cases=int(cases),
-                  total=total, selected=names, exit=result.returncode,
-                  seconds=round(time.monotonic() - started, 2))
     results = target / "mutants.out"
+    progress = Progress(results)
+    try:
+        result = bounded.run([*cmd, "--in-place", "--output", str(target), "--caught"],
+                             cwd=work, env=env, timeout=args.timeout, check=False,
+                             memory_mib=args.memory_mib, progress=progress)
+    except (bounded.MemoryLimitExceeded, subprocess.TimeoutExpired) as error:
+        progress.record("memory" if isinstance(error, bounded.MemoryLimitExceeded) else "deadline",
+                        limit_mib=args.memory_mib, seconds=args.timeout)
+        raise
+    progress()
+    report = dict(key=cache, merge=revision, base=base, seed=seed, cases=int(cases),
+                  total=total, reach=scope, selected=names, exit=result.returncode,
+                  seconds=round(time.monotonic() - started, 2))
     for status in ("missed", "timeout", "caught", "unviable"):
         path = results / (status + ".txt")
         report[status] = path.read_text().splitlines() if path.exists() else []
@@ -264,12 +356,16 @@ def main():
     parser.add_argument("mode", choices=["full", "quick", "replay"], default="full", nargs="?")
     parser.add_argument("--report", type=Path, help="Local job report from scripts/pr-checks")
     parser.add_argument("--group", default="", help="Source path prefix for quick or replay")
-    parser.add_argument("--limit", type=int, default=6, help="Quick sample size")
+    parser.add_argument("--limit", type=int, help="Quick sample size (default 6)")
+    parser.add_argument("--publication", action="store_true",
+                        help="Adapt the local sample to changed functions and branches")
     parser.add_argument("--all", action="store_true", help="Select all candidates in quick mode")
     parser.add_argument("--refresh", action="store_true", help="Ignore a prior local success")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--plan-shard", nargs=2, type=int, metavar=("INDEX", "SLOTS"),
                         help="Assign a CI matrix job from the full inventory before cache restore")
+    parser.add_argument("--memory-mib", type=int, default=os.getenv("VEDB_MUTATION_MEMORY_MIB", "4096"),
+                        help="Linux aggregate RSS ceiling per serial worker in MiB")
     parser.add_argument("--timeout", type=int, default=7200, help="Mutation campaign deadline in seconds")
     parser.add_argument("--broad", action="store_true", help="Use the original test order")
     parser.add_argument("--slot", help="Isolate local build, lock and results under a named slot")
@@ -281,7 +377,11 @@ def main():
         if os.environ.get("CI") or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", args.slot):
             parser.error("Use a local alphanumeric slot name with optional - or _")
         OUT = OUT / "slots" / args.slot
-    if args.timeout < 1 or args.limit < 1 or (args.mode == "replay") != bool(args.report):
+    if args.publication and (os.getenv("VEDB_MUTATION_FILE") or os.getenv("VEDB_MUTATION_SHARD")):
+        parser.error("Unset VEDB_MUTATION_FILE and VEDB_MUTATION_SHARD for publication")
+    if args.publication and (args.mode != "quick" or args.limit is not None or args.group or args.all):
+        parser.error("--publication requires quick mode without --limit, --group or --all")
+    if args.memory_mib < 1 or args.timeout < 1 or (args.limit is not None and args.limit < 1) or (args.mode == "replay") != bool(args.report):
         parser.error("Use positive limits and supply --report only for replay")
     if not shutil.which("cargo-mutants"):
         sys.exit("Install cargo-mutants via ./scripts/doctor --bootstrap --check mutations")
@@ -300,5 +400,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, bounded.MemoryLimitExceeded, subprocess.SubprocessError) as error:
         sys.exit(str(error))

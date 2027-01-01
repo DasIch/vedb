@@ -21,11 +21,37 @@ workflow use one `--require NAME` per expected job to replace the current list.
 | 2 | Lookup, file or usage error |
 | 8 | Pending or missing checks |
 
-Watch mode polls every 30 seconds for up to two hours. Override with
-`--timeout SECONDS`. The deadline covers all PRs, log lookups and retries.
-It keeps reporting completed shards after a failure.
-A `log_error` means GitHub could not supply diagnostics. Check the linked job
-or repeat the command once logs are available.
+Watch mode listens for GitHub check suite, PR state and head changes via
+`gh event listen`. It refreshes individual shards every 30 seconds, including
+when events are unavailable. The default deadline is two hours. Override
+with `--timeout SECONDS`. The deadline covers all PRs, log lookups and retries.
+The watcher reports completed failures while sibling jobs continue.
+
+Inspect `infrastructure` for runner shutdowns and lost communication,
+`limit` for local resource failures, and `groups` for surviving or timed out
+mutations. GitHub may expose only check annotations after a lost runner.
+`last_mutation` identifies the last observed trial, which may have finished
+before the interruption. `prior_jobs_by_location` counts earlier jobs on the
+same PR with the same file and line. Check the actual diff before assuming
+a repeated cause. A `log_error` means GitHub could not supply diagnostics.
+
+## Merge a reviewed head
+
+Ordinary watches are read-only. When explicitly authorized to squash merge
+one reviewed PR after all checks pass, supply both full commit IDs. Use
+the reviewed tip of main for `TARGET_SHA`, even when the merge base differs.
+
+```sh
+./scripts/pr-checks "$PR" --watch --merge-head "$HEAD_SHA" --target-sha "$TARGET_SHA"
+```
+
+This mode requires the full default matrix and successful checks. It
+rejects changed revisions, drafts, conflicts, skipped checks and incomplete
+results. It refreshes the PR and main immediately before requesting a
+squash merge and verifies the returned commit. GitHub enforces the head
+SHA atomically. The target check is a separate read, so use branch
+protection to require an up-to-date branch when main can advance during
+the merge request. On an uncertain result inspect GitHub before retrying.
 
 ## Replay a failure
 
