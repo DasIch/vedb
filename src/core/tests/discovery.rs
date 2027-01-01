@@ -2152,3 +2152,25 @@ fn discovery_text_payloads_fill_the_catalog_snapshot_budget_exactly() {
     assert_eq!(err.code, "54000");
     assert_eq!(err.message, "catalog result exceeds snapshot budget");
 }
+
+#[test]
+fn discovery_oid_alias_casts_preserve_high_bits_except_in_signed_int4() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for alias in ["regtype", "regproc"] {
+        for (oid, signed) in [
+            ("2147483647", "2147483647"),
+            ("2147483648", "-2147483648"),
+            ("4294967295", "-1"),
+        ] {
+            let sql = format!(
+                "select '{oid}'::{alias}::int4, '{oid}'::{alias}::int8, '{oid}'::{alias}::oid"
+            );
+            assert_eq!(
+                one(step(&mut core, &mut user, &sql).unwrap()),
+                [signed, oid, oid],
+                "{sql}"
+            );
+        }
+    }
+}
