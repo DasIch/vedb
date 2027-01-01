@@ -233,7 +233,18 @@ def test_matrix_evidence():
     with pytest.raises(ValueError, match="duplicate"):
         validate_matrix(sources(), matrix + matrix[:1])
 
-    for section, key, value in [("predicate", "wakeup", False),
+    for i in (4, 25, 30):
+        bad = deepcopy(matrix)
+        events = bad[0]["events"]
+        for event in events:
+            event["invoke"] *= 2
+            event["complete"] *= 2
+        events[i]["complete"] = events[i+1]["complete"] + 1
+        with pytest.raises(ValueError, match="unexpected statement overlap"):
+            validate_matrix(sources(), bad)
+
+    for section, key, value in [("predicate", "3:vedb:k=9", []),
+                                ("predicate", "wakeup", False),
                                 ("predicate", "after", [92, 93, 94, 95]),
                                 ("events", 13, {"ambiguous": False}),
                                 ("events", 21, {"service": "vedb"})]:

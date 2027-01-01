@@ -205,17 +205,23 @@ def validate_matrix(sources, observations):
         for i, event in enumerate(events):
             require(event["service"], "vedb-repl" if i % 26 >= 20 else "vedb")
             require(event["ambiguous"], i == 13)
-            if i % 26 == 10 and event["complete"] <= events[i+1]["complete"]:
-                raise ValueError("expected held COMMIT")
+            if i % 26 == 10:
+                if event["complete"] <= events[i+1]["complete"]:
+                    raise ValueError("expected held COMMIT")
+            elif i + 1 < len(events) and event["complete"] >= events[i+1]["invoke"]:
+                raise ValueError("unexpected statement overlap")
         report = result["predicate"]
         require(report["isolation"], level)
         require(report["wakeup"], True)
         check_rows(report, "before")
         check_rows(report, "after")
+        labels = {"isolation", "wakeup", "before", "after"}
         for number in range(1, len(events) // 26 + 1):
             for service_name in ("vedb", "vedb-repl"):
                 for label, _ in probes(service_name, number):
+                    labels.add(label)
                     check_rows(report, label)
+        require(set(report), labels)
     if remaining:
         raise ValueError(f"missing cells {sorted(remaining)}")
 
