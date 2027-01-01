@@ -2121,3 +2121,34 @@ fn discovery_remainder_and_sequence_signatures_preserve_type_links() {
         ["integer[]", "integer[]", "sample[]", "sample[]"]
     );
 }
+
+#[test]
+fn discovery_text_payloads_fill_the_catalog_snapshot_budget_exactly() {
+    // Each of 48 rows owns 128 bytes plus 32 copies of its relation
+    // name. Choose the name length so each projected row costs 2048 bytes.
+    let width = (2048 - 128) / 32 - std::mem::size_of::<sql::Scalar>();
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for i in 0..48 {
+        let name = format!("t{i:0digits$}", digits = width - 1);
+        step(&mut core, &mut user, &format!("create table {name}(v int)")).unwrap();
+    }
+    let sql = format!("select {} from pg_class", ["relname"; 32].join(","));
+    let rows = grouped(step(&mut core, &mut user, &sql).unwrap()).unwrap();
+    assert_eq!(rows.len(), 48);
+    assert!(
+        rows.iter()
+            .all(|row| row.len() == 32 && row[0].text().len() == width)
+    );
+    // Keep the row count and scalar widths unchanged. Only the text grows.
+    let name = rows[0][0].text();
+    step(
+        &mut core,
+        &mut user,
+        &format!("alter table {name} rename to {name}x"),
+    )
+    .unwrap();
+    let err = step(&mut core, &mut user, &sql).err().unwrap();
+    assert_eq!(err.code, "54000");
+    assert_eq!(err.message, "catalog result exceeds snapshot budget");
+}
