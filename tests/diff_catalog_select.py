@@ -142,3 +142,68 @@ def test_jdbc_type_predicate(targets, extended):
             assert result.status == pq.ExecStatus.TUPLES_OK
             assert result.ntuples == 0
             assert [result.ftype(i) for i in range(result.nfields)] == [19,26]
+
+
+def test_generated_binding(targets, extended):
+    with session(targets[0]) as pg, session(targets[1]) as db:
+        queries = [
+            "select bool_and(true) is null",
+            "select 'int4'::pg_catalog.regtype",
+            "select json_build_object('a',array[1,2])",
+            "select array[1,'x']",
+            "select (select a.relname from pg_namespace a where a.nspname='public') "
+            "from pg_class a where a.relname='absent'",
+            "select 'int4'::pg_catalog.regtype from pg_class a join pg_namespace n "
+            "on a.relnamespace=n.oid where a.relname='missing'",
+        ]
+        for vector, typ in [("int2vector", "smallint"), ("oidvector", "oid")]:
+            for n in (1, 2, 3):
+                queries.append(f"select array_position('2 1'::{vector},{n}::{typ})")
+        for alias in ("v", "s1", "tab"):
+            for n in (1, 42):
+                source = f" from (select {n} as x) {alias}"
+                for condition in ("true", "false"):
+                    queries.append(f"select {alias}.x,min({alias}.x){source} where {condition}")
+                queries.extend([
+                    f"select {alias}.x{source} where {alias}.x='{n}'",
+                    f"select {alias}.x{source} where {alias}.x",
+                    f"select {alias}.missing{source}",
+                    f"select {alias}.x{source} where {alias}.x=",
+                ])
+        for sql in queries:
+            def outcome(conn):
+                result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
+                return observe(result), result.error_field(pq.DiagnosticField.STATEMENT_POSITION)
+            assert outcome(pg) == outcome(db), sql
+
+
+def test_parse_types(targets):
+    for target in targets:
+        with session(target) as conn:
+            for sql, types, expected, arg in [
+                (b"select $1 from (select 1 as x) t", [23], 23, b"42"),
+                (b"select v.indrelid from (select 16384::oid as indrelid) v "
+                 b"where v.indrelid in ($1)", [21], 21, b"16384"),
+                (b"select v.indrelid from (select 16384::oid as indrelid) v "
+                 b"where v.indrelid in ($1)", [], 26, b"16384"),
+            ]:
+                assert conn.prepare(b"", sql, types).status == pq.ExecStatus.COMMAND_OK
+                desc = conn.describe_prepared(b"")
+                assert desc.param_type(0) == expected
+                assert desc.ftype(0) == (23 if expected == 23 else 26)
+                assert conn.exec_prepared(b"", [arg]).get_value(0, 0) == arg
+
+
+def test_joined_session_functions(targets, extended):
+    for target in targets:
+        with session(target) as conn:
+            assert run(conn, "create table sample(a integer)") == b"CREATE TABLE"
+            sql = (b"select pg_catalog.version(), current_database(), 'int4'::pg_catalog.regtype "
+                   b"from pg_class c join pg_namespace n on c.relnamespace=n.oid "
+                   b"where c.relname='sample'")
+            result = conn.exec_params(sql, []) if extended else conn.exec_(sql)
+            assert result.status == pq.ExecStatus.TUPLES_OK
+            assert [result.ftype(i) for i in range(3)] == [25, 19, 2206]
+            assert result.get_value(0, 0).startswith(b"PostgreSQL 18.")
+            assert result.get_value(0, 1) == b"postgres"
+            assert result.get_value(0, 2) == b"integer"

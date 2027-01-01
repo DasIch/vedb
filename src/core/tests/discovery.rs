@@ -811,3 +811,38 @@ fn catalog_parameters_follow_explicit_casts_and_keep_nulls() {
         ["2", "{\"a\" : 1}"]
     );
 }
+
+#[test]
+fn catalog_expression_binding_and_grouping() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql);
+    for (sql, expected) in [
+        ("select bool_and(true) is null", "f"),
+        (
+            "select json_build_object('a',array[1,2])",
+            "{\"a\" : [1,2]}",
+        ),
+        ("select array_position('2 1'::int2vector,2::smallint)", "0"),
+        ("select array_position('2 1'::oidvector,1::oid)", "1"),
+        ("select 'int4'::pg_catalog.regtype", "integer"),
+        ("select t.x from (select 1 as x) t where t.x='1'", "1"),
+    ] {
+        assert_eq!(one(run(sql).unwrap()), [expected], "{sql}");
+    }
+    for (sql, code) in [
+        (
+            "select v.x,min(v.x) from (select 1 as x) v where false",
+            "42803",
+        ),
+        ("select v.x,min(v.x) from (select 1 as x) v", "42803"),
+        ("select array[1,'x']", "22P02"),
+        ("select v.x from (select 1 as x) v where v.x", "42804"),
+        (
+            "select (select a.relname from pg_namespace a where a.nspname='public') from pg_class a where a.relname='absent'",
+            "42703",
+        ),
+    ] {
+        assert_eq!(run(sql).err().unwrap().code, code, "{sql}");
+    }
+}

@@ -32,6 +32,18 @@ pub(super) fn cast(v: Scalar, ty: Type) -> ResultOf<Scalar> {
         return Ok(Null);
     }
     match ty {
+        Type::Regtype => Ok(Text(
+            match v.text().as_str() {
+                "int4" | "integer" | "pg_catalog.int4" => "integer",
+                "int2" | "smallint" => "smallint",
+                "int8" | "bigint" => "bigint",
+                "text" => "text",
+                "oid" => "oid",
+                "boolean" | "bool" => "boolean",
+                _ => return Err(error("42704", "unknown type")),
+            }
+            .into(),
+        )),
         Type::Oid => oid_literal(&v.text()),
         Type::Name | Type::Varchar | Type::Char => literal(ty, v.text()),
         _ if expression::element(ty).is_ok() => {
@@ -215,10 +227,7 @@ impl Select {
             rows = next;
         }
         let mut groups = BTreeMap::<Row, Vec<Row>>::new();
-        let aggregate = self
-            .projection
-            .iter()
-            .any(|v| matches!(v.kind, Node::Aggregate(..)));
+        let aggregate = self.projection.iter().any(Value::aggregate);
         if aggregate && self.group.is_empty() {
             groups.insert(vec![], vec![]);
         }
@@ -316,6 +325,11 @@ impl Value {
         ctx.charge(1)?;
         match &self.kind {
             Node::Literal(v) => Ok(v.clone()),
+            Node::Session(i) => (ctx.scan)(Source::Session)?
+                .into_iter()
+                .next()
+                .and_then(|r| r.get(*i).cloned())
+                .ok_or_else(exhausted),
             Node::Column(i) => row
                 .get(*i)
                 .cloned()
@@ -386,11 +400,24 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
                 return Err(error("22023", "expected key/value pairs"));
             }
             let mut pairs = vec![];
-            for pair in v.as_chunks::<2>().0 {
+            for (i, pair) in v.as_chunks::<2>().0.iter().enumerate() {
                 if pair[0] == Null {
                     return Err(error("22004", "null JSON key"));
                 }
+                let ty = args[2 * i + 1].field.ty;
                 let item = match &pair[1] {
+                    s if s != &Null && expression::element(ty).is_ok() => {
+                        let values = elements(s, ty)?
+                            .into_iter()
+                            .map(|x| match x {
+                                Null => serde_json::Value::Null,
+                                Integer(n) => n.into(),
+                                Bool(b) => b.into(),
+                                s => s.text().into(),
+                            })
+                            .collect();
+                        serde_json::Value::Array(values).to_string()
+                    }
                     Null => "null".into(),
                     Bool(b) => b.to_string(),
                     Integer(i) => i.to_string(),
@@ -411,7 +438,15 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         "array_position" if v[0] != Null => elements(&v[0], args[0].field.ty)?
             .iter()
             .position(|x| x == &v[1])
-            .map_or(Null, |i| Integer(i as i64 + 1)),
+            .map_or(Null, |i| {
+                Integer(
+                    i as i64
+                        + i64::from(!matches!(
+                            args[0].field.ty,
+                            Type::Int2Vector | Type::OidVector
+                        )),
+                )
+            }),
         _ if v.contains(&Null) => Null,
         "in" => Bool(false),
         "and" => Bool(true),

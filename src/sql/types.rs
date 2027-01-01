@@ -4,6 +4,7 @@ use super::{Diagnostic, numeric::Numeric};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Type {
+    Regtype = 2206,
     Json = 114,
     Int2Vector = 22,
     OidVector = 30,
@@ -33,6 +34,7 @@ impl Type {
     pub fn size(self) -> i16 {
         match self {
             Self::Bool | Self::Char => 1,
+            Self::Regtype => 4,
             Self::Name => 64,
             Self::Int2 => 2,
             Self::Int4 | Self::Oid => 4,
@@ -65,6 +67,7 @@ impl Type {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Regtype => "regtype",
             Self::Json => "json",
             Self::Int2Vector => "int2vector",
             Self::OidVector => "oidvector",
@@ -207,6 +210,16 @@ impl Scalar {
         }
         match self {
             Self::Bool(b) => vec![*b as u8],
+            Self::Text(name) if ty == Type::Regtype => match name.as_str() {
+                "integer" => 23u32,
+                "smallint" => 21,
+                "bigint" => 20,
+                "boolean" => 16,
+                "oid" => 26,
+                _ => 25,
+            }
+            .to_be_bytes()
+            .to_vec(),
             Self::Numeric(n) => n.binary(),
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Timestamp(t) => super::temporal::binary(*t),

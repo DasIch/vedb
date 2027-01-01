@@ -90,6 +90,33 @@ impl Parser<'_> {
                     args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
                 }
             }
+            if matches!(op, "=" | "!=" | "<" | ">" | "in" | "and" | "or") {
+                let ty = if matches!(op, "and" | "or") {
+                    Type::Bool
+                } else {
+                    args.iter()
+                        .find(|a| {
+                            !matches!(
+                                a.kind,
+                                Node::Parameter(_) | Node::Literal(Scalar::Text(_) | Scalar::Null)
+                            )
+                        })
+                        .map_or(Type::Text, |a| a.field.ty)
+                };
+                for arg in &mut args {
+                    if let Node::Parameter(i) = arg.kind {
+                        params[i] = ty;
+                        arg.field.ty = ty;
+                    }
+                    if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut arg.kind {
+                        *v = eval::cast(v.clone(), ty)?;
+                        arg.field.ty = ty;
+                    }
+                    if matches!(op, "and" | "or") && arg.field.ty != Type::Bool {
+                        return Err(error("42804", "expected boolean"));
+                    }
+                }
+            }
             left = call(
                 op,
                 match op {
@@ -111,6 +138,7 @@ impl Parser<'_> {
             "varchar" => Type::Varchar,
             "name" => Type::Name,
             "oid" => Type::Oid,
+            "regtype" => Type::Regtype,
             "int2vector" => Type::Int2Vector,
             "oidvector" => Type::OidVector,
             word => Type::parse(word)
@@ -206,7 +234,27 @@ impl Parser<'_> {
                     self.require("]")?;
                     a
                 };
-                let ty = array(args.first().map_or(Type::Text, |a| a.field.ty))?;
+                let mut args = args;
+                let elem = args
+                    .iter()
+                    .find(|a| !matches!(a.kind, Node::Literal(Scalar::Text(_) | Scalar::Null)))
+                    .map_or(Type::Text, |a| a.field.ty);
+                for a in &mut args {
+                    if let Node::Literal(v) = &mut a.kind {
+                        *v = eval::cast(v.clone(), elem).map_err(|e| {
+                            let pos = self.spans[..self.at]
+                                .iter()
+                                .rev()
+                                .find(|r| self.sql[(*r).clone()].starts_with('\''))
+                                .unwrap_or(&span);
+                            diagnostic(self.sql, pos, e.code, e.message)
+                        })?;
+                        a.field.ty = elem;
+                    } else if a.field.ty != elem {
+                        return Err(error("42804", "incompatible array elements"));
+                    }
+                }
+                let ty = array(elem)?;
                 return Ok(value("array", ty, Node::Call(op.into(), args)));
             }
             if op != "(" {
@@ -283,6 +331,18 @@ impl Parser<'_> {
                 order = self.catalog_by("order", slots, depth, params)?;
                 self.require(")")?;
             }
+            if args.is_empty()
+                && let Some((i, &(name, ty))) =
+                    Source::Session
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _))| {
+                            *n == first && !matches!(*n, "current_user" | "current_catalog")
+                        })
+            {
+                return Ok(value(name, ty, Node::Session(i)));
+            }
             let ty = match (first, args.as_slice()) {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
@@ -313,8 +373,13 @@ impl Parser<'_> {
         } else {
             (None, first)
         };
+        let nearest =
+            alias.and_then(|a| slots.iter().rev().find(|s| s.alias == a).map(|s| s.level));
         let mut found = None;
         for (i, s) in slots.iter().enumerate().rev() {
+            if nearest.is_some_and(|level| s.level < level) {
+                break;
+            }
             if alias.is_none_or(|a| s.alias == a) && s.field.name == name {
                 if let Some((_, level)) = found {
                     if level == s.level {

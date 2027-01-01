@@ -29,6 +29,7 @@ impl Query {
 pub struct Query {
     pub(crate) slot: Option<crate::SlotRequest>,
     pub(crate) context: ExecutionContext,
+    pub(crate) catalog_params: Arc<[Type]>,
     pub(crate) text_values: Arc<[Option<Arc<str>>]>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
@@ -44,6 +45,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             sql: sql.as_ref().into(),
             zone: Default::default(),
             context: Default::default(),
+            catalog_params: Default::default(),
             text_values: Default::default(),
             grantee: None,
             infer_insert: false,
@@ -145,6 +147,7 @@ impl Query {
                 slot: None,
                 context: Default::default(),
                 zone: Default::default(),
+                catalog_params: Default::default(),
                 text_values: Default::default(),
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
@@ -166,6 +169,37 @@ impl Query {
         }
     }
 
+    pub fn declare_catalog_types(&mut self, oids: &[u32]) -> Result<(), Diagnostic> {
+        use Type::*;
+        self.catalog_params = oids
+            .iter()
+            .map(|&oid| {
+                [
+                    Bool,
+                    Name,
+                    Int8,
+                    Int2,
+                    Int4,
+                    Text,
+                    Oid,
+                    Varchar,
+                    Int2Array,
+                    Int4Array,
+                    TextArray,
+                    VarcharArray,
+                    OidArray,
+                ]
+                .into_iter()
+                .find(|ty| *ty as u32 == oid)
+                .ok_or(Diagnostic {
+                    code: "0A000",
+                    message: "unsupported catalog parameter",
+                    position: 0,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
     pub fn catalog_types(&self) -> Option<Vec<u32>> {
         let Statement::Metadata(plan) = parse(&self.sql).ok()?.statement else {
             return None;
@@ -181,6 +215,7 @@ impl Query {
 
     pub fn bind_texts(&self, values: &[Option<&str>]) -> Self {
         Self {
+            catalog_params: self.catalog_params.clone(),
             text_values: values.iter().map(|v| v.map(Arc::from)).collect(),
             ..self.bind(None)
         }
@@ -296,6 +331,7 @@ impl Query {
             slot: None,
             context: Default::default(),
             zone: Default::default(),
+            catalog_params: Default::default(),
             text_values: Default::default(),
             grantee: None,
             infer_insert: self.infer_insert,

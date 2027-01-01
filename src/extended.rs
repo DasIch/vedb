@@ -386,7 +386,7 @@ impl Extended {
                     return Err(error("42P05", "duplicate prepared statement").into());
                 }
                 let credit = retain(pool, body.len(), false)?;
-                let (query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
+                let (mut query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
                 let count = query.text_count();
                 if count == 0 {
                     if declared > 1 {
@@ -420,6 +420,7 @@ impl Extended {
                             return Err(error("0A000", "unsupported catalog parameter type").into());
                         }
                     }
+                    query.declare_catalog_types(&types)?;
                 } else {
                     if types.len() > count || types.iter().any(|oid| !matches!(oid, 0 | 25 | 1043))
                     {

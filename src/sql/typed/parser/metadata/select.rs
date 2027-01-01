@@ -16,7 +16,8 @@ pub(super) fn applies(words: &[&str]) -> bool {
     let functions = words.iter().any(|w| {
         matches!(
             *w,
-            "json_build_object"
+            "array"
+                | "json_build_object"
                 | "bool_and"
                 | "array_agg"
                 | "unnest"
@@ -24,26 +25,27 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "generate_subscripts"
         )
     });
-    (catalog
-        && (nested
-            || (words.contains(&":") && !words.contains(&"regtype"))
-            || words.iter().any(|w| {
-                matches!(
-                    *w,
-                    "join"
-                        | "case"
-                        | "like"
-                        | "exists"
-                        | "pg_table_is_visible"
-                        | "cast"
-                        | "varchar"
-                        | "is"
-                        | "in"
-                )
-            })
-            || words
-                .iter()
-                .any(|w| w.starts_with('$') && !matches!(*w, "$1" | "$2" | "$3"))))
+    (!words.contains(&"from") && words.contains(&"regtype"))
+        || (catalog
+            && (nested
+                || (words.contains(&":") && !words.contains(&"regtype"))
+                || words.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "join"
+                            | "case"
+                            | "like"
+                            | "exists"
+                            | "pg_table_is_visible"
+                            | "cast"
+                            | "varchar"
+                            | "is"
+                            | "in"
+                    )
+                })
+                || words
+                    .iter()
+                    .any(|w| w.starts_with('$') && !matches!(*w, "$1" | "$2" | "$3"))))
         || (functions && (catalog || !words.contains(&"from") || nested))
         || words.windows(2).any(|p| p == ["from", "("])
 }
@@ -70,6 +72,7 @@ struct Value {
 }
 enum Node {
     Column(usize),
+    Session(usize),
     Literal(Scalar),
     Parameter(usize),
     Cast(Box<Value>),
@@ -87,7 +90,31 @@ pub(crate) struct Select {
     pub params: Vec<Type>,
 }
 
+impl Value {
+    fn aggregate(&self) -> bool {
+        match &self.kind {
+            Node::Aggregate(..) => true,
+            Node::Cast(a) => a.aggregate(),
+            Node::Call(_, args) => args.iter().any(Self::aggregate),
+            _ => false,
+        }
+    }
+}
 impl Select {
+    pub fn declare(&mut self, types: &[Type]) {
+        for (i, &ty) in types.iter().enumerate() {
+            if i >= self.params.len() {
+                break;
+            }
+            self.params[i] = ty;
+            for v in &mut self.projection {
+                if matches!(v.kind,Node::Parameter(j) if i==j) {
+                    v.field.ty = ty;
+                }
+            }
+        }
+    }
+
     pub fn fields(&self) -> Vec<Field> {
         self.projection.iter().map(|v| v.field.clone()).collect()
     }
@@ -227,6 +254,33 @@ impl Parser<'_> {
         };
         let group = self.catalog_by("group", &slots, depth, params)?;
         let order = self.catalog_by("order", &slots, depth, params)?;
+        if let Some(predicate) = &filter
+            && predicate.field.ty != Type::Bool
+            && !matches!(predicate.kind, Node::Literal(Scalar::Null))
+        {
+            return Err(diagnostic(
+                self.sql,
+                &self.spans[after + 1],
+                "42804",
+                "WHERE must be boolean",
+            ));
+        }
+        if projection.iter().any(Value::aggregate) || !group.is_empty() {
+            for v in &projection {
+                if let Node::Column(i) = v.kind
+                    && !group
+                        .iter()
+                        .any(|key| matches!(key.kind,Node::Column(j) if i==j))
+                {
+                    return Err(diagnostic(
+                        self.sql,
+                        &self.spans[start],
+                        "42803",
+                        "ungrouped column",
+                    ));
+                }
+            }
+        }
         Ok(Select {
             joins,
             filter,
