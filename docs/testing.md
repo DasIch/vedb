@@ -28,6 +28,9 @@ check, run `cargo build --locked && bash tests/psql.sh`. The script
 deliberately sends an unsupported query and kills its temporary server
 to check error recovery and persistence.
 
+See the [PostgreSQL 18 catalog matrix](../tests/catalog/README.md) for the
+checked catalog inventory and upstream regression cases.
+
 ## Resource pressure
 
 Run `cargo test --locked pressure` for the portable tests. They also run in
