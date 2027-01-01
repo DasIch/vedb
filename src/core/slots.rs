@@ -9,9 +9,13 @@ const EXPIRED: &str = "logical slot expired, take a new snapshot";
 const HEADER: usize = 8 * 3 + 2;
 pub(super) const GROWTH: u64 = (HEADER + logical::LIMIT) as u64;
 
-/// Trusted embedded operations. These are never constructed by the SQL parser.
-#[derive(Clone, Copy, Debug)]
+/// Typed control requests. Wire clients may stream only their configured
+/// publication. Unfiltered Poll remains exclusive to the embedded API.
+#[derive(Clone, Debug)]
 pub enum SlotRequest {
+    Inspect(Arc<Publication>),
+    Stream(Arc<Publication>, u64),
+    Feedback(Arc<Publication>, u64),
     Create,
     Snapshot(u64),
     Poll(u64),
@@ -63,7 +67,27 @@ impl Input {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SlotInfo {
+    Available { ack: u64, restart: u64 },
+    Expired,
+}
+
 impl Slots {
+    pub(super) fn discovery(&self, id: u64, applied: u64) -> Option<SlotInfo> {
+        Some(match *self.consumers.get(&id)? {
+            Some(ack) => SlotInfo::Available {
+                ack,
+                restart: self
+                    .inputs
+                    .iter()
+                    .find(|i| i.needed(ack))
+                    .map_or(applied + 1, |i| i.index),
+            },
+            None => SlotInfo::Expired,
+        })
+    }
+
     fn frontier(&self) -> Option<u64> {
         self.consumers.values().flatten().copied().min()
     }
@@ -185,6 +209,11 @@ impl Slots {
 }
 
 impl Core {
+    pub(crate) fn slot_info(&self, id: u64) -> Result<SlotReply, InvalidRedo> {
+        let ack = self.slots.ack(id)?;
+        Ok(self.slots.reply(id, ack, self.applied, false))
+    }
+
     pub(super) fn slot_decision(
         &self,
         current: &Session,
@@ -193,18 +222,57 @@ impl Core {
     ) -> Decision {
         let mut session = current.with_transaction(current.transaction.clone());
         let mut proposal = None;
-        let mut execute = || -> Result<Output, InvalidRedo> {
-            if !self.logical_active || current.replica || current.role.is_some() && !current.admin {
+        let execute = || -> Result<Output, InvalidRedo> {
+            use SlotRequest::*;
+            let publisher = match &request {
+                Snapshot(id) => current.publication.as_ref().is_some_and(|p| p.slot == *id),
+                Inspect(_) | Stream(..) | Feedback(..) => true,
+                _ => false,
+            };
+            if !self.logical_active
+                || current.replica
+                || current.role.is_some() && !current.admin && !publisher
+            {
                 return Err("logical slots require a capture-enabled primary and administrator");
             }
             if current.status() != b'I' {
                 return Err("logical slots require an idle session");
             }
-            use SlotRequest::*;
             let reply = match request {
+                Inspect(publication) => {
+                    publication.check(&self.heap.lock().unwrap(), current)?;
+                    Some(self.slot_info(publication.slot)?)
+                }
+                Stream(publication, after) => {
+                    publication.check(&self.heap.lock().unwrap(), current)?;
+                    let id = publication.slot;
+                    let acknowledged = self.slots.ack(id)?;
+                    if after > self.applied {
+                        return Err("logical start position ahead of primary");
+                    }
+                    let mut reply =
+                        self.slots
+                            .reply(id, after.max(acknowledged), self.applied, true);
+                    reply.acknowledged = acknowledged;
+                    reply.batches.retain(|b| publication.includes(b).is_some());
+                    Some(reply)
+                }
+                Feedback(publication, ack) => {
+                    publication.check(&self.heap.lock().unwrap(), current)?;
+                    let id = publication.slot;
+                    if id == 0 || ack == 0 {
+                        return Err("invalid logical feedback position");
+                    }
+                    self.slots.check(id, ack, index, false)?;
+                    proposal = Some(Command::Slot(id, ack).encode());
+                    None
+                }
                 Snapshot(id) | Poll(id) => {
                     let ack = self.slots.ack(id)?;
                     if matches!(request, Snapshot(_)) {
+                        if let Some(p) = &current.publication {
+                            p.check(&self.heap.lock().unwrap(), current)?;
+                        }
                         let pin = self
                             .heap
                             .lock()

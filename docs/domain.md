@@ -82,6 +82,9 @@ classDiagram
     CaptureBarrier --> LogicalInput : enables
     RedoCommand --> "0..1" LogicalInput : carries
     LogicalInput --> Relation : identifies
+    Publication --> "1..*" Relation : selects by identity
+    ReplicationLogin --> "1" Publication : may stream
+    ReplicationLogin --> "1" LogicalSlot : may acknowledge
     LogicalSlot --> LogicalInput : retains for replay
     LogicalSlot --> LogicalLSN : acknowledges and restarts at
     LogicalLSN --> LogEntry : identifies
@@ -166,6 +169,8 @@ See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/
 | Capture barrier | A committed redo command that enables logical capture with no open writers. Decoding can begin at this position. |
 | Logical input | The versioned relation, schema and row data in a captured mutation. It preserves old and new values after heap and overflow reclamation. The writer outcome and savepoint history determine which changes survive. |
 | Logical LSN | A Raft log index within one history. A transaction streams at the index of its committed outcome. A snapshot includes committed effects through its applied index. |
+| Publication | A named set of permanent public tables in postgres, identified by table name and catalog OID. Its pgoutput stream includes the complete old row for each update or delete. |
+| Replication login | A TLS and SCRAM login bound to one publication and one logical slot. The login must also hold SELECT on every published table. |
 | Logical slot | Replicated consumer state with an inclusive acknowledged LSN and the earliest input needed for replay. A slot retains older open writer inputs until resolution or explicit invalidation. |
 | Provisional change | Redo associated with a writer. Other transactions cannot see the change while the writer is open. |
 | Outcome | Redo that commits or aborts a writer's provisional changes together. |

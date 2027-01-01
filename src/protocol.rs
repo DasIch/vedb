@@ -19,7 +19,7 @@ pub fn description(fields: &[Field], formats: &[bool]) -> Message {
     (b'T', body)
 }
 
-fn data_row(fields: &[Field], row: &[Scalar], formats: &[bool]) -> Message {
+pub(crate) fn data_row(fields: &[Field], row: &[Scalar], formats: &[bool]) -> Message {
     let mut body = Vec::new();
     body.extend((fields.len() as u16).to_be_bytes());
     for (i, (field, v)) in fields.iter().zip(row).enumerate() {

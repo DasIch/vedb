@@ -9,7 +9,7 @@ mod journal;
 pub mod sql;
 mod telemetry;
 pub mod voter;
-pub use core::{DatabaseId, RoleId, Session, SlotReply, SlotRequest};
+pub use core::{DatabaseId, Publication, RoleId, Session, SlotReply, SlotRequest};
 pub use database::Database;
 pub use database::{Cluster, Peers};
 pub use journal::upgrade;

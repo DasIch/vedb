@@ -86,7 +86,7 @@ fn driver_lookup_freezes_the_composite_name_at_bind() {
         "0A000"
     );
     let (prepared, _, parameter) = sql::Query::prepare(driver, None).unwrap();
-    assert!(parameter && prepared.expects_text() && prepared.retains_snapshot());
+    assert!(parameter && prepared.text_count() == 1 && prepared.retains_snapshot());
     let description = core
         .decide(&user, prepared.clone(), core.applied + 1)
         .reply
@@ -107,7 +107,7 @@ fn driver_lookup_freezes_the_composite_name_at_bind() {
         ]
     );
     let fetch = |core: &Core, user: &Session, name: Option<&str>| {
-        core.decide(user, prepared.bind_text(name), core.applied + 1)
+        core.decide(user, prepared.bind_texts(&[name]), core.applied + 1)
             .reply
             .unwrap()
     };
@@ -346,4 +346,207 @@ fn qualified_rename_overrides_search_path_and_keeps_the_source_schema() {
     }
     assert_eq!(run("select v from t").collect_rows(), [2]);
     assert_eq!(run("select v from east.renamed").collect_rows(), [1]);
+}
+
+#[test]
+fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
+    let mut owner = actor(1);
+    step(&mut core, &mut owner, "create table cdc_a(id int)").unwrap();
+    let oid = one(step(&mut core, &mut owner, "select oid from pg_class").unwrap())[0]
+        .parse()
+        .unwrap();
+    let next = core.applied + 1;
+    let create = core.decide(&Session::default(), SlotRequest::Create, next);
+    core.apply_committed(next, &create.proposal.unwrap())
+        .unwrap();
+    let id = create.reply.unwrap().slot.as_ref().unwrap().id;
+    let mut reader = actor(2);
+    reader.set_login(
+        "cdc",
+        "db",
+        Some(Arc::new(Publication {
+            slot: id,
+            name: "vedb_pub".into(),
+            tables: [(oid, "cdc_a".into())].into(),
+        })),
+    );
+    let startup = one(step(
+        &mut core,
+        &mut reader,
+        "SELECT version(), current_user, current_database()",
+    )
+    .unwrap());
+    assert!(startup[0].contains("VEDB"));
+    assert_eq!(
+        one(step(&mut core, &mut reader, "SELECT version()").unwrap()),
+        startup[..1]
+    );
+    assert_eq!(&startup[1..], ["cdc", "db"]);
+    let roles = "SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication FROM pg_roles WHERE pg_has_role('cdc', oid, 'member')";
+    assert_eq!(
+        one(step(&mut core, &mut reader, roles).unwrap()),
+        ["2", "cdc", "f", "t", "f", "f", "t", "t"]
+    );
+    let publication = "SELECT puballtables FROM pg_publication WHERE pubname = 'vedb_pub'";
+    assert_eq!(
+        one(step(&mut core, &mut reader, publication).unwrap()),
+        ["f"]
+    );
+    let empty = |mut set: Output| assert_eq!(set.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    empty(step(&mut core, &mut owner, publication).unwrap());
+    let identity = "SELECT relreplident FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname=$1 and c.relname=$2";
+    let query = sql::Query::prepare(identity, Some(1043)).unwrap().0;
+    let names = [Some("public"), Some("cdc_a")];
+    let fetch = |core: &Core, user: &Session, request: sql::Query| {
+        core.decide(user, request, core.applied + 1).reply.unwrap()
+    };
+    empty(fetch(&core, &reader, query.bind_texts(&names)));
+    access_step(&mut core, &mut owner, "grant select on cdc_a to reader", 2);
+    assert_eq!(one(fetch(&core, &reader, query.bind_texts(&names))), ["f"]);
+    assert_eq!(one(fetch(&core, &owner, query.bind_texts(&names))), ["d"]);
+    empty(fetch(
+        &core,
+        &reader,
+        query.bind_texts(&[None, Some("cdc_a")]),
+    ));
+    let slots =
+        "select * from pg_replication_slots where slot_name = $1 and database = $2 and plugin = $3";
+    let query = sql::Query::prepare(slots, None).unwrap().0;
+    assert_eq!(query.text_count(), 3);
+    let name = format!("vedb_{id}");
+    let values = [Some(name.as_str()), Some("db"), Some("pgoutput")];
+    let row = one(fetch(&core, &reader, query.bind_texts(&values)));
+    assert_eq!(row[0], name);
+    assert_eq!(row[1], "pgoutput");
+    assert_eq!(row[5], "f");
+    assert_eq!(row[7], format!("0/{:X}", core.applied + 1));
+    assert_eq!(row[8], format!("0/{id:X}"));
+    reader.slot_active = true;
+    assert_eq!(
+        one(fetch(&core, &reader, query.bind_texts(&values)))[5],
+        "t"
+    );
+    assert!(
+        sql::Query::prepare(
+            "select slot_name from pg_replication_slots where database=$2",
+            None
+        )
+        .is_err()
+    );
+    for i in 0..3 {
+        let mut wrong = values;
+        wrong[i] = Some("wrong");
+        empty(fetch(&core, &reader, query.bind_texts(&wrong)));
+    }
+    empty(fetch(&core, &owner, query.bind_texts(&values)));
+    let next = core.applied + 1;
+    core.slots.invalidate();
+    let expired = one(fetch(&core, &reader, query.bind_texts(&values)));
+    assert_eq!(&expired[7..], ["NULL", "NULL", "lost", "f", "wal_removed"]);
+    let drop = core.decide(&Session::default(), SlotRequest::Drop(id), next);
+    core.apply_committed(next, &drop.proposal.unwrap()).unwrap();
+    empty(fetch(&core, &reader, query.bind_texts(&values)));
+}
+
+#[test]
+fn discovery_checks_role_scope_and_projection_limits() {
+    let mut core = Core::default();
+    let mut reader = actor(2);
+    reader.set_login("cdc", "postgres", None);
+    let roles =
+        "select rolname from pg_roles where pg_has_role('cdc',oid,'member') and rolname='cdc'";
+    assert_eq!(one(step(&mut core, &mut reader, roles).unwrap()), ["cdc"]);
+    for sql in [
+        roles.replace("'member'", "'usage'"),
+        "select version(), unknown".into(),
+    ] {
+        assert!(sql::Query::prepare(&sql, None).is_err());
+    }
+    let columns = vec!["version()"; 32].join(",");
+    assert!(sql::Query::prepare(&format!("select {columns}"), None).is_ok());
+    assert_eq!(
+        sql::Query::prepare(&format!("select {columns},current_catalog"), None)
+            .err()
+            .unwrap()
+            .code,
+        "54000"
+    );
+    let mut big = actor(u64::MAX);
+    big.set_login("cdc", "postgres", None);
+    assert_eq!(
+        step(&mut core, &mut big, roles).err().unwrap().code,
+        "54000"
+    );
+    let mut anonymous = Session::default();
+    assert_eq!(
+        step(&mut core, &mut anonymous, roles)
+            .unwrap()
+            .pull_rows(&mut [vec![]])
+            .unwrap(),
+        Some(0)
+    );
+    let mut wrong = step(
+        &mut core,
+        &mut reader,
+        &roles.replace("'cdc',oid", "'other',oid"),
+    )
+    .unwrap();
+    assert_eq!(wrong.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select current_catalog,pg_is_in_recovery()"
+        )
+        .unwrap()),
+        ["postgres", "f"]
+    );
+}
+
+#[test]
+fn discovery_rejects_cross_schema_parameter_and_non_equality_join() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create schema east").unwrap();
+    step(&mut core, &mut user, "create table east.t(v int)").unwrap();
+    let lookup = sql::Query::prepare("select typname from pg_type where oid=to_regtype($1)", None)
+        .unwrap()
+        .0;
+    let fetch = |name| {
+        core.decide(&user, lookup.bind_texts(&[Some(name)]), core.applied + 1)
+            .reply
+            .unwrap()
+    };
+    assert_eq!(one(fetch("east.t")), ["t"]);
+    assert_eq!(
+        fetch("public.east.t").pull_rows(&mut [vec![]]).unwrap(),
+        Some(0)
+    );
+    for query in [
+        "select c.oid from pg_class c join pg_namespace n on c.relnamespace ~ n.oid",
+        "select relname from pg_class where oid=$1",
+        "select oid from pg_type where oid=to_regtype($1) and typname=$3",
+    ] {
+        assert!(sql::Query::prepare(query, None).is_err());
+    }
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select relname from pg_class where relkind='r'"
+        )
+        .unwrap()),
+        ["t"]
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select table_name from information_schema.tables where table_type='BASE TABLE'"
+        )
+        .unwrap()),
+        ["t"]
+    );
 }

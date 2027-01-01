@@ -532,24 +532,19 @@ fn discovery_text_parameter_validates_frame_and_encoding() {
     for format in [0, 1] {
         let bytes = [0, 1, 0, format, 0, 1, 0, 0, 0, 3, b'a', b'b', b'c'];
         for end in 0..bytes.len() {
-            assert!(Frame(&bytes[..end]).text_parameter().is_err());
+            assert!(Frame(&bytes[..end]).texts(1).is_err());
         }
-        assert_eq!(Frame(&bytes).text_parameter().unwrap(), Some("abc"));
+        assert_eq!(Frame(&bytes).texts(1).unwrap(), [Some("abc")]);
     }
     assert_eq!(
-        Frame(&[0, 0, 0, 1, 255, 255, 255, 255])
-            .text_parameter()
-            .unwrap(),
-        None
+        Frame(&[0, 0, 0, 1, 255, 255, 255, 255]).texts(1).unwrap(),
+        [None]
     );
-    assert_eq!(
-        Frame(&[0, 0, 0, 0]).text_parameter().unwrap_err().code,
-        "08P01"
-    );
+    assert_eq!(Frame(&[0, 0, 0, 0]).texts(1).unwrap_err().code, "08P01");
     for byte in [0, 255] {
         assert_eq!(
             Frame(&[0, 0, 0, 1, 0, 0, 0, 1, byte])
-                .text_parameter()
+                .texts(1)
                 .unwrap_err()
                 .code,
             "22021"
@@ -594,4 +589,79 @@ async fn savepoint_rollback_closes_only_child_portals() {
         session_exit(task).await.unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn discovery_binds_mixed_text_formats_in_position_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        vedb::Database::open(dir.path()).unwrap(),
+    ))));
+    let (mut c, task) = connect(db, Arc::new(Semaphore::new(1 << 20))).await;
+    write(&mut c,&[
+        (b'Q',b"CREATE TABLE t(v int)\0"),
+        (b'P',b"q\0select relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.relname=$2 and n.nspname=$1\0\0\x02\0\0\x04\x13\0\0\0\0"),
+        (b'D',b"Sq\0"),
+        (b'B',b"\0q\0\0\x02\0\0\0\x01\0\x02\0\0\0\x06public\0\0\0\x01t\0\0"),
+        (b'E',b"\0\0\0\0\0"),
+        (b'S',b""),
+    ]).await;
+    assert_eq!(read(&mut c, b"CZ1t").await, b"\0\x02\0\0\x04\x13\0\0\0\x19");
+    assert_eq!(read(&mut c, b"T2D").await, b"\0\x01\0\0\0\x01t");
+    assert_eq!(read(&mut c, b"CZ").await, b"I");
+    write(&mut c, &[(b'X', b"")]).await;
+    session_exit(task).await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_rejects_bad_signatures_and_format_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        vedb::Database::open(dir.path()).unwrap(),
+    ))));
+    let (mut c, task) = connect(db, Arc::new(Semaphore::new(1 << 20))).await;
+    let single = "select relname from pg_class where relname=$1";
+    let pair = "select slot_name from pg_replication_slots where database=$1 and plugin=$2";
+    let triple = "select slot_name from pg_replication_slots where database=$1 and plugin=$2 and slot_name=$3";
+    for (sql, oids, ok) in [
+        ("select 1", vec![23, 23], false),
+        (single, vec![25, 25], false),
+        (pair, vec![25, 23], false),
+        (pair, vec![25, 1043], true),
+        (triple, vec![25, 25, 25], true),
+        (triple, vec![25, 25, 25, 25], false),
+    ] {
+        let mut frame = format!("\0{sql}\0").into_bytes();
+        frame.extend((oids.len() as u16).to_be_bytes());
+        for oid in oids {
+            frame.extend(u32::to_be_bytes(oid));
+        }
+        write(&mut c, &[(b'P', &frame), (b'S', b"")]).await;
+        if ok {
+            read(&mut c, b"1Z").await;
+        } else {
+            let error = read(&mut c, b"E").await;
+            assert!(error.windows(6).any(|s| s == b"C0A000"));
+            read(&mut c, b"Z").await;
+        }
+    }
+    write(&mut c, &[(b'X', b"")]).await;
+    session_exit(task).await.unwrap();
+    assert_eq!(
+        Frame(&[0, 1, 0, 2, 0, 1]).texts(1).unwrap_err().code,
+        "22023"
+    );
+    assert_eq!(
+        Frame(&[0, 2, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255])
+            .texts(1)
+            .unwrap_err()
+            .code,
+        "08P01"
+    );
+    assert_eq!(
+        Frame(&[0, 1, 0, 1, 0, 2, 255, 255, 255, 255, 255, 255, 255, 255])
+            .texts(2)
+            .unwrap(),
+        [None, None]
+    );
 }

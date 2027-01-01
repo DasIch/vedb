@@ -555,7 +555,7 @@ impl Heap {
         plan: &sql::typed::Metadata,
     ) -> Result<Vec<sql::Row>, Diagnostic> {
         use sql::{
-            Scalar::{Integer, Text},
+            Scalar::{Bool, Integer, Null, Text},
             typed::Source,
         };
         let fail = |code, message| Diagnostic {
@@ -563,28 +563,37 @@ impl Heap {
             message,
             position: 0,
         };
-        if plan.text_parameter() && matches!(request.phase, sql::Phase::Simple) {
+        if plan.text_count() != 0 && matches!(request.phase, sql::Phase::Simple) {
             return Err(fail("42P02", "missing parameter"));
         }
         if matches!(request.phase, sql::Phase::Describe) {
             return Ok(vec![]);
         }
+        let publication = session
+            .publication
+            .as_deref()
+            .filter(|_| session.database == DatabaseId::default());
         let mut rows = vec![];
         let mut budget = 96 * 1024usize;
         // Driver parameters are text, not prevalidated SQL token spans.
-        let selected = request.text_value.as_deref().and_then(|value| {
-            let name = value.trim().to_ascii_lowercase();
-            let (schema, table) = match name.split_once('.') {
-                Some((schema, table)) => (Some(schema.trim()), table.trim()),
-                None => (None, name.as_str()),
-            };
-            if schema.is_some_and(|s| !sql::typed::identifier(s)) || !sql::typed::identifier(table)
-            {
-                return None;
-            }
-            self.resolve_parts(session, schema, table)
-                .map(|(_, b)| b.relation)
-        });
+        let selected = request
+            .text_values
+            .first()
+            .and_then(Option::as_deref)
+            .and_then(|value| {
+                let name = value.trim().to_ascii_lowercase();
+                let (schema, table) = match name.split_once('.') {
+                    Some((schema, table)) => (Some(schema.trim()), table.trim()),
+                    None => (None, name.as_str()),
+                };
+                if schema.is_some_and(|s| !sql::typed::identifier(s))
+                    || !sql::typed::identifier(table)
+                {
+                    return None;
+                }
+                self.resolve_parts(session, schema, table)
+                    .map(|(_, b)| b.relation)
+            });
         let oid_for = |root: usize| {
             if root > (u32::MAX as usize - 16386) / 3 {
                 return Err(fail("54000", "catalog OID range exhausted"));
@@ -595,7 +604,7 @@ impl Heap {
             if plan.joined {
                 row.extend([row[2].clone(), Text(schema.into())]);
             }
-            if !plan.matches(&row) {
+            if !plan.matches(&row, &request.text_values) {
                 return Ok(());
             }
             let projected = plan.project(&row);
@@ -617,6 +626,93 @@ impl Heap {
             rows.push((key, projected));
             Ok(())
         };
+        if matches!(
+            plan.source,
+            Source::Publication | Source::Slots | Source::Roles | Source::Session
+        ) {
+            match plan.source {
+                Source::Session => {
+                    let identifier = |value: &Option<Arc<str>>| {
+                        value.as_ref().map_or(Null, |v| Text(v.to_string()))
+                    };
+                    let database = identifier(&session.database_name);
+                    emit(
+                        "",
+                        vec![
+                            Text(
+                                concat!(
+                                    "PostgreSQL 18.0 compatible VEDB ",
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                                .into(),
+                            ),
+                            identifier(&session.login),
+                            database.clone(),
+                            database,
+                            Bool(session.replica),
+                        ],
+                    )?;
+                }
+                Source::Roles => {
+                    if let (Some(role), Some(name)) = (session.role, &session.login) {
+                        let oid = u32::try_from(role.0.get())
+                            .map_err(|_| fail("54000", "role OID range exhausted"))?;
+                        emit(
+                            "",
+                            vec![
+                                Integer(i64::from(oid)),
+                                Text(name.to_string()),
+                                Bool(session.admin),
+                                Bool(true),
+                                Bool(false),
+                                Bool(session.admin),
+                                Bool(true),
+                                Bool(session.publication.is_some()),
+                            ],
+                        )?;
+                    }
+                }
+                Source::Publication => {
+                    if let Some(p) = publication {
+                        emit("", vec![Text(p.name.clone()), Bool(false)])?;
+                    }
+                }
+                Source::Slots => {
+                    if let (Some(p), Some(database), Some(info)) = (
+                        publication,
+                        &session.database_name,
+                        request.context.slot_info,
+                    ) {
+                        let lsn = |n: u64| Text(format!("{:X}/{:X}", n >> 32, n as u32));
+                        let (restart, ack, status, reason) = match info {
+                            SlotInfo::Available { ack, restart } => {
+                                (lsn(restart), lsn(ack), "reserved", Null)
+                            }
+                            SlotInfo::Expired => (Null, Null, "lost", Text("wal_removed".into())),
+                        };
+                        emit(
+                            "",
+                            vec![
+                                Text(format!("vedb_{}", p.slot)),
+                                Text("pgoutput".into()),
+                                Text("logical".into()),
+                                Text(database.to_string()),
+                                Bool(false),
+                                Bool(session.slot_active),
+                                Null,
+                                restart,
+                                ack,
+                                Text(status.into()),
+                                Bool(false),
+                                reason,
+                            ],
+                        )?;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(rows.into_iter().map(|(_, row)| row).collect());
+        }
         if plan.source == Source::Namespace {
             emit("public", vec![Integer(2200), Text("public".into())])?;
         }
@@ -646,7 +742,7 @@ impl Heap {
                 continue;
             }
             if plan.source == Source::Namespace
-                || (plan.text_parameter() && selected != Some(binding.relation))
+                || (plan.resolves_type() && selected != Some(binding.relation))
             {
                 continue;
             }
@@ -678,6 +774,18 @@ impl Heap {
                         Integer(namespace),
                         Text(if sequence { "S" } else { "r" }.into()),
                         Integer(if sequence { 0 } else { oid + 2 }),
+                        Text(
+                            if sequence {
+                                "n"
+                            } else if publication
+                                .is_some_and(|p| p.tables.contains_key(&(oid as u32)))
+                            {
+                                "f"
+                            } else {
+                                "d"
+                            }
+                            .into(),
+                        ),
                     ],
                 )?,
                 Source::Types => emit(
@@ -740,7 +848,13 @@ impl Heap {
                         }
                     }
                 }
-                Source::Namespace => unreachable!(),
+                Source::Namespace
+                | Source::Publication
+                | Source::Slots
+                | Source::Roles
+                | Source::Session => {
+                    unreachable!()
+                }
             }
         }
         if plan.order.is_some() {

@@ -72,11 +72,24 @@ impl<'a> Frame<'a> {
             _ => Err(malformed()),
         }
     }
-    fn text_parameter(&mut self) -> Result<Option<&'a str>, Diagnostic> {
-        self.binary()?;
-        if self.short()? != 1 {
+    fn texts(&mut self, count: usize) -> Result<Vec<Option<&'a str>>, Diagnostic> {
+        let formats = usize::from(self.short()?);
+        if formats > 1 && formats != count {
             return Err(malformed());
         }
+        // Both encodings carry UTF-8 bytes for text and varchar.
+        for _ in 0..formats {
+            if self.short()? > 1 {
+                return Err(error("22023", "invalid format code"));
+            }
+        }
+        if usize::from(self.short()?) != count {
+            return Err(malformed());
+        }
+        (0..count).map(|_| self.text_value()).collect()
+    }
+
+    fn text_value(&mut self) -> Result<Option<&'a str>, Diagnostic> {
         let len = self.int()?;
         if len == -1 {
             return Ok(None);
@@ -138,6 +151,7 @@ struct Prepared {
     sql_bytes: usize,
     kind: Kind,
     parameter: bool,
+    text_types: Vec<u32>,
     fields: Vec<Field>,
     _credit: OwnedSemaphorePermit,
 }
@@ -281,11 +295,13 @@ impl Extended {
             b'P' => {
                 let name = frame.string()?;
                 let sql = frame.string()?;
-                let oid = match frame.short()? {
-                    0 => None,
-                    1 => Some(frame.int()? as u32),
-                    _ => return Err(error("0A000", "only one parameter supported").into()),
-                };
+                let declared = frame.short()?;
+                if declared > 3 {
+                    return Err(error("0A000", "too many parameters").into());
+                }
+                let mut types = (0..declared)
+                    .map(|_| frame.int().map(|oid| oid as u32))
+                    .collect::<Result<Vec<_>, _>>()?;
                 frame.finish()?;
                 if name.is_empty() {
                     self.statements.remove("");
@@ -293,7 +309,25 @@ impl Extended {
                     return Err(error("42P05", "duplicate prepared statement").into());
                 }
                 let credit = retain(pool, body.len(), false)?;
-                let (query, kind, parameter) = Query::prepare(sql, oid)?;
+                let (query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
+                let count = query.text_count();
+                if count == 0 {
+                    if declared > 1 {
+                        return Err(error("0A000", "only one integer parameter supported").into());
+                    }
+                    types.clear();
+                } else {
+                    if types.len() > count || types.iter().any(|oid| !matches!(oid, 0 | 25 | 1043))
+                    {
+                        return Err(error("0A000", "expected text parameters").into());
+                    }
+                    types.resize(count, 0);
+                    for oid in &mut types {
+                        if *oid == 0 {
+                            *oid = 25;
+                        }
+                    }
+                }
                 let set = db
                     .execute_cancellable(
                         state,
@@ -308,6 +342,7 @@ impl Extended {
                         sql_bytes: sql.len(),
                         kind,
                         parameter,
+                        text_types: types,
                         fields: set.result.fields,
                         _credit: credit,
                     }),
@@ -329,8 +364,13 @@ impl Extended {
                 {
                     return Err(error("25P02", "current transaction is aborted").into());
                 }
-                let (value, bound) = if statement.query.expects_text() {
-                    (None, statement.query.bind_text(frame.text_parameter()?))
+                let (value, bound) = if !statement.text_types.is_empty() {
+                    (
+                        None,
+                        statement
+                            .query
+                            .bind_texts(&frame.texts(statement.text_types.len())?),
+                    )
                 } else {
                     let value = frame.parameter(statement.parameter)?;
                     (value, statement.query.bind(value))
@@ -411,8 +451,13 @@ impl Extended {
                 let (statement, binary) = if target == b'S' {
                     let stmt = self.statements.get(name).ok_or_else(missing_statement)?;
                     stmt.recheck(db, state, &self.locks, None, cancel).await?;
-                    let types: &[u8] = if stmt.query.expects_text() {
-                        &[0, 1, 0, 0, 0, 25]
+                    let mut encoded = Vec::new();
+                    let types: &[u8] = if !stmt.text_types.is_empty() {
+                        encoded.extend((stmt.text_types.len() as u16).to_be_bytes());
+                        for oid in &stmt.text_types {
+                            encoded.extend(oid.to_be_bytes());
+                        }
+                        &encoded
                     } else if stmt.parameter {
                         &[0, 1, 0, 0, 0, 23]
                     } else {

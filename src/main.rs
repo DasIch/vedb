@@ -5,6 +5,7 @@ mod startup;
 use startup::{negotiate, reject, startup};
 mod stream;
 use stream::{query, stream_steps};
+mod replication;
 mod session;
 use session::session;
 mod auth;

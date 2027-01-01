@@ -6,6 +6,7 @@ use std::sync::Arc;
 /// any lock grants or row selections from an earlier execution.
 #[derive(Clone, Default)]
 pub(crate) struct ExecutionContext {
+    pub(crate) slot_info: Option<crate::core::SlotInfo>,
     pub(crate) unique_keys: Arc<[(usize, i64)]>,
     pub(crate) probe: bool,
     pub(crate) update_count: Option<usize>,
@@ -28,7 +29,7 @@ impl Query {
 pub struct Query {
     pub(crate) slot: Option<crate::SlotRequest>,
     pub(crate) context: ExecutionContext,
-    pub(crate) text_value: Option<Arc<str>>,
+    pub(crate) text_values: Arc<[Option<Arc<str>>]>,
     pub(crate) zone: chrono_tz::Tz,
     pub(crate) sql: Arc<str>,
     pub(crate) grantee: Option<crate::RoleId>,
@@ -43,7 +44,7 @@ impl<T: AsRef<str> + ?Sized> From<&T> for Query {
             sql: sql.as_ref().into(),
             zone: Default::default(),
             context: Default::default(),
-            text_value: None,
+            text_values: Default::default(),
             grantee: None,
             infer_insert: false,
             phase: Phase::Simple,
@@ -71,8 +72,8 @@ impl Query {
     pub fn prepare(sql: &str, oid: Option<u32>) -> Result<(Self, Kind, bool), Diagnostic> {
         let syntax = parse(sql)?;
         let error = |message| diagnostic(sql, &syntax.span, "0A000", message);
-        let text = matches!(&syntax.statement,Statement::Metadata(plan) if plan.text_parameter());
-        if text && !matches!(oid, None | Some(0 | 25)) {
+        let text = matches!(&syntax.statement,Statement::Metadata(plan) if plan.text_count() != 0);
+        if text && !matches!(oid, None | Some(0 | 25 | 1043)) {
             return Err(error("expected a text parameter"));
         }
         if !text && !matches!(oid, None | Some(0 | 23)) {
@@ -140,7 +141,7 @@ impl Query {
                 slot: None,
                 context: Default::default(),
                 zone: Default::default(),
-                text_value: None,
+                text_values: Default::default(),
                 grantee: None,
                 infer_insert: kind == Kind::Insert && parameter && oid != Some(23),
                 phase: Phase::Describe,
@@ -154,13 +155,16 @@ impl Query {
         &self.sql
     }
 
-    pub fn expects_text(&self) -> bool {
-        parse(&self.sql)
-            .is_ok_and(|s| matches!(s.statement,Statement::Metadata(plan) if plan.text_parameter()))
+    pub fn text_count(&self) -> usize {
+        match parse(&self.sql).map(|s| s.statement) {
+            Ok(Statement::Metadata(plan)) => plan.text_count(),
+            _ => 0,
+        }
     }
-    pub fn bind_text(&self, value: Option<&str>) -> Self {
+
+    pub fn bind_texts(&self, values: &[Option<&str>]) -> Self {
         Self {
-            text_value: value.map(Arc::from),
+            text_values: values.iter().map(|v| v.map(Arc::from)).collect(),
             ..self.bind(None)
         }
     }
@@ -275,7 +279,7 @@ impl Query {
             slot: None,
             context: Default::default(),
             zone: Default::default(),
-            text_value: None,
+            text_values: Default::default(),
             grantee: None,
             infer_insert: self.infer_insert,
             phase: Phase::Execute(value),

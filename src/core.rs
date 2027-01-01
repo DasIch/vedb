@@ -30,7 +30,10 @@ use redo::Command;
 mod bind;
 mod join;
 mod logical;
+mod pgoutput;
+pub use pgoutput::Publication;
 mod slots;
+pub(crate) use slots::SlotInfo;
 pub use slots::{SlotReply, SlotRequest};
 mod plan;
 mod purge;
@@ -334,9 +337,12 @@ impl Core {
     }
 
     pub fn decide(&self, current: &Session, query: impl Into<sql::Query>, index: u64) -> Decision {
-        let query = query.into();
+        let mut query = query.into();
         if let Some(request) = query.slot {
             return self.slot_decision(current, request, index);
+        }
+        if let Some(p) = &current.publication {
+            query.context.slot_info = self.slots.discovery(p.slot, self.applied);
         }
         self.heap
             .lock()

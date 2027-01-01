@@ -111,8 +111,9 @@ Keep a verified pre-activation backup for rollback.
 After capture activation, use the trusted embedded Rust API on the
 primary. Pass a `SlotRequest` to `Database::execute_in` or
 `Cluster::execute_in` with an idle administrator or trusted unbound
-session. SQL and the PostgreSQL replication protocol cannot issue these
-requests. The slot sees captured changes across databases. Reserve it
+session. For a filtered wire stream, follow the [replication login
+procedure](server.md#stream-a-publication). The embedded slot sees captured
+changes across databases. Reserve it
 for one consumer and keep its output protected like the journal.
 
 1. Drain writers before creating the first live slot. `Create` returns

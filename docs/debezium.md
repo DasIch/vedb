@@ -1,0 +1,102 @@
+# Compare logical replication with PostgreSQL 18
+
+**Connector compatibility remains open.** The unmodified PostgreSQL
+connector in Debezium 3.3.2.Final runs against PostgreSQL 18.7. On VEDB
+its replication-role check fails before the initial snapshot. The
+[libpq comparison](../tests/debezium/frames.py) exercises the replication
+protocol separately. Follow [Stream a publication](server.md#stream-a-publication)
+for the supported VEDB commands.
+
+## Reproduce the checks
+
+Use a non-root account with PostgreSQL 18 tools, OpenSSL and the Python
+packages from [tests/requirements.txt](../tests/requirements.txt). For the
+connector checks install Maven and a JDK. The control used Maven 3.9.9
+and OpenJDK 27. The first run downloads the
+[pinned connector](../tests/debezium/pom.xml) and its dependencies.
+
+Run from the repository root. Each command creates a temporary PostgreSQL
+instance. The VEDB runs also launch three disposable voters with TLS and
+SCRAM on loopback. The scripts use generated passwords, dedicated data
+directories and separate local offset files. They discard the test data
+when the process exits.
+
+```sh
+./scripts/doctor --bootstrap --check visibility
+export PATH="$PWD/.venv/bin:$PATH"
+python3 tests/debezium/frames.py
+python3 tests/debezium/compare.py --only pg
+python3 tests/debezium/compare.py --only vedb
+```
+
+Omit `--only` to run both connector cases in order. The VEDB case exits
+nonzero on an unsupported query. The test uses the embedded engine as a
+consumer, with the stock PostgreSQL connector and pgJDBC 42.7.7. There
+is no Kafka broker.
+
+## Connector settings and result
+
+The [properties file](../tests/debezium/connector.properties) enables
+`pgoutput`, an initial snapshot, transaction metadata and file offsets.
+It selects `public.cdc_a` and `public.cdc_b` in database `postgres`.
+The harness creates the publication named `vedb_pub` before connecting
+and disables publication creation in Debezium. User `cdc` has SELECT on
+the two tables. The harness supplies the primary port, generated password
+and offset path at runtime. The PostgreSQL control uses slot `vedb_123`
+and disables TLS on its private loopback endpoint. The VEDB case sets
+`database.sslmode=verify-full`, trusts the generated certificate through
+`database.sslrootcert`, and uses the slot name returned by the primary.
+
+PostgreSQL delivered the two snapshot rows while a writer held updates
+open. After commit the harness checked one three-change transaction,
+including full old images. It rejected unpublished changes, savepoint
+rollbacks and aborted writes. It checked the default and new value after
+adding an integer column. A second consumer used a copy of the saved
+offsets and stopped after receiving the first of 96 inserts carrying
+3,000 bytes each. A fresh process reused the original offsets after
+vacuum, replayed all 96 rows and consumed 32 updates. Idle timeout and a checkpoint invalidated the slot. The next
+connection reported the invalidation and delivered no records.
+
+On VEDB the connector reaches
+`PostgresConnector.checkLoginReplicationRoles` and encounters a syntax
+error at position 93 of the membership query. It uses
+`array_position(ARRAY(SELECT ...))` with a correlated role membership
+lookup. Subsequent queries in the PostgreSQL trace also depend on
+derived tables, enum aggregation, type casts and JDBC metadata functions
+outside the supported SQL subset. The login can inspect its own role,
+publication and slot. The slot view exposes a 12-column subset with text
+LSNs and null `catalog_xmin`. The publication login sees FULL identity
+on configured relation OIDs. Metadata queries accept up to three text or
+varchar parameters.
+
+## What the wire comparison checks
+
+The libpq driver uses the same workload with a separate SQL snapshot
+and a version 1 replication connection. It compares transaction
+boundaries, relation descriptors and tuple bytes. It ignores per-server
+relation OIDs, transaction IDs, timestamps, LSN values and repeated
+relation descriptors. It checks the begin and commit positions within
+each stream and waits for the standby status update to appear in
+`confirmed_flush_lsn`. The client reconnects from the saved offset, reads
+the large transaction and disconnects without acknowledging it. VEDB
+transfers leadership while the consumer is offline. The test checks heap
+recycling and the confirmed position before resuming from `0/0`. It
+drives enough unpublished writes to exceed the 1 MiB retention limit,
+checks the expired slot's status and verifies that dropping it removes
+the catalog entry. A successful wire comparison leaves connector
+discovery and the connector's own snapshot handoff unverified on VEDB.
+
+The wire run matched two snapshot rows and 35 committed transactions
+containing 132 changes. These comprise a three-change transaction, a
+single update after DDL, 96 inserts in one transaction and 32 individual
+updates after transfer. Redelivery of the insert transaction is counted
+once. The driver deliberately leaves a writer open across the snapshot
+and commits it after the copy. The PostgreSQL control uses a single
+server, so only VEDB changes leaders. The connector comparison checks
+row envelopes and transaction metadata and ignores null tombstones.
+
+These bounded checks leave parts of the
+[ADR 033 review gate](adr/033-logical-change-capture.md#review-gate)
+open. They do not measure WAL bytes, commit p99, decoder spill or
+retained bytes over time during a consumer stall. Key changes and
+overlapping large transactions also need separate coverage.
