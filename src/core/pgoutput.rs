@@ -221,9 +221,201 @@ fn pgoutput_filters_database_and_table_and_rechecks_select_before_feedback() {
             .is_empty()
     );
     assert_eq!(core.slot_info(id).unwrap().acknowledged, id);
+    let index = core.applied + 1;
+    let inspected = core
+        .decide(&reader, Inspect(p.clone()), index)
+        .reply
+        .unwrap();
+    let info = inspected.slot.as_ref().unwrap();
+    assert_eq!(
+        (info.id, info.acknowledged, info.through),
+        (id, id, core.applied)
+    );
+    assert!(
+        matches!(core.slots.discovery(id,core.applied),Some(SlotInfo::Available{ack,restart}) if ack==id && restart==info.restart && restart<last)
+    );
+    let snap = core.decide(&reader, Snapshot(id), index);
+    assert_eq!(
+        snap.reply.unwrap().slot.as_ref().unwrap().through,
+        core.applied
+    );
+    assert_eq!(snap.session.status(), b'T');
+    assert!(
+        core.decide(&reader, Stream(p.clone(), core.applied), index)
+            .reply
+            .is_ok()
+    );
+    for request in [
+        Stream(p.clone(), index),
+        Feedback(p.clone(), 0),
+        Feedback(p.clone(), index),
+        Poll(id),
+        Drop(id),
+    ] {
+        let d = core.decide(&reader, request, index);
+        assert!(d.reply.is_err() && d.proposal.is_none());
+    }
+    let mut invalid = (*p).clone();
+    invalid.slot = 0;
+    let invalid = Arc::new(invalid);
+    let mut zero = Session::default().authenticated(role);
+    zero.set_login("reader", "postgres", Some(invalid.clone()));
+    let bad = core.decide(&zero, Feedback(invalid, last), index);
+    assert_eq!(
+        bad.reply.err().unwrap().message,
+        "invalid logical feedback position"
+    );
+    assert!(bad.proposal.is_none());
+    let feedback = core.decide(&reader, Feedback(p.clone(), last), index);
+    assert!(feedback.reply.is_ok());
+    core.apply_committed(index, &feedback.proposal.unwrap())
+        .unwrap();
+    assert_eq!(core.slot_info(id).unwrap().acknowledged, last);
     edit(&mut core, &mut owner, "revoke select on t from reader");
-    for request in [Stream(p.clone(), id), Feedback(p, last)] {
+    for request in [
+        Snapshot(id),
+        Inspect(p.clone()),
+        Stream(p.clone(), id),
+        Feedback(p, last),
+    ] {
         let d = core.decide(&reader, request, core.applied + 1);
         assert!(d.reply.is_err() && d.proposal.is_none());
+    }
+}
+
+#[test]
+fn pgoutput_grants_are_bound_to_identity_and_supported_heap() {
+    use super::tests::step;
+    let role = RoleId::new(1).unwrap();
+    let mut core = Core::default();
+    let mut owner = Session::default().authenticated(role);
+    for ddl in [
+        "create table t(x int)",
+        "create unlogged table u(x int)",
+        "create sequence s",
+        "create table p(k int) partition by range(k)",
+        "create table n(x numeric)",
+    ] {
+        step(&mut core, &mut owner, ddl).unwrap();
+    }
+    // Give each excluded session a readable matching table so that a later
+    // ACL or name lookup cannot mask a missing role or database check.
+    let mut anonymous = Session::default();
+    step(&mut core, &mut anonymous, "create table legacy(x int)").unwrap();
+    let mut foreign = Session::new(DatabaseId(3)).authenticated(role);
+    step(&mut core, &mut foreign, "create table t(x int)").unwrap();
+    let heap = core.heap.lock().unwrap();
+    let oid = |table: &str| {
+        catalog_oid(
+            heap.lookup(DatabaseId::default(), table, None)
+                .unwrap()
+                .relation
+                .1 as u64,
+        )
+        .unwrap()
+    };
+    let publication = |tables: BTreeMap<u32, String>| {
+        Arc::new(Publication {
+            slot: 11,
+            name: "p".into(),
+            tables,
+        })
+    };
+    let valid = publication([(oid("t"), "t".into())].into());
+    owner.set_login("user", "postgres", Some(valid.clone()));
+    assert_eq!(owner.publication(), Some(valid.as_ref()));
+    owner.set_slot_active(true);
+    assert!(owner.slot_active);
+    owner.set_slot_active(false);
+    assert!(!owner.slot_active);
+    assert!(valid.check(&heap, &owner).is_ok());
+    let legacy = publication([(oid("legacy"), "legacy".into())].into());
+    anonymous.set_login("user", "postgres", Some(legacy.clone()));
+    assert!(legacy.check(&heap, &anonymous).is_err());
+    let other_oid =
+        catalog_oid(heap.lookup(DatabaseId(3), "t", None).unwrap().relation.1 as u64).unwrap();
+    let other = publication([(other_oid, "t".into())].into());
+    foreign.set_login("user", "other", Some(other.clone()));
+    assert!(other.check(&heap, &foreign).is_err());
+    for name in ["u", "s", "p", "n"] {
+        let p = publication([(oid(name), name.into())].into());
+        owner.set_login("user", "postgres", Some(p.clone()));
+        assert_eq!(
+            p.check(&heap, &owner),
+            Err("unsupported publication relation"),
+            "{name}"
+        );
+    }
+    for p in [
+        publication(Default::default()),
+        publication([(oid("t") + 3, "t".into())].into()),
+        publication([(oid("t"), "missing".into())].into()),
+    ] {
+        owner.set_login("user", "postgres", Some(p.clone()));
+        assert!(p.check(&heap, &owner).is_err());
+        assert!(valid.check(&heap, &owner).is_err());
+    }
+}
+
+#[test]
+fn pgoutput_relation_limits_and_multirow_encoding() {
+    let last = u64::from((u32::MAX - 16386) / 3);
+    assert_eq!(catalog_oid(last), Some(u32::MAX - 2));
+    assert_eq!(catalog_oid(last + 1), None);
+    assert_eq!(catalog_oid(u64::MAX), None);
+    let p = Publication {
+        slot: 1,
+        name: "pub".into(),
+        tables: [(16387, "t".into())].into(),
+    };
+    let mut batch = vec![0; 26];
+    batch[0] = 1;
+    batch[9] = 1;
+    batch[25] = 3;
+    assert!(p.includes(&batch[..16]).is_none());
+    assert_eq!(p.includes(&batch[..17]), Some((16387, "t")));
+    batch.extend(b"!bxD\x02\x01\0\x01\x01\0\0");
+    let frames = p.pgoutput(&batch).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[0],
+        b"R\0\0@\x03public\0t\0f\0\x01\x01x\0\0\0\0\x10\xff\xff\xff\xff"
+    );
+    assert_eq!(frames[1], b"D\0\0@\x03O\0\x01t\0\0\0\x01t");
+    assert_eq!(frames[2], b"D\0\0@\x03O\0\x01t\0\0\0\x01f");
+    batch[33] = 2;
+    assert_eq!(p.pgoutput(&batch), Err("invalid pgoutput value"));
+}
+
+#[test]
+fn pgoutput_text_format_preserves_values() {
+    use Type::*;
+    let encoded = |ty, data: &[u8]| {
+        let mut bytes = vec![];
+        encode(
+            &mut bytes,
+            &[Field {
+                name: "x".into(),
+                ty,
+            }],
+            &[Some(data)],
+        )
+        .map(|_| bytes)
+    };
+    for (ty, bytes, text) in [
+        (Int2, &(-123i16).to_be_bytes()[..], "-123"),
+        (Int8, &i64::MAX.to_be_bytes(), "9223372036854775807"),
+        (Timestamp, &[0; 8], "2000-01-01 00:00:00"),
+        (Timestamptz, &[0; 8], "2000-01-01 00:00:00+00"),
+        (Text, "café".as_bytes(), "café"),
+        (Bytea, &[0, 255], "\\x00ff"),
+    ] {
+        let mut expected = b"\0\x01t".to_vec();
+        expected.extend((text.len() as u32).to_be_bytes());
+        expected.extend(text.as_bytes());
+        assert_eq!(encoded(ty, bytes).unwrap(), expected);
+    }
+    for ty in [Int2, Int4, Int8, Timestamp, Timestamptz, Text, Numeric] {
+        assert!(encoded(ty, &[255]).is_err());
     }
 }
