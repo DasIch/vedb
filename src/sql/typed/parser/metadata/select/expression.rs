@@ -78,6 +78,7 @@ impl Parser<'_> {
             if prec < min {
                 break;
             }
+            let operator = self.span();
             self.at += len;
             let mut args = vec![left];
             if op == "in" {
@@ -111,13 +112,25 @@ impl Parser<'_> {
                         .map_or(Type::Text, |a| a.field.ty)
                 };
                 for arg in &mut args {
-                    if let Node::Parameter(i) = arg.kind {
+                    if let Node::Parameter(i) = arg.kind
+                        && i >= self.declared.len()
+                    {
                         params[i] = ty;
                         arg.field.ty = ty;
                     }
                     if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut arg.kind {
                         *v = eval::cast(v.clone(), ty)?;
                         arg.field.ty = ty;
+                    }
+                    if !matches!(op, "and" | "or")
+                        && (arg.field.ty == Type::Bool) != (ty == Type::Bool)
+                    {
+                        return Err(diagnostic(
+                            self.sql,
+                            &operator,
+                            "42883",
+                            "incompatible comparison operands",
+                        ));
                     }
                     if matches!(op, "and" | "or") && arg.field.ty != Type::Bool {
                         return Err(error("42804", "expected boolean"));
@@ -170,7 +183,9 @@ impl Parser<'_> {
             })?;
             return Ok(value(ty.name(), ty, Node::Literal(literal)));
         }
-        if let Node::Parameter(i) = v.kind {
+        if let Node::Parameter(i) = v.kind
+            && i >= self.declared.len()
+        {
             params[i] = ty;
         }
         let name = if v.field.name == "?column?" {

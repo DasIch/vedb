@@ -91,6 +91,16 @@ pub(crate) struct Select {
 }
 
 impl Value {
+    fn grouped(&self, group: &[Value]) -> bool {
+        match &self.kind {
+            Node::Column(i) => group
+                .iter()
+                .any(|key| matches!(key.kind,Node::Column(j) if *i==j)),
+            Node::Cast(a) => a.grouped(group),
+            Node::Call(_, args) => args.iter().all(|arg| arg.grouped(group)),
+            _ => true,
+        }
+    }
     fn aggregate(&self) -> bool {
         match &self.kind {
             Node::Aggregate(..) => true,
@@ -101,20 +111,6 @@ impl Value {
     }
 }
 impl Select {
-    pub fn declare(&mut self, types: &[Type]) {
-        for (i, &ty) in types.iter().enumerate() {
-            if i >= self.params.len() {
-                break;
-            }
-            self.params[i] = ty;
-            for v in &mut self.projection {
-                if matches!(v.kind,Node::Parameter(j) if i==j) {
-                    v.field.ty = ty;
-                }
-            }
-        }
-    }
-
     pub fn fields(&self) -> Vec<Field> {
         self.projection.iter().map(|v| v.field.clone()).collect()
     }
@@ -129,8 +125,9 @@ fn depth_check(depth: usize) -> ResultOf<()> {
 
 impl Parser<'_> {
     pub(super) fn catalog_select(&mut self, outer: &[Slot], depth: usize) -> ResultOf<Select> {
-        let mut params = vec![];
+        let mut params = self.declared.to_vec();
         let mut query = self.bind_select(outer, depth, &mut params)?;
+        params[..self.declared.len()].copy_from_slice(self.declared);
         query.params = params;
         Ok(query)
     }
@@ -267,11 +264,7 @@ impl Parser<'_> {
         }
         if projection.iter().any(Value::aggregate) || !group.is_empty() {
             for v in &projection {
-                if let Node::Column(i) = v.kind
-                    && !group
-                        .iter()
-                        .any(|key| matches!(key.kind,Node::Column(j) if i==j))
-                {
+                if !v.grouped(&group) {
                     return Err(diagnostic(
                         self.sql,
                         &self.spans[start],

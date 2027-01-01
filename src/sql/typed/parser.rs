@@ -3,6 +3,7 @@ mod metadata;
 pub(crate) use metadata::{Metadata, Source};
 
 struct Parser<'a> {
+    declared: &'a [Type],
     sql: &'a str,
     words: &'a [&'a str],
     spans: &'a [Span],
@@ -768,8 +769,10 @@ pub(crate) fn parse(
     words: &[&str],
     spans: &[Span],
     end: usize,
+    declared: &[Type],
 ) -> Result<Statement, Diagnostic> {
     let mut p = Parser {
+        declared,
         sql,
         words,
         spans,

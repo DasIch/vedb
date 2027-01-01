@@ -207,3 +207,20 @@ def test_joined_session_functions(targets, extended):
             assert result.get_value(0, 0).startswith(b"PostgreSQL 18.")
             assert result.get_value(0, 1) == b"postgres"
             assert result.get_value(0, 2) == b"integer"
+
+
+def test_derived_bind_and_grouping(targets):
+    for target in targets:
+        with session(target) as conn:
+            sql = b"select v.x from (select $1 as x) v"
+            assert conn.prepare(b"", sql, [21]).status == pq.ExecStatus.COMMAND_OK
+            assert conn.describe_prepared(b"").ftype(0) == 21
+            result = conn.exec_prepared(b"", [b"42"], result_format=1)
+            assert result.get_value(0, 0) == struct.pack("!h", 42)
+            for sql, code in [
+                (b"select cast(v.a as text), bool_and(true) from (select 1 as a) v", b"42803"),
+                (b"select v.x+1,min(v.x) from (select 1 as x) v", b"42803"),
+                (b"select v.x from (select 1 as x) v where v.x=true", b"42883"),
+            ]:
+                result = conn.exec_params(sql, [])
+                assert result.error_field(pq.DiagnosticField.SQLSTATE) == code

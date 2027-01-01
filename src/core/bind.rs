@@ -359,11 +359,7 @@ impl Heap {
                 Bound::Scalar(value, alias)
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
-            Statement::Metadata(mut plan) => {
-                if let Some(select) = &mut plan.select {
-                    select.declare(&request.catalog_params);
-                    plan.fields = select.fields();
-                }
+            Statement::Metadata(plan) => {
                 let rows = self.metadata(session, request, &plan)?;
                 Bound::Metadata(plan.fields, rows)
             }

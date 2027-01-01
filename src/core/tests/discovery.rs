@@ -846,3 +846,34 @@ fn catalog_expression_binding_and_grouping() {
         assert_eq!(run(sql).err().unwrap().code, code, "{sql}");
     }
 }
+
+#[test]
+fn catalog_derived_types_are_bound_before_projection() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (sql, code) in [
+        (
+            "select cast(v.a as text), bool_and(true) from (select 1 as a) v",
+            "42803",
+        ),
+        ("select v.x+1,min(v.x) from (select 1 as x) v", "42803"),
+        ("select v.x from (select 1 as x) v where v.x=true", "42883"),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut user, sql).err().unwrap().code,
+            code,
+            "{sql}"
+        )
+    }
+    let (mut query, _, _) =
+        sql::Query::prepare("select v.x from (select $1 as x) v", Some(21)).unwrap();
+    query.declare_catalog_types(&[21]).unwrap();
+    let mut result = core
+        .decide(&user, query.bind_texts(&[Some("42")]), core.applied + 1)
+        .reply
+        .unwrap();
+    assert_eq!(result.fields[0].ty, sql::Type::Int2);
+    let mut row = [vec![]];
+    assert_eq!(result.pull_rows(&mut row).unwrap(), Some(1));
+    assert_eq!(row[0][0].binary(sql::Type::Int2), 42i16.to_be_bytes());
+}
