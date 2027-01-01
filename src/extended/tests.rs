@@ -793,3 +793,74 @@ fn mixed_catalog_bind_decodes_binary_values_and_nulls_at_their_slots() {
             .is_none()
     );
 }
+
+#[test]
+fn catalog_bind_single_binary_format_applies_to_every_parameter() {
+    let mut bytes = vec![0, 1, 0, 1, 0, 2];
+    for n in [42i32, -3] {
+        bytes.extend(4i32.to_be_bytes());
+        bytes.extend(n.to_be_bytes());
+    }
+    assert_eq!(
+        Frame(&bytes).catalog_values(&[23, 23]).unwrap(),
+        [Some("42".into()), Some("-3".into())]
+    );
+}
+
+#[tokio::test]
+async fn catalog_parse_limits_and_inference_preserve_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Server::Local(Arc::new(Mutex::new(
+        vedb::Database::open(dir.path()).unwrap(),
+    ))));
+    let (mut c, task) = connect(db, Arc::new(Semaphore::new(1 << 20))).await;
+    for (count, last, code) in [
+        (65u16, 65, None),
+        (64, 64, Some(b"1Z".as_slice())),
+        (2, 1, None),
+        (1, 2, Some(b"1Z")),
+    ] {
+        let mut frame =
+            format!("\0select ${last}::int from (select 1 as x) v where v.x=$1\0").into_bytes();
+        frame.extend(count.to_be_bytes());
+        for _ in 0..count {
+            frame.extend(23u32.to_be_bytes())
+        }
+        write(&mut c, &[(b'P', &frame), (b'S', b"")]).await;
+        if let Some(tags) = code {
+            assert_eq!(read(&mut c, tags).await, b"I");
+        } else {
+            let reply = read(&mut c, b"E").await;
+            let state = if count == 65 { b"C0A000" } else { b"C08P01" };
+            assert!(reply.windows(6).any(|s| s == state));
+            assert_eq!(read(&mut c, b"Z").await, b"I");
+        }
+    }
+    write(&mut c, &[(b'X', b"")]).await;
+    session_exit(task).await.unwrap();
+}
+
+#[test]
+fn catalog_bind_keeps_per_parameter_formats_after_a_binary_null() {
+    // All four parameters have the same type. Only their format codes
+    // determine whether the payload is a decimal string or a network integer.
+    let mut bytes = vec![0, 4, 0, 0, 0, 1, 0, 1, 0, 0, 0, 4];
+    bytes.extend(2i32.to_be_bytes());
+    bytes.extend(b"17");
+    bytes.extend((-1i32).to_be_bytes());
+    bytes.extend(4i32.to_be_bytes());
+    bytes.extend((-42i32).to_be_bytes());
+    bytes.extend(1i32.to_be_bytes());
+    bytes.push(b'0');
+    let mut frame = Frame(&bytes);
+    assert_eq!(
+        frame.catalog_values(&[23; 4]).unwrap(),
+        [
+            Some("17".into()),
+            None,
+            Some("-42".into()),
+            Some("0".into())
+        ]
+    );
+    frame.finish().unwrap();
+}
