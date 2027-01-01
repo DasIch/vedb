@@ -1801,7 +1801,18 @@ fn discovery_driver_uses_scalar_resolution_and_checks_modifiers() {
         step(&mut core, &mut user, sql).unwrap();
     }
     let driver = "select oid,oid::regtype::text as spelling from pg_type where oid=to_regtype($1)";
-    let prepared = sql::Query::prepare(driver, None).unwrap().0;
+    let original = sql::Query::prepare(driver, None).unwrap().0;
+    assert_eq!(
+        core.decide(&user, original, core.applied + 1)
+            .reply
+            .err()
+            .unwrap()
+            .code,
+        "42846"
+    );
+    let prepared = sql::Query::prepare(&driver.replace("::text", "::pg_catalog.text"), None)
+        .unwrap()
+        .0;
     for (name, oid, display) in [
         ("pg_catalog.text[]", "1009", "pg_catalog.text[]"),
         ("23", "23", "integer"),

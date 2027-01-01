@@ -155,11 +155,18 @@ def probe_explicit_catalog_position(targets):
                 "select pg_type_is_visible(23), pg_type_is_visible(25), format_type(23,null),format_type(25,null),'pg_catalog.text'::regtype,'int4'::regtype",
                 "select typtype from pg_type where oid=to_regtype('int4')",
                 "select format_type(1009,null), to_regtype('pg_catalog.text[]')",
-                DRIVER.replace("$1", "'pg_catalog.text[]'"),
+                DRIVER.replace("::text", "::pg_catalog.text").replace("$1", "'pg_catalog.text[]'"),
                 "select to_regtype('int4[]'),to_regtype('integer[]'),to_regtype('east.int4[]')",
                 "select typname from pg_type where oid=to_regtype('int4[]')",
             ]:
                 assert fetch(pg, query, True) == fetch(db, query, True)
+            # The stock cast itself binds to the user composite on the first path.
+            for conn in [pg, db]:
+                result = conn.exec_params(DRIVER.encode(), [b"pg_catalog.text[]"])
+                if path.startswith("east"):
+                    assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"42846"
+                else:
+                    assert result.get_value(0, 3) == b"text[]"
 
 
 def bounded(targets, probe, *args):

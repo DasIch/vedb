@@ -579,6 +579,24 @@ impl Heap {
         if plan.text_count() != 0 && matches!(request.phase, sql::Phase::Simple) {
             return Err(fail("42P02", "missing parameter"));
         }
+        // pg_catalog precedes the search path unless explicitly positioned.
+        let precedes_catalog = |schema: &str| {
+            let path: Vec<_> = session.path(self).collect();
+            path.contains(&"pg_catalog")
+                && path
+                    .into_iter()
+                    .take_while(|s| *s != "pg_catalog")
+                    .any(|s| s == schema)
+        };
+        // A driver casting regtype to unqualified text can instead bind a
+        // preceding user composite. Reject that cast during Describe too.
+        if plan.unqualified_text
+            && let Some((key, binding)) = self.resolve_parts(session, None, "text")
+            && !binding.descriptor.starts_with("!@0/")
+            && precedes_catalog(key.split_once('.').map_or("public", |(schema, _)| schema))
+        {
+            return Err(fail("42846", "cannot cast regtype to a composite type"));
+        }
         if matches!(request.phase, sql::Phase::Describe) {
             return Ok(vec![]);
         }
@@ -602,15 +620,6 @@ impl Heap {
             .filter(|_| session.database == DatabaseId::default());
         let mut rows = vec![];
         let mut budget = 96 * 1024usize;
-        // pg_catalog precedes the search path unless explicitly positioned.
-        let precedes_catalog = |schema: &str| {
-            let path: Vec<_> = session.path(self).collect();
-            path.contains(&"pg_catalog")
-                && path
-                    .into_iter()
-                    .take_while(|s| *s != "pg_catalog")
-                    .any(|s| s == schema)
-        };
         let oid_for = |root: usize| {
             if root > (u32::MAX as usize - 16386) / 3 {
                 return Err(fail("54000", "catalog OID range exhausted"));

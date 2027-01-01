@@ -205,6 +205,7 @@ enum Regtype {
 pub(crate) struct Metadata {
     pub select: Option<select::Select>,
     regtype: Option<Regtype>,
+    pub unqualified_text: bool,
     pub source: Source,
     pub fields: Vec<Field>,
     projection: Vec<usize>,
@@ -221,6 +222,7 @@ impl Metadata {
             projection: (0..source.fields().len() + usize::from(source == Source::Types)).collect(),
             filters: vec![],
             regtype: None,
+            unqualified_text: false,
             joined: false,
             order: None,
             select: None,
@@ -364,6 +366,7 @@ impl Parser<'_> {
                 projection,
                 filters: vec![],
                 regtype: None,
+                unqualified_text: false,
                 joined: false,
                 order: None,
             }))));
@@ -372,6 +375,7 @@ impl Parser<'_> {
             return Ok(None);
         };
         let star = source == Source::Slots && self.take("*");
+        let mut unqualified_text = false;
         let projection = if star {
             vec![]
         } else {
@@ -379,9 +383,15 @@ impl Parser<'_> {
                 let column = p.column_name()?;
                 let regtype = p.take(":");
                 if regtype {
-                    for part in [":", "regtype", ":", ":", "text"] {
+                    for part in [":", "regtype", ":", ":"] {
                         p.require(part)?;
                     }
+                    if p.catalog_prefix() {
+                        p.at += 2;
+                    } else {
+                        unqualified_text = true;
+                    }
+                    p.require("text")?;
                 }
                 let alias = if p.take("as") {
                     Some(p.sql[p.ident()?].to_ascii_lowercase())
@@ -459,6 +469,7 @@ impl Parser<'_> {
             projection: vec![],
             filters: vec![],
             regtype: None,
+            unqualified_text,
             order: None,
         };
         if star {
