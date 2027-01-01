@@ -257,6 +257,28 @@ impl Core {
 }
 
 impl Slots {
+    pub(super) fn validate_writers(&self, transactions: &Transactions) -> Result<(), InvalidRedo> {
+        // Purge may already have reclaimed a committed writer's heap
+        // metadata. Its retained batches must still agree on one outcome.
+        let mut commits = BTreeMap::new();
+        for input in self.inputs.iter().filter(|i| i.writer != 0) {
+            let valid = match transactions.outcomes.get(&input.writer) {
+                Some(Outcome::Open) => input.commit == 0,
+                Some(Outcome::Aborted) => false,
+                Some(Outcome::Committed(at)) => input.commit == *at,
+                None => input.commit != 0,
+            };
+            if !valid
+                || commits
+                    .insert(input.writer, input.commit)
+                    .is_some_and(|at| at != input.commit)
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn size(&self) -> usize {
         if self.consumers.is_empty() {
             0
@@ -332,9 +354,7 @@ impl Slots {
                 return Err(INVALID);
             }
             let data = bytes.split_off(..size).ok_or(INVALID)?;
-            if data.first() != Some(&1) {
-                return Err(INVALID);
-            }
+            logical::walk(data, |_, _, _, _| {})?;
             let input = Input {
                 index,
                 writer,
@@ -453,7 +473,16 @@ mod tests {
         let mut remaining = 1_048_576;
         while remaining > 0 {
             let size = remaining.min(48 * 1024 + 26);
-            slots.record(next, 3, &vec![1; size - 26]);
+            // One bytea insert with a length-prefixed descriptor and field.
+            let mut input = vec![1];
+            input.extend(0u64.to_le_bytes());
+            input.extend(0u64.to_le_bytes());
+            input.extend(1u64.to_le_bytes());
+            input.extend(b"\x03!xvI\x01");
+            let len = size - 26 - input.len() - 2;
+            input.extend((len as u16).to_le_bytes());
+            input.resize(size - 26, 42);
+            slots.record(next, 3, &input);
             remaining -= size;
             next += 1;
         }
@@ -471,7 +500,16 @@ mod tests {
         assert_eq!(recovered.ack(1), Err(EXPIRED));
         assert_eq!(recovered.ack(2), Err(EXPIRED));
         assert_eq!(recovered.bytes, 0);
-        for offset in [4, 12, 52, 60, 68, 76, 78] {
+        let mut truncated = bytes.clone();
+        truncated[44..52].copy_from_slice(&1u64.to_le_bytes());
+        truncated[76..78].copy_from_slice(&1u16.to_le_bytes());
+        truncated.truncate(79);
+        assert!(Slots::read(&mut &truncated[..], next).is_err());
+        let mut trailing = bytes.clone();
+        trailing[109..111].copy_from_slice(&1u16.to_le_bytes());
+        assert!(Slots::read(&mut &trailing[..], next).is_err());
+        // Damage descriptor length, UTF-8, operation, count and field length.
+        for offset in [4, 12, 52, 60, 68, 76, 78, 103, 104, 107, 108, 109, 110] {
             let mut damaged = bytes.clone();
             damaged[offset] = 255;
             assert!(Slots::read(&mut &damaged[..], next).is_err(), "{offset}");
@@ -497,5 +535,51 @@ mod tests {
         let next = slots.reply(1, 6, 9, true);
         assert_eq!(next.through, 7);
         assert_eq!(next.batches, [Arc::<[u8]>::from([1, 2]), Arc::from([1, 4])]);
+    }
+
+    #[test]
+    fn logical_slot_restore_checks_writer_outcomes_after_purge() {
+        let mut core = Core::default();
+        core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
+        execute(&mut core, "create table t(v int)").unwrap();
+        execute(&mut core, Create).unwrap();
+        let mut session = Session::default();
+        for sql in [
+            "begin",
+            "insert into t values(1)",
+            "insert into t values(2)",
+            "commit",
+        ] {
+            let next = core.applied + 1;
+            let decision = core.decide(&session, sql, next);
+            decision.reply.unwrap();
+            if let Some(data) = decision.proposal {
+                core.apply_committed(next, &data).unwrap();
+            }
+            session = decision.session;
+        }
+        core.apply_committed(core.applied + 1, &[]).unwrap();
+        let restored =
+            |core: &Core| Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).is_ok();
+        assert!(restored(&core));
+        let at = core.applied - 1;
+        let writer = core.slots.inputs[0].writer;
+        for input in &mut core.slots.inputs {
+            input.commit = at + 1;
+        }
+        assert!(!restored(&core));
+        let mut transactions = Transactions::default();
+        assert!(core.slots.validate_writers(&transactions).is_ok());
+        core.slots.inputs[0].commit = at;
+        assert!(core.slots.validate_writers(&transactions).is_err());
+        for input in &mut core.slots.inputs {
+            input.commit = 0;
+        }
+        assert!(!restored(&core));
+        assert!(core.slots.validate_writers(&transactions).is_err());
+        transactions.begin(writer);
+        assert!(core.slots.validate_writers(&transactions).is_ok());
+        transactions.finish(writer, false, at, false).unwrap();
+        assert!(core.slots.validate_writers(&transactions).is_err());
     }
 }

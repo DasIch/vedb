@@ -283,6 +283,9 @@ impl Core {
                 return Err(invalid());
             }
         }
+        slots
+            .validate_writers(&heap.transactions)
+            .map_err(io::Error::other)?;
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
