@@ -934,3 +934,180 @@ fn catalog_array_text_distinguishes_null_from_quoted_values() {
         [r#"{"","null",NULL,"a,b","space here",plain}"#]
     );
 }
+
+#[test]
+fn catalog_outer_join_and_correlation_distinguish_missing_rows() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    run("create table sample(a integer,b integer)");
+    let joined = run(
+        "select case when a.attnum is not null then a.attnum + 1 else 0 end,
+                exists(select 1 from pg_attribute x where x.attrelid=c.oid),
+                (select x.attname from pg_attribute x where x.attrelid=c.oid and x.attnum=2),
+                (select x.attname from pg_attribute x where x.attrelid=c.oid and x.attnum=3)
+         from pg_class c left outer join pg_attribute a on a.attrelid=c.oid and a.attnum>2
+         where c.relname in ('missing','sample') and not (c.relkind='S' or c.oid<1)",
+    );
+    assert_eq!(one(joined), ["0", "t", "b", "NULL"]);
+    let aggregate = run(
+        "select c.relname,array_agg(case when a.attnum=1 then a.attnum+1 end order by a.attnum asc)
+         from pg_class c inner join pg_attribute a on a.attrelid=c.oid
+         where c.relname='sample' or c.relname='other' group by c.relname order by c.relname",
+    );
+    assert_eq!(one(aggregate), ["sample", "{2,NULL}"]);
+    assert_eq!(
+        one(run(
+            "select array_agg(attname order by attnum) from pg_attribute where attname in ('missing')"
+        )),
+        ["NULL"]
+    );
+    assert_eq!(
+        one(run(
+            "select case when false then null else 42 end from (select 1 as x) v"
+        )),
+        ["42"]
+    );
+    let info = one(run(
+        "select pg_catalog.version(),current_database() from pg_class c join pg_namespace n on c.relnamespace=n.oid where c.relname='sample'",
+    ));
+    assert!(info[0].starts_with("PostgreSQL 18."));
+    assert_eq!(
+        run("select generate_subscripts(array[1,2],2)")
+            .pull_rows(&mut [vec![]])
+            .unwrap(),
+        Some(0)
+    );
+}
+
+#[test]
+fn catalog_array_and_json_types_survive_projection() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    let arrays = run(
+        "select array[true,false],array['hi'::name],array[1::smallint],array[2],array['x'],array['y'::varchar],array[3::oid]",
+    );
+    assert_eq!(
+        arrays
+            .fields
+            .iter()
+            .map(|f| f.ty.name())
+            .collect::<Vec<_>>(),
+        [
+            "bool[]",
+            "name[]",
+            "int2[]",
+            "int4[]",
+            "text[]",
+            "varchar[]",
+            "oid[]"
+        ]
+    );
+    assert_eq!(
+        one(arrays),
+        ["{t,f}", "{hi}", "{1}", "{2}", "{x}", "{y}", "{3}"]
+    );
+    let json = run(
+        "select json_build_object('a',null,'b',false,'c','str','d',array[true,null],'e',array['x','y'])",
+    );
+    assert_eq!(json.fields[0].ty.name(), "json");
+    let actual: serde_json::Value = serde_json::from_str(&one(json)[0]).unwrap();
+    assert_eq!(
+        actual,
+        serde_json::json!({"a":null,"b":false,"c":"str","d":[true,null],"e":["x","y"]})
+    );
+    assert_eq!(
+        one(run(
+            r#"select array_position('{"a\"b","a,b"}'::text[],'a"b'),array_position(null::int[],1)"#
+        )),
+        ["1", "NULL"]
+    );
+    for (name, display, oid) in [
+        ("int4", "integer", 23u32),
+        ("int2", "smallint", 21),
+        ("int8", "bigint", 20),
+        ("bool", "boolean", 16),
+        ("oid", "oid", 26),
+        ("text", "text", 25),
+    ] {
+        let mut set = run(&format!("select '{name}'::pg_catalog.regtype"));
+        let ty = set.fields[0].ty;
+        assert_eq!(ty.name(), "regtype");
+        assert_eq!(ty.size(), 4);
+        let mut row = [vec![]];
+        assert_eq!(set.pull_rows(&mut row).unwrap(), Some(1));
+        assert_eq!(row[0][0].text(), display);
+        assert_eq!(row[0][0].binary(ty), oid.to_be_bytes());
+    }
+}
+
+#[test]
+fn malformed_catalog_inputs_fail_before_rows_escape() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (sql, code) in [
+        ("select 'absent'::pg_catalog.regtype", "42704"),
+        ("select array[1::nosuchtype]", "42704"),
+        ("select array[1 : :int]", "42601"),
+        ("select array['bad'::int]", "22P02"),
+        ("select array_position('{1,,2}'::int[],1)", "22P02"),
+        ("select array_position('{\"oops}'::text[],'x')", "22P02"),
+        ("select json_build_object('a')", "22023"),
+        ("select json_build_object(null,1)", "22004"),
+        (
+            "select case when 1 then 2 end from (select 1 as x) v",
+            "42804",
+        ),
+        (
+            "select case when true then 1 else false end from (select 1 as x) v",
+            "42804",
+        ),
+        (
+            "select v.x from (select 1 as x) v where true and v.x",
+            "42804",
+        ),
+        (
+            "select v.x from (select 1 as x) v where 'hello' like 'h%' escape 'ab'",
+            "22025",
+        ),
+        (
+            "select (select nspname from pg_namespace) from (select 1 as x) v",
+            "21000",
+        ),
+        (
+            "select (select oid,nspname from pg_namespace) from (select 1 as x) v",
+            "42601",
+        ),
+        ("select exists(1) from pg_class", "42601"),
+        (
+            "select unknown_fn(c.oid) from pg_class c join pg_namespace n on n.oid=c.relnamespace",
+            "42883",
+        ),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut user, sql).err().unwrap().code,
+            code,
+            "{sql}"
+        );
+    }
+    let deep = format!("select array[{}1{}]", "(".repeat(18), ")".repeat(18));
+    assert_eq!(
+        sql::Query::prepare(&deep, None).err().unwrap().code,
+        "54000"
+    );
+    let (stmt, _, _) = sql::Query::prepare("select array_position($1::int[],2)", None).unwrap();
+    for (raw, code) in [
+        ("{1,bad}".into(), "22P02"),
+        (format!("{{{}}}", vec!["1"; 257].join(",")), "54000"),
+    ] {
+        assert_eq!(
+            core.decide(&user, stmt.bind_texts(&[Some(&raw)]), core.applied + 1)
+                .reply
+                .err()
+                .unwrap()
+                .code,
+            code
+        );
+    }
+}

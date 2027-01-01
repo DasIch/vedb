@@ -749,3 +749,47 @@ fn catalog_binary_arrays_preserve_nulls_quoting_and_bounds() {
     assert_eq!(values, r#"{"",NULL,"NULL","a,b"}"#);
     assert_eq!(Scalar::Text(values).binary(Type::TextArray), text);
 }
+
+#[test]
+fn mixed_catalog_bind_decodes_binary_values_and_nulls_at_their_slots() {
+    let mut bytes = vec![0, 3, 0, 1, 0, 0, 0, 1, 0, 3];
+    bytes.extend(4i32.to_be_bytes());
+    bytes.extend(42i32.to_be_bytes());
+    bytes.extend(1i32.to_be_bytes());
+    bytes.push(b'x');
+    bytes.extend((-1i32).to_be_bytes());
+    for end in 0..bytes.len() {
+        assert!(Frame(&bytes[..end]).catalog_values(&[23, 25, 16]).is_err());
+    }
+    let mut frame = Frame(&bytes);
+    assert_eq!(
+        frame.catalog_values(&[23, 25, 16]).unwrap(),
+        [Some("42".into()), Some("x".into()), None]
+    );
+    frame.finish().unwrap();
+    let encode = |words: &[i32]| {
+        words
+            .iter()
+            .flat_map(|n| n.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut small = encode(&[1, 0, 21, 1, 1, 2]);
+    small.extend((-3i16).to_be_bytes());
+    assert_eq!(binary_catalog_value(&small, 1005).unwrap(), "{-3}");
+    let mut varchar = encode(&[1, 0, 1043, 1, 1, 1]);
+    varchar.push(0);
+    assert_eq!(
+        binary_catalog_value(&varchar, 1015).unwrap_err().code,
+        "22P03"
+    );
+    *varchar.last_mut().unwrap() = b'a';
+    assert_eq!(binary_catalog_value(&varchar, 1015).unwrap(), r#"{"a"}"#);
+    assert!(Query::prepare_typed("select $1 from (select 1 as x) v", &[99999]).is_err());
+    assert!(
+        Query::prepare("select 1", None)
+            .unwrap()
+            .0
+            .catalog_types()
+            .is_none()
+    );
+}
