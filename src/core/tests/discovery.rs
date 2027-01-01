@@ -666,3 +666,62 @@ fn default_path_uses_the_login_schema_and_resets_transactionally() {
     user.set_login("alice,other", "db", None);
     assert_eq!(one(step(&mut core, &mut user, schema).unwrap()), ["public"]);
 }
+
+#[test]
+fn inaccessible_login_schema_never_shadows_public_on_the_default_path() {
+    let mut core = Core::default();
+    let mut alice = actor(2);
+    alice.set_login("alice", "db", None);
+    let mut owner = actor(1);
+    for command in [
+        "create schema alice",
+        "create table alice.t(v int)",
+        "create sequence alice.serial start 6",
+    ] {
+        step(&mut core, &mut owner, command).unwrap();
+    }
+    for command in [
+        "create table t(v int)",
+        "insert into t values(3)",
+        "create sequence serial start 42",
+        "set search_path = missing",
+        "reset search_path",
+    ] {
+        step(&mut core, &mut alice, command).unwrap();
+    }
+    assert_eq!(
+        one(step(&mut core, &mut alice, "select current_schema()").unwrap()),
+        ["public"]
+    );
+    for query in ["select v from public.t", "select v from t"] {
+        assert_eq!(
+            step(&mut core, &mut alice, query).unwrap().collect_rows(),
+            [3]
+        );
+    }
+    let next = "select nextval('serial')";
+    let mut reply = step(&mut core, &mut alice, next).unwrap();
+    if reply.tag.is_empty() {
+        reply = step(&mut core, &mut alice, next).unwrap();
+    }
+    assert_eq!(reply.collect_rows(), [42]);
+}
+
+#[test]
+fn default_path_locks_only_the_resolved_private_destination() {
+    let mut core = Core::default();
+    let mut user = actor(1);
+    user.set_login("alice", "db", None);
+    let lock = |session: &Session| session.lock_relation("t".into());
+    assert_eq!(lock(&user), "t");
+    step(&mut core, &mut user, "begin").unwrap();
+    step(&mut core, &mut user, "create table t(v int)").unwrap();
+    assert_eq!(lock(&user), "public.t");
+    step(&mut core, &mut user, "create schema alice").unwrap();
+    step(&mut core, &mut user, "create table t(v int)").unwrap();
+    assert_eq!(lock(&user), "alice.t");
+    assert_eq!(user.lock_relation("public.t".into()), "public.t");
+    assert_eq!(user.lock_relation("missing".into()), "missing");
+    step(&mut core, &mut user, "set search_path = app").unwrap();
+    assert_eq!(lock(&user), "app.t");
+}

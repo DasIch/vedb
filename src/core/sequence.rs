@@ -206,7 +206,7 @@ impl Heap {
     pub(super) fn sequence(&self, session: &Session, name: &str) -> Result<Relation, Diagnostic> {
         // An identity sequence in an earlier schema shadows even a
         // standalone sequence with the same spelling later on the path.
-        for schema in session.path() {
+        for schema in session.path(self) {
             let lookup = |key: &str| {
                 self.lookup(
                     session.database,

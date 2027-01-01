@@ -472,7 +472,9 @@ impl Heap {
                 } else {
                     Command::Catalog(change, writer).encode()
                 };
-                return success(session, result, Some(redo));
+                let mut next = success(session, result, Some(redo));
+                next.session.temp.heap = Arc::downgrade(&core.heap);
+                return next;
             }
             Bound::Update(update::Write {
                 keys: _,

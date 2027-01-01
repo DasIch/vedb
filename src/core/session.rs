@@ -99,32 +99,52 @@ impl Session {
         };
     }
 
-    pub(super) fn path(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn configured_path(&self) -> &str {
         self.transaction
             .settings
             .pending_path
             .as_deref()
             .or(self.search_path.as_deref())
             .unwrap_or(sql::DEFAULT_SEARCH_PATH)
+    }
+
+    pub(super) fn path<'a>(&'a self, heap: &'a Heap) -> impl Iterator<Item = &'a str> {
+        // Expand after splitting so a login can never inject extra entries.
+        self.configured_path()
             .split(',')
-            .filter_map(|schema| match schema {
-                // Expand after splitting so a login can never inject extra entries.
-                "$user" => self.login.as_deref().filter(|s| sql::typed::identifier(s)),
+            .filter_map(move |schema| match schema {
+                "$user" => self
+                    .login
+                    .as_deref()
+                    .filter(|s| heap.schema_visible(self, s)),
                 name => Some(name),
             })
     }
-    /// Only a single search-path entry uniquely qualifies an unqualified
-    /// lock request without a catalog lookup.
+
     pub fn lock_relation(&self, name: String) -> String {
         if name.contains('.') {
             return name;
         }
-        let mut path = self.path();
-        match (path.next(), path.next()) {
-            (Some(schema), None) => format!("{schema}.{name}"),
-            _ => name,
+        let path = self.configured_path();
+        if !path.contains(',') {
+            return format!("{path}.{name}");
         }
+        // Only a writer can have a private destination. Resolve its exact
+        // key under the catalog guard, preserving the shared basename lock
+        // for unresolved names and every non-private destination.
+        if self.transaction.state.writer().is_some()
+            && let Some(heap) = self.temp.heap.upgrade()
+            && let Some((key, _)) = heap.lock().unwrap().resolve_relation(self, &name)
+        {
+            return if key.contains('.') {
+                key
+            } else {
+                format!("public.{key}")
+            };
+        }
+        name
     }
+
     pub fn lock_timeout(&self) -> u32 {
         self.transaction
             .settings

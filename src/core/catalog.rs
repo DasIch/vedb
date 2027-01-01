@@ -502,7 +502,9 @@ impl Heap {
         if let Some(schema) = schema {
             find(relation_key(schema, table))
         } else {
-            session.path().find_map(|s| find(relation_key(s, table)))
+            session
+                .path(self)
+                .find_map(|s| find(relation_key(s, table)))
         }
     }
 
@@ -520,7 +522,7 @@ impl Heap {
         } else {
             (
                 session
-                    .path()
+                    .path(self)
                     .find(|&s| s == "public" || schema(s).is_some())
                     .ok_or_else(|| schema_error("3F000", "no schema selected"))?,
                 name.as_str(),
@@ -546,19 +548,15 @@ fn schema_error(code: &'static str, message: &'static str) -> Diagnostic {
     }
 }
 impl Heap {
-    fn current_schema<'a>(&self, session: &'a Session) -> Option<&'a str> {
-        // Only explicit path entries participate. User schemas currently
-        // grant usage to the owner and administrators.
-        session.path().find(|&name| {
-            matches!(name, "public" | "pg_catalog" | "information_schema")
-                || self
-                    .lookup(
-                        session.database,
-                        &format!(".{name}"),
-                        session.transaction.state.writer(),
-                    )
-                    .is_some_and(|schema| session.can_inspect(schema.owner))
-        })
+    pub(super) fn schema_visible(&self, session: &Session, name: &str) -> bool {
+        matches!(name, "public" | "pg_catalog" | "information_schema")
+            || self
+                .lookup(
+                    session.database,
+                    &format!(".{name}"),
+                    session.transaction.state.writer(),
+                )
+                .is_some_and(|schema| session.can_inspect(schema.owner))
     }
 
     /// Resolve under the same heap guard and writer as ordinary table binding.
@@ -663,7 +661,9 @@ impl Heap {
                             database.clone(),
                             database,
                             Bool(session.replica),
-                            self.current_schema(session)
+                            session
+                                .path(self)
+                                .find(|name| self.schema_visible(session, name))
                                 .map_or(Null, |s| Text(s.into())),
                         ],
                     )?;
