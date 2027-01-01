@@ -381,6 +381,10 @@
 2971	text	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	16	25	pg_catalog.text	t
 3200	json_build_object	11	10	12	1	0	2276	f	f	f	f	f	s	s	1	0	2276	114	pg_catalog.json_build_object	t
 3201	json_build_object	11	10	12	1	0	0	f	f	f	f	f	s	s	0	0		114	pg_catalog.json_build_object	t
+3229	pg_lsn_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	3220	pg_lsn_in	f
+3230	pg_lsn_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	3220	2275	pg_lsn_out	f
+3238	pg_lsn_recv	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2281	3220	pg_lsn_recv	f
+3239	pg_lsn_send	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	3220	17	pg_lsn_send	f
 3259	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	3	0	1700 1700 1700	1700	pg_catalog.generate_series	t
 3260	generate_series	11	10	12	1	1000	0	f	f	f	t	t	i	s	2	0	1700 1700	1700	pg_catalog.generate_series	t
 3277	array_position	11	10	12	1	0	0	f	f	f	f	f	i	s	2	0	5078 5077	23	pg_catalog.array_position	t
@@ -389,6 +393,7 @@
 3565	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	869	869	pg_catalog.min	t
 3810	pg_is_in_recovery	11	10	12	1	0	0	f	f	f	t	f	v	s	0	0		16	pg_is_in_recovery	f
 4053	array_agg	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	2277	2277	pg_catalog.array_agg	t
+4190	min	11	10	12	1	0	0	a	f	f	f	f	i	s	1	0	3220	3220	pg_catalog.min	t
 5086	anycompatible_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	5077	anycompatible_in	f
 5087	anycompatible_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	5077	2275	anycompatible_out	f
 5088	anycompatiblearray_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	5078	anycompatiblearray_in	f

@@ -28,7 +28,13 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             out.push(',');
         }
         out.push(match field.ty {
-            Type::Char | Type::Varchar | Type::Name | Type::Oid | Type::Inet | Type::Xid => {
+            Type::Char
+            | Type::Varchar
+            | Type::Name
+            | Type::Oid
+            | Type::Inet
+            | Type::Xid
+            | Type::PgLsn => {
                 return Err(error("0A000", "catalog type cannot be stored"));
             }
             Type::Int2 => 's',
@@ -369,7 +375,13 @@ pub(super) fn decode(
             }
             Type::Text => Scalar::Text(std::str::from_utf8(data).map_err(|_| invalid)?.into()),
             Type::Bytea => Scalar::Bytea(data.to_vec()),
-            Type::Char | Type::Varchar | Type::Name | Type::Oid | Type::Inet | Type::Xid => {
+            Type::Char
+            | Type::Varchar
+            | Type::Name
+            | Type::Oid
+            | Type::Inet
+            | Type::Xid
+            | Type::PgLsn => {
                 return Err(invalid);
             }
         });

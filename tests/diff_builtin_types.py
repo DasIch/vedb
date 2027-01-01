@@ -61,6 +61,7 @@ def probe_type_projections(shared_targets, extended):
             "select oid from pg_type where typinput=any(array[42::oid,null])",
             "select typinput in (42,null),typinput not in (0,null),typinput=any(array[0::oid,null]) from pg_type where oid=23",
             "select to_regtype('\"char\"')::oid, to_regtype('pg_catalog.char')::oid",
+            "select oid,typname,typarray,typelem,typinput,typoutput from pg_type where oid in (3220,3221) order by oid",
             DRIVER.replace("$1", "'int4'"), DRIVER.replace("$1", "'hstore'"),
         ]:
             assert fetch(pg, sql, extended) == fetch(db, sql, extended), sql
@@ -97,7 +98,7 @@ def probe_driver_queries(shared_targets, extended):
         routine_sql = "select oid,oid::regproc from pg_proc"
         reference = dict(fetch(pg, routine_sql, extended)[4])
         routines = fetch(db, routine_sql, extended)[4]
-        assert len(routines) >= 405
+        assert len(routines) >= 410
         for oid, spelling in routines:
             assert reference[oid] == spelling, oid
         for sql in [JDBC, ENUMS]:
