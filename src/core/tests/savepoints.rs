@@ -263,6 +263,7 @@ fn savepoint_survives_snapshot_pressure_but_expires_with_writer() {
             .code,
         "53300"
     );
+    assert_eq!(tx.status(), b'E');
     drop(pins);
     step(&mut core, &mut tx, "rollback to s").unwrap();
     assert!(
