@@ -1393,3 +1393,48 @@ fn catalog_missing_operand_reports_from_at_the_clause_boundary() {
     assert_eq!(set.fields[2].name, "From");
     assert_eq!(one(set), ["3", "3", "2"]);
 }
+
+#[test]
+fn catalog_operator_operands_share_the_expression_depth_limit() {
+    for (prefix, suffix) in [
+        ("v.x in (", ")"),
+        ("v.x =", ""),
+        ("v.x like 'a%' escape", ""),
+    ] {
+        for depth in [15, 16] {
+            let operand = format!("{}'/'{}", "(".repeat(depth), ")".repeat(depth));
+            let sql = format!("select {prefix} {operand}{suffix} from (select 'abc' as x) v");
+            let result = sql::Query::prepare(&sql, None);
+            if depth == 15 {
+                assert!(result.is_ok(), "{sql}");
+            } else {
+                assert_eq!(result.err().unwrap().code, "54000", "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_null_tests_apply_to_complete_predicates() {
+    let sql = "select v.x = 'a' is null, v.x like 'a%' escape '/' is null from (select null::text as x) v";
+    let set = step(&mut Core::default(), &mut Session::default(), sql).unwrap();
+    assert_eq!(one(set), ["t", "t"]);
+}
+
+#[test]
+fn catalog_any_compares_oid_with_integer_array_elements() {
+    let sql = "select v.x = any(array[1,2]), v.x = any(array[3,4]) from (select 2::oid as x) v";
+    let set = step(&mut Core::default(), &mut Session::default(), sql).unwrap();
+    assert_eq!(one(set), ["t", "f"]);
+    let bad = "select v.x = any(array['2'::text]) from (select 2::oid as x) v";
+    assert_eq!(sql::Query::prepare(bad, None).err().unwrap().code, "42883");
+}
+
+#[test]
+fn catalog_function_binding_rejects_unknown_names_and_wrong_argument_types() {
+    for call in ["missing_function()", "bool_and(v.x)"] {
+        let sql = format!("select {call} from (select 1 as x) v");
+        let err = sql::Query::prepare(&sql, None).err().unwrap();
+        assert_eq!((err.code, err.position), ("42883", 8), "{sql}");
+    }
+}
