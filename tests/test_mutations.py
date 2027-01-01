@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import sys
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -332,11 +333,18 @@ subprocess.run([sys.executable, '-c', sys.argv[1]], process_group=0)
                                       cwd=work, timeout=10, memory_mib=40)
             pid = (Path(work) / "worker").read_text()
             status = Path("/proc") / pid / "stat"
-            try:
-                state = status.read_text().rsplit(") ", 1)[1][0]
-            except (FileNotFoundError, ProcessLookupError):
-                return
-            self.assertEqual(state, "Z")
+            # Waiting for the launcher does not synchronize with its worker's exit.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    state = status.read_text().rsplit(") ", 1)[1][0]
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+                if state == "Z":
+                    return
+                if time.monotonic() >= deadline:
+                    self.fail(f"Worker {pid} still in state {state} after SIGKILL")
+                time.sleep(0.01)
 
 
 if __name__ == "__main__":
