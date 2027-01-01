@@ -1387,8 +1387,9 @@ fn catalog_missing_operand_reports_from_at_the_clause_boundary() {
         let err = sql::Query::prepare(sql, None).err().unwrap();
         assert_eq!((err.code, err.position), ("42601", position), "{sql}");
     }
-    let sql =
-        r#"select "from" + v."From", "a""b" from (select 1 as "from", 2 as "From", 3 as "a""b") v"#;
+    let sql = r#"select "from" + v."From", "a""b", v."From" from (select 1 as "from", 2 as "From", 3 as "a""b") v"#;
     let set = step(&mut Core::default(), &mut Session::default(), sql).unwrap();
-    assert_eq!(one(set), ["3", "3"]);
+    assert_eq!(set.fields[1].name, "a\"b");
+    assert_eq!(set.fields[2].name, "From");
+    assert_eq!(one(set), ["3", "3", "2"]);
 }
