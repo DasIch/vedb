@@ -379,6 +379,10 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     )
     .unwrap());
     assert!(startup[0].contains("VEDB"));
+    assert_eq!(
+        one(step(&mut core, &mut reader, "SELECT version()").unwrap()),
+        startup[..1]
+    );
     assert_eq!(&startup[1..], ["cdc", "db"]);
     let roles = "SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication FROM pg_roles WHERE pg_has_role('cdc', oid, 'member')";
     assert_eq!(
@@ -444,4 +448,105 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     let drop = core.decide(&Session::default(), SlotRequest::Drop(id), next);
     core.apply_committed(next, &drop.proposal.unwrap()).unwrap();
     empty(fetch(&core, &reader, query.bind_texts(&values)));
+}
+
+#[test]
+fn discovery_checks_role_scope_and_projection_limits() {
+    let mut core = Core::default();
+    let mut reader = actor(2);
+    reader.set_login("cdc", "postgres", None);
+    let roles =
+        "select rolname from pg_roles where pg_has_role('cdc',oid,'member') and rolname='cdc'";
+    assert_eq!(one(step(&mut core, &mut reader, roles).unwrap()), ["cdc"]);
+    for sql in [
+        roles.replace("'member'", "'usage'"),
+        "select version(), unknown".into(),
+    ] {
+        assert!(sql::Query::prepare(&sql, None).is_err());
+    }
+    let columns = vec!["version()"; 32].join(",");
+    assert!(sql::Query::prepare(&format!("select {columns}"), None).is_ok());
+    assert_eq!(
+        sql::Query::prepare(&format!("select {columns},current_catalog"), None)
+            .err()
+            .unwrap()
+            .code,
+        "54000"
+    );
+    let mut big = actor(u64::MAX);
+    big.set_login("cdc", "postgres", None);
+    assert_eq!(
+        step(&mut core, &mut big, roles).err().unwrap().code,
+        "54000"
+    );
+    let mut anonymous = Session::default();
+    assert_eq!(
+        step(&mut core, &mut anonymous, roles)
+            .unwrap()
+            .pull_rows(&mut [vec![]])
+            .unwrap(),
+        Some(0)
+    );
+    let mut wrong = step(
+        &mut core,
+        &mut reader,
+        &roles.replace("'cdc',oid", "'other',oid"),
+    )
+    .unwrap();
+    assert_eq!(wrong.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select current_catalog,pg_is_in_recovery()"
+        )
+        .unwrap()),
+        ["postgres", "f"]
+    );
+}
+
+#[test]
+fn discovery_rejects_cross_schema_parameter_and_non_equality_join() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create schema east").unwrap();
+    step(&mut core, &mut user, "create table east.t(v int)").unwrap();
+    let lookup = sql::Query::prepare("select typname from pg_type where oid=to_regtype($1)", None)
+        .unwrap()
+        .0;
+    let fetch = |name| {
+        core.decide(&user, lookup.bind_texts(&[Some(name)]), core.applied + 1)
+            .reply
+            .unwrap()
+    };
+    assert_eq!(one(fetch("east.t")), ["t"]);
+    assert_eq!(
+        fetch("public.east.t").pull_rows(&mut [vec![]]).unwrap(),
+        Some(0)
+    );
+    for query in [
+        "select c.oid from pg_class c join pg_namespace n on c.relnamespace ~ n.oid",
+        "select relname from pg_class where oid=$1",
+        "select oid from pg_type where oid=to_regtype($1) and typname=$3",
+    ] {
+        assert!(sql::Query::prepare(query, None).is_err());
+    }
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select relname from pg_class where relkind='r'"
+        )
+        .unwrap()),
+        ["t"]
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select table_name from information_schema.tables where table_type='BASE TABLE'"
+        )
+        .unwrap()),
+        ["t"]
+    );
 }
