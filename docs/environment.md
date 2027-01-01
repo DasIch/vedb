@@ -62,6 +62,10 @@ the check. Verify the proposed revision separately before publication.
 For independent fault experiments use
 `./scripts/verify start --slot replay-a mutations --group src/core/bind.rs`.
 Named slots have separate compilation directories, locks and reports.
+Publication rejects inherited `VEDB_MUTATION_FILE` and `VEDB_MUTATION_SHARD`
+filters. The preliminary test and lock wait share one `--timeout` budget.
+The test uses the campaign's Linux memory limit.
+
 Concurrent mutation campaigns on the same checkout share a preliminary
 Rust test run when source, toolchain, seed and build settings match.
 The initiating job owns `baseline.log`. Waiters report its path and share

@@ -175,6 +175,8 @@ pub fn b() -> bool { true }
         observed = {json.loads(line)["mutation"] for line in journal.read_text().splitlines()}
         self.assertEqual(observed, {"baseline", *report["selected"]})
         self.assertIn("Selected 2 of 2", self.invoke(*check, "--publication", "--list"))
+        self.invoke(*check, "--publication", "--list", ok=False, VEDB_MUTATION_FILE="src/main.rs")
+        self.invoke(*check, "--publication", "--list", ok=False, VEDB_MUTATION_SHARD="0/2")
         self.invoke(*check, "--publication", "--limit", "1", ok=False)
         logs = "".join(p.read_text() for p in (out / "mutants.out/log").glob("*.log"))
         self.assertEqual(logs.count("VEDB_FOCUS secondary"), 2)

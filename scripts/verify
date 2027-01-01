@@ -54,12 +54,32 @@ def stale(request):
 
 
 def preliminary(request):
+    sys.dont_write_bytecode = True
+    import bounded
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("--memory-mib", type=int, default=os.getenv("VEDB_MUTATION_MEMORY_MIB", "4096"))
+    limits, _ = parser.parse_known_args(request["command"][2:])
+    if limits.timeout < 1 or limits.memory_mib < 1:
+        print("Baseline limits must be positive")
+        return 2
+    deadline = time.monotonic() + limits.timeout
     directory = JOBS / "baselines"
     directory.mkdir(exist_ok=True)
     key = baseline_key(request)
     status = directory / (key + ".json")
     with (directory / (key + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("Timed out waiting for shared baseline")
+                return 124
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(remaining, 0.1))
         if stale(request):
             return 1
         if status.exists():
@@ -71,8 +91,13 @@ def preliminary(request):
         log = JOBS / request["id"] / "baseline.log"
         print("Checking unmodified sources in", log, flush=True)
         with log.open("w") as stream:
-            code = subprocess.call(["./scripts/check", "mutation-baseline"],
-                                   stdout=stream, stderr=subprocess.STDOUT)
+            try:
+                code = bounded.run(["./scripts/check", "mutation-baseline"],
+                                   timeout=deadline - time.monotonic(), memory_mib=limits.memory_mib,
+                                   stdout=stream, stderr=subprocess.STDOUT, check=False).returncode
+            except (subprocess.TimeoutExpired, bounded.MemoryLimitExceeded) as error:
+                print(error, file=stream)
+                code = 124 if isinstance(error, subprocess.TimeoutExpired) else 1
         if not stale(request):
             write(status, dict(log=str(log), exit=code, finished=time.time()))
         return code
@@ -110,6 +135,9 @@ def publication(request):
 
 
 def start(args):
+    if args.check == "publication" or (args.check == "mutations" and "--publication" in args.options):
+        if os.getenv("VEDB_MUTATION_FILE") or os.getenv("VEDB_MUTATION_SHARD"):
+            raise SystemExit("Unset VEDB_MUTATION_FILE and VEDB_MUTATION_SHARD for publication")
     command = ["./scripts/check", args.check, *args.options]
     if args.check == "publication":
         if args.options:

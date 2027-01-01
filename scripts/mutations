@@ -377,6 +377,8 @@ def main():
         if os.environ.get("CI") or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", args.slot):
             parser.error("Use a local alphanumeric slot name with optional - or _")
         OUT = OUT / "slots" / args.slot
+    if args.publication and (os.getenv("VEDB_MUTATION_FILE") or os.getenv("VEDB_MUTATION_SHARD")):
+        parser.error("Unset VEDB_MUTATION_FILE and VEDB_MUTATION_SHARD for publication")
     if args.publication and (args.mode != "quick" or args.limit is not None or args.group or args.all):
         parser.error("--publication requires quick mode without --limit, --group or --all")
     if args.memory_mib < 1 or args.timeout < 1 or (args.limit is not None and args.limit < 1) or (args.mode == "replay") != bool(args.report):

@@ -187,6 +187,7 @@ def test_shared_baseline_and_publication(tmp_path):
 
     scripts = tmp_path / "scripts"
     scripts.mkdir()
+    shutil.copy(ROOT / "scripts/bounded.py", scripts)
     verify = shutil.copy(ROOT / "scripts/verify", scripts)
     check = scripts / "check"
     check.write_text("""#!/bin/sh
@@ -225,11 +226,11 @@ exit 0
     calls = tmp_path / "target/calls"
     gate = tmp_path / "target/go"
 
-    def start_pair():
+    def start_pair(*options):
         gate.unlink(missing_ok=True)
         calls.write_text("")
-        one = run(verify, "start", "mutations")
-        two = run(verify, "start", "--slot", "second", "mutations", "--group", "src/sql")
+        one = run(verify, "start", "mutations", *options)
+        two = run(verify, "start", "--slot", "second", "mutations", "--group", "src/sql", *options)
         for _ in range(300):
             if calls.read_text():
                 return one, two
@@ -237,6 +238,14 @@ exit 0
         pytest.fail("No baseline started")
 
     calls.parent.mkdir()
+    for key in ("VEDB_MUTATION_FILE", "VEDB_MUTATION_SHARD"):
+        env[key] = "1"
+        assert key in run(verify, "start", "publication", code=1)
+        del env[key]
+    for job in start_pair("--timeout", "2"):
+        assert json.loads(run(verify, "wait", job, code=124))["state"] == "finished"
+    assert calls.read_text().splitlines() == ["mutation-baseline"]
+
     for status in (17, 0):
         jobs = start_pair()
         gate.write_text(str(status))
