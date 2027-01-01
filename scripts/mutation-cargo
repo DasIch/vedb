@@ -17,7 +17,7 @@ FOCUS = {
     "src/core/plan.rs": ("primary_point", "join", "savepoint", "group"),
     "src/core/scan.rs": ("primary_point", "scan", "collation"),
     "src/core/session.rs": ("savepoint", "snapshot", "expiration_discards"),
-    "src/core/transactions.rs": ("rollback", "recovery"),
+    "src/core/transactions.rs": ("finish_writer",),
     "src/execution/statement.rs": ("temporary_copy", "unlogged_copy", "batched_update"),
     "src/execution/locking.rs": ("key_share", "queue_upgrades", "collation", "lock_action"),
     "src/core/savepoint.rs": ("savepoint",),

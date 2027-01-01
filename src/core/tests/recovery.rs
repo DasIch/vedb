@@ -168,3 +168,23 @@ fn rejected_extensions_leave_the_catalog_unchanged() {
         assert!(core.heap.lock().unwrap().tables == before);
     }
 }
+
+#[test]
+fn finish_writer_validates_without_consuming_the_reservation() {
+    for commit in [false, true] {
+        let mut transactions = Transactions::default();
+        transactions.begin(1);
+        transactions.finish(1, commit, 2, true).unwrap();
+        assert!(transactions.open.contains(&1));
+        assert!(transactions.outcomes[&1] == Outcome::Open);
+        transactions.finish(1, commit, 2, false).unwrap();
+        assert!(!transactions.open.contains(&1));
+        let expected = if commit {
+            Outcome::Committed(2)
+        } else {
+            Outcome::Aborted
+        };
+        assert!(transactions.outcomes[&1] == expected);
+        assert!(transactions.finish(1, commit, 3, false).is_err());
+    }
+}

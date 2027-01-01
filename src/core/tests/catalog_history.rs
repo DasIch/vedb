@@ -161,3 +161,32 @@ fn catalog_histories_across_recovery(tc: TestCase) {
         }
     }
 }
+
+#[test]
+fn catalog_restore_requires_writer_commit_after_change() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "begin",
+        "create table t(v int)",
+        "alter table t rename to u",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    let writer = session.transaction.state.writer().unwrap();
+    let rename = core.applied;
+    assert!(writer < rename);
+    step(&mut core, &mut session, "commit").unwrap();
+    let restore = || Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap());
+    restore().unwrap();
+    core.heap
+        .lock()
+        .unwrap()
+        .transactions
+        .outcomes
+        .insert(writer, Outcome::Committed(rename));
+    assert_eq!(
+        restore().err().unwrap().to_string(),
+        "invalid catalog writer"
+    );
+}

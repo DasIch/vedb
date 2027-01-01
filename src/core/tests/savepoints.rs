@@ -286,6 +286,13 @@ fn savepoint_survives_snapshot_pressure_but_expires_with_writer() {
     );
     step(&mut core, &mut tx, "rollback to s").unwrap();
     assert!(rows(&core, &tx).is_empty());
+    tx.last_commit = Some((
+        ArchiveSource {
+            cluster: 2,
+            history: 3,
+        },
+        core.applied,
+    ));
     core.abort_open();
     assert_eq!(
         step(&mut core, &mut tx, "rollback to s")
@@ -294,6 +301,7 @@ fn savepoint_survives_snapshot_pressure_but_expires_with_writer() {
             .code,
         "08003"
     );
+    assert!(tx.last_commit.is_none());
     assert_eq!(tx.savepoint_depth(), 0);
 }
 
