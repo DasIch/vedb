@@ -437,7 +437,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         "and" if v.contains(&Bool(false)) => Bool(false),
         "or" if v.contains(&Bool(true)) => Bool(true),
         "in" if v[0] != Null && v[1..].contains(&v[0]) => Bool(true),
-        "array_position" if v[0] != Null => elements(&v[0], args[0].field.ty)?
+        "array_position" => elements(&v[0], args[0].field.ty)?
             .iter()
             .position(|x| x == &v[1])
             .map_or(Null, |i| {

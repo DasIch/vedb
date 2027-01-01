@@ -156,16 +156,19 @@ impl Parser<'_> {
         depth_check(depth)?;
         let start = self.at;
         let mut nesting = 0;
-        while !self.peek().is_empty() {
-            match self.peek() {
+        let mut end = self.words.len();
+        for (index, &word) in self.words.iter().enumerate().skip(start) {
+            match word {
                 "(" => nesting += 1,
-                ")" | "from" | "where" | "group" | "order" if nesting == 0 => break,
+                ")" | "from" | "where" | "group" | "order" if nesting == 0 => {
+                    end = index;
+                    break;
+                }
                 ")" => nesting -= 1,
                 _ => {}
             }
-            self.at += 1;
         }
-        let end = self.at;
+        self.at = end;
         let mut slots: Vec<_> = outer
             .iter()
             .map(|s| Slot {

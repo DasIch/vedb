@@ -1282,3 +1282,55 @@ fn catalog_outer_join_preserves_slots_for_following_sources() {
         );
     }
 }
+
+#[test]
+fn catalog_depth_and_filter_position_follow_nested_scopes() {
+    let mut query = String::from("select 1 as x");
+    for _ in 0..16 {
+        query = format!("select q.x from ({query}) q");
+    }
+    assert!(sql::Query::prepare(&query, None).is_ok());
+    let deeper = format!("select q.x from ({query}) q");
+    assert_eq!(
+        sql::Query::prepare(&deeper, None).err().unwrap().code,
+        "54000"
+    );
+    let invalid = "select v.x from (select 1 as x) v where v.x";
+    let error = sql::Query::prepare(invalid, None).err().unwrap();
+    assert_eq!(error.code, "42804");
+    assert_eq!(error.position, invalid.rfind("v.x").unwrap() + 1);
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut set = step(
+        &mut core,
+        &mut user,
+        "select v.x from (select 1 as x) v where null",
+    )
+    .unwrap();
+    assert_eq!(set.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    let set=step(&mut core,&mut user,"select pg_namespace.nspname from pg_catalog.pg_namespace where pg_namespace.nspname in ('public') order by pg_namespace.nspname asc").unwrap();
+    assert_eq!(one(set), ["public"]);
+}
+
+#[test]
+fn catalog_nested_aggregates_check_correlated_operands_and_sort_keys() {
+    for expr in ["min(q.y+v.x)", "array_agg(q.y order by v.x)"] {
+        let text = format!(
+            "select (select {expr} from (select 1 as y) q),min(v.x) from (select 2 as x) v"
+        );
+        assert_eq!(
+            sql::Query::prepare(&text, None).err().unwrap().code,
+            "42803"
+        );
+        assert!(sql::Query::prepare(&format!("{text} group by v.x"), None).is_ok());
+    }
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let set = step(
+        &mut core,
+        &mut user,
+        "select cast(min(v.x) as text) from (select unnest(array[2,1]) as x) v",
+    )
+    .unwrap();
+    assert_eq!(one(set), ["1"]);
+}
