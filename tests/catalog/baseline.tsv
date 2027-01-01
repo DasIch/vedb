@@ -230,17 +230,17 @@ pass	case attribute
 pass	case columns
 missing-relation 42P01	case index
 wrong-rows	case int4
-syntax 42601	case oidjoins
+wrong-rows	case oidjoins
 unsupported-sql 0A000	case opr_sanity
 missing-relation 42P01	case proc
 pass	case public
 unsupported-operator 0A000	case regex-operator
 pass	case row-type
-unsupported-sql 0A000	case sanity_check
+syntax 42601	case sanity_check
 wrong-rows	case system-attribute
 wrong-rows	case system-table
 pass	case table
-unsupported-sql 0A000	case type_sanity
+missing-column 42703	case type_sanity
 pass	case unknown-column
 unsupported-fixture-ddl 0A000	case updatable_views
 excluded psql	type_sanity.sql:16-19
