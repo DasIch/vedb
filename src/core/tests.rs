@@ -481,3 +481,21 @@ fn grouped(mut set: Output) -> Result<Vec<sql::Row>, Diagnostic> {
     rows.sort();
     Ok(rows)
 }
+
+#[test]
+fn lock_action_requires_transaction_and_grant() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    step(&mut core, &mut session, "create table t(v int)").unwrap();
+    let lock = sql::Query::from("lock table t in access exclusive mode");
+    let granted = lock.clone().with_lock_grant();
+    let idle = core.decide(&session, granted.clone(), core.applied + 1);
+    assert_eq!(idle.reply.err().unwrap().code, "25P01");
+    step(&mut core, &mut session, "begin").unwrap();
+    let waiting = core.decide(&session, lock, core.applied + 1);
+    assert_eq!(waiting.reply.err().unwrap().code, "25P01");
+    session.term = 7;
+    let acquired = core.decide(&session, granted, core.applied + 1);
+    acquired.reply.unwrap();
+    assert_eq!(acquired.session.term, 0);
+}

@@ -110,6 +110,14 @@ fn batched_update_replays_relocations_under_one_outcome() {
         let Some(sql::Action::Update(_, probe)) = query.lock_action(false) else {
             panic!()
         };
+        // A recheck without batching must reject the entire oversized write.
+        let locked = core
+            .decide(&writer, probe.clone(), core.applied + 1)
+            .reply
+            .unwrap();
+        let single = core.decide(&writer, query.clone().recheck(locked), core.applied + 1);
+        assert_eq!(single.reply.err().unwrap().code, "54000");
+        assert!(single.proposal.is_none());
         let mut batch = core.decide(&writer, probe, core.applied + 1).reply.unwrap();
         for page in 1..=3 {
             let index = core.applied + 1;

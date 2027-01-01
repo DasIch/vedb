@@ -61,7 +61,6 @@ impl Heap {
                 return Decision {
                     session: current.with_transaction(Transaction {
                         state: State::Failed(session.writer()),
-                        snapshot: None,
                         ..current.transaction.clone()
                     }),
                     reply: Err(Diagnostic {
