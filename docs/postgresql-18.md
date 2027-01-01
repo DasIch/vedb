@@ -25,7 +25,7 @@ may fail before they run your first query.
 Start with `dbname=postgres`. A missing or empty name defaults to the login
 name. Unknown names fail with `3D000` on either listener.
 
-After [upgrading](upgrades.md#database-namespaces), administrators can run
+Administrators can run
 `CREATE DATABASE app` and `DROP DATABASE app` as standalone commands on the
 primary. Unauthenticated local connections have this authority too. Use
 unquoted names. Reconnect to switch databases. Roles are shared, while tables,
@@ -44,8 +44,7 @@ expressions allow 32 levels of nesting. Applications that need stronger isolatio
 
 ## Typed rows
 
-Before creating a typed table or storing NULL, check the
-[upgrade boundary](upgrades.md#typed-rows). VEDB stores nullable `smallint`,
+VEDB stores nullable `smallint`,
 `integer`, `bigint`, `numeric`, `boolean`, UTF8 `text` and `bytea` fields.
 Use one VALUES row per INSERT. Omitted columns default to NULL unless they use [identity](#sequences-and-identity) or an [added constant default](#transactional-column-changes).
 
@@ -76,8 +75,7 @@ INSERT INTO prices VALUES (0.1 + 0.2);
 SELECT amount, round(amount * 1.25, 2) FROM prices WHERE amount = 0.30;
 ```
 
-See the [libpq comparisons](../tests/diff_numeric.py) and the
-[numeric upgrade procedure](upgrades.md#numeric-columns).
+See the [libpq comparisons](../tests/diff_numeric.py).
 
 Use unquoted column names or unique aliases of plain columns as sort keys.
 Each key accepts `ASC` (the default) or `DESC`, followed by optional
@@ -108,9 +106,7 @@ one NULL bit per field rounded up to whole bytes, non-NULL fixed-width
 values and two length bytes for each non-NULL text, numeric or bytea value.
 Numeric payloads use the bytes of their decimal text.
 
-[Upgrade all readers](upgrades.md#overflow-payloads) before inserting or
-updating rows with text or bytea values larger than 3,072 bytes or a
-combined tuple size above 3,956 bytes. UPDATE can move a previously
+UPDATE can move a previously
 inline value into chunks even when only a neighboring field changes.
 New writes store values larger than 3,072 bytes as
 immutable chunks and count 11 reference bytes after the two length bytes.
@@ -138,8 +134,7 @@ output per row before wire formatting. Exceeding these limits raises `54000`.
 
 ## Unique constraints
 
-[Upgrade every reader](upgrades.md#unique-constraints) before creating a
-constrained table. Declare one inline constraint on the first integer
+Declare one inline constraint on the first integer
 column, for example `CREATE TABLE items (id bigint PRIMARY KEY, label text)`.
 Use `UNIQUE` to allow multiple NULLs. A primary key rejects NULL with
 `23502`. Composite keys and table-level declarations are unsupported.
@@ -159,7 +154,6 @@ at most 65,536 index partitions across its keys and rechecks at most
 
 ## Row updates
 
-Check the [upgrade boundary](upgrades.md#row-updates) first.
 Use typed expressions for SET and WHERE. For example, on the sample table
 above, run `UPDATE sample SET label = 'ready', active = true WHERE id = 42`.
 All assignments read the previous row. Authenticated users need the
@@ -196,7 +190,7 @@ wait graph and rejects this clause. See the [PostgreSQL 18 comparison](../tests/
 
 ## Row deletion
 
-After [upgrading all readers](upgrades.md#row-deletion), use
+Use
 `DELETE FROM sample WHERE id = 42` to remove matching rows. Omitting
 WHERE deletes every visible row. The command tag gives the number of rows
 deleted. Both SQL protocols support DELETE with UPDATE's locking, predicate
@@ -230,7 +224,6 @@ before projecting rows. The same run count and merge limits apply as for
 
 ## Timestamps
 
-Upgrade all voters and recovery tools [before writing temporal tables](upgrades.md#timestamps).
 Sessions start in UTC. Use `SET TIME ZONE`, `SET LOCAL TIME ZONE`,
 `SHOW TimeZone` and `RESET TimeZone` to select any IANA name or alias in
 the bundled chrono-tz database (2025b). Lookup ignores case. For example,
@@ -314,7 +307,6 @@ can still read the same rows and change disjoint rows successfully.
 
 ### Savepoints
 
-Check the [upgrade boundary](upgrades.md#savepoints) before first use.
 Use an explicit transaction and up to 16 nested savepoints. Each level
 holds a copy of the session's current lock grants. Use unquoted names.
 Both query protocols accept the following sequence.
@@ -342,7 +334,6 @@ Sequence values already allocated remain consumed. VEDB rejects
 
 ## Transactional table definitions
 
-Before first use, check the [catalog upgrade boundary](upgrades.md#transactional-catalog).
 Use either query protocol. Extended Parse accepts one statement at a time.
 
 ```sql
@@ -365,8 +356,7 @@ Dropping tables does not reclaim their pages or earlier catalog versions.
 
 ### Transactional column changes
 
-After [upgrading readers](upgrades.md#transactional-column-changes),
-a table owner or administrator can use both forms in a transaction.
+A table owner or administrator can use both forms in a transaction.
 
 ```sql
 ALTER TABLE samples ADD COLUMN scale integer DEFAULT -7;
@@ -624,7 +614,7 @@ supplied values.
 Sequences stop at exhaustion with SQLSTATE `2200H`. Reset, setval,
 cycling, ALTER SEQUENCE and DROP SEQUENCE are unsupported. Dropping an
 identity table drops its binding transactionally. Recreating it allocates
-a fresh root. See the [upgrade procedure](upgrades.md#sequences).
+a fresh root.
 
 ## Inner joins
 
@@ -704,7 +694,7 @@ tables do not appear in the shared catalog.
 
 ## SQL schemas and search paths
 
-After the [schema upgrade](upgrades.md#sql-schemas), use unquoted names for
+Use unquoted names for
 user schemas and tables.
 
 ```sql
@@ -764,13 +754,12 @@ time. The scan probes those intervals in the shared secondary index and
 rechecks membership against the visible version. Incomplete index coverage
 requires a heap recheck. More complex predicates retain all ranges.
 The [PostgreSQL comparison](../tests/diff_partition.py) exercises both
-protocols. See [upgrade requirements](upgrades.md#range-partitions).
+protocols.
 
 ## Unlogged tables
 
 Use a shared staging table when another session on the primary needs to
-read committed rows. [Upgrade all readers](upgrades.md#unlogged-tables)
-first. Treat the staging contents as disposable.
+read committed rows. Treat the staging contents as disposable.
 
 ```sql
 CREATE UNLOGGED TABLE stage(k int PRIMARY KEY);

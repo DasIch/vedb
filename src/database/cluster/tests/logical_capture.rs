@@ -227,7 +227,7 @@ fn logical_capture_waits_for_all_readers_and_closed_writers() {
         to: 1,
         ..Default::default()
     });
-    assert_eq!(format::magic(&msg), b"VEDP");
+
     msg.mut_unknown_fields().remove(1021);
     assert!(!sim.members[0].compatible(&msg));
     assert!(

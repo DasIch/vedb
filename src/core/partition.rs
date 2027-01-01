@@ -132,7 +132,13 @@ impl Heap {
             .descriptor
             .strip_prefix("!R")
             .ok_or_else(|| error("42P17", "parent is not partitioned"))?;
-        self.check_interval(parent.relation, session.state.writer(), base, low, high)?;
+        self.check_interval(
+            parent.relation,
+            session.transaction.state.writer(),
+            base,
+            low,
+            high,
+        )?;
         Ok(format!("!B{},{low},{high};{base}", parent.relation.1))
     }
 
@@ -144,7 +150,7 @@ impl Heap {
         if let Some((root, range, _)) = child(&binding.descriptor) {
             let relation = Relation(session.database, root);
             let parent = self
-                .visible_bindings(session.database, session.state.writer())
+                .visible_bindings(session.database, session.transaction.state.writer())
                 .find(|b| b.relation == relation)
                 .ok_or_else(|| error("XX001", "missing partition parent"))?;
             return Ok((parent.clone(), Some(range)));
@@ -167,7 +173,7 @@ impl Heap {
         let predicate = plan.integer_range(column);
         let mut ranges = bound.map_or_else(
             || {
-                self.intervals(binding.relation, session.state.writer())
+                self.intervals(binding.relation, session.transaction.state.writer())
                     .collect::<Vec<_>>()
             },
             |r| vec![r],
@@ -188,7 +194,7 @@ impl Heap {
         }
         if let Some(key) = secondary::key(&row[secondary::column(fields).unwrap()])
             && self
-                .intervals(binding.relation, session.state.writer())
+                .intervals(binding.relation, session.transaction.state.writer())
                 .any(|range| range.contains(&key))
         {
             return Ok(());

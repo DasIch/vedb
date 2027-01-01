@@ -56,14 +56,16 @@ fn secondary_activation_requires_matching_ack_and_wal_reservation() {
 
 #[test]
 fn secondary_activation_discards_legacy_join_during_proposal() {
-    check_join_during_activation(ready(), b"VEDH", |c| c.index_active);
+    check_join_during_activation(ready(), format::MAGIC, |c| c.index_active);
 }
 
 #[test]
 fn logical_capture_discards_legacy_join_during_proposal() {
-    check_join_during_activation(requesting(|r| r.logical_requested = true), b"VEDP", |c| {
-        c.logical_active
-    });
+    check_join_during_activation(
+        requesting(|r| r.logical_requested = true),
+        format::MAGIC,
+        |c| c.logical_active,
+    );
 }
 
 fn check_join_during_activation(
@@ -79,7 +81,9 @@ fn check_join_during_activation(
         .iter()
         .find(|msg| !msg.entries.is_empty())
         .unwrap();
-    assert_eq!(format::magic(append), magic);
+    let mut bytes = vec![];
+    write_frame(&mut bytes, append, 1).unwrap();
+    assert_eq!(&bytes[..4], magic);
     let follower = &mut sim.members[slot(append.to)];
     follower.node.journal.remaining = Some(0);
     follower.receive(append.clone()).unwrap();
@@ -99,7 +103,6 @@ fn check_join_during_activation(
     assert!(leader.node.voter.membership().learners.is_empty());
     leader.receive(join).unwrap();
     assert!(leader.join.is_none());
-    assert_eq!(format::magic(&leader.advertise(Message::default())), magic);
 }
 
 #[test]
@@ -215,20 +218,11 @@ fn unique_wait_recheck_after_split_and_promotion() {
             );
         }
         sim.tick();
-        assert!(
-            sim.members
-                .iter()
-                .all(|m| m.node.core.index_active && m.node.core.unique_active)
-        );
+        assert!(sim.members.iter().all(|m| m.node.core.index_active));
         for member in &sim.members {
-            assert_eq!(
-                format::magic(&member.advertise(Message::default())),
-                b"VEDI"
-            );
             let core = &member.node.core;
             let checkpoint = core.checkpoint(core.checkpoint_size()).unwrap();
             let recovered = Core::restore(core.applied, &checkpoint).unwrap();
-            assert!(recovered.unique_active);
             assert_eq!(
                 recovered
                     .decide(&waiter, "insert into t values(94,2)", recovered.applied + 1)
@@ -271,7 +265,10 @@ fn unique_wait_recheck_after_split_and_promotion() {
             .unwrap();
         if !pinned {
             assert!(result.is_point());
-            assert_eq!(sim.members[next].node.core.purge_active, end == "rollback");
+            assert_eq!(
+                sim.members[next].node.core.has_reclaimed(),
+                end == "rollback"
+            );
             assert_eq!(result.collect_rows(), [winner]);
         } else {
             // A suspended reader keeps the aborted home pinned.
@@ -287,190 +284,6 @@ fn unique_wait_recheck_after_split_and_promotion() {
             "23505"
         );
     }
-}
-
-#[test]
-fn collation_ddl_rejects_missing_reader_and_fences_old_members() {
-    let (mut sim, response) = ready();
-    let mut legacy = response.clone();
-    legacy.mut_unknown_fields().remove(1016);
-    let primary = &mut sim.members[0];
-    let create = "create table t(k text collate vedb_ascii unique)";
-    let redo = primary
-        .node
-        .core
-        .decide(&Session::default(), create, primary.node.voter.next_index())
-        .proposal
-        .unwrap();
-    assert!(primary.compatible(&legacy));
-    assert!(!primary.catalog_ready(response.term, &redo));
-    assert!(primary.compatible(&response));
-    assert!(primary.catalog_ready(response.term, &redo));
-    let mut msg = Message::default();
-    msg.mut_entries().push(raft::eraftpb::Entry {
-        data: redo.into(),
-        ..Default::default()
-    });
-    let append = primary.advertise(msg);
-    assert_eq!(format::magic(&append), b"VEDK");
-    // A savepoint-capable peer can still lack collation support.
-    let mut both = append.clone();
-    both.mut_unknown_fields().remove(1015);
-    both.mut_unknown_fields().add_varint(1015, 3);
-    assert_eq!(format::magic(&both), b"VEDK");
-    let mut bytes = vec![];
-    write_frame(&mut bytes, &append, 19).unwrap();
-    assert!(read_frame(&bytes[..], 19).is_ok());
-    sim.sql(0, &mut Session::default(), create);
-    assert!(!sim.members[0].compatible(&legacy));
-}
-
-#[test]
-fn unique_ddl_rejects_missing_reader_and_fences_old_members() {
-    let (mut sim, response) = ready();
-    let mut legacy = response.clone();
-    legacy.mut_unknown_fields().remove(1014);
-    let primary = &mut sim.members[0];
-    let create = "create table t(k int unique)";
-    let redo = primary
-        .node
-        .core
-        .decide(&Session::default(), create, primary.node.voter.next_index())
-        .proposal
-        .unwrap();
-    assert!(primary.compatible(&legacy));
-    assert!(!primary.catalog_ready(response.term, &redo));
-    assert!(primary.compatible(&response));
-    assert!(primary.catalog_ready(response.term, &redo));
-    let mut msg = Message::default();
-    msg.mut_entries().push(raft::eraftpb::Entry {
-        data: redo.into(),
-        ..Default::default()
-    });
-    let append = primary.advertise(msg);
-    assert_eq!(format::magic(&append), b"VEDI");
-    let mut bytes = vec![];
-    write_frame(&mut bytes, &append, 19).unwrap();
-    assert!(read_frame(&bytes[..], 19).is_ok());
-    sim.sql(0, &mut Session::default(), create);
-    assert!(!sim.members[0].compatible(&legacy));
-}
-
-#[test]
-fn unique_activation_discards_join_from_before_the_capability_change() {
-    check_join_fence("create table t(k int unique)", 1014, b"VEDI");
-}
-
-#[test]
-fn savepoint_activation_discards_join_from_before_the_capability_change() {
-    check_join_fence("savepoint s", 1015, b"VEDJ");
-}
-
-#[test]
-fn collation_activation_discards_legacy_join() {
-    check_join_fence(
-        "create table t(k text collate vedb_ascii unique)",
-        1016,
-        b"VEDK",
-    );
-}
-
-#[test]
-fn overflow_activation_discards_legacy_join() {
-    let sql = format!("insert into old values('{}')", "x".repeat(5000));
-    check_join_fence(&sql, 1018, b"VEDM");
-}
-
-fn check_join_fence(sql: &str, feature: u32, magic: &[u8; 4]) {
-    let mut sim = Sim::new();
-    assert_eq!(sim.elect(), 0);
-    let mut session = Session::default();
-    // Activate typed catalog records first so only the tested capability changes.
-    sim.sql(0, &mut session, "create table old(v text)");
-    sim.tick();
-    let core = &sim.members[0].node.core;
-    assert!(core.catalog_active && core.typed_active && !core.unique_active);
-    if feature == 1015 {
-        sim.sql(0, &mut session, "begin");
-    }
-    sim.begin_query(0, &mut session, sql);
-    for _ in 0..200 {
-        if sim
-            .messages
-            .iter()
-            .any(|m| !m.entries.is_empty() && format::magic(m) == magic)
-        {
-            break;
-        }
-        assert!(sim.deliver().is_none());
-    }
-    assert!(
-        sim.messages
-            .iter()
-            .any(|m| !m.entries.is_empty() && format::magic(m) == magic)
-    );
-    let mut join = Message {
-        from: 6,
-        to: 1,
-        ..Default::default()
-    };
-    join.set_msg_type(MessageType::MsgPropose);
-    let mut legacy = sim.members[2].advertise(join);
-    legacy.mut_unknown_fields().remove(feature);
-    sim.members[0].receive(legacy.clone()).unwrap();
-    assert_eq!(sim.members[0].join, Some(6));
-    sim.tick().unwrap().unwrap().reply.unwrap();
-    let leader = &mut sim.members[0];
-    assert_eq!(leader.node.core.unique_active, feature == 1014);
-    assert_eq!(leader.node.core.savepoint_active, feature == 1015);
-    assert_eq!(leader.node.core.collation_active, feature == 1016);
-    assert_eq!(leader.node.core.overflow_active, feature == 1018);
-    assert_eq!(leader.node.core.partition_active, feature == 1020);
-    assert_eq!(leader.node.core.alter_active, feature == 1019);
-    assert!(leader.node.voter.membership().learners.is_empty());
-    leader.receive(legacy).unwrap();
-    assert!(leader.join.is_none());
-}
-
-#[test]
-fn savepoint_fences_incompatible_peers_before_first_marker() {
-    let (mut sim, response) = ready();
-    let mut legacy = response.clone();
-    legacy.mut_unknown_fields().remove(1015);
-    let primary = &mut sim.members[0];
-    let index = primary.node.voter.next_index();
-    let tx = primary
-        .node
-        .core
-        .decide(&Session::default(), "begin", index)
-        .session;
-    let redo = primary
-        .node
-        .core
-        .decide(&tx, "savepoint s", index)
-        .proposal
-        .unwrap();
-    assert!(primary.compatible(&legacy));
-    assert!(!primary.catalog_ready(response.term, &redo));
-    assert!(primary.compatible(&response));
-    assert!(primary.catalog_ready(response.term, &redo));
-    let mut msg = Message::default();
-    msg.mut_entries().push(raft::eraftpb::Entry {
-        data: redo.into(),
-        ..Default::default()
-    });
-    let append = primary.advertise(msg);
-    assert_eq!(format::magic(&append), b"VEDJ");
-    // Marker records use the ordered catalog stream even in an empty database.
-    assert_eq!(append.get_unknown_fields().get(1001).unwrap().varint, [3]);
-    let mut bytes = vec![];
-    write_frame(&mut bytes, &append, 19).unwrap();
-    assert!(read_frame(&bytes[..], 19).is_ok());
-    let mut session = Session::default();
-    sim.sql(0, &mut session, "begin");
-    sim.sql(0, &mut session, "savepoint s");
-    assert!(sim.members[0].node.core.catalog_active);
-    assert!(!sim.members[0].compatible(&legacy));
 }
 
 #[test]
@@ -524,7 +337,6 @@ fn savepoint_prefix_replays_on_followers_and_promotion() {
         assert!(core.unfinished().is_empty());
         let image = core.checkpoint(u64::MAX).unwrap();
         let restored = Core::restore(core.applied, &image).unwrap();
-        assert!(restored.savepoint_active);
         assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
         assert_eq!(
             restored
@@ -566,233 +378,19 @@ fn collation_fence_survives_promotion() {
 }
 
 #[test]
-fn catalog_heartbeat_before_savepoint_activation() {
-    let mut sim = Sim::new();
-    let leader = sim.elect();
-    sim.sql(leader, &mut Session::default(), "create table t(v text)");
-    let heartbeat = sim.members[leader].advertise(Message::default());
-    assert_eq!(
-        heartbeat.get_unknown_fields().get(1001).unwrap().varint,
-        [3]
-    );
-    assert_eq!(
-        heartbeat.get_unknown_fields().get(1015).unwrap().varint,
-        [1]
-    );
-}
-
-#[test]
-fn purge_activation_waits_for_current_readers() {
-    let (mut sim, reply) = ready();
-    let mut writer = Session::default();
-    for q in [
-        "create table t(k int)",
-        "insert into t values(0)",
-        "update t set k=1",
-        "update t set k=2",
-    ] {
-        sim.sql(0, &mut writer, q);
-    }
-    sim.tick();
-    let leader = &mut sim.members[0];
-    let command = leader
-        .node
-        .core
-        .decide(&writer, "update t set k=3", leader.node.voter.next_index())
-        .proposal
-        .unwrap();
-    assert!(crate::core::redo::decode(&command).unwrap().recycles());
-    let mut old = reply.clone();
-    old.mut_unknown_fields().remove(1017);
-    assert!(leader.compatible(&old));
-    assert!(!leader.purge_ready(reply.term));
-    assert!(!leader.catalog_ready(reply.term, &command));
-    assert!(leader.compatible(&reply));
-    assert!(leader.purge_ready(reply.term));
-    assert!(leader.catalog_ready(reply.term, &command));
-    let mut append = Message::default();
-    append.mut_entries().push(raft::eraftpb::Entry {
-        data: command.into(),
-        ..Default::default()
-    });
-    assert_eq!(format::magic(&leader.advertise(append)), b"VEDL");
-    sim.begin_query(0, &mut writer, "update t set k=3");
-    for _ in 0..200 {
-        if matches!(
-            sim.members[0].pending.as_ref().unwrap().stage,
-            Stage::Apply(_)
-        ) {
-            break;
-        }
-        assert!(sim.deliver().is_none());
-    }
-    assert!(matches!(
-        sim.members[0].pending.as_ref().unwrap().stage,
-        Stage::Apply(_)
-    ));
-    // A pre-purge learner can request admission while the first reuse
-    // is in flight. Activation must discard it before reconciliation.
-    let mut join = old.clone();
-    join.from = 6;
-    join.set_msg_type(MessageType::MsgPropose);
-    sim.members[0].receive(join).unwrap();
-    assert_eq!(sim.members[0].join, Some(6));
-    sim.tick();
-    assert!(sim.members[0].node.voter.membership().learners.is_empty());
-    for member in &mut sim.members {
-        assert!(member.node.core.purge_active);
-        assert_eq!(
-            format::magic(&member.advertise(Message::default())),
-            b"VEDL"
-        );
-        assert!(!member.compatible(&old));
-    }
-}
-
-#[test]
-fn overflow_activation_waits_for_current_readers() {
-    let (mut sim, reply) = ready();
-    let mut writer = Session::default();
-    sim.sql(0, &mut writer, "create table t(v text,b text)");
-    sim.tick();
-    let sql = format!(
-        "insert into t values('{}','{}')",
-        "x".repeat(2500),
-        "y".repeat(2500)
-    );
-    let leader = &mut sim.members[0];
-    let command = leader
-        .node
-        .core
-        .decide(&writer, sql.as_str(), leader.node.voter.next_index())
-        .proposal
-        .unwrap();
-    let mut old = reply.clone();
-    old.mut_unknown_fields().remove(1018);
-    assert!(leader.compatible(&old));
-    assert!(!leader.catalog_ready(reply.term, &command));
-    assert!(leader.compatible(&reply));
-    assert!(leader.catalog_ready(reply.term, &command));
-    let mut append = Message::default();
-    append.mut_entries().push(raft::eraftpb::Entry {
-        data: command.into(),
-        ..Default::default()
-    });
-    assert_eq!(format::magic(&leader.advertise(append)), b"VEDM");
-    sim.sql(0, &mut writer, &sql);
-    sim.tick();
-    for member in &mut sim.members {
-        assert!(member.node.core.overflow_active);
-        assert_eq!(
-            format::magic(&member.advertise(Message::default())),
-            b"VEDM"
-        );
-        assert!(!member.compatible(&old));
-    }
-}
-
-#[test]
-fn alter_activation_discards_legacy_join() {
-    check_join_fence("alter table old add column k int default 7", 1019, b"VEDN");
-}
-
-#[test]
-fn alter_requires_current_reader_acks_before_catalog_change() {
-    let (mut sim, reply) = ready();
-    let mut session = Session::default();
-    sim.sql(0, &mut session, "create table t(k int)");
-    let mut legacy = reply.clone();
-    legacy.mut_unknown_fields().remove(1019);
-    let primary = &mut sim.members[0];
-    let change = "alter table t add v integer default 3";
-    let redo = primary
-        .node
-        .core
-        .decide(&session, change, primary.node.voter.next_index())
-        .proposal
-        .unwrap();
-    assert!(primary.compatible(&legacy));
-    assert!(!primary.catalog_ready(reply.term, &redo));
-    assert!(primary.compatible(&reply));
-    assert!(primary.catalog_ready(reply.term, &redo));
-    assert!(!primary.catalog_ready(reply.term + 1, &redo));
-    sim.sql(0, &mut session, change);
-    assert!(!sim.members[0].compatible(&legacy));
-}
-
-#[test]
-fn partition_activation_discards_legacy_join() {
-    check_join_fence("create table r(k int) partition by range(k)", 1020, b"VEDO");
-}
-
-#[test]
-fn partition_requires_current_reader_acks_before_catalog_change() {
-    let (mut sim, reply) = ready();
-    let mut session = Session::default();
-    sim.sql(0, &mut session, "create table t(k int)");
-    let mut legacy = reply.clone();
-    legacy.mut_unknown_fields().remove(1020);
-    let primary = &mut sim.members[0];
-    let change = "create table r(k int) partition by range(k)";
-    let redo = primary
-        .node
-        .core
-        .decide(&session, change, primary.node.voter.next_index())
-        .proposal
-        .unwrap();
-    assert!(primary.compatible(&legacy));
-    assert!(!primary.catalog_ready(reply.term, &redo));
-    assert!(primary.compatible(&reply));
-    assert!(primary.catalog_ready(reply.term, &redo));
-    assert!(!primary.catalog_ready(reply.term + 1, &redo));
-    sim.sql(0, &mut session, change);
-    assert!(!sim.members[0].compatible(&legacy));
-}
-
-#[test]
-fn partition_reader_fences_follow_transfer_and_restore() {
-    for (ty, feature) in [("numeric", 1009), ("timestamp", 1007)] {
+fn partition_follows_transfer_and_restore() {
+    for ty in ["numeric", "timestamp"] {
         let mut sim = Sim::new();
         assert_eq!(sim.elect(), 0);
         let mut writer = Session::default();
         sim.sql(0, &mut writer, "create table old(v int)");
         let ddl = format!("create table t(v {ty},k int unique) partition by range(k)");
-        for leader in [0, 1] {
-            if leader == 1 {
-                let mut rx = transfer(&mut sim, 0, 2);
-                for _ in 0..15 {
-                    sim.tick();
-                }
-                assert_eq!(rx.try_recv().unwrap(), Ok(()));
-                assert_eq!(sim.elect(), 1);
-            }
-            let term = sim.members[leader].node.voter.leader_term().unwrap();
-            let mut msg = Message {
-                from: 3,
-                to: leader as u64 + 1,
-                term,
-                ..Default::default()
-            };
-            msg.set_msg_type(MessageType::MsgAppendResponse);
-            let ack = sim.members[2].advertise(msg);
-            let primary = &mut sim.members[leader];
-            let redo = primary
-                .node
-                .core
-                .decide(&writer, &ddl, primary.node.voter.next_index())
-                .proposal
-                .unwrap();
-            for missing in [feature, 1020] {
-                let mut old = ack.clone();
-                old.mut_unknown_fields().remove(missing);
-                assert!(primary.compatible(&old));
-                assert!(!primary.catalog_ready(term, &redo));
-            }
-            if leader == 1 {
-                assert!(primary.compatible(&ack));
-                assert!(primary.catalog_ready(term, &redo));
-            }
+        let mut rx = transfer(&mut sim, 0, 2);
+        for _ in 0..15 {
+            sim.tick();
         }
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+        assert_eq!(sim.elect(), 1);
         let core = &sim.members[1].node.core;
         let start = core.applied;
         let image = core.checkpoint(core.checkpoint_size()).unwrap();
@@ -805,7 +403,6 @@ fn partition_reader_fences_follow_transfer_and_restore() {
         sim.sql(1, &mut writer, "insert into t values(null,4)");
         let node = &sim.members[1].node;
         let mut replay = Core::restore(start, &image).unwrap();
-        assert!(!replay.partition_active);
         let (end, log) = node.voter.persisted_log();
         for entry in &log[start as usize..end] {
             replay.apply_committed(entry.index, &entry.data).unwrap();
@@ -813,9 +410,6 @@ fn partition_reader_fences_follow_transfer_and_restore() {
         let image = replay.checkpoint(replay.checkpoint_size()).unwrap();
         let recovered = Core::restore(replay.applied, &image).unwrap();
         for state in [&node.core, &replay, &recovered] {
-            assert!(state.partition_active);
-            assert_eq!(state.numeric_active, feature == 1009);
-            assert_eq!(state.temporal_active, feature == 1007);
             assert_eq!(
                 state
                     .decide(&Session::default(), "select k from a", state.applied + 1)
@@ -826,27 +420,4 @@ fn partition_reader_fences_follow_transfer_and_restore() {
             );
         }
     }
-}
-
-#[test]
-fn unlogged_activation_discards_legacy_join() {
-    check_join_fence("create unlogged table stage(k int)", 1022, b"VEDQ");
-    let (mut sim, response) = ready();
-    let mut legacy = response.clone();
-    legacy.mut_unknown_fields().remove(1022);
-    let primary = &mut sim.members[0];
-    let redo = primary
-        .node
-        .core
-        .decide(
-            &Session::default(),
-            "create unlogged table stage(k int)",
-            primary.node.voter.next_index(),
-        )
-        .proposal
-        .unwrap();
-    assert!(primary.compatible(&legacy));
-    assert!(!primary.catalog_ready(response.term, &redo));
-    assert!(primary.compatible(&response));
-    assert!(primary.catalog_ready(response.term, &redo));
 }

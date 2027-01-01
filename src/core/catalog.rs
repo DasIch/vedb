@@ -142,8 +142,9 @@ impl Catalog {
 impl Heap {
     pub(super) fn visible_version(&self, writer: Option<u64>, viewer: Option<u64>) -> bool {
         writer.is_none_or(|segment| {
-            self.markers.owner(segment).is_some_and(|id| {
-                Some(id) == viewer || matches!(self.outcomes[&id], Outcome::Committed(_))
+            self.transactions.markers.owner(segment).is_some_and(|id| {
+                Some(id) == viewer
+                    || matches!(self.transactions.outcomes[&id], Outcome::Committed(_))
             })
         })
     }
@@ -195,8 +196,8 @@ impl Heap {
             .flat_map(|(_, versions)| versions)
             .filter(move |v| {
                 v.writer
-                    .and_then(|segment| self.markers.owner(segment))
-                    .is_some_and(|id| Some(id) != viewer && self.open.contains(&id))
+                    .and_then(|segment| self.transactions.markers.owner(segment))
+                    .is_some_and(|id| Some(id) != viewer && self.transactions.open.contains(&id))
             })
             .filter_map(|v| v.row.as_ref())
     }
@@ -212,8 +213,8 @@ impl Heap {
                     .take_while(|v| !self.visible_version(v.writer, None))
                     .any(|v| {
                         v.writer
-                            .and_then(|segment| self.markers.owner(segment))
-                            .is_some_and(|w| self.open.contains(&w))
+                            .and_then(|segment| self.transactions.markers.owner(segment))
+                            .is_some_and(|w| self.transactions.open.contains(&w))
                     })
             })
     }
@@ -303,10 +304,10 @@ impl Heap {
         if let Some(w) = writer
             && (w > lsn
                 || if restoring {
-                    !self.outcomes.contains_key(&w)
-                        || matches!(self.outcomes[&w],Outcome::Committed(at) if at <= lsn)
+                    !self.transactions.outcomes.contains_key(&w)
+                        || matches!(self.transactions.outcomes[&w],Outcome::Committed(at) if at <= lsn)
                 } else {
-                    w != lsn && !self.open.contains(&w)
+                    w != lsn && !self.transactions.open.contains(&w)
                 })
         {
             return Err("invalid catalog writer");
@@ -388,8 +389,7 @@ impl Heap {
                 .insert(relation, sequence::Allocator::new(&change.descriptor)?);
         }
         if !restoring && writer == Some(lsn) {
-            self.open.insert(lsn);
-            self.outcomes.insert(lsn, Outcome::Open);
+            self.transactions.begin(lsn);
         }
         if let Some(edit) = change.edit {
             self.edit_rights(relation, owner, writer, edit);
@@ -407,7 +407,7 @@ impl Heap {
                 .or_default()
                 .push(Layout {
                     lsn,
-                    segment: writer.map(|w| self.markers.segment(w)),
+                    segment: writer.map(|w| self.transactions.markers.segment(w)),
                     descriptor: change.descriptor.clone(),
                 });
         }
@@ -419,7 +419,7 @@ impl Heap {
         change.encode(bytes);
         bytes[offset] = (bytes.len() - offset - 1) as u8;
         self.purge.anchored.extend(writer);
-        let writer = writer.map(|w| self.markers.segment(w));
+        let writer = writer.map(|w| self.transactions.markers.segment(w));
         if !change.before.is_empty() && change.before != change.after {
             self.catalog
                 .names
@@ -496,7 +496,7 @@ impl Heap {
         table: &str,
     ) -> Option<(String, &Binding)> {
         let find = |key: String| {
-            self.lookup(session.database, &key, session.state.writer())
+            self.lookup(session.database, &key, session.transaction.state.writer())
                 .map(|b| (key, b))
         };
         if let Some(schema) = schema {
@@ -508,8 +508,13 @@ impl Heap {
 
     pub(super) fn creation_key(&self, session: &Session, name: &str) -> Result<String, Diagnostic> {
         let name = name.to_ascii_lowercase();
-        let schema =
-            |s: &str| self.lookup(session.database, &format!(".{s}"), session.state.writer());
+        let schema = |s: &str| {
+            self.lookup(
+                session.database,
+                &format!(".{s}"),
+                session.transaction.state.writer(),
+            )
+        };
         let (s, table) = if let (Some(s), t) = sql::relation_parts(&name) {
             (s, t)
         } else {
@@ -622,7 +627,7 @@ impl Heap {
             let Some(binding) = versions
                 .iter()
                 .rev()
-                .find(|v| self.visible_version(v.writer, session.state.writer()))
+                .find(|v| self.visible_version(v.writer, session.transaction.state.writer()))
                 .and_then(|v| v.row.as_ref())
             else {
                 continue;
@@ -653,8 +658,11 @@ impl Heap {
             let namespace = if schema == "public" {
                 2200
             } else {
-                let Some(ns) = self.lookup(*db, &format!(".{schema}"), session.state.writer())
-                else {
+                let Some(ns) = self.lookup(
+                    *db,
+                    &format!(".{schema}"),
+                    session.transaction.state.writer(),
+                ) else {
                     continue;
                 };
                 oid_for(ns.relation.1)?
@@ -775,15 +783,15 @@ impl Heap {
             };
         };
         let lsn = redo::word(page);
-        let owner_at = |id: u64| match self.markers.discarded.get(&id) {
+        let owner_at = |id: u64| match self.transactions.markers.discarded.get(&id) {
             Some(&(writer, cut)) => (lsn < cut).then_some(writer),
-            None => self.markers.owner(id),
+            None => self.transactions.markers.owner(id),
         };
         let writer = segment.and_then(owner_at);
         let visible = |s| {
             owner_at(s).is_some_and(|id| {
                 Some(id) == writer
-                    || matches!(self.outcomes.get(&id), Some(Outcome::Committed(at)) if *at < lsn)
+                    || matches!(self.transactions.outcomes.get(&id), Some(Outcome::Committed(at)) if *at < lsn)
             })
         };
         let layout = self

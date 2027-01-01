@@ -2,20 +2,38 @@
 
 Status: Accepted · Area: Operations
 
-## Decision and rationale
+## Current decision
 
-Version consensus commands, WAL, pages and backup formats. Separate software deployment from format activation. Classify each format change and declare its last safe downgrade point and PITR boundary before rollout.
+During experimental development, a deployment and its recovery tools use
+one build. We accept breaking format changes. See [changing builds](../upgrades.md)
+for the operator procedure. A new build must recover its own committed
+history, reject malformed input, and keep the archive, checkpoint and
+replay paths consistent. No cross-build read or downgrade guarantee applies.
 
-- **Rolling-compatible:** New binaries read the old format and keep writing it during mixed-version operation. Activate the new format through a Raft-committed capability epoch after checking voter and recovery-tool compatibility. Keep recovery readers for the retention window. Incompatible binaries must refuse participation after activation.
-- **Migration-required:** Quiesce writes and perform a coordinated offline migration when mixed-format operation is unsafe. Verify a restorable pre-migration backup and archive through the cutover. If migration starts a new recovery chain, retain the old chain and matching recovery tooling for pre-cutover targets and create and verify a new base before reopening writes. Record the history and position on each side so operators can select the right chain.
+Use one peer frame prefix, `VEDR`, checked before allocating the body.
+Ordinary SQL features require no voter capability fields or activation
+history. Reclamation uses the existing writer, visibility and pin checks.
+Checkpoints omit the obsolete VEP1 reclamation and deletion flags. A
+checkpoint containing VEP1 is incompatible. The VECU section still identifies
+update batches and restore validates it against their contents.
 
-## Alternatives considered
-
-Automatic conversion at process startup can strand older voters. Requiring every format change to be online imposes mixed-format support even for rare incompatible rewrites.
+Checked commits, persisted secondary indexes and logical input remain
+optional. Changes to these modes are ordered by committed records. Membership,
+term, matching prefix, recovery executable and WAL admission checks remain
+part of activation. A leader must also drain writers before logical capture.
 
 ## Review gate
 
-During a mixed-version rollout, transfer leadership and confirm writes stay in the old format until activation. Restore from an old base through new WAL and reject incompatible downgrade before writing. For an offline cutover, interrupt the migration, exercise the documented recovery path, and restore independently to targets on both sides of any chain boundary.
+Exercise checkpoint and suffix recovery, voter replacement, promotion,
+malformed peer frames and optional mode transitions with the current
+build. Run `python3 tests/upgrade.py target/debug/vedb` for a real cluster
+restart and leadership transfer.
+
+## Historical design
+
+The following record preserves the encoding rationale and earlier design
+decisions. Its compatibility matrices, commands, test invocations and
+rollout procedures are superseded by the current decision above.
 
 ## References
 
@@ -137,7 +155,7 @@ and attempts a downgrade after activation. The archive test in
 
 ## Transactional catalog records
 
-The [rolling catalog upgrade](../upgrades.md#transactional-catalog) uses the
+The [rolling catalog upgrade](../upgrades.md) uses the
 first Raft catalog command as its capability switch. Field 1001 on peer
 messages advertises a catalog reader (1) or protected traffic (3). VED6
 frames protect the first append and traffic after application. A switched
@@ -165,7 +183,7 @@ An older base can cross the switch by replaying the contiguous suffix.
 
 ## Typed heap pages
 
-The [typed row cutover](../upgrades.md#typed-rows) uses the first typed
+The [typed row cutover](../upgrades.md) uses the first typed
 catalog or image entry as the committed capability switch. Field 1003 on
 peer messages advertises a typed reader (1) or protected traffic (3).
 VED8 protects the first append and traffic after application. A switched
@@ -196,7 +214,7 @@ both old and typed rows after a current-binary restart.
 
 ## Table access records
 
-[Table access activation](../upgrades.md#table-access) uses field 1002
+[Table access activation](../upgrades.md) uses field 1002
 (reader 1, protected 3) and VED7 framing for the first append and
 post-activation traffic. When typed rows are active, VED8 carries both
 capabilities. Table access also requires catalog support. The first
@@ -215,7 +233,7 @@ The previous encodings remain valid for unowned CREATE, rename and drop.
 
 Field 1006 advertises reader (1) or protected (3) support. VEDB framing
 protects the first update append and subsequent traffic. The first applied
-update activates both this format and typed pages. The [upgrade boundary](../upgrades.md#row-updates)
+update activates both this format and typed pages. The [upgrade boundary](../upgrades.md)
 includes provisional writes.
 
 Version 1 opcodes 40 (autocommit) and 41 (provisional) encode a one-byte
@@ -239,7 +257,7 @@ transfer, downgrade refusal and restart.
 
 ## Numeric columns
 
-The [numeric cutover](../upgrades.md#numeric-columns) extends typed
+The [numeric cutover](../upgrades.md) extends typed
 descriptors with `n` for numeric. A non-NULL numeric uses a little-endian
 u16 byte length followed by canonical decimal text, retaining fractional
 zeros, or the three bytes `NaN`. The catalog, page and VEC5 framing remain
@@ -269,7 +287,7 @@ leadership transfer and downgrade refusal.
 
 ## Sequence reservations
 
-The [sequence rollout](../upgrades.md#sequences) uses field 1008 with
+The [sequence rollout](../upgrades.md) uses field 1008 with
 reader value 1 and protected value 3. VEDD frames protect the first append
 and subsequent traffic after activation, including the other active
 capabilities. Sequence declarations also require typed and catalog support.
@@ -299,7 +317,7 @@ leadership transfer, downgrade refusal and restart.
 Field 1012 advertises reader (1) or protected (3) support. VEDG framing
 protects the first deletion append and later traffic. Applying a deletion
 also activates typed pages and the update format. Old readers must be
-[upgraded first](../upgrades.md#row-deletion).
+[upgraded first](../upgrades.md).
 
 Version 1 opcodes 42 (autocommit) and 43 (provisional) use the
 [update layout](#row-updates) with a nonempty home list and an empty
@@ -311,7 +329,7 @@ alongside updates, including their original writer IDs.
 
 ## Secondary index pages
 
-The [rolling rollout](../upgrades.md#secondary-index-pages) uses VED4
+The [rolling rollout](../upgrades.md) uses VED4
 extension 1013. Values 1, 2 and 3 indicate reader support, a verified
 request and protection respectively. The primary requires both other
 voters to acknowledge its current term and applied prefix with value 2.
@@ -347,7 +365,7 @@ replay across activation and recovery from an indexed base.
 
 ## Unique constraints
 
-After [upgrading readers](../upgrades.md#unique-constraints), field 1014
+After [upgrading readers](../upgrades.md), field 1014
 advertises reader (1) or protected (3) support. VEDI framing protects
 the first constrained catalog append and subsequent traffic, including
 when secondary index pages are active. All earlier capability checks apply.
@@ -362,7 +380,7 @@ including aborted and dropped roots. Key locks are local to the leader.
 
 Field 1015 advertises reader (1) or protected (3) support.
 VEDJ framing protects the first marker append and subsequent traffic.
-Follow the [reader upgrade](../upgrades.md#savepoints) before first use.
+Follow the [reader upgrade](../upgrades.md) before first use.
 
 Version 1 opcode 6 carries two little-endian u64 values, the writer
 and the target marker position. A zero target starts a savepoint.
@@ -393,7 +411,7 @@ edit are reserved for the transitions from 11 to 21 and from 21 to 11 or
 Checkpoints retain these catalog records, including aborted and dropped
 definitions. Data and outcome records invalidate the derived tree.
 Each reader builds it locally from visible versions using the rules in
-[the upgrade procedure](../upgrades.md#collated-indexes).
+[the upgrade procedure](../upgrades.md).
 
 ## Incremental reclamation
 
@@ -469,7 +487,7 @@ descriptors. The leader requires current-term acknowledgements from
 every voter before proposing the first such catalog record. VEDN protects
 the append and subsequent traffic. The activation survives rollback
 and recovery through catalog history. Follow the
-[upgrade steps](../upgrades.md#transactional-column-changes) before use.
+[upgrade steps](../upgrades.md) before use.
 
 The 63-byte descriptor can carry a prefix `!A<defaults>;`. The list
 contains one signed decimal int4 per added trailing column, in order,
@@ -496,7 +514,7 @@ Field 1020 advertises partition reader (1) or protected (3) support.
 Require all current-term voter acknowledgements before proposing the
 first partition descriptor. VEDO fences the activating append and later
 traffic. Rebuild activation from catalog history, including aborted
-transactions. Follow the [upgrade procedure](../upgrades.md#range-partitions).
+transactions. Follow the [upgrade procedure](../upgrades.md).
 
 A parent prefixes the ordinary integer-keyed descriptor with `!R`.
 A child stores `!B<root>,<low>,<high>;<base>`, using the database-local
@@ -513,7 +531,7 @@ additional action. No checkpoint or archive side file is required.
 
 ## VEDP logical capture
 
-This [rolling-compatible switch](../upgrades.md#logical-capture) uses
+This [rolling-compatible switch](../upgrades.md) uses
 field 1021 for reader (1), request (2) and protected (3). The primary
 requires matching member, term and applied prefix acknowledgements
 from all three requesting voters, stable membership and no open writer.
@@ -549,7 +567,7 @@ voters to acknowledge support in the current term. VEDQ protects the
 first append of a catalog descriptor prefixed with `!L` and subsequent
 traffic. The suffix uses the existing plain or integer constraint
 encoding. Reconstruct activation from catalog history, including aborted
-DDL. Follow the [upgrade procedure](../upgrades.md#unlogged-tables).
+DDL. Follow the [upgrade procedure](../upgrades.md).
 
 The catalog root remains empty. No local row, savepoint image or key set
 enters shared redo or checkpoint data. The SQL gate publishes private

@@ -456,7 +456,7 @@ fn secondary_pipeline_preserves_leaf_when_renumbering_a_relocation() {
         .unwrap();
     core.apply_committed(first + 2, &bytes).unwrap();
     assert_eq!(core.heap.lock().unwrap().pages.len(), before + 3);
-    assert!(!core.purge_active);
+    assert!(!core.has_reclaimed());
     step(&mut core, &mut last.session, "commit").unwrap();
     assert_eq!(
         step(&mut core, &mut writer, "select k from t where k>=10")
@@ -486,7 +486,6 @@ fn unique_descriptor_limits_survive_restart() {
     step(&mut core, &mut s, &ddl(&name)).unwrap();
     step(&mut core, &mut s, "insert into t values(1)").unwrap();
     let mut fresh = Core::restore(core.applied, &core.checkpoint(u64::MAX).unwrap()).unwrap();
-    assert!(fresh.unique_active);
     for (q, state) in [
         ("insert into t values(null)", "23502"),
         ("insert into t values(1)", "23505"),
@@ -612,7 +611,7 @@ fn secondary_duplicate_clears_previous_statement_context() {
     ] {
         step(&mut core, &mut session, sql).unwrap();
     }
-    assert!(session.repeatable && session.snapshot.is_some());
+    assert!(session.transaction.repeatable && session.transaction.snapshot.is_some());
     session.term = 7;
     session.last_commit = Some((
         ArchiveSource {
@@ -626,8 +625,8 @@ fn secondary_duplicate_clears_previous_statement_context() {
         .unwrap();
     assert_eq!(err.code, "23505");
     assert_eq!(session.status(), b'E');
-    assert!(!session.repeatable);
-    assert!(session.snapshot.is_none());
+    assert!(!session.transaction.repeatable);
+    assert!(session.transaction.snapshot.is_none());
     assert!(session.last_commit.is_none());
     assert_eq!(session.term, 0);
 }

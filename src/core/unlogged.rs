@@ -201,6 +201,7 @@ impl Heap {
     ) -> Result<Arc<Table>, Diagnostic> {
         let id = binding.relation;
         let images = session
+            .transaction
             .snapshot
             .as_ref()
             .map_or(&self.local_rows, |snap| &snap.local_rows);
@@ -235,7 +236,7 @@ impl Heap {
             !matches!(stmt, Statement::Scan(..)) && !matches!(request.phase, sql::Phase::Describe);
         // The listener's key lock space is relation-scoped. No physical
         // index uses this root, so one key serializes all local writers.
-        if write && request.granted && request.unique_keys.as_ref() != [(id.1, 0)] {
+        if write && request.context.granted && request.context.unique_keys.as_ref() != [(id.1, 0)] {
             return Ok(Bound::Keys(vec![(id.1, 0)]));
         }
         let source = self.shared_source(session, binding)?;

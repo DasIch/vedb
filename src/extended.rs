@@ -308,7 +308,7 @@ impl Extended {
                         sql_bytes: sql.len(),
                         kind,
                         parameter,
-                        fields: set.fields,
+                        fields: set.result.fields,
                         _credit: credit,
                     }),
                 );

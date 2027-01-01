@@ -44,6 +44,17 @@ impl Snapshot {
 
 impl Heap {
     pub(super) fn pin_snapshot(&mut self, core: &Core) -> Option<Arc<Snapshot>> {
+        self.purge
+            .pin_snapshot(core, self.pages.len(), &self.local_rows)
+    }
+}
+impl purge::Retention {
+    fn pin_snapshot(
+        &mut self,
+        core: &Core,
+        pages: usize,
+        local_rows: &unlogged::Images,
+    ) -> Option<Arc<Snapshot>> {
         // Reserve every watermark up front. Applying a committed append must
         // never allocate per reader or depend on local admission success.
         const PIN_LIMIT: usize = 128;
@@ -55,7 +66,7 @@ impl Heap {
             .filter_map(Weak::upgrade)
             .map(|p| p.pages)
             .sum();
-        let pages = self.pages.len();
+
         if self.snapshots.len() >= PIN_LIMIT || pages > WATERMARKS - used {
             return None;
         }
@@ -65,7 +76,7 @@ impl Heap {
         let pin = Arc::new(Snapshot {
             heap: Arc::downgrade(&core.heap),
             frontier: core.applied,
-            local_rows: self.local_rows.clone(),
+            local_rows: local_rows.clone(),
             pages,
             bounds: Mutex::new(bounds),
         });
@@ -88,18 +99,23 @@ impl Heap {
             true
         });
     }
-
+}
+impl Heap {
     pub(super) fn rewrite_visibility(
         &self,
         binding: &Binding,
         session: &Session,
     ) -> RewriteVisibility {
-        let (Some(writer), Some(pin)) = (binding.rewrite_writer, session.snapshot.as_ref()) else {
+        let (Some(writer), Some(pin)) = (
+            binding.rewrite_writer,
+            session.transaction.snapshot.as_ref(),
+        ) else {
             return RewriteVisibility::Original;
         };
-        if Some(writer) == session.state.writer() {
+        if Some(writer) == session.transaction.state.writer() {
             RewriteVisibility::OwnRewrite
-        } else if matches!(self.outcomes[&writer],Outcome::Committed(at) if at>pin.frontier) {
+        } else if matches!(self.transactions.outcomes[&writer],Outcome::Committed(at) if at>pin.frontier)
+        {
             RewriteVisibility::OtherRewrite
         } else {
             RewriteVisibility::Original
@@ -116,13 +132,13 @@ impl Heap {
         only_own: bool,
     ) -> bool {
         let (page, slot) = home;
-        if let Some(&writer) = self.writers.get(&(db, page, slot)) {
-            let Some(writer) = self.markers.owner(writer) else {
+        if let Some(&writer) = self.transactions.writers.get(&(db, page, slot)) {
+            let Some(writer) = self.transactions.markers.owner(writer) else {
                 return false;
             };
             return owner == Some(writer)
                 || !only_own
-                    && matches!(self.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
+                    && matches!(self.transactions.outcomes[&writer], Outcome::Committed(at) if at <= frontier);
         }
         !only_own
             && self
@@ -132,4 +148,30 @@ impl Heap {
                 .is_none_or(|&at| at <= frontier)
             && pin.is_none_or(|s| s.includes(page, slot))
     }
+}
+
+#[test]
+fn snapshot_bounds_track_only_autocommit_appends() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    tests::step(&mut core, &mut session, "create table t(v int)").unwrap();
+    let pin = core.heap.lock().unwrap().pin_snapshot(&core).unwrap();
+
+    // Replaying the same slots at a newer LSN does not append a row.
+    let page = catalog::empty_page(2, "t", "v");
+    core.apply_committed(
+        2,
+        &Command::Image(session.database, 0, &page, None).encode(),
+    )
+    .unwrap();
+    assert!(pin.includes(0, 0));
+
+    // Provisional inserts use writer visibility, leaving the bound unchanged.
+    for sql in ["begin", "insert into t values(1)", "commit"] {
+        tests::step(&mut core, &mut session, sql).unwrap();
+    }
+    assert!(pin.includes(0, 0));
+    tests::step(&mut core, &mut session, "insert into t values(2)").unwrap();
+    assert!(pin.includes(0, 0));
+    assert!(!pin.includes(0, 1));
 }

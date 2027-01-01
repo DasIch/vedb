@@ -183,10 +183,10 @@ fn unlogged_only_executed_writes_require_the_table_key() {
     db.execute("create unlogged table stage(k int)").unwrap();
     let insert = "insert into stage values(1)";
     let (describe, _, _) = Query::prepare(insert, None).unwrap();
-    let described = db.execute(describe.with_lock_grant()).unwrap();
+    let described = db.dispatch(describe.with_lock_grant()).unwrap();
     assert!(described.unique_keys().is_empty());
     let write = Query::from(insert).with_lock_grant();
-    let keys = db.execute(write.clone()).unwrap();
+    let keys = db.dispatch(write.clone()).unwrap();
     assert_eq!(keys.unique_keys().len(), 1);
     assert!(db.execute(SCAN).unwrap().collect_rows().is_empty());
     db.execute(write.with_unique_grants(keys)).unwrap();
@@ -249,7 +249,7 @@ fn unlogged_rechecks_only_matching_identities_after_compaction() {
             panic!()
         };
         let mut waiter = Session::default();
-        let selection = db.execute_in(&mut waiter, probe).unwrap();
+        let selection = db.dispatch_in(&mut waiter, probe).unwrap();
         for change in [
             "begin",
             "delete from stage where k=0",
@@ -353,25 +353,25 @@ fn unlogged_copy_pins_probe_through_every_batch() {
     };
     let mut waiter = Session::default();
     db.execute("create unlogged table other(k int)").unwrap();
-    let selection = db.execute_in(&mut waiter, probe.clone()).unwrap();
+    let selection = db.dispatch_in(&mut waiter, probe.clone()).unwrap();
     let redirected = Query::from("insert into sink select * from other").update_batch(selection);
     assert_eq!(
         db.execute_in(&mut waiter, redirected).err().unwrap().code,
         "40001"
     );
-    let selection = db.execute_in(&mut waiter, probe).unwrap();
+    let selection = db.dispatch_in(&mut waiter, probe).unwrap();
     let batch = copy.clone().update_batch(selection);
     assert_eq!(db.execute(batch.clone()).err().unwrap().code, "40001");
     db.execute("update stage set k=k+10").unwrap();
-    let first = db.execute_in(&mut waiter, batch).unwrap();
-    assert!(first.copy_more);
+    let first = db.dispatch_in(&mut waiter, batch).unwrap();
+    assert!(first.continuation.copy_more);
     db.execute("delete from stage").unwrap();
     db.execute("insert into stage values(3)").unwrap();
     let last = db
-        .execute_in(&mut waiter, copy.clone().update_batch(first))
+        .dispatch_in(&mut waiter, copy.clone().update_batch(first))
         .unwrap();
     assert_eq!(last.tag, "INSERT 0 2");
-    assert!(!last.copy_more);
+    assert!(!last.continuation.copy_more);
     db.execute_in(&mut waiter, "commit").unwrap();
     assert_eq!(
         db.execute("select * from sink").unwrap().collect_rows(),

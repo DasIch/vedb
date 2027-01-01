@@ -4,6 +4,7 @@ mod config;
 pub use config::{configure_foreground, configure_spill, foreground_bytes, foreground_pool};
 mod core;
 mod database;
+pub mod execution;
 mod journal;
 pub mod sql;
 mod telemetry;

@@ -14,7 +14,7 @@ pub(crate) fn relocate() -> String {
     format!("update t set k=9,v='{}' where id=94", "x".repeat(3000))
 }
 
-fn first_row(set: &mut ResultSet, first: i32) -> Option<&[bool]> {
+fn first_row(set: &mut Output, first: i32) -> Option<&[bool]> {
     let mut one = [0];
     assert_eq!(set.pull(&mut one).unwrap(), 1);
     assert_eq!(one, [first]);
@@ -24,13 +24,13 @@ fn first_row(set: &mut ResultSet, first: i32) -> Option<&[bool]> {
     scan.candidates.as_deref()
 }
 
-pub(crate) fn indexed(mut set: ResultSet, first: i32) -> ResultSet {
+pub(crate) fn indexed(mut set: Output, first: i32) -> Output {
     let candidates = first_row(&mut set, first).expect("secondary scan");
     assert!(candidates.contains(&false), "expected a skipped home");
     set
 }
 
-pub(crate) fn check(mut query: impl FnMut(&str) -> ResultSet, moved: bool) {
+pub(crate) fn check(mut query: impl FnMut(&str) -> Output, moved: bool) {
     for (predicate, expected) in [
         (
             ">=46",

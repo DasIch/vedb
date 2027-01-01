@@ -11,31 +11,31 @@ impl Heap {
         if let Bound::Copy(inner, len, shared) = statement {
             let mut next = self.plan(core, current, *inner, request, index);
             if let Ok(rows) = &mut next.reply {
-                if !request.probe {
-                    let done = request.update_count.unwrap_or(0) + usize::from(len != 0);
-                    rows.update_count = done;
-                    rows.copy_more = done < len;
+                if !request.context.probe {
+                    let done = request.context.update_count.unwrap_or(0) + usize::from(len != 0);
+                    rows.continuation.count = done;
+                    rows.continuation.copy_more = done < len;
                     rows.tag = format!("INSERT 0 {done}");
                 }
                 next.session.temp.copying = Default::default();
-                if (request.probe || rows.copy_more)
+                if (request.context.probe || rows.continuation.copy_more)
                     && let Some(source) = shared
                 {
                     next.session.temp.copying = Arc::downgrade(&source);
-                    rows.candidates = sql::Candidates::copy(source);
+                    rows.continuation.candidates = crate::execution::Candidates::copy(source);
                 }
             }
             return next;
         }
         let database = current.database;
-        let mut session = current.state;
+        let mut session = current.transaction.state;
         let last_commit = match statement {
             _ if matches!(request.phase, sql::Phase::Describe) => current.last_commit,
             Bound::Begin(_) | Bound::Commit(_) | Bound::Rollback => None,
             _ => current.last_commit,
         };
-        let mut snapshot = current.snapshot.clone();
-        if current.repeatable
+        let mut snapshot = current.transaction.snapshot.clone();
+        if current.transaction.repeatable
             && snapshot.is_none()
             && !matches!(request.phase, sql::Phase::Describe)
             && matches!(
@@ -59,17 +59,10 @@ impl Heap {
             snapshot = self.pin_snapshot(core);
             if snapshot.is_none() {
                 return Decision {
-                    session: Session {
+                    session: current.with_transaction(Transaction {
                         state: State::Failed(session.writer()),
-                        snapshot: None,
-                        savepoints: current.savepoints.clone(),
-                        lease: current.lease.clone(),
-                        values: current.values.clone(),
-                        search_path: current.search_path.clone(),
-                        pending_path: current.pending_path.clone(),
-                        temp: current.temp.clone(),
-                        ..*current
-                    },
+                        ..current.transaction.clone()
+                    }),
                     reply: Err(Diagnostic {
                         code: "53300",
                         message: "snapshot budget exhausted",
@@ -81,28 +74,23 @@ impl Heap {
         }
         let success = |state, result, proposal| Decision {
             session: Session {
-                snapshot: snapshot.clone(),
                 last_commit,
-                state,
                 term: 0,
-                savepoints: current.savepoints.clone(),
-                lease: current.lease.clone(),
-                search_path: current.search_path.clone(),
-                pending_path: current.pending_path.clone(),
-
-                values: current.values.clone(),
-                temp: current.temp.clone(),
-                ..*current
+                ..current.with_transaction(Transaction {
+                    state,
+                    snapshot: snapshot.clone(),
+                    ..current.transaction.clone()
+                })
             },
             reply: Ok(result),
             proposal,
         };
         if let Bound::Local(change) = statement {
-            let mut next = success(session, ResultSet::empty(), None);
+            let mut next = success(session, Output::empty(), None);
             next.reply = Ok(change.apply(core, &mut next.session, request));
             return next;
         }
-        let mut result = ResultSet::empty();
+        let mut result = Output::empty();
         let mut column = None;
         match &statement {
             Bound::Metadata(fields, _) => result.fields = fields.clone(),
@@ -171,9 +159,9 @@ impl Heap {
             _ => (),
         }
         if let Some(name) = column {
-            result.fields.push(sql::Field {
+            result.result.fields.push(sql::Field {
                 name,
-                ty: if result.text.is_some() {
+                ty: if result.result.text.is_some() {
                     sql::Type::Text
                 } else {
                     sql::Type::Int4
@@ -195,16 +183,17 @@ impl Heap {
                 .into();
                 let mut decision = success(session, result, None);
                 let cleaned = failed
-                    && current.rewound
-                    && matches!(&action,sql::Savepoint::Rollback(name) if current.savepoints.last().is_some_and(|s|s.name==*name));
+                    && current.transaction.rewound
+                    && matches!(&action,sql::Savepoint::Rollback(name) if current.transaction.savepoints.last().is_some_and(|s|s.name==*name));
                 if cleaned {
-                    decision.session.state = State::Active(session.writer());
+                    decision.session.transaction.state = State::Active(session.writer());
                 } else {
                     decision.proposal = decision.session.change_savepoint(action, index);
                 }
-                decision.session.rewound = matches!(request.phase, sql::Phase::AbortFailed);
-                if decision.session.rewound {
-                    decision.session.state = State::Failed(session.writer());
+                decision.session.transaction.rewound =
+                    matches!(request.phase, sql::Phase::AbortFailed);
+                if decision.session.transaction.rewound {
+                    decision.session.transaction.state = State::Failed(session.writer());
                 }
                 return decision;
             }
@@ -218,37 +207,18 @@ impl Heap {
                     State::Idle
                 };
                 let mut end = success(state, result, proposal);
-                if commit && let Some(ms) = current.pending_timeout {
-                    end.session.timeout = ms;
-                }
-                if commit && let Some(zone) = current.pending_zone {
-                    end.session.zone = zone;
-                }
-                if let Some(path) = end.session.pending_path.take()
-                    && commit
-                {
-                    end.session.search_path = Some(path);
-                }
                 if let Bound::Commit(images) = statement {
                     end.session.temp.shared = images;
                 }
-                end.session.temp.finish(commit);
-                end.session.rewound = false;
-                end.session.savepoints = Default::default();
-                end.session.snapshot = None;
-                end.session.repeatable = false;
-                end.session.pending_zone = None;
-                end.session.local_zone = None;
-                end.session.local_timeout = None;
-                end.session.pending_timeout = None;
+                end.session.finish_transaction(commit);
                 return end;
             }
             Bound::Probe(mode, homes) => {
                 result.row_mode = Some(mode);
-                result.candidates = sql::Candidates::new(homes);
+                result.continuation.candidates = crate::execution::Candidates::new(homes);
                 // A lock waiter owns a set of home addresses. It rechecks
                 // values at wakeup, so only identity must remain pinned.
-                result.candidates.pin = Some(self.purge.selections.clone());
+                result.continuation.candidates.pin = Some(self.purge.selections.clone());
                 return success(session, result, None);
             }
             Bound::Keys(keys) => {
@@ -275,7 +245,7 @@ impl Heap {
                 if matches!(session, State::Idle) {
                     change.session.search_path = Some(path.into());
                 } else {
-                    change.session.pending_path = Some(path.into());
+                    change.session.transaction.settings.pending_path = Some(path.into());
                 }
                 return change;
             }
@@ -288,10 +258,10 @@ impl Heap {
                         change.session.zone = zone;
                     }
                 } else if local {
-                    change.session.local_zone = Some(zone);
+                    change.session.transaction.settings.local_zone = Some(zone);
                 } else {
-                    change.session.pending_zone = Some(zone);
-                    change.session.local_zone = None;
+                    change.session.transaction.settings.pending_zone = Some(zone);
+                    change.session.transaction.settings.local_zone = None;
                 }
                 return change;
             }
@@ -309,10 +279,10 @@ impl Heap {
                         change.session.timeout = ms;
                     }
                 } else if local {
-                    change.session.local_timeout = Some(ms);
+                    change.session.transaction.settings.local_timeout = Some(ms);
                 } else {
-                    change.session.pending_timeout = Some(ms);
-                    change.session.local_timeout = None;
+                    change.session.transaction.settings.pending_timeout = Some(ms);
+                    change.session.transaction.settings.local_timeout = None;
                 }
                 return change;
             }
@@ -330,8 +300,8 @@ impl Heap {
                 }
                 result.tag = "BEGIN".into();
                 let mut begin = success(session, result, None);
-                if matches!(current.state, State::Idle) {
-                    begin.session.repeatable = rr;
+                if matches!(current.transaction.state, State::Idle) {
+                    begin.session.transaction.repeatable = rr;
                 }
                 return begin;
             }
@@ -369,7 +339,8 @@ impl Heap {
                     core,
                     session.writer(),
                     snapshot.clone(),
-                    self.statement_pin(snapshot.as_ref().map_or(core.applied, |s| s.frontier)),
+                    self.purge
+                        .statement_pin(snapshot.as_ref().map_or(core.applied, |s| s.frontier)),
                 );
                 let provided = if join.outer_sort.is_some() {
                     join.plan.order.as_slice()
@@ -402,7 +373,7 @@ impl Heap {
                     heap: core.heap.clone(),
                     database,
                     target,
-                    pin: self.statement_pin(frontier),
+                    pin: self.purge.statement_pin(frontier),
                     fields,
                     defaults,
                     plan,
@@ -422,13 +393,15 @@ impl Heap {
                     plan: Some(plan),
                     pages,
                     last_count: count(&last),
-                    pin: self.statement_pin(snapshot.as_ref().map_or(core.applied, |s| s.frontier)),
+                    pin: self
+                        .purge
+                        .statement_pin(snapshot.as_ref().map_or(core.applied, |s| s.frontier)),
                     snapshot: snapshot.clone(),
                     frontier: core.applied,
                     writer: session.writer(),
                     page: 0,
                     slot: 0,
-                    locked: request.candidates.clone(),
+                    locked: request.context.candidates.clone(),
                     candidates: None,
                 }));
                 result.tag = "SELECT".into();
@@ -448,8 +421,8 @@ impl Heap {
                     session = State::Active(None);
                 }
                 let writer = session.begin_write(index);
-                result.candidates = sql::Candidates::new(homes);
-                result.candidates.pin = Some(self.purge.selections.clone());
+                result.continuation.candidates = crate::execution::Candidates::new(homes);
+                result.continuation.candidates.pin = Some(self.purge.selections.clone());
                 return success(
                     session,
                     result,
@@ -510,12 +483,12 @@ impl Heap {
                 leaf,
                 remaining,
             }) => {
-                let affected = request.update_count.unwrap_or(0) + homes.len();
+                let affected = request.context.update_count.unwrap_or(0) + homes.len();
                 let verb = if delete { "DELETE" } else { "UPDATE" };
                 result.tag = format!("{verb} {affected}");
-                result.update_count = affected;
+                result.continuation.count = affected;
                 if homes.is_empty() {
-                    result.candidates = sql::Candidates::new(homes);
+                    result.continuation.candidates = crate::execution::Candidates::new(homes);
                     return success(session, result, None);
                 }
                 // Keep the one-record fast path for small autocommit writes.
@@ -523,12 +496,11 @@ impl Heap {
                 if !remaining.as_slice().is_empty() && matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
-                result.candidates = remaining;
+                result.continuation.candidates = remaining;
                 page[..8].copy_from_slice(&index.to_le_bytes());
                 let writer = session.begin_write(index);
-                let id = if !core.purge_paused
-                    && !result.has_update_candidates()
-                    && request.update_count.unwrap_or(0) == 0
+                let id = if !result.has_update_candidates()
+                    && request.context.update_count.unwrap_or(0) == 0
                 {
                     self.replacement(database, *homes.last().unwrap(), core.applied)
                 } else {
@@ -545,13 +517,12 @@ impl Heap {
                 );
             }
             Bound::Insert(mut id, last, value, staged) => {
-                if request.update_count.is_some() && matches!(session, State::Idle) {
+                if request.context.update_count.is_some() && matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
                 let mut page = *last;
                 let key = value.key;
-                if !core.purge_paused
-                    && matches!(session, State::Idle)
+                if matches!(session, State::Idle)
                     && let Some(slot) = self.vacant_slot(database, id, &last)
                 {
                     page[HEADER..].fill(0);

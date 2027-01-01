@@ -297,6 +297,7 @@ fn commit_position_survives_fences_but_never_crosses_sessions() {
     let show = |node: &mut Node<Disk>, session: &mut Session| {
         node.execute(session, "show vedb_last_commit")
             .unwrap()
+            .result
             .text
             .unwrap()
     };

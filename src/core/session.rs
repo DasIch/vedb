@@ -1,26 +1,17 @@
 use super::*;
 #[derive(Default)]
 pub struct Session {
+    pub(super) transaction: Transaction,
     pub(super) temp: Box<temp::Storage>,
-    pub(super) rewound: bool,
-    pub(super) savepoints: Arc<Vec<savepoint::Savepoint>>,
     pub(super) search_path: Option<Arc<str>>,
-    pub(super) pending_path: Option<Arc<str>>,
     pub(super) values: sequence::Values,
     pub(super) zone: chrono_tz::Tz,
-    pub(super) pending_zone: Option<chrono_tz::Tz>,
-    pub(super) local_zone: Option<chrono_tz::Tz>,
     pub(super) timeout: u32,
-    pub(super) pending_timeout: Option<u32>,
-    pub(super) local_timeout: Option<u32>,
     pub(super) admin: bool,
     pub(super) role: Option<RoleId>,
     pub(crate) last_commit: Option<(ArchiveSource, u64)>,
     pub(super) database: DatabaseId,
     pub(crate) lease: Option<Arc<()>>,
-    pub(super) repeatable: bool,
-    pub(super) snapshot: Option<Arc<Snapshot>>,
-    pub(super) state: State,
     pub(crate) replica: bool,
     pub(crate) term: u64,
     pub(crate) admission: Option<(u64, u64)>,
@@ -34,9 +25,74 @@ pub(super) enum State {
     Failed(Option<u64>),
 }
 
+#[derive(Clone, Default)]
+pub(super) struct TransactionSettings {
+    pub(super) pending_path: Option<Arc<str>>,
+    pub(super) pending_zone: Option<chrono_tz::Tz>,
+    pub(super) local_zone: Option<chrono_tz::Tz>,
+    pub(super) pending_timeout: Option<u32>,
+    pub(super) local_timeout: Option<u32>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Transaction {
+    pub(super) settings: TransactionSettings,
+    pub(super) rewound: bool,
+    pub(super) savepoints: Arc<Vec<savepoint::Savepoint>>,
+    pub(super) repeatable: bool,
+    pub(super) snapshot: Option<Arc<Snapshot>>,
+    pub(super) state: State,
+}
+
 impl Session {
+    // A speculative session must remain private until its decision applies.
+    pub(super) fn with_transaction(&self, transaction: Transaction) -> Self {
+        Self {
+            transaction,
+            lease: self.lease.clone(),
+            search_path: self.search_path.clone(),
+            values: self.values.clone(),
+            temp: self.temp.clone(),
+            ..*self
+        }
+    }
+
+    pub(super) fn expired(&self) -> Self {
+        Self {
+            transaction: Default::default(),
+            last_commit: None,
+            lease: self.lease.clone(),
+            search_path: self.search_path.clone(),
+            values: self.values.clone(),
+            temp: self.temp.expired_state(),
+            ..*self
+        }
+    }
+
+    pub(super) fn finish_transaction(&mut self, commit: bool) {
+        let changes = std::mem::take(&mut self.transaction.settings);
+        if commit {
+            if let Some(ms) = changes.pending_timeout {
+                self.timeout = ms;
+            }
+            if let Some(zone) = changes.pending_zone {
+                self.zone = zone;
+            }
+            if let Some(path) = changes.pending_path {
+                self.search_path = Some(path);
+            }
+        }
+        self.temp.finish(commit);
+        self.transaction = Transaction {
+            state: self.transaction.state,
+            ..Default::default()
+        };
+    }
+
     pub(super) fn path(&self) -> impl Iterator<Item = &str> {
-        self.pending_path
+        self.transaction
+            .settings
+            .pending_path
             .as_deref()
             .or(self.search_path.as_deref())
             .unwrap_or("public")
@@ -55,8 +111,10 @@ impl Session {
         }
     }
     pub fn lock_timeout(&self) -> u32 {
-        self.local_timeout
-            .or(self.pending_timeout)
+        self.transaction
+            .settings
+            .local_timeout
+            .or(self.transaction.settings.pending_timeout)
             .unwrap_or(self.timeout)
     }
 
@@ -114,19 +172,19 @@ impl Session {
     /// Resolve provisional writes before releasing listener grants. The
     /// failed SQL block survives until the client ends it explicitly.
     pub fn failed_rollback(&self) -> Option<sql::Query> {
-        if let Some(target) = self.savepoints.last() {
-            return (self.status() == b'E' && !self.rewound).then(|| sql::Query {
+        if let Some(target) = self.transaction.savepoints.last() {
+            return (self.status() == b'E' && !self.transaction.rewound).then(|| sql::Query {
                 phase: sql::Phase::AbortFailed,
                 ..sql::Query::from(format!("ROLLBACK TO {}", target.name).as_str())
             });
         }
-        matches!(self.state, State::Failed(Some(_))).then(|| self.failed_abort())
+        matches!(self.transaction.state, State::Failed(Some(_))).then(|| self.failed_abort())
     }
 
     /// Spend the protected outcome reservation when no foreground WAL
     /// remains for the savepoint marker. Preserve failed-block status.
     pub fn cleanup_fallback(&self, error: Diagnostic) -> Result<sql::Query, Diagnostic> {
-        if error.code != "53100" || self.savepoints.is_empty() {
+        if error.code != "53100" || self.transaction.savepoints.is_empty() {
             return Err(error);
         }
         Ok(self.failed_abort())
@@ -141,19 +199,19 @@ impl Session {
 
     pub fn fail(&mut self) {
         self.last_commit = None;
-        if self.savepoints.is_empty() {
-            self.repeatable = false;
-            self.snapshot = None;
+        if self.transaction.savepoints.is_empty() {
+            self.transaction.repeatable = false;
+            self.transaction.snapshot = None;
         }
-        if let State::Active(writer) = self.state {
-            self.state = State::Failed(writer);
+        if let State::Active(writer) = self.transaction.state {
+            self.transaction.state = State::Failed(writer);
         }
     }
 
     pub(crate) fn finishing(&self, query: &sql::Query) -> bool {
         // Extended Parse binds transaction commands without executing them.
         // Only a phase that can resolve the writer may spend its barrier.
-        self.state.writer().is_some()
+        self.transaction.state.writer().is_some()
             && matches!(
                 query.phase,
                 sql::Phase::Simple | sql::Phase::Execute(_) | sql::Phase::AbortFailed
@@ -163,7 +221,7 @@ impl Session {
     }
 
     pub fn status(&self) -> u8 {
-        match self.state {
+        match self.transaction.state {
             State::Idle => b'I',
             State::Active(_) => b'T',
             State::Failed(_) => b'E',

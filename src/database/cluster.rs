@@ -210,25 +210,6 @@ impl<W: Wal> Replica<W> {
             let was_active = self.node.core.activated;
             let had_logical = self.node.core.logical_active;
             let had_index = self.node.core.index_active;
-            let had_numeric = self.node.core.numeric_active;
-            let had_namespace = self.node.core.namespace_active;
-
-            let had_schema = self.node.core.schema_active;
-            let had_sequence = self.node.core.sequence_active;
-            let had_update = self.node.core.update_active;
-            let had_delete = self.node.core.delete_active;
-            let had_savepoint = self.node.core.savepoint_active;
-            let had_unlogged = self.node.core.unlogged_active;
-            let had_partition = self.node.core.partition_active;
-            let had_alter = self.node.core.alter_active;
-            let had_overflow = self.node.core.overflow_active;
-            let had_purge = self.node.core.purge_active;
-            let had_collation = self.node.core.collation_active;
-            let had_unique = self.node.core.unique_active;
-            let had_temporal = self.node.core.temporal_active;
-            let had_typed = self.node.core.typed_active;
-            let had_catalog = self.node.core.catalog_active;
-            let had_access = self.node.core.access_active;
             // Fault injection delays only state-machine delivery. Keep flushing
             // and acknowledging Raft traffic, and resume even on an idle tick.
             let paused = self.node.voter.leader_term().is_none()
@@ -269,24 +250,6 @@ impl<W: Wal> Replica<W> {
             if !was_active && self.node.core.activated
                 || !had_logical && self.node.core.logical_active
                 || !had_index && self.node.core.index_active
-                || !had_catalog && self.node.core.catalog_active
-                || !had_numeric && self.node.core.numeric_active
-                || !had_namespace && self.node.core.namespace_active
-                || !had_schema && self.node.core.schema_active
-                || !had_sequence && self.node.core.sequence_active
-                || !had_update && self.node.core.update_active
-                || !had_delete && self.node.core.delete_active
-                || !had_savepoint && self.node.core.savepoint_active
-                || !had_unlogged && self.node.core.unlogged_active
-                || !had_partition && self.node.core.partition_active
-                || !had_alter && self.node.core.alter_active
-                || !had_overflow && self.node.core.overflow_active
-                || !had_purge && self.node.core.purge_active
-                || !had_collation && self.node.core.collation_active
-                || !had_unique && self.node.core.unique_active
-                || !had_temporal && self.node.core.temporal_active
-                || !had_typed && self.node.core.typed_active
-                || !had_access && self.node.core.access_active
             {
                 // A legacy join may have arrived during the proposal.
                 // Capable learners retry discovery on every tick.
@@ -360,9 +323,6 @@ impl<W: Wal> Replica<W> {
                         }
                         // The barrier has applied the authoritative prefix. The
                         // request gate stays held through apply of this proposal.
-                        // Reclamation is optional. During a rolling upgrade or
-                        // election an ordinary append must still make progress.
-                        self.node.core.purge_paused = !self.purge_ready(request.term);
                         let mut decision = self.node.decide(&session, sql.clone());
                         decision.session.term = request.term;
                         let Some(redo) = decision.proposal.take() else {
@@ -370,16 +330,6 @@ impl<W: Wal> Replica<W> {
                             return Ok(Some(Ok(decision)));
                         };
                         request.target = self.node.voter.next_index();
-                        if !self.catalog_ready(request.term, &redo) {
-                            decision.reply = Err(Diagnostic {
-                                code: "0A000",
-                                message: "all voters must support the new storage format",
-                                position: 1,
-                            });
-                            decision.session = session;
-                            decision.session.fail();
-                            return Ok(Some(Ok(decision)));
-                        }
                         if !self.node.admit(&redo) {
                             decision.reply = Err(stopped());
                             decision.session = session;
@@ -402,7 +352,6 @@ impl<W: Wal> Replica<W> {
                                 self.node
                                     .core
                                     .following_update(&decision, sql, request.target)
-                                && self.catalog_ready(request.term, &bytes)
                                 && self.node.journal.permits(
                                     (first_len + bytes.len()) as u64 + 2 * OVERHEAD,
                                     self.node.core.open_count(),
@@ -446,7 +395,7 @@ enum Event {
     Transfer(u64, oneshot::Sender<transfer::ResultCode>),
     Handoff(oneshot::Sender<io::Result<Vec<u8>>>),
     Peer(Packet),
-    Query(Session, Query, Client),
+    Query(Box<Session>, Query, Client),
 }
 
 pub struct Cluster {
@@ -748,7 +697,11 @@ impl Cluster {
         self.events
             .as_ref()
             .unwrap()
-            .try_send(Event::Query(std::mem::take(session), sql.into(), client))
+            .try_send(Event::Query(
+                Box::new(std::mem::take(session)),
+                sql.into(),
+                client,
+            ))
             .map_err(|_| fenced())?;
         Ok(rx)
     }
@@ -767,6 +720,7 @@ impl Cluster {
             *session = decision.session;
             decision.reply
         })
+        .map(|output| output.result)
     }
 
     pub async fn execute_async(
@@ -775,7 +729,9 @@ impl Cluster {
         sql: impl Into<Query>,
     ) -> Result<ResultSet, Diagnostic> {
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        self.execute_cancellable(session, sql, rx).await
+        self.execute_cancellable(session, sql, rx)
+            .await
+            .map(|output| output.result)
     }
 
     pub async fn execute_cancellable(
@@ -783,30 +739,19 @@ impl Cluster {
         session: &mut Session,
         sql: impl Into<Query>,
         cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<ResultSet, Diagnostic> {
-        let mut query = sql.into();
-        if !direct_copy(&query) {
-            return self.step_query(session, query, cancel).await;
-        }
-        let idle = session.status() == b'I';
-        query.update_count = Some(0);
+    ) -> Result<StatementOutput, Diagnostic> {
+        let mut run = StatementRun::direct(session, sql.into());
         let result = loop {
-            match self
-                .step_query(session, query.clone(), cancel.clone())
-                .await
-            {
-                Ok(rows) if rows.copy_more => query = query.update_batch(rows),
-                result => break result,
+            let page = self
+                .step_query(session, run.request(), cancel.clone())
+                .await;
+            if let std::ops::ControlFlow::Break(done) = run.advance(page) {
+                break done;
             }
         };
-        if idle && session.status() != b'I' {
+        if let Some(end) = run.finish(session, result.is_ok()) {
             let (_tx, rx) = tokio::sync::watch::channel(false);
-            self.step_query(
-                session,
-                Query::from(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }),
-                rx,
-            )
-            .await?;
+            self.step_query(session, Query::from(end), rx).await?;
         }
         result
     }
@@ -816,7 +761,7 @@ impl Cluster {
         session: &mut Session,
         sql: Query,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<ResultSet, Diagnostic> {
+    ) -> Result<StatementOutput, Diagnostic> {
         let gate = tokio::select! {
             biased;
             _ = cancel.wait_for(|v| *v) => return Err(session.cancel_statement()),
@@ -884,7 +829,7 @@ impl Replica<Journal> {
                     }
                     Ok(Event::Query(session, sql, tx)) => {
                         client = Some(tx);
-                        self.start(session, sql)?
+                        self.start(*session, sql)?
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => {
@@ -922,31 +867,7 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let magic = length;
-    if !matches!(
-        &magic,
-        b"VED4"
-            | b"VED5"
-            | b"VED6"
-            | b"VED7"
-            | b"VED8"
-            | b"VEDA"
-            | b"VEDB"
-            | b"VED9"
-            | b"VEDC"
-            | b"VEDD"
-            | b"VEDF"
-            | b"VEDG"
-            | b"VEDH"
-            | b"VEDI"
-            | b"VEDJ"
-            | b"VEDK"
-            | b"VEDL"
-            | b"VEDM"
-            | b"VEDN"
-            | b"VEDQ"
-            | b"VEDO"
-            | b"VEDP"
-    ) {
+    if &magic != format::MAGIC {
         return Err(io::Error::other("incompatible peer format"));
     }
     socket.read_exact(&mut length)?;
@@ -962,9 +883,6 @@ fn read_frame(mut socket: impl Read, cluster: u64) -> io::Result<Message> {
         return Err(io::Error::other("foreign cluster"));
     }
     let msg = Message::parse_from_bytes(&bytes)?;
-    if &magic != format::magic(&msg) {
-        return Err(io::Error::other("inconsistent peer capability"));
-    }
     Ok(msg)
 }
 
@@ -1011,7 +929,7 @@ impl Peer {
 
 fn write_frame(mut socket: impl Write, msg: &Message, cluster: u64) -> io::Result<()> {
     let bytes = msg.write_to_bytes()?;
-    socket.write_all(format::magic(msg))?;
+    socket.write_all(format::MAGIC)?;
     socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
     socket.write_all(&bytes)?;
     socket.write_all(&cluster.to_be_bytes())?;

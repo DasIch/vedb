@@ -18,6 +18,7 @@ pub(super) struct Retired {
 pub(super) struct Retention {
     pub selections: Arc<()>,
     statements: Vec<Weak<u64>>,
+    pub(super) snapshots: Vec<Weak<Snapshot>>,
     cursors: BTreeMap<DatabaseId, usize>,
     pub floor: u64,
     pub births: BTreeMap<update::Home, u64>,
@@ -29,16 +30,16 @@ pub(super) struct Retention {
     conflicts: u64,
 }
 
-impl Heap {
+impl Retention {
     pub(super) fn statement_pin(&mut self, frontier: u64) -> Arc<u64> {
         let pin = Arc::new(frontier);
-        self.purge.statements.retain(|p| p.strong_count() != 0);
-        self.purge.statements.push(Arc::downgrade(&pin));
+        self.statements.retain(|p| p.strong_count() != 0);
+        self.statements.push(Arc::downgrade(&pin));
         pin
     }
 
     pub(super) fn check_pin(&self, frontier: u64) -> Result<(), Diagnostic> {
-        if frontier < self.purge.floor {
+        if frontier < self.floor {
             return Err(Diagnostic {
                 code: "40001",
                 message: "snapshot canceled by recovery conflict",
@@ -53,17 +54,12 @@ impl Heap {
             .iter()
             .filter_map(Weak::upgrade)
             .map(|p| p.frontier)
-            .chain(
-                self.purge
-                    .statements
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .map(|p| *p),
-            )
-            .filter(|&f| f >= self.purge.floor)
+            .chain(self.statements.iter().filter_map(Weak::upgrade).map(|p| *p))
+            .filter(|&f| f >= self.floor)
             .min()
     }
-
+}
+impl Heap {
     // Only the newest physical version can prove a predecessor obsolete.
     // Open writers, including savepoint groups, retain the whole predecessor
     // path until their outcome is durable.
@@ -73,10 +69,10 @@ impl Heap {
             return None;
         }
         if let Some(segment) = old.writer {
-            let Some(w) = self.markers.owner(segment) else {
+            let Some(w) = self.transactions.markers.owner(segment) else {
                 return Some(applied);
             };
-            match self.outcomes[&w] {
+            match self.transactions.outcomes[&w] {
                 Outcome::Open => return None,
                 Outcome::Aborted => return Some(applied),
                 Outcome::Committed(_) => {}
@@ -90,7 +86,7 @@ impl Heap {
             }
             let at = match self.updates.batches[&last].writer {
                 None => self.pages.lsn(last),
-                Some(w) => match self.outcomes[&self.markers.owner(w)?] {
+                Some(w) => match self.transactions.outcomes[&self.transactions.markers.owner(w)?] {
                     Outcome::Committed(at) => at,
                     _ => return None,
                 },
@@ -128,7 +124,7 @@ impl Heap {
         let n = self.pages.len();
         // The home page itself cannot be an update batch.
         let first = home.0;
-        let horizon = self.oldest().unwrap_or(applied);
+        let horizon = self.purge.oldest().unwrap_or(applied);
         let start = first.max(self.purge.cursors.get(&db).copied().unwrap_or_default());
         let batches = &self.updates.batches;
         // Reserve one check for the immediately superseded version
@@ -167,8 +163,14 @@ impl Heap {
     // fall beyond the probe limit. Replay uses the same per-home rule.
     pub(super) fn vacant(&self, db: DatabaseId, home: update::Home, budget: &mut usize) -> bool {
         const LIMIT: usize = 16;
-        let discarded = if let Some(&segment) = self.writers.get(&(db, home.0, home.1)) {
-            match self.markers.owner(segment).map(|w| &self.outcomes[&w]) {
+        let discarded = if let Some(&segment) = self.transactions.writers.get(&(db, home.0, home.1))
+        {
+            match self
+                .transactions
+                .markers
+                .owner(segment)
+                .map(|w| &self.transactions.outcomes[&w])
+            {
                 Some(Outcome::Open) => return false,
                 Some(Outcome::Committed(_)) => false,
                 _ => true,
@@ -179,7 +181,7 @@ impl Heap {
         let Some(chain) = self.updates.targets.get(&home) else {
             return discarded;
         };
-        let check_pending = !self.open.is_empty();
+        let check_pending = !self.transactions.open.is_empty();
         if check_pending && chain.len() > LIMIT {
             return false;
         }
@@ -190,7 +192,12 @@ impl Heap {
             }
             *budget -= 1;
             if let Some(segment) = self.updates.batches[&page].writer {
-                match self.markers.owner(segment).map(|w| &self.outcomes[&w]) {
+                match self
+                    .transactions
+                    .markers
+                    .owner(segment)
+                    .map(|w| &self.transactions.outcomes[&w])
+                {
                     Some(Outcome::Open) => return false,
                     Some(Outcome::Committed(_)) => {}
                     _ => continue,
@@ -214,14 +221,17 @@ impl Heap {
         page: &Page,
     ) -> bool {
         home.1 + 1 == count(page)
-            && self.writers.contains_key(&(db, home.0, home.1))
+            && self
+                .transactions
+                .writers
+                .contains_key(&(db, home.0, home.1))
             && self.check_layout(db, page, None).is_err()
     }
 
     pub(super) fn vacant_slot(&self, db: DatabaseId, page: usize, anchor: &Page) -> Option<usize> {
         if Arc::strong_count(&self.purge.selections) > 1
-            || self.oldest().is_some()
-            || self.updates.deletions.is_empty() && self.writers.is_empty()
+            || self.purge.oldest().is_some()
+            || self.updates.deletions.is_empty() && self.transactions.writers.is_empty()
         {
             return None;
         }
@@ -233,11 +243,12 @@ impl Heap {
     }
 
     pub(super) fn reinsert(&mut self, db: DatabaseId, home: update::Home, lsn: u64) {
-        let owner = self.writers.remove(&(db, home.0, home.1));
+        let owner = self.transactions.writers.remove(&(db, home.0, home.1));
         let discarded = owner.is_some_and(|s| {
-            self.markers
+            self.transactions
+                .markers
                 .owner(s)
-                .is_none_or(|w| self.outcomes[&w] == Outcome::Aborted)
+                .is_none_or(|w| self.transactions.outcomes[&w] == Outcome::Aborted)
         });
         if let Some(w) = owner {
             self.unref(w);
@@ -246,7 +257,7 @@ impl Heap {
         // A discarded insert was invisible to every replica reader. A
         // small local overlay can keep it invisible until that pin drains.
         // Never keep unbounded per-reader history during replay.
-        let oldest = self.oldest().unwrap_or(lsn);
+        let oldest = self.purge.oldest().unwrap_or(lsn);
         self.purge.births.retain(|_, at| *at > oldest);
         if discarded && self.purge.births.len() < 128 {
             if oldest < lsn {
@@ -264,7 +275,7 @@ impl Heap {
         if *refs == 0 {
             self.purge.refs.remove(&w);
             if !self.purge.anchored.contains(&w) {
-                self.outcomes.remove(&w);
+                self.transactions.outcomes.remove(&w);
             }
         }
     }
@@ -297,7 +308,7 @@ impl Heap {
     }
 
     pub(super) fn fence(&mut self, at: u64) {
-        if self.oldest().is_some_and(|p| p < at) {
+        if self.purge.oldest().is_some_and(|p| p < at) {
             self.purge.conflicts += 1;
         }
         self.purge.floor = self.purge.floor.max(at);
@@ -341,7 +352,7 @@ impl Heap {
     }
 
     pub(super) fn retention_stats(&self, applied: u64) -> String {
-        let oldest = self.oldest();
+        let oldest = self.purge.oldest();
         let horizon = oldest.unwrap_or(applied);
         let batches = &self.updates.batches;
         // Cap diagnostic work under the heap lock. Unsampled pages count
@@ -368,7 +379,7 @@ impl Heap {
             horizon,
             applied - horizon,
             oldest.unwrap_or(0),
-            self.open.first().copied().unwrap_or(0),
+            self.transactions.open.first().copied().unwrap_or(0),
             Arc::strong_count(&self.purge.selections) - 1,
             (batches.len() - reusable) * SIZE,
             reusable * SIZE,
@@ -416,5 +427,13 @@ fn purge_sweep_resumes_after_the_examined_window() {
             h.purge.cursors[&db], expected,
             "start {start}, reused {reused:?}"
         );
+    }
+}
+
+#[cfg(test)]
+impl Core {
+    pub(crate) fn has_reclaimed(&self) -> bool {
+        let heap = self.heap.lock().unwrap();
+        heap.purge.recycled != 0 || heap.purge.reused_homes != 0
     }
 }

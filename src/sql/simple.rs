@@ -3,14 +3,14 @@
 //! execution gate reparses each slice against the then-current catalog.
 use super::{Diagnostic, Statement, parse, scan};
 
-pub struct Command<'a> {
-    pub text: &'a str,
+pub struct Command {
+    pub span: std::ops::Range<usize>,
     pub begin: bool,
     pub savepoint: bool,
     offset: usize,
 }
 
-impl Command<'_> {
+impl Command {
     pub fn locate(&self, mut error: Diagnostic) -> Diagnostic {
         if matches!(error.code, "25P02" | "42P07" | "22023") {
             error.position = 0;
@@ -22,7 +22,7 @@ impl Command<'_> {
 }
 
 /// None retains the one-statement path, including a single trailing delimiter.
-pub fn batch(sql: &str) -> Result<Option<Vec<Command<'_>>>, Diagnostic> {
+pub fn batch(sql: &str) -> Result<Option<Vec<Command>>, Diagnostic> {
     if !sql.contains(';') {
         return Ok(None);
     }
@@ -40,21 +40,22 @@ pub fn batch(sql: &str) -> Result<Option<Vec<Command<'_>>>, Diagnostic> {
             continue;
         }
         if present {
-            list.push(command(&sql[start..token.end], offset)?);
+            list.push(command(sql, start..token.end, offset)?);
         }
         offset += sql[start..token.end].chars().count();
         start = token.end;
         present = false;
     }
     if present {
-        list.push(command(&sql[start..], offset)?);
+        list.push(command(sql, start..sql.len(), offset)?);
     }
     Ok(Some(list))
 }
 
-fn command(text: &str, offset: usize) -> Result<Command<'_>, Diagnostic> {
+fn command(sql: &str, span: std::ops::Range<usize>, offset: usize) -> Result<Command, Diagnostic> {
+    let text = &sql[span.clone()];
     let mut item = Command {
-        text,
+        span,
         offset,
         begin: false,
         savepoint: false,
@@ -84,10 +85,16 @@ mod tests {
         let sql = ";; /* ; */ SELECT 'a;''b'; -- ;\n BEGIN; ; START TRANSACTION";
         let items = batch(sql).unwrap().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0].text, " /* ; */ SELECT 'a;''b';");
+        assert_eq!(&sql[items[0].span.clone()], " /* ; */ SELECT 'a;''b';");
         assert!(!items[0].begin);
         assert!(items[1].begin && items[2].begin);
         assert!(batch(";;").unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dense_input_stops_at_the_message_token_limit() {
+        let error = batch(&";".repeat(1024 * 1024 - 5)).err().unwrap();
+        assert_eq!((error.code, error.position), ("54000", 257));
     }
 
     #[test]

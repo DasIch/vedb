@@ -38,7 +38,7 @@ async fn schedule(sql: &str, completed: usize, disconnect: bool) {
             sql,
             db.clone(),
             &mut Session::default(),
-            &backend,
+            backend.begin(),
             &mut locks::Locks::new(locks::Manager::default(), backend.pid()),
             &pool,
         )

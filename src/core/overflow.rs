@@ -272,7 +272,7 @@ impl Heap {
             return redo;
         }
         let mut out = vec![TAG];
-        out.extend(self.oldest().unwrap_or(applied).to_le_bytes());
+        out.extend(self.purge.oldest().unwrap_or(applied).to_le_bytes());
         out.push(staged.data.len() as u8);
         for data in staged.data {
             out.extend((data.len() as u16).to_le_bytes());
@@ -363,13 +363,19 @@ impl Heap {
         } else {
             (
                 0,
-                self.writers
+                self.transactions
+                    .writers
                     .get(&(self.pages.database(slot.0), slot.0, slot.1))
                     .copied(),
             )
         };
         if let Some(w) = segment {
-            match self.markers.owner(w).map(|w| &self.outcomes[&w]) {
+            match self
+                .transactions
+                .markers
+                .owner(w)
+                .map(|w| &self.transactions.outcomes[&w])
+            {
                 Some(Outcome::Open) => return false,
                 Some(Outcome::Committed(_)) => {}
                 _ => return horizon >= applied,
@@ -385,8 +391,8 @@ impl Heap {
                 .take(limit)
                 .any(|(_, &(id, _))| match self.updates.batches[&id].writer {
                     None => true,
-                    Some(w) => self.markers.owner(w).is_some_and(
-                        |w| matches!(self.outcomes[&w],Outcome::Committed(end) if end<=horizon),
+                    Some(w) => self.transactions.markers.owner(w).is_some_and(
+                        |w| matches!(self.transactions.outcomes[&w],Outcome::Committed(end) if end<=horizon),
                     ),
                 })
         })
@@ -442,7 +448,7 @@ impl Heap {
                 Some(batch) => batch.writer,
                 None => count(&page)
                     .checked_sub(1)
-                    .and_then(|i| self.writers.get(&(db, id, i)).copied()),
+                    .and_then(|i| self.transactions.writers.get(&(db, id, i)).copied()),
             };
             self.check_layout(db, &page, segment)?;
             if !tuple::typed(&*page) {

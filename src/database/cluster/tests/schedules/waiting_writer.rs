@@ -57,7 +57,11 @@ impl Race {
 
     // The binary's lock manager waits outside the Raft gate. Drive the same
     // probe and update_batch requests, parking B on A's exact row between them.
-    fn execute(&mut self, session: &mut Session, query: Query) -> Result<ResultSet, Diagnostic> {
+    fn execute(
+        &mut self,
+        session: &mut Session,
+        query: Query,
+    ) -> Result<StatementOutput, Diagnostic> {
         let sim = &mut self.net.sim;
         assert!(
             sim.members[0]
@@ -76,7 +80,7 @@ impl Race {
         panic!("request stalled")
     }
 
-    fn probe(&mut self, who: &str, session: &mut Session, sql: &str) -> (Query, ResultSet) {
+    fn probe(&mut self, who: &str, session: &mut Session, sql: &str) -> (Query, StatementOutput) {
         self.event(format_args!("invoke {who} {sql}"));
         let query = Query::from(sql);
         let Some(Action::Update(_, probe)) = query.lock_action(true) else {
@@ -138,7 +142,7 @@ impl Race {
             }
         };
         self.event(format_args!("invoke B {finish}"));
-        let tag = self.execute(b, finish.into()).unwrap().tag;
+        let tag = self.execute(b, finish.into()).unwrap().result.tag;
         self.event(format_args!("complete B {tag}"));
         assert_eq!(tag, finish);
         second

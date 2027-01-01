@@ -57,7 +57,7 @@ impl Heap {
                     .lookup(
                         session.database,
                         &format!(".{name}"),
-                        session.state.writer(),
+                        session.transaction.state.writer(),
                     )
                     .is_some()
         }
@@ -74,7 +74,7 @@ impl Heap {
         let query = &request.sql;
         let database = session.database;
         let error = |code, message| sql::diagnostic(query, &syntax.span, code, message);
-        let owner = session.state.writer();
+        let owner = session.transaction.state.writer();
         let lookup = |heap: &Self, table: sql::Span, usage: Usage| {
             let binding = heap
                 .resolve_relation(session, &query[table.clone()])
@@ -133,7 +133,11 @@ impl Heap {
                             return Err(error("54000", "too many savepoints"));
                         }
                         sql::Savepoint::Rollback(name) | sql::Savepoint::Release(name)
-                            if !session.savepoints.iter().any(|s| s.name == *name) =>
+                            if !session
+                                .transaction
+                                .savepoints
+                                .iter()
+                                .any(|s| s.name == *name) =>
                         {
                             return Err(error("3B001", "savepoint does not exist"));
                         }
@@ -143,7 +147,7 @@ impl Heap {
                 Bound::Savepoint(action)
             }
             Statement::Empty => Bound::Empty,
-            _ if matches!(session.state, State::Failed(_)) => {
+            _ if matches!(session.transaction.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
             }
             Statement::SearchPath(path) => Bound::SearchPath(path),
@@ -168,7 +172,7 @@ impl Heap {
                 return Err(error("25006", "cannot write in a read-only transaction"));
             }
             Statement::CopyFromTemp(target, cols, source) => {
-                let shared = if request.private_source
+                let shared = if request.context.private_source
                     || session.temp.resolves(self, session, &query[source.clone()])
                 {
                     None
@@ -178,7 +182,12 @@ impl Heap {
                         return Err(error("0A000", "copy requires temporary or unlogged source"));
                     }
                     let id = binding.relation;
-                    if let Some(pin) = request.candidates.as_ref().and_then(|c| c.copy_source()) {
+                    if let Some(pin) = request
+                        .context
+                        .candidates
+                        .as_ref()
+                        .and_then(|c| c.copy_source())
+                    {
                         if pin.id != id
                             || pin.epoch != session.admission
                             || !std::ptr::eq(session.temp.copying.as_ptr(), Arc::as_ptr(pin))
@@ -186,7 +195,7 @@ impl Heap {
                             return Err(error("40001", "unlogged source changed"));
                         }
                         Some(pin.clone())
-                    } else if request.update_count.is_some_and(|n| n > 0) {
+                    } else if request.context.update_count.is_some_and(|n| n > 0) {
                         return Err(error("40001", "unlogged source changed"));
                     } else {
                         Some(Arc::new(CopySource {
@@ -208,7 +217,7 @@ impl Heap {
                     return Err(error("0A000", "expected permanent copy destination"));
                 }
                 let len = table.rows.len();
-                let offset = request.update_count.unwrap_or(0);
+                let offset = request.context.update_count.unwrap_or(0);
                 let exprs = table
                     .fields
                     .iter()
@@ -225,11 +234,14 @@ impl Heap {
                     span: syntax.span,
                     statement: Statement::Insert(target, cols, exprs),
                 };
-                if request.probe || len == 0 || matches!(request.phase, sql::Phase::Describe) {
+                if request.context.probe
+                    || len == 0
+                    || matches!(request.phase, sql::Phase::Describe)
+                {
                     let mut check = request.clone();
                     check.phase = sql::Phase::Describe;
                     self.bind(session, &check, stmt, values_state, index)?;
-                    if request.probe {
+                    if request.context.probe {
                         let probe = Bound::Probe(sql::Mode::RowExclusive, vec![]);
                         return Ok(Bound::Copy(Box::new(probe), len, shared));
                     }
@@ -280,7 +292,7 @@ impl Heap {
                             "cannot acquire this lock in a read-only transaction",
                         ));
                     }
-                    if session.status() != b'T' || !request.granted {
+                    if session.status() != b'T' || !request.context.granted {
                         return Err(error(
                             "25P01",
                             "LOCK TABLE can only be used in transaction blocks",
@@ -310,9 +322,10 @@ impl Heap {
             Statement::AppliedIndex => Bound::AppliedIndex,
             Statement::HeapStats => Bound::HeapStats,
             Statement::LastCommit => Bound::LastCommit,
-            Statement::Parameter(span, cast) => {
-                Bound::Single(sql::typed::Plan::parameter(request.parameter(span)?, cast))
-            }
+            Statement::Parameter(span, cast) => Bound::Single(sql::typed::Plan::parameter(
+                request.inputs().parameter(span)?,
+                cast,
+            )),
             Statement::Sequence(name, next) => {
                 let id = self.sequence(session, &name)?;
                 let seq = &self.sequences[&id];
@@ -345,7 +358,7 @@ impl Heap {
             Statement::View(view, select) => Bound::View(
                 view,
                 select.bind(
-                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    sql::typed::BindContext::new(request.inputs(), &self.schema_lookup(session)),
                     &view.fields(),
                 )?,
             ),
@@ -382,7 +395,7 @@ impl Heap {
                     .collect::<Result<Vec<_>, _>>()?;
                 let analyze = join.analyze;
                 let (keys, plan) = join.bind(
-                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    sql::typed::BindContext::new(request.inputs(), &self.schema_lookup(session)),
                     &sources
                         .iter()
                         .map(|s| s.fields.as_slice())
@@ -396,7 +409,7 @@ impl Heap {
                 }))
             }
             Statement::Scan(None, select) => Bound::Single(select.bind(
-                sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                sql::typed::BindContext::new(request.inputs(), &self.schema_lookup(session)),
                 &[],
             )?),
             Statement::Scan(Some(t), select) => {
@@ -428,13 +441,13 @@ impl Heap {
                     field.name = format!("{name}.{}", field.name);
                 }
                 let mut plan = select.bind(
-                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    sql::typed::BindContext::new(request.inputs(), &self.schema_lookup(session)),
                     &fields,
                 )?;
                 self.prune(session, &binding, bound, &fields, &mut plan);
                 self.text_scan(&binding, session, &mut plan)?;
                 if locking && !matches!(request.phase, sql::Phase::Describe) {
-                    if request.probe {
+                    if request.context.probe {
                         // A selection probe evaluates only the filter. Decode
                         // the complete input tuple even for narrow projections.
                         let mut probe = plan;
@@ -442,12 +455,12 @@ impl Heap {
                         let write = self.update(&binding, session, request, probe, false, index)?;
                         return Ok(Bound::Probe(sql::Mode::RowShare, write.homes));
                     }
-                    let Some(locked) = &request.candidates else {
+                    let Some(locked) = &request.context.candidates else {
                         return Err(error("0A000", "KEY SHARE requires a row lock manager"));
                     };
                     if let Some(snapshot) = self
                         .rewrite_visibility(&binding, session)
-                        .pin(session.snapshot.as_deref())
+                        .pin(session.transaction.snapshot.as_deref())
                         && locked.as_slice().iter().any(|&home| {
                             self.version(home, owner, snapshot.frontier, u64::MAX)
                                 != self.version(home, owner, u64::MAX, u64::MAX)
@@ -518,7 +531,7 @@ impl Heap {
                     constraint.and_then(|_| secondary::column(&fields))
                 };
                 let (mut plan, assigns_key) = update.bind(
-                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    sql::typed::BindContext::new(request.inputs(), &self.schema_lookup(session)),
                     &fields,
                     identity,
                     key_column,
@@ -531,7 +544,7 @@ impl Heap {
                         state.compare(&mut plan)?;
                     }
                     let write = self.update(&binding, session, request, plan, delete, index)?;
-                    if !request.probe && binding.descriptor.starts_with("!C") {
+                    if !request.context.probe && binding.descriptor.starts_with("!C") {
                         let changes = write
                             .homes
                             .iter()
@@ -553,7 +566,7 @@ impl Heap {
                             return Ok(wait);
                         }
                     }
-                    if request.probe {
+                    if request.context.probe {
                         let mode = if delete || assigns_key {
                             sql::Mode::Exclusive
                         } else {
@@ -587,7 +600,7 @@ impl Heap {
                 let seq = self.sequences.get(&binding.relation);
                 let identity = seq.and_then(|s| s.definition.identity);
                 let (mut row, generate) = sql::typed::insert(
-                    sql::typed::BindContext::new(request, &self.schema_lookup(session)),
+                    sql::typed::BindContext::new(request.inputs(), &self.schema_lookup(session)),
                     &fields,
                     cols,
                     values,
@@ -599,6 +612,7 @@ impl Heap {
                     // A key grant resumes this same INSERT. The session
                     // cannot evaluate another statement during its wait.
                     let issued = if request
+                        .context
                         .unique_keys
                         .first()
                         .is_some_and(|(id, _)| *id == binding.relation.1)

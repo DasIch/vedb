@@ -113,7 +113,7 @@ impl Storage {
             }
             let key = catalog::relation_key(schema, &table);
             if heap
-                .lookup(session.database, &key, session.state.writer())
+                .lookup(session.database, &key, session.transaction.state.writer())
                 .is_some()
             {
                 return false;
@@ -140,7 +140,7 @@ impl Storage {
                                     .lookup(
                                         session.database,
                                         &format!(".{s}"),
-                                        session.state.writer(),
+                                        session.transaction.state.writer(),
                                     )
                                     .is_some()
                         }) == Some("pg_temp")
@@ -273,18 +273,13 @@ impl Table {
 }
 
 pub(super) struct Change {
-    result: ResultSet,
+    result: Output,
     shared: Option<(Relation, Arc<Table>)>,
     edit: Option<(String, Option<Table>)>,
 }
 
 impl Change {
-    pub(super) fn apply(
-        self,
-        core: &Core,
-        session: &mut Session,
-        request: &sql::Query,
-    ) -> ResultSet {
+    pub(super) fn apply(self, core: &Core, session: &mut Session, request: &sql::Query) -> Output {
         if !matches!(request.phase, sql::Phase::Describe)
             && let Some((key, value)) = self.edit
         {
@@ -302,7 +297,7 @@ impl Change {
             } else {
                 tables.remove(&key);
             }
-            if matches!(session.state, State::Idle) {
+            if matches!(session.transaction.state, State::Idle) {
                 storage.finish(true);
             }
         }
@@ -330,9 +325,9 @@ impl Heap {
         let sql = request.text();
         let storage = &session.temp;
         let schema = self.schema_lookup(session);
-        let context = BindContext::new(request, &schema);
+        let context = BindContext::new(request.inputs(), &schema);
         let describe = matches!(request.phase, sql::Phase::Describe);
-        let mut result = ResultSet::empty();
+        let mut result = Output::empty();
         let source = |t: sql::Span| match &shared {
             Some((_, table)) => Ok(table.as_ref()),
             None => storage.source(&sql[t]),
@@ -394,14 +389,14 @@ impl Heap {
                 let original = source(t.clone())?;
                 let delete = update.delete;
                 let (mut plan, _) = update.bind(context, &original.fields, None, None)?;
-                if request.probe && shared.is_some() {
+                if request.context.probe && shared.is_some() {
                     let mut selected = Vec::new();
                     for (i, row) in original.rows.iter().enumerate() {
                         if plan.matches(row)? {
                             selected.push(original.versions.rows[i].id);
                         }
                     }
-                    result.candidates = sql::Candidates::local(selected);
+                    result.continuation.candidates = crate::execution::Candidates::local(selected);
                     return Ok(Bound::Local(Box::new(Change {
                         result,
                         edit: None,
@@ -427,7 +422,11 @@ impl Heap {
                         }
                     }
                     table.versions.rows.clear();
-                    let selection = request.candidates.as_ref().and_then(|c| c.local_ids());
+                    let selection = request
+                        .context
+                        .candidates
+                        .as_ref()
+                        .and_then(|c| c.local_ids());
                     for (position, row) in std::mem::take(&mut table.rows).into_iter().enumerate() {
                         let stamp = shared.as_ref().map(|_| original.versions.rows[position]);
                         let excluded = stamp

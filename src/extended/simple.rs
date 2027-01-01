@@ -4,6 +4,10 @@ use super::*;
 use crate::{Shared, cancel, query, stream_steps};
 use vedb::sql::simple::{Command, batch};
 
+fn offload_preflight(sql: &str) -> bool {
+    sql.len() >= 16 * 1024 && sql.contains(';')
+}
+
 impl Extended {
     pub async fn simple_query(
         &mut self,
@@ -15,21 +19,35 @@ impl Extended {
         pool: &Arc<Semaphore>,
     ) -> Result<(), Failure> {
         self.simple();
-        let result = match batch(sql) {
-            Ok(None) => {
-                query(conn, sql, db.clone(), state, backend, &mut self.locks, pool).await?;
-                return Ok(self.sync(db, state).await?);
+        let cancel = backend.begin();
+        let result = async {
+            // The frame credit covers an owned dispatch copy. Await the worker
+            // before releasing it, including when a cancellation arrives.
+            let parsed = if offload_preflight(sql) {
+                let owned = sql.to_owned();
+                tokio::task::spawn_blocking(move || batch(&owned))
+                    .await
+                    .map_err(io::Error::other)?
+            } else {
+                batch(sql)
+            };
+            if *cancel.borrow() {
+                return Err(Failure::Sql(state.cancel_statement()));
             }
-            Ok(Some(commands)) => {
-                let cancel = backend.begin();
-                let result = self
-                    .commands(conn, commands, db, state, &cancel, pool)
-                    .await;
-                backend.finish();
-                result
+            match parsed? {
+                None => {
+                    query(conn, sql, db.clone(), state, cancel, &mut self.locks, pool).await?;
+                    self.sync(db, state).await?;
+                    Ok(())
+                }
+                Some(commands) => {
+                    self.commands(conn, (sql, commands), db, state, &cancel, pool)
+                        .await
+                }
             }
-            Err(error) => Err(Failure::Sql(error)),
-        };
+        }
+        .await;
+        backend.finish();
         if let Err(Failure::Sql(_)) = result {
             state.fail();
             self.sync(db, state).await?;
@@ -40,7 +58,7 @@ impl Extended {
     async fn commands(
         &mut self,
         conn: &mut Connection,
-        commands: Vec<Command<'_>>,
+        (sql, commands): (&str, Vec<Command>),
         db: &Server,
         state: &mut Session,
         cancel: &tokio::sync::watch::Receiver<bool>,
@@ -65,7 +83,14 @@ impl Extended {
             // PostgreSQL permits LOCK TABLE inside a simple-query batch.
             let mut set = self
                 .locks
-                .execute(conn, db, state, command.text.into(), cancel.clone(), false)
+                .execute(
+                    conn,
+                    db,
+                    state,
+                    (&sql[command.span.clone()]).into(),
+                    cancel.clone(),
+                    false,
+                )
                 .await
                 .map_err(|e| command.locate(e))?;
             if command.begin || state.status() == b'I' {
@@ -116,4 +141,16 @@ impl<I: Iterator<Item = protocol::Step>> Iterator for Pending<I> {
             step => Some(step),
         }
     }
+}
+
+#[test]
+fn preflight_offloads_only_large_queries_with_delimiters() {
+    let mut sql = ";".to_owned();
+    sql.push_str(&" ".repeat(16_382));
+    assert!(!offload_preflight(&sql));
+    sql.push(' ');
+    assert!(offload_preflight(&sql));
+    sql.push(' ');
+    assert!(offload_preflight(&sql));
+    assert!(!offload_preflight(&sql[1..]));
 }

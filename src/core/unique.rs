@@ -95,11 +95,14 @@ impl Heap {
             );
         }
         let keys: Vec<_> = keys.into_iter().collect();
-        if request.granted && keys.as_slice() != request.unique_keys.as_ref() && !keys.is_empty() {
+        if request.context.granted
+            && keys.as_slice() != request.context.unique_keys.as_ref()
+            && !keys.is_empty()
+        {
             return Ok(Some(Bound::Keys(keys)));
         }
         let col = secondary::column(fields).unwrap();
-        let owner = session.state.writer();
+        let owner = session.transaction.state.writer();
         // Bound synchronous work inside the proposal gate even when
         // partition budgets force a fallback to checking every home.
         let mut probes = 65536usize;

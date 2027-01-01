@@ -54,7 +54,7 @@ fn comment(text: &str) -> Option<usize> {
     None
 }
 
-pub(super) fn tokens(sql: &str) -> Result<Vec<Span>, Diagnostic> {
+pub(crate) fn tokens(sql: &str) -> Result<Vec<Span>, Diagnostic> {
     let mut spans = Vec::new();
     let mut offset = 0;
     while offset < sql.len() {
