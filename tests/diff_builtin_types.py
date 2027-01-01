@@ -44,6 +44,8 @@ def probe_type_projections(shared_targets, extended):
             "select format_type(23,null),format_type(1007,-1),format_type(1184,2),format_type(1043,13),format_type(1700,655366)",
             "select pg_type_is_visible(23), pg_type_is_visible(9999999), pg_type_is_visible(null)",
             "select to_regtype('decimal[]'),to_regtype('varchar(42)'),to_regtype('timestamp(3) with time zone'),to_regtype('numeric(8,-2)[]')",
+            "select 'int4'::regtype::int4, 'int4in'::regproc::int4, to_regtype('\"int4\"'), to_regtype('int4[][]')",
+            "select oid,proargtypes,prorettype from pg_proc where proname='array_agg' order by oid",
             "select oid,proargtypes from pg_proc where proname='generate_series' and prorettype in (20,23,1700) order by oid",
             "select oid from pg_type where oid in ('int4'::regtype)",
             "select oid from pg_type where typinput=any(array[42::oid,null])",
@@ -54,6 +56,8 @@ def probe_type_projections(shared_targets, extended):
             assert fetch(pg, sql, extended) == fetch(db, sql, extended), sql
         for sql, code in [("select 'abs'::regproc", b"42725"),
                           ("select 'absent'::regproc", b"42883"),
+                          ("select 'array_agg'::regproc", b"42725"),
+                          ("select true::regtype", b"42846"),
                           ("select 'generate_series'::regproc", b"42725"),
                           ("select to_regtype('varchar(bad)')", b"42601"),
                           ("select to_regtype('varchar(0)')", b"22023"),
@@ -169,6 +173,21 @@ def probe_explicit_catalog_position(targets):
                     assert result.get_value(0, 3) == b"text[]"
 
 
+def probe_point_lookup(targets):
+    for target in targets:
+        with session(target) as conn:
+            for i in range(55):
+                assert run(conn, f"create table t{i}(v integer)") == b"CREATE TABLE"
+                if i in (29, 54):
+                    for name in [b"hstore", b"t0", b"int4"]:
+                        result = conn.exec_params(DRIVER.encode(), [name])
+                        assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                        assert result.ntuples == int(name != b"hstore")
+                        if result.ntuples:
+                            assert result.get_value(0, 0) == name
+                    assert run(conn, "select oid from pg_type where oid=23") == b"23"
+
+
 def bounded(targets, probe, *args):
     # All blocking libpq exchanges run in the child. pytest owns both servers.
     subprocess.run([sys.executable, __file__, probe, *targets, *args], check=True, timeout=60)
@@ -195,6 +214,7 @@ if __name__ == "__main__":
             probe_type_projections((pg, db), extended)
             probe_driver_queries((pg, db), extended)
         probe_wire_identities((pg, db))
+        probe_point_lookup((pg, db))
     elif probe == "composites":
         probe_composite_links((pg, db), bool(int(args[0])))
     else:

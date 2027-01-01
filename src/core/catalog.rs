@@ -607,7 +607,7 @@ impl Heap {
                     .path(self)
                     .filter(|s| self.schema_visible(session, s))
                     .collect(),
-                |source| self.metadata(session, request, &sql::typed::Metadata::scan(source)),
+                |scan| self.metadata(session, request, &scan),
                 |name, oid| {
                     self.resolve_parts(session, None, name)
                         .is_some_and(|(_, b)| oid == 16384 + 3 * b.relation.1 as i64)

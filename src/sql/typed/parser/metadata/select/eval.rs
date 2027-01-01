@@ -3,7 +3,7 @@ use Scalar::{Bool, Integer, Null, Text};
 use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
 struct Context<'a> {
-    scan: &'a dyn Fn(Source) -> ResultOf<Vec<Row>>,
+    scan: &'a dyn Fn(Metadata) -> ResultOf<Vec<Row>>,
     visible: &'a dyn Fn(&str, i64) -> bool,
     params: Row,
     path: Vec<&'a str>,
@@ -41,7 +41,16 @@ pub(super) fn cast(v: Scalar, ty: Type) -> ResultOf<Scalar> {
     }
     match ty {
         Type::Regtype | Type::Regproc => alias(v, ty, None),
-        Type::Oid if matches!(v, Scalar::Registered(..)) => Ok(oid(&v)),
+        Type::Int4 | Type::Int8 | Type::Oid if matches!(v, Scalar::Registered(..)) => {
+            let Scalar::Registered(id, _) = v else {
+                unreachable!()
+            };
+            Ok(Integer(if ty == Type::Int4 {
+                i64::from(id as i32)
+            } else {
+                i64::from(id)
+            }))
+        }
         Type::Oid => oid_literal(&v.text()),
         Type::Name | Type::Varchar | Type::Char => literal(ty, v.text()),
         _ if expression::element(ty).is_ok() => {
@@ -171,11 +180,18 @@ fn elements(v: &Scalar, ty: Type) -> ResultOf<Row> {
 }
 
 impl Metadata {
+    fn lookup_type(key: Scalar) -> Self {
+        let mut scan = Self::scan(Source::Types);
+        let slot = usize::from(matches!(key, Text(_)));
+        scan.filters.push(Filter::Values(slot, vec![key]));
+        scan
+    }
+
     pub fn execute_catalog(
         &self,
         params: &[Option<Arc<str>>],
         path: Vec<&str>,
-        scan: impl Fn(Source) -> ResultOf<Vec<Row>>,
+        scan: impl Fn(Metadata) -> ResultOf<Vec<Row>>,
         visible: impl Fn(&str, i64) -> bool,
     ) -> ResultOf<Vec<Row>> {
         let mut ctx = Context {
@@ -205,7 +221,10 @@ impl Metadata {
         let matches = |r: &&Row| r[0] == Integer(i64::from(id));
         let mut row = if let Some(row) = Source::Types.inventory().iter().find(matches) {
             row.clone()
-        } else if let Some(row) = scan(Source::Types)?.iter().find(matches) {
+        } else if let Some(row) = scan(Self::lookup_type(Integer(i64::from(id))))?
+            .iter()
+            .find(matches)
+        {
             row.clone()
         } else {
             return Ok(vec![]);
@@ -220,12 +239,50 @@ impl Metadata {
     }
 }
 
+fn push_key(predicate: &Value, base: usize, ctx: &Context, scan: &mut Metadata) {
+    let Node::Call(op, args) = &predicate.kind else {
+        return;
+    };
+    if op == "and" {
+        for arg in args {
+            push_key(arg, base, ctx, scan);
+        }
+    } else if op == "=" {
+        for (column, other) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+            if let Node::Column(i) = column.kind
+                && (base..=base + 1).contains(&i)
+            {
+                let key = match &other.kind {
+                    Node::Literal(value) => value,
+                    Node::Parameter(i) => match ctx.params.get(*i) {
+                        Some(x) => x,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                scan.filters.push(Filter::Values(i - base, vec![oid(key)]));
+            }
+        }
+    }
+}
+
 impl Select {
     fn rows(&self, ctx: &Context, outer: &[Scalar]) -> ResultOf<Vec<Row>> {
         let mut inputs = vec![];
         for join in &self.joins {
             let (fixed, dynamic) = match &join.input {
-                Input::Table(source) => (source.inventory(), (ctx.scan)(*source)?),
+                Input::Table(source) => {
+                    let mut scan = Metadata::scan(*source);
+                    // Avoid materializing unrelated composite descriptors for
+                    // point lookups. The normal filter still checks each row.
+                    if *source == Source::Types
+                        && self.joins.len() == 1
+                        && let Some(predicate) = &self.filter
+                    {
+                        push_key(predicate, outer.len(), ctx, &mut scan);
+                    }
+                    (source.inventory(), (ctx.scan)(scan)?)
+                }
                 Input::Derived(q) => (&[][..], q.rows(ctx, &[])?),
                 Input::Series(first, last) => {
                     let mut series = vec![];
@@ -353,7 +410,7 @@ impl Value {
         ctx.charge(1)?;
         match &self.kind {
             Node::Literal(v) => Ok(v.clone()),
-            Node::Session(i) => (ctx.scan)(Source::Session)?
+            Node::Session(i) => (ctx.scan)(Metadata::scan(Source::Session))?
                 .into_iter()
                 .next()
                 .and_then(|r| r.get(*i).cloned())
@@ -579,7 +636,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         ),
         "pg_table_is_visible" => {
             let mut result = Null;
-            for r in (ctx.scan)(Source::Class)? {
+            for r in (ctx.scan)(Metadata::scan(Source::Class))? {
                 if r[0] == v[0]
                     && let Integer(oid) = r[0]
                 {
@@ -695,7 +752,7 @@ fn shadowed(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
     if !ctx.path.contains(&"pg_catalog") {
         return Ok(false);
     }
-    Ok((ctx.scan)(Source::Types)?
+    Ok((ctx.scan)(Metadata::lookup_type(name.clone()))?
         .iter()
         .any(|r| r[1] == *name && !r.last().unwrap().text().contains('.')))
 }
@@ -720,7 +777,7 @@ fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
         }
         return Ok(Some(display.text()));
     }
-    Ok((ctx.scan)(Source::Types)?
+    Ok((ctx.scan)(Metadata::lookup_type(id.clone()))?
         .iter()
         .find(|r| r[0] == *id)
         .and_then(|r| r.last())
@@ -732,8 +789,39 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
     if value == Null {
         return Ok(Null);
     }
-    let text = oid(&value).text().trim().to_ascii_lowercase();
+    let raw = oid(&value).text();
+    let mut text = raw.trim().to_ascii_lowercase();
     let text = if ty == Type::Regtype {
+        // PostgreSQL array dimensions share one OID, irrespective of rank.
+        if text.ends_with("[]") {
+            text = format!("{}[]", text.trim_end_matches("[]").trim_end());
+        }
+        if raw.contains('"') {
+            let mut quoted = false;
+            for c in raw.chars() {
+                if c == '"' {
+                    quoted = !quoted;
+                } else if quoted && c.is_ascii_uppercase() {
+                    return Err(error("42704", "unknown type"));
+                }
+            }
+            if quoted {
+                return Err(error("42601", "unterminated quoted name"));
+            }
+            let mut parts = vec![];
+            for part in text.split('.') {
+                let base = part.strip_suffix("[]").unwrap_or(part);
+                if let Some(name) = base.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    && identifier(name)
+                    && name != "char"
+                {
+                    parts.push(format!("{name}{}", &part[base.len()..]));
+                } else {
+                    parts.push(part.to_string());
+                }
+            }
+            text = parts.join(".");
+        }
         Metadata::type_spelling(&text)?
     } else {
         text
@@ -800,8 +888,12 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
                     return Ok(Registered(n, display));
                 }
             } else {
-                let schemas = (ctx.scan)(Source::Namespace)?;
-                for row in (ctx.scan)(Source::Types)? {
+                let schemas = (ctx.scan)(Metadata::scan(Source::Namespace))?;
+                let bare = text.rsplit('.').next().unwrap();
+                let key = bare
+                    .strip_suffix("[]")
+                    .map_or_else(|| bare.to_owned(), |elem| format!("_{elem}"));
+                for row in (ctx.scan)(Metadata::lookup_type(Text(key)))? {
                     let display = row.last().unwrap().text();
                     let schema = schemas
                         .iter()

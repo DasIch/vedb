@@ -197,7 +197,21 @@ impl Parser<'_> {
             self.require("]")?;
             ty = array(ty)?;
         }
-        if matches!(ty, Type::Regtype | Type::Regproc) {
+        let registered = |t| matches!(t, Type::Regtype | Type::Regproc);
+        let strings = |t| matches!(t, Type::Text | Type::Varchar | Type::Name);
+        if (registered(ty)
+            && !(strings(v.field.ty)
+                || v.field.ty.integer()
+                || matches!(v.field.ty, Type::Oid)
+                || ty == v.field.ty))
+            || (registered(v.field.ty)
+                && !(strings(ty)
+                    || matches!(ty, Type::Int4 | Type::Int8 | Type::Oid)
+                    || ty == v.field.ty))
+        {
+            return Err(error("42846", "unsupported OID alias cast"));
+        }
+        if registered(ty) {
             let name = if v.field.name == "?column?" {
                 ty.name().into()
             } else {
@@ -227,7 +241,9 @@ impl Parser<'_> {
         {
             infer(&mut params[i], ty)?;
         }
-        let name = if v.field.name == "?column?" {
+        let name = if v.field.name == "?column?"
+            || matches!(&v.kind,Node::Cast(inner) if inner.field.name=="?column?")
+        {
             ty.name()
         } else {
             &v.field.name

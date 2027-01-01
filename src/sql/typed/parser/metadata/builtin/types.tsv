@@ -48,5 +48,6 @@
 2281	internal	0	,	0	11	10	8	t	p	P	f	t	0	2304:internal_in	2305:internal_out	0:-	0:-	0:-	0:-	d	p	f	0	-1	0	0	\N	internal
 2283	anyelement	0	,	0	11	10	4	t	p	P	f	t	0	2312:anyelement_in	2313:anyelement_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	anyelement
 2287	_record	0	,	0	11	10	-1	f	p	P	f	t	2249	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	record[]
+2776	anynonarray	0	,	0	11	10	4	t	p	P	f	t	0	2777:anynonarray_in	2778:anynonarray_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	anynonarray
 5077	anycompatible	0	,	0	11	10	4	t	p	P	f	t	0	5086:anycompatible_in	5087:anycompatible_out	0:-	0:-	0:-	0:-	i	p	f	0	-1	0	0	\N	anycompatible
 5078	anycompatiblearray	0	,	0	11	10	-1	f	p	P	f	t	0	5088:anycompatiblearray_in	5089:anycompatiblearray_out	5090:anycompatiblearray_recv	5091:anycompatiblearray_send	0:-	0:-	d	x	f	0	-1	0	0	\N	anycompatiblearray

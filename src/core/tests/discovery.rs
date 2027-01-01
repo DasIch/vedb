@@ -1876,3 +1876,58 @@ fn discovery_driver_uses_scalar_resolution_and_checks_modifiers() {
         "42725"
     );
 }
+
+#[test]
+fn discovery_large_catalog_point_lookups_and_alias_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for i in 0..55 {
+        step(
+            &mut core,
+            &mut user,
+            &format!("create table t{i}(v integer)"),
+        )
+        .unwrap();
+    }
+    let prepared =
+        sql::Query::prepare("select typname from pg_type where oid=to_regtype($1)", None)
+            .unwrap()
+            .0;
+    for name in ["t0", "int4", "hstore", "t54"] {
+        let q = prepared.bind_texts(&[Some(name)]);
+        let result = core.decide(&user, q, core.applied + 1).reply.unwrap();
+        if name == "hstore" {
+            assert!(grouped(result).unwrap().is_empty());
+        } else {
+            assert_eq!(one(result), [name]);
+        }
+    }
+    for (sql, expected) in [
+        ("select oid from pg_type where oid=23", vec!["23"]),
+        (
+            "select typname from pg_type where typname='t0' and typtype='c'",
+            vec!["t0"],
+        ),
+        (
+            "select 'int4'::regtype::int4, 'int4in'::regproc::int4",
+            vec!["23", "42"],
+        ),
+        (
+            r#"select to_regtype('"int4"'),to_regtype('int4[][]'),to_regtype('"INT4"')"#,
+            vec!["integer", "integer[]", "NULL"],
+        ),
+        (
+            "select oid,proargtypes,prorettype from pg_proc where oid=2335",
+            vec!["2335", "2776", "2277"],
+        ),
+    ] {
+        assert_eq!(one(step(&mut core, &mut user, sql).unwrap()), expected);
+    }
+    for (sql, code) in [
+        ("select true::regtype", "42846"),
+        ("select 'array_agg'::regproc", "42725"),
+        (r#"select to_regtype('"bad')"#, "42601"),
+    ] {
+        assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, code);
+    }
+}
