@@ -1,0 +1,5 @@
+psql	type_sanity.sql:16-19	\getenv and \set	PG_LIBDIR and PG_DLSUFFIX	regresslib variable set	Client-side expansion requires a regression build.
+C function	type_sanity.sql:436-438	CREATE FUNCTION is_catalog_text_unique_index_oid(oid)	regresslib shared library	function created	Backend C ABI and regression library are outside the SQL fixture.
+internal storage	sanity_check.sql:18-21	SELECT relname, relkind WHERE relfilenode <> 0	PostgreSQL physical catalog	zero rows	Depends on PostgreSQL file layout conventions.
+regression state	updatable_views.sql:36-39	SELECT table_name, is_insertable_into (full fixture)	lines 11-34 plus regression setup	20 view rows	Requires the full set of views and sequence. Replay the SELECT on one view separately.
+procedural	oidjoins.sql:4-49	DO $doblock$	PL/pgSQL and pg_get_catalog_foreign_keys()	no FK violation warnings	Dynamic backend catalog enumeration and ctid. Replay a portable pg_attribute link separately.
