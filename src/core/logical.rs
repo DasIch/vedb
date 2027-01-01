@@ -5,7 +5,7 @@ use super::*;
 
 const TAG: u8 = 7;
 const VERSION: u8 = 1;
-const LIMIT: usize = 48 * 1024;
+pub(super) const LIMIT: usize = 48 * 1024;
 const INVALID: &str = "invalid logical input";
 const TOO_LARGE: &str = "logical batch exceeds 48 KiB";
 
@@ -173,4 +173,50 @@ impl Heap {
         }
         Ok(Some(bytes))
     }
+}
+
+// Validate each image while borrowing fields from a single retained batch.
+// The visitor gets a row at a time, including both images of an update.
+pub(super) fn walk<'a>(
+    mut bytes: &'a [u8],
+    mut visit: impl FnMut(&[u8], &str, u8, &[Option<&'a [u8]>]),
+) -> Result<(), InvalidRedo> {
+    let header = bytes.split_off(..26).ok_or(INVALID)?;
+    if header[0] != VERSION {
+        return Err(INVALID);
+    }
+    let descriptor =
+        std::str::from_utf8(bytes.split_off(..usize::from(header[25])).ok_or(INVALID)?)
+            .map_err(|_| INVALID)?;
+    let fields = tuple::fields(descriptor)?;
+    let [op @ (b'I' | b'U' | b'D'), n @ 1..=64] = *bytes.split_off(..2).ok_or(INVALID)? else {
+        return Err(INVALID);
+    };
+    if op == b'I' && n != 1 {
+        return Err(INVALID);
+    }
+    let mut row = Vec::with_capacity(fields.len() * 2);
+    for _ in 0..n {
+        row.clear();
+        for _ in 0..if op == b'U' { 2 } else { 1 } {
+            for field in &fields {
+                let len =
+                    u16::from_le_bytes(bytes.split_off(..2).ok_or(INVALID)?.try_into().unwrap());
+                if len == u16::MAX {
+                    row.push(None);
+                    continue;
+                }
+                let size = usize::from(len);
+                if usize::try_from(field.ty.size()).is_ok_and(|fixed| fixed != size) {
+                    return Err(INVALID);
+                }
+                row.push(Some(bytes.split_off(..size).ok_or(INVALID)?));
+            }
+        }
+        visit(header, descriptor, op, &row);
+    }
+    if !bytes.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(())
 }

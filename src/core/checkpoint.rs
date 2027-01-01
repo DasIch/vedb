@@ -31,7 +31,7 @@ fn encoded_size(heap: &Heap) -> usize {
 impl Core {
     // At most one new page, slot owner and transaction per Raft entry.
     pub(crate) const MAX_CHECKPOINT_GROWTH: u64 =
-        overflow::GROWTH + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
+        slots::GROWTH + overflow::GROWTH + 4 + 27 + SIZE as u64 + 10 * update::MAX_ROWS as u64 + 16;
 
     // One new partition header or up to 64 updates to separate homes.
     // Charge a full overflow interval and slot mask for each changed home.
@@ -40,6 +40,7 @@ impl Core {
 
     fn image_size(&self, heap: &Heap) -> usize {
         encoded_size(heap)
+            + self.slots.size()
             + usize::from(self.logical_active) * 4
             + if self.overflow_active {
                 heap.overflow.size()
@@ -71,6 +72,7 @@ impl Core {
         let mut bytes = Vec::with_capacity(size);
         if self.logical_active {
             bytes.extend(b"VEL1");
+            self.slots.write(&mut bytes);
         }
         if self.index_active {
             heap.secondary.write(&mut bytes);
@@ -155,8 +157,13 @@ impl Core {
         let invalid = || io::Error::other("invalid checkpoint");
         let logical_active = bytes.starts_with(b"VEL1");
         let bytes = bytes.strip_prefix(b"VEL1").unwrap_or(bytes);
-        let index_active = bytes.starts_with(b"VSI1");
         let mut bytes = bytes;
+        let slots = if logical_active {
+            slots::Slots::read(&mut bytes, position).map_err(io::Error::other)?
+        } else {
+            Default::default()
+        };
+        let index_active = bytes.starts_with(b"VSI1");
         let secondary = if let Some(rest) = bytes.strip_prefix(b"VSI1") {
             bytes = rest;
             secondary::Secondary::read(&mut bytes).map_err(io::Error::other)?
@@ -276,6 +283,9 @@ impl Core {
                 return Err(invalid());
             }
         }
+        slots
+            .validate_writers(&heap.transactions)
+            .map_err(io::Error::other)?;
         // Each nonlegacy root must have exactly one CREATE, ordered by
         // physical allocation. This includes failed and dropped tables.
         let mut roots = heap.catalog.legacy_count();
@@ -390,6 +400,7 @@ impl Core {
             applied: position,
             activated,
             logical_active,
+            slots,
             index_active,
             unlogged_active,
             overflow_active,

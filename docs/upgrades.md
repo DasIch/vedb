@@ -100,3 +100,62 @@ then 4,240,853 bytes and 12.668 ms with capture on. The increment was
 65,002 bytes and 1.635 ms p99 in that run. The row had one int4 key and
 five bytes of text. Replication, wider rows and concurrent writers were
 outside this measurement.
+
+### Logical slots
+
+Use matching builds on every voter and recovery tool. Slot creation,
+feedback and removal add a redo command. Checkpoints with slots carry
+a VSL1 section inside VEL1. Older builds cannot read those records.
+Keep a verified pre-activation backup for rollback.
+
+After capture activation, use the trusted embedded Rust API on the
+primary. Pass a `SlotRequest` to `Database::execute_in` or
+`Cluster::execute_in` with an idle administrator or trusted unbound
+session. SQL and the PostgreSQL replication protocol cannot issue these
+requests. The slot sees captured changes across databases. Reserve it
+for one consumer and keep its output protected like the journal.
+
+1. Drain writers before creating the first live slot. `Create` returns
+   `ResultSet.slot` with the creation index as its ID. Save that ID
+   together with the cluster and history identity. Resume writes.
+2. `Snapshot(id)` pins a repeatable read transaction at `through` on
+   that session. Copy permanent rows, commit, persist the copy and its
+   position together, then send `Acknowledge(id, through)`. On loss of
+   the snapshot session before the copy completes, discard the partial
+   copy and start a fresh snapshot. Writers may commit during the copy.
+3. `Poll(id)` returns the next committed transaction after the durable
+   acknowledgment. Each batch shares a retained version-one logical
+   input, in mutation order. An empty result covers the applied prefix
+   through the returned position. Persist the entire transaction and
+   its position before acknowledging that position. Feedback is an
+   inclusive assertion of durable progress and may skip earlier results.
+   Send only positions covered by your copy or consumed stream.
+4. Retry after promotion with the same ID. Deduplicate redeliveries by
+   history and transaction LSN. A lost feedback reply can be retried
+   at the same LSN. Never reuse offsets on a restored history. A restore
+   invalidates inherited slots. `Drop(id)` releases a slot.
+
+The eight slots share up to 1 MiB of retained inputs including 26 bytes
+of metadata per batch. A checkpoint copies this window before retiring
+the old journal. The restart LSN is the earliest remaining input, or
+the next index when nothing is pinned. It can precede acknowledgment
+when a writer remains open. Polling scans the window and borrows inputs
+through shared references. Drop replies promptly because holding them
+keeps those allocations alive outside the window. There is no spill file.
+The cap excludes allocator overhead, the slot directory and result
+references. An individual input still has the 48 KiB capture limit.
+
+When a new input would exceed the window, the oldest acknowledgment
+group expires first. An oversized open writer can expire every slot.
+Expired slots still count toward the limit. Poll, snapshot and feedback
+fail with SQLSTATE 55000. Drop the expired slot, create a replacement
+and take another snapshot before consuming more changes.
+
+Run `cargo test --locked --lib logical_slot -- --nocapture` to repeat
+the measurements. On three local voters a pair of int4 inserts pinned
+122 bytes, then 61 after feedback past the open writer. The surviving
+pair replayed both of that writer's surviving changes after journal
+rotation and promotion. With 120 inserts of 9,000-byte text values,
+the stalled consumer peaked at 1,041,785 retained bytes before expiry.
+The consumer acknowledging every insert continued. Both runs spilled
+zero bytes.

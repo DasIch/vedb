@@ -14,46 +14,28 @@ pub(crate) struct Event {
     pub new: Option<Row>,
 }
 
-const INVALID: &str = "invalid logical batch";
-
-fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8], InvalidRedo> {
-    let (data, rest) = input.split_at_checked(n).ok_or(INVALID)?;
-    *input = rest;
-    Ok(data)
-}
-
-fn emit(mut bytes: &[u8], output: &mut Vec<Event>) -> Result<(), InvalidRedo> {
-    let header = take(&mut bytes, 26)?;
-    let descriptor =
-        std::str::from_utf8(take(&mut bytes, header[25] as usize)?).map_err(|_| INVALID)?;
-    let width = tuple::fields(descriptor)?.len();
-    let [op @ (b'I' | b'U' | b'D'), n @ 1..=64] = *take(&mut bytes, 2)? else {
-        return Err(INVALID);
-    };
-    let mut row = || -> Result<Row, InvalidRedo> {
-        (0..width)
-            .map(|_| {
-                let n = u16::from_le_bytes(take(&mut bytes, 2)?.try_into().unwrap());
-                (n != u16::MAX)
-                    .then(|| take(&mut bytes, n as usize).map(<[u8]>::to_vec))
-                    .transpose()
-            })
-            .collect()
-    };
-    for _ in 0..n {
+fn emit(bytes: &[u8], output: &mut Vec<Event>) -> Result<(), InvalidRedo> {
+    logical::walk(bytes, |header, descriptor, op, images| {
+        let width = if op == b'U' {
+            images.len() / 2
+        } else {
+            images.len()
+        };
+        let row = |start: usize| {
+            images[start..start + width]
+                .iter()
+                .map(|field| field.map(<[u8]>::to_vec))
+                .collect()
+        };
         output.push(Event {
             db: redo::word(&header[1..]),
             root: redo::word(&header[9..]),
             version: redo::word(&header[17..]),
             descriptor: descriptor.to_owned(),
-            old: (op != b'I').then(&mut row).transpose()?,
-            new: (op != b'D').then(&mut row).transpose()?,
+            old: (op != b'I').then(|| row(0)),
+            new: (op != b'D').then(|| row(images.len() - width)),
         });
-    }
-    if !bytes.is_empty() {
-        return Err(INVALID);
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn events(voter: &Voter, from: u64) -> Result<Vec<Event>, InvalidRedo> {

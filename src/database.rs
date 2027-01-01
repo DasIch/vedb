@@ -296,7 +296,7 @@ fn charge(redo: &[u8], index: u64) -> Option<Charge> {
         | Command::Catalog(_, writer)
         | Command::Update(_, _, _, writer, _) => writer,
         Command::Mark(writer, _) => Some(writer),
-        Command::Database(_) | Command::Reserve(..) | Command::Noop => None,
+        Command::Database(_) | Command::Reserve(..) | Command::Noop | Command::Slot(..) => None,
         Command::Outcome(..) => {
             return (redo.len() <= crate::journal::MAX_OUTCOME).then_some(Charge::Outcome);
         }

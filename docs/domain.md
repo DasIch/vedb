@@ -82,6 +82,11 @@ classDiagram
     CaptureBarrier --> LogicalInput : enables
     RedoCommand --> "0..1" LogicalInput : carries
     LogicalInput --> Relation : identifies
+    LogicalSlot --> LogicalInput : retains for replay
+    LogicalSlot --> LogicalLSN : acknowledges and restarts at
+    LogicalLSN --> LogEntry : identifies
+    Snapshot --> LogicalLSN : fixes the stream handoff at
+    Checkpoint --> LogicalSlot : preserves
     LogEntry --> RedoCommand : may carry
     Cluster --> Voter : includes
     Voter --> Journal : persists Raft state in
@@ -160,6 +165,8 @@ See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/
 | Redo command | An instruction that each voter can apply deterministically without running the original SQL again. |
 | Capture barrier | A committed redo command that enables logical capture with no open writers. Decoding can begin at this position. |
 | Logical input | The versioned relation, schema and row data in a captured mutation. It preserves old and new values after heap and overflow reclamation. The writer outcome and savepoint history determine which changes survive. |
+| Logical LSN | A Raft log index within one history. A transaction streams at the index of its committed outcome. A snapshot includes committed effects through its applied index. |
+| Logical slot | Replicated consumer state with an inclusive acknowledged LSN and the earliest input needed for replay. A slot retains older open writer inputs until resolution or explicit invalidation. |
 | Provisional change | Redo associated with a writer. Other transactions cannot see the change while the writer is open. |
 | Outcome | Redo that commits or aborts a writer's provisional changes together. |
 | Log entry | One indexed position in the Raft log. An entry can carry redo or serve as a barrier for a primary read. |
