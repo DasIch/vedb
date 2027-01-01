@@ -167,7 +167,7 @@ fn key_share_rechecks_only_locked_homes_and_rejects_stale_snapshots() {
         };
         step(&mut core, &mut reader, begin).unwrap();
         let query = sql::Query::from("select v from t where k=1 for key share");
-        assert!(query.retains_snapshot());
+        assert!(query.snapshot_bytes() > 0);
         let Some(sql::Action::KeyShare(name, probe)) = query.lock_action(true) else {
             panic!()
         };

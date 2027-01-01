@@ -2,6 +2,7 @@ use super::*;
 struct Startup<'a> {
     database: &'a str,
     user: &'a str,
+    application: &'a str,
     replication: bool,
 }
 
@@ -11,6 +12,7 @@ fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
     let mut user = None;
     let mut database = None;
     let mut replication = false;
+    let mut application = "";
     loop {
         let key = fields.next().ok_or_else(invalid)?;
         if key == b"\0" {
@@ -30,6 +32,9 @@ fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
                 _ => return Err(invalid()),
             },
             b"database\0" => database = Some(value),
+            b"application_name\0" => {
+                application = std::str::from_utf8(value).map_err(|_| invalid())?;
+            }
             _ => {}
         }
     }
@@ -40,6 +45,7 @@ fn startup_parameters(parameters: &[u8]) -> io::Result<Startup<'_>> {
     Ok(Startup {
         database: std::str::from_utf8(name).map_err(|_| invalid())?,
         user: std::str::from_utf8(user.unwrap_or_default()).map_err(|_| invalid())?,
+        application,
         replication,
     })
 }
@@ -52,7 +58,8 @@ pub(super) async fn reject(conn: &mut Connection, fields: &[u8]) -> io::Result<(
 pub(super) async fn negotiate(
     socket: TcpStream,
     auth: Option<&auth::Auth>,
-) -> io::Result<Option<(Connection, String, String, Option<auth::Identity>)>> {
+) -> io::Result<Option<(Connection, String, locks::Client, Option<auth::Identity>)>> {
+    let peer = socket.peer_addr()?;
     let mut conn: Connection = BufWriter::new(Box::new(socket));
     let mut secure = false;
     for _ in 0..3 {
@@ -117,7 +124,13 @@ pub(super) async fn negotiate(
                 return Ok(Some((
                     conn,
                     startup.database.into(),
-                    startup.user[..startup.user.floor_char_boundary(63)].into(),
+                    locks::Client {
+                        user: startup.user[..startup.user.floor_char_boundary(63)].into(),
+                        application: startup.application
+                            [..startup.application.floor_char_boundary(63)]
+                            .into(),
+                        peer,
+                    },
                     role,
                 )));
             }
@@ -154,4 +167,19 @@ fn pgoutput_startup_allows_only_database_replication() {
             _ => assert!(result.is_err(), "{mode}"),
         }
     }
+}
+
+#[test]
+fn application_name_is_optional_utf8() {
+    assert_eq!(
+        startup_parameters(b"user\0app\0\0").unwrap().application,
+        ""
+    );
+    assert_eq!(
+        startup_parameters(b"application_name\0probe\0\0")
+            .unwrap()
+            .application,
+        "probe"
+    );
+    assert!(startup_parameters(b"application_name\0\xff\0\0").is_err());
 }

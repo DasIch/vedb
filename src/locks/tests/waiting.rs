@@ -110,6 +110,7 @@ async fn schedule(extended: bool) {
     }
     for (column, pid, expected) in [
         ("mode", a.pid, "AccessExclusiveLock"),
+        ("waitstart IS NULL", b.pid, "f"),
         ("granted", b.pid, "f"),
         ("granted", a.pid, "t"),
         ("vedb_relation", a.pid, "c"),
@@ -214,6 +215,42 @@ async fn schedule(extended: bool) {
         "SELECT 0"
     );
     assert_eq!(a.query("COMMIT").await, "COMMIT");
+
+    // The listener's shared "a" key cannot identify one of two schemas.
+    let table_oid = observer
+        .query("SELECT oid FROM pg_class WHERE relname='a'")
+        .await;
+    assert!(table_oid.parse::<u32>().unwrap() > 0);
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("LOCK TABLE a").await, "LOCK TABLE");
+    assert_eq!(
+        observer.query(&check("relation", "pg_locks", a.pid)).await,
+        table_oid
+    );
+    assert_eq!(
+        observer
+            .query(&check("waitstart IS NULL", "pg_locks", a.pid))
+            .await,
+        "t"
+    );
+    assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
+    assert_eq!(
+        observer
+            .query(&check("xact_start IS NULL", "pg_stat_activity", a.pid))
+            .await,
+        "t"
+    );
+    assert_eq!(a.query("CREATE SCHEMA other").await, "CREATE SCHEMA");
+    assert_eq!(a.query("CREATE TABLE other.a(v int)").await, "CREATE TABLE");
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    assert_eq!(a.query("LOCK TABLE a").await, "LOCK TABLE");
+    assert_eq!(
+        observer
+            .query(&check("relation IS NULL", "pg_locks", a.pid))
+            .await,
+        "t"
+    );
+    assert_eq!(a.query("ROLLBACK").await, "ROLLBACK");
     task.abort();
 }
 

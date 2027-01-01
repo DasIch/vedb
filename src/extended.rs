@@ -206,12 +206,10 @@ pub struct Extended {
 fn retain(
     pool: &Arc<Semaphore>,
     bytes: usize,
-    snapshot: bool,
+    snapshot: u32,
 ) -> Result<OwnedSemaphorePermit, Diagnostic> {
     pool.clone()
-        .try_acquire_many_owned(
-            16 * 1024 + 8 * bytes as u32 + if snapshot { 128 * 1024 } else { 0 },
-        )
+        .try_acquire_many_owned(16 * 1024 + 8 * bytes as u32 + snapshot)
         .map_err(|_| error("53300", "extended query memory exhausted"))
 }
 
@@ -308,7 +306,7 @@ impl Extended {
                 } else if self.statements.contains_key(name) {
                     return Err(error("42P05", "duplicate prepared statement").into());
                 }
-                let credit = retain(pool, body.len(), false)?;
+                let credit = retain(pool, body.len(), 0)?;
                 let (query, kind, parameter) = Query::prepare(sql, types.first().copied())?;
                 let count = query.text_count();
                 if count == 0 {
@@ -394,7 +392,7 @@ impl Extended {
                 let credit = retain(
                     pool,
                     name.len() + statement.sql_bytes,
-                    statement.query.retains_snapshot(),
+                    statement.query.snapshot_bytes(),
                 )?;
                 // PostgreSQL freezes a SELECT's statement snapshot at Bind.
                 let result = if statement.kind == Kind::Read {

@@ -48,9 +48,9 @@ fn wait_chain(tc: TestCase) {
         use vedb::sql::Scalar::*;
         let pid = (victim + j) % n;
         for (relation, granted) in [(pid, true), ((pid + 1) % n, false)] {
-            assert!(rows.iter().any(|r| r[1] == Text(format!("t{relation}"))
-                && r[2] == Integer(pid.into())
-                && r[4] == Bool(granted)));
+            assert!(rows.iter().any(|r| r[16] == Text(format!("t{relation}"))
+                && r[11] == Integer(pid.into())
+                && r[13] == Bool(granted)));
         }
         let i = (victim + n - j) % n;
         assert_eq!(
@@ -189,25 +189,57 @@ fn observation_masks_before_projection_and_excludes_other_epochs() {
     let user = Session::default().authenticated(RoleId::new(1).unwrap());
     let other = Session::default().authenticated(RoleId::new(2).unwrap());
     let admin = Session::default().administrator(RoleId::new(3).unwrap());
-    graph.register(Owner(1), &user, "one".into());
-    graph.register(Owner(2), &other, "two".into());
+    let client = |name: &str| super::Client {
+        user: name.into(),
+        application: "probe".into(),
+        peer: "[::1]:48000".parse().unwrap(),
+    };
+    graph.register(Owner(1), &user, client("one"));
+    graph.register(Owner(2), &other, client("two"));
     let query = format!("{}ö", "a".repeat(255));
     graph.active(Owner(1), scope, &query);
     graph.active(Owner(2), stale, "stale");
     let inspect = |who: &Session| graph.snapshot(View::Activity, who, scope).unwrap();
     let mine = inspect(&user);
     assert_eq!(mine.len(), 1);
-    assert_eq!(mine[0][5], Text("a".repeat(255)));
+    assert_eq!(mine[0][20], Text("a".repeat(255)));
+    assert_eq!(
+        mine[0][7].binary(vedb::sql::Type::Inet),
+        [
+            3, 128, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+        ]
+    );
+    assert_eq!(mine[0][9], Integer(48000));
+    assert_eq!(mine[0][16], Text("active".into()));
+    assert_eq!(mine[0][21], Text("client backend".into()));
+    assert_eq!(mine[0][11], mine[0][12]);
+    assert!(matches!(mine[0][12], Timestamptz(_)));
     assert_eq!(inspect(&admin), mine);
     assert_eq!(
         inspect(&other)[0],
         vec![
             Integer(1),
+            Null,
+            Integer(1),
+            Null,
+            Integer(1),
             Text("one".into()),
+            Text("probe".into()),
             Null,
             Null,
             Null,
-            Text("<insufficient privilege>".into())
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Text("<insufficient privilege>".into()),
+            Null
         ]
     );
     graph.acquire(Owner(2), &Key::relation(stale, "a".into()), Mode::Share);

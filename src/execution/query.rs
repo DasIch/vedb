@@ -169,12 +169,14 @@ impl Query {
             ..self.bind(None)
         }
     }
-    pub fn retains_snapshot(&self) -> bool {
-        // A locking portal also retains up to 4096 frozen home handles.
-        parse(&self.sql).is_ok_and(|s| match s.statement {
-            Statement::Metadata(..) | Statement::View(..) => true,
-            Statement::Scan(_, select) => select.key_share,
-            _ => false,
+    pub fn snapshot_bytes(&self) -> u32 {
+        // Monitoring portals retain up to 128 activity or 256 lock rows.
+        // Locking scans retain up to 4096 frozen home handles.
+        parse(&self.sql).map_or(0, |s| match s.statement {
+            Statement::View(..) => 256 * 1024,
+            Statement::Metadata(..) => 128 * 1024,
+            Statement::Scan(_, select) if select.key_share => 128 * 1024,
+            _ => 0,
         })
     }
     pub fn references_relation(&self) -> bool {
@@ -299,6 +301,15 @@ impl Query {
 
 #[test]
 fn only_locking_table_scans_retain_a_home_snapshot() {
-    assert!(!Query::from("select * from t").retains_snapshot());
-    assert!(Query::from("select * from t for key share").retains_snapshot());
+    assert_eq!(Query::from("select * from t").snapshot_bytes(), 0);
+    for view in ["pg_stat_activity", "pg_locks"] {
+        assert_eq!(
+            Query::from(format!("select * from {view}").as_str()).snapshot_bytes(),
+            256 * 1024
+        );
+    }
+    assert_eq!(
+        Query::from("select * from t for key share").snapshot_bytes(),
+        128 * 1024
+    );
 }

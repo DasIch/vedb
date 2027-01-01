@@ -86,7 +86,7 @@ fn driver_lookup_freezes_the_composite_name_at_bind() {
         "0A000"
     );
     let (prepared, _, parameter) = sql::Query::prepare(driver, None).unwrap();
-    assert!(parameter && prepared.text_count() == 1 && prepared.retains_snapshot());
+    assert!(parameter && prepared.text_count() == 1 && prepared.snapshot_bytes() == 128 * 1024);
     let description = core
         .decide(&user, prepared.clone(), core.applied + 1)
         .reply

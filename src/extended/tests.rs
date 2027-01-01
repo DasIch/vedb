@@ -49,7 +49,7 @@ fn malformed_messages() {
     for oid in [0, 25] {
         assert!(Query::prepare("SELECT 1", Some(oid)).is_err());
     }
-    assert!(retain(&Arc::new(Semaphore::new(0)), 1, false).is_err());
+    assert!(retain(&Arc::new(Semaphore::new(0)), 1, 0).is_err());
 }
 
 async fn read(conn: &mut Connection, tags: &[u8]) -> Vec<u8> {

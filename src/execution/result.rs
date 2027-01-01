@@ -351,10 +351,22 @@ fn resumed_spills_watch_the_current_execute() {
                     .map(|pid| {
                         vec![
                             Scalar::Text("relation".into()),
-                            Scalar::Text("t".into()),
+                            Scalar::Integer(1),
+                            Scalar::Integer(16384),
+                            Scalar::Null,
+                            Scalar::Null,
+                            Scalar::Null,
+                            Scalar::Null,
+                            Scalar::Null,
+                            Scalar::Null,
+                            Scalar::Null,
+                            Scalar::Null,
                             Scalar::Integer(pid),
                             Scalar::Text("AccessShareLock".into()),
                             Scalar::Bool(true),
+                            Scalar::Bool(false),
+                            Scalar::Null,
+                            Scalar::Text("t".into()),
                         ]
                     })
                     .collect())

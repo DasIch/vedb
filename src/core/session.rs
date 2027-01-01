@@ -157,6 +157,18 @@ impl Session {
         !self.replica || matches!(mode, sql::Mode::AccessShare | sql::Mode::RowShare)
     }
 
+    pub fn database_name(&self) -> Option<&str> {
+        self.database_name.as_deref()
+    }
+
+    pub fn database_oid(&self) -> Option<u32> {
+        u32::try_from(self.database.0).ok()?.checked_add(1)
+    }
+
+    pub fn role_oid(&self) -> Option<u32> {
+        self.role.and_then(|id| u32::try_from(id.0.get()).ok())
+    }
+
     pub fn lock_scope(&self) -> (DatabaseId, Option<(u64, u64)>) {
         (self.database, self.admission)
     }

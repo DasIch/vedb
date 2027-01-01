@@ -941,3 +941,44 @@ impl Heap {
         Ok(())
     }
 }
+
+impl Session {
+    /// Relation grants use a shared basename across schemas. Resolve only
+    /// unique visible bindings, after releasing the listener graph mutex.
+    pub fn lock_relation_oids<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> BTreeMap<String, Option<u32>> {
+        let mut roots = BTreeMap::new();
+        let Some(heap) = self.temp.heap.upgrade() else {
+            return roots;
+        };
+        let names = names.collect::<BTreeSet<_>>();
+        if names.is_empty() {
+            return roots;
+        }
+        let viewer = self.transaction.state.writer();
+        let heap = heap.lock().unwrap();
+        for ((db, name), versions) in heap.catalog.names.range((self.database, String::new())..) {
+            if *db != self.database {
+                break;
+            }
+            let base = name.rsplit('.').next().unwrap();
+            if name.starts_with('.') || !names.contains(base) {
+                continue;
+            }
+            if let Some(binding) = versions
+                .iter()
+                .rev()
+                .find(|version| heap.visible_version(version.writer, viewer))
+                .and_then(|version| version.row.as_ref())
+            {
+                roots
+                    .entry(base.to_owned())
+                    .and_modify(|oid| *oid = None)
+                    .or_insert_with(|| pgoutput::catalog_oid(binding.relation.1 as u64));
+            }
+        }
+        roots
+    }
+}

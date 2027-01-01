@@ -14,7 +14,7 @@ pub(super) async fn session(
     auth: Option<Arc<auth::Auth>>,
     locks: locks::Manager,
 ) -> io::Result<()> {
-    let Some((mut conn, database, user, role)) = tokio::time::timeout(
+    let Some((mut conn, database, client, role)) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         negotiate(socket, auth.as_deref()),
     )
@@ -46,7 +46,7 @@ pub(super) async fn session(
         .as_ref()
         .and_then(|r| r.publication.clone())
         .filter(|_| database == "postgres");
-    state.set_login(&user, &database, publication.clone());
+    state.set_login(&client.user, &database, publication.clone());
     if let Some(identity) = role {
         if identity.streaming {
             let Some(publication) = publication.filter(|_| !replica) else {
@@ -74,7 +74,7 @@ pub(super) async fn session(
         };
     }
     state.set_temp_pool(pool.clone());
-    serve(conn, &db, &mut state, pool, locks, auth, user).await
+    serve(conn, &db, &mut state, pool, locks, auth, client).await
 }
 
 async fn serve(
@@ -84,14 +84,14 @@ async fn serve(
     pool: Arc<tokio::sync::Semaphore>,
     locks: locks::Manager,
     auth: Option<Arc<auth::Auth>>,
-    user: String,
+    client: locks::Client,
 ) -> io::Result<()> {
     let (backend, key) = cancel::Backend::register()?;
     startup(&mut conn).await?;
     send(&mut conn, b'K', &key).await?;
     let mut extended =
         extended::Extended::new(locks::Locks::new(locks, backend.pid()).with_auth(auth));
-    extended.locks.register(state, user);
+    extended.locks.register(state, client);
     let result = messages(conn, db, state, pool, &mut extended, backend).await;
     // Keep listener grants until a disconnect's provisional writes are hidden.
     if state.status() != b'I' {
@@ -258,7 +258,11 @@ async fn queued_query() {
                 pool,
                 locks::Manager::default(),
                 None,
-                "postgres".into(),
+                locks::Client {
+                    user: "postgres".into(),
+                    application: String::new(),
+                    peer: "127.0.0.1:1234".parse().unwrap(),
+                },
             )
             .await
         });
