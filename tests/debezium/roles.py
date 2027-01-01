@@ -10,7 +10,7 @@ from psycopg import pq
 
 from compare import HERE, postgres, setup
 from frames import reader
-from voters import execute, voters
+from voters import exchange, execute, voters
 
 
 LOGIN = (HERE / "login.sql").read_bytes().strip()
@@ -20,6 +20,12 @@ MEMBERS = (b"SELECT oid, ARRAY(SELECT b.rolname FROM pg_catalog.pg_auth_members 
            b"pg_has_role('postgres','member') AS admin_member, "
            b"has_database_privilege(current_database(),'connect') AS connected, "
            b"pg_has_role(null,'member') AS unknown_member FROM pg_roles r WHERE rolname=current_user")
+
+
+UNKNOWN = (b"SELECT pg_has_role(999999::oid,'member'),pg_has_role(41::oid,1::oid,'member'),"
+           b"pg_has_role(41::oid,41::oid,'member'),pg_has_role(41::oid,41::oid,'set'),"
+           b"pg_has_role(41::oid,41::oid,'usage'),pg_has_role(null::oid,'member'),"
+           b"has_database_privilege(999999::oid,'connect')")
 
 
 def replication(root, port, password, cluster, allowed, readable):
@@ -77,12 +83,16 @@ def replication(root, port, password, cluster, allowed, readable):
 def probe(root, port, password, cluster, allowed, readable):
     with reader(root, port, password, cluster) as conn:
         observations = []
-        for sql in (LOGIN, MEMBERS):
+        for invalid in (b"SELECT pg_has_role(true,'member')",
+                        b"SELECT has_database_privilege('cdc','postgres',false)"):
+            error = exchange(conn, conn.send_prepare, b"", invalid)
+            assert error.error_field(pq.DiagnosticField.SQLSTATE) == b"42883", error.error_message
+        for sql in (LOGIN, MEMBERS, UNKNOWN):
             simple = execute(conn, sql)
             assert simple.status == pq.ExecStatus.TUPLES_OK, simple.error_message
-            assert conn.prepare(b"", sql).status == pq.ExecStatus.COMMAND_OK
-            desc = conn.describe_prepared(b"")
-            bound = conn.exec_prepared(b"", [])
+            assert exchange(conn, conn.send_prepare, b"", sql).status == pq.ExecStatus.COMMAND_OK
+            desc = exchange(conn, conn.send_describe_prepared, b"")
+            bound = exchange(conn, conn.send_query_prepared, b"", [])
             fields = [(desc.fname(i), desc.ftype(i)) for i in range(desc.nfields)]
             for result in (simple, bound):
                 assert result.ntuples == 1, result.error_message
@@ -90,6 +100,8 @@ def probe(root, port, password, cluster, allowed, readable):
                 values = [result.get_value(0, i) for i in range(result.nfields)]
                 if sql == LOGIN:
                     assert values == [b"t", b"t" if allowed else b"f"] + [b"f"] * 4, values
+                elif sql == UNKNOWN:
+                    assert values == [b"f", b"f", b"t", b"t", b"t", None, None], values
                 else:
                     oid = values.pop(0)
                     assert int(oid) > 0 and (not cluster or oid == b"2")

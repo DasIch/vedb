@@ -538,7 +538,7 @@ fn like(s: &str, pattern: &str, escape: &str, ctx: &Context) -> ResultOf<bool> {
 }
 
 // Use the same non-secret login snapshot as pg_roles. Name lookups fail
-// for unknown objects, while an unknown OID produces SQL NULL.
+// for unknown objects. Membership compares OIDs even for absent roles.
 fn privilege(ctx: &Context, op: &str, values: &[Scalar]) -> ResultOf<Scalar> {
     let (user, object, privilege) = match values {
         [object, privilege] => (
@@ -565,16 +565,19 @@ fn privilege(ctx: &Context, op: &str, values: &[Scalar]) -> ResultOf<Scalar> {
             index => Ok(index),
         }
     };
-    let Some(index) = lookup(&roles, &user, "42704")? else {
-        return Ok(Null);
+    let role_oid = |key: &Scalar| {
+        if let Integer(oid) = key {
+            return Ok(Integer(*oid));
+        }
+        let row = lookup(&roles, key, "42704")?.ok_or_else(exhausted)?;
+        Ok(roles[row][0].clone())
     };
+    let user_oid = role_oid(&user)?;
     let mode = privilege.text().to_ascii_lowercase();
     if op == "pg_has_role" {
-        let Some(target) = lookup(&roles, object, "42704")? else {
-            return Ok(Null);
-        };
+        let target = role_oid(object)?;
         if matches!(mode.as_str(), "member" | "usage" | "set") {
-            return Ok(Bool(index == target));
+            return Ok(Bool(user_oid == target));
         }
     } else {
         let databases = (ctx.scan)(Source::Databases)?;

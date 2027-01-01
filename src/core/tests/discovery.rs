@@ -1485,8 +1485,8 @@ fn discovery_distinguishes_login_capabilities_from_role_membership() {
             vec!["t", "t", "t"],
         ),
         (
-            "select pg_has_role(41::oid,'member') is null,has_database_privilege(41::oid,'connect') is null,pg_has_role(41::oid,1::oid,'member') is null",
-            vec!["t", "t", "t"],
+            "select pg_has_role(41::oid,'member'),has_database_privilege(41::oid,'connect') is null,pg_has_role(41::oid,1::oid,'member'),pg_has_role(41::oid,41::oid,'usage')",
+            vec!["f", "t", "f", "t"],
         ),
         (
             "select pg_has_role(null,'member') is null, cast(1 as bool) is true, cast(0 as bool) is true",
@@ -1506,6 +1506,11 @@ fn discovery_distinguishes_login_capabilities_from_role_membership() {
             "3D000",
         ),
         ("select pg_has_role('admin','invalid')", "22023"),
+        ("select pg_has_role(true,'member')", "42883"),
+        (
+            "select has_database_privilege('cdc','postgres',false)",
+            "42883",
+        ),
         (
             "select has_database_privilege('postgres','select')",
             "22023",

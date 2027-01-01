@@ -15,16 +15,20 @@ BINARY = Path("target/debug/vedb").resolve()
 
 
 def execute(conn, command, *, terminal=False, timeout=15):
+    return exchange(conn, conn.send_query, command, terminal=terminal, timeout=timeout)
+
+
+def exchange(conn, send, *args, terminal=False, timeout=15):
     """Bound writes and reads, including a peer silent before ReadyForQuery."""
     deadline = time.monotonic() + timeout
     conn.nonblocking = 1
-    conn.send_query(command)
+    send(*args)
 
     def wait(write=False):
         remaining = deadline - time.monotonic()
         readers, writers = ([], [conn.socket]) if write else ([conn.socket], [])
         if remaining <= 0 or not any(select.select(readers, writers, [], remaining)):
-            raise TimeoutError(f"libpq timeout on {command[:80]!r}")
+            raise TimeoutError(f"libpq timeout on {send.__name__}")
 
     while conn.flush():
         wait(write=True)
