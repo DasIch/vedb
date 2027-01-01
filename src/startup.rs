@@ -142,3 +142,16 @@ pub(super) async fn startup(conn: &mut Connection) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pgoutput_startup_allows_only_database_replication() {
+    for mode in ["0", "off", "false", "database", "true", "1", "physical", ""] {
+        let packet = format!("user\0cdc\0database\0postgres\0replication\0{mode}\0\0");
+        let result = startup_parameters(packet.as_bytes());
+        match mode {
+            "database" => assert!(result.unwrap().replication),
+            "0" | "off" | "false" => assert!(!result.unwrap().replication),
+            _ => assert!(result.is_err(), "{mode}"),
+        }
+    }
+}

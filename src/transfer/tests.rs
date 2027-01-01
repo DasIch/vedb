@@ -1,11 +1,11 @@
 use crate::*;
-#[tokio::test]
-async fn operator_socket_transfers_between_live_voters() {
-    use std::{net::Ipv4Addr, time::Duration};
+use std::{net::Ipv4Addr, time::Duration};
+
+fn voters() -> (tempfile::TempDir, [std::path::PathBuf; 3], Vec<Shared>) {
     // Keep each port reserved until its voter binds. Another process can
     // still win the close/bind race, so retry only that setup failure.
     let mut retries = 3;
-    let (_temp, paths, nodes) = 'setup: loop {
+    'setup: loop {
         let temp = tempfile::tempdir().unwrap();
         let reserved: [_; 3] =
             std::array::from_fn(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
@@ -23,8 +23,38 @@ async fn operator_socket_transfers_between_live_voters() {
                 Err(e) => panic!("starting voter {}: {e}", i + 1),
             }
         }
-        break (temp, paths, nodes);
-    };
+        return (temp, paths, nodes);
+    }
+}
+
+#[tokio::test]
+async fn pgoutput_replica_rejects_streaming_login() {
+    let (temp, _, nodes) = voters();
+    let replica = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            for node in &nodes {
+                let Server::Cluster(cluster) = &**node else {
+                    unreachable!()
+                };
+                if cluster
+                    .admit_async(true, vedb::DatabaseId::default())
+                    .await
+                    .is_some()
+                {
+                    return node.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    auth::tests::check_replica(temp.path(), replica).await;
+}
+
+#[tokio::test]
+async fn operator_socket_transfers_between_live_voters() {
+    let (_temp, paths, nodes) = voters();
     let database = vedb::DatabaseId::default();
     let check = async {
         let (old, mut idle) = 'election: loop {

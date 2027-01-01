@@ -112,7 +112,7 @@ fn registry(path: &Path, cluster: u64) -> io::Result<BTreeMap<String, Login>> {
         entry.admin = match fields.next() {
             None => false,
             Some("admin") => true,
-            Some(spec) if spec.starts_with("replication:") => {
+            Some(spec) => {
                 let grant = publication(spec)?;
                 if !slots.insert(grant.slot) {
                     return Err(invalid());
@@ -120,7 +120,6 @@ fn registry(path: &Path, cluster: u64) -> io::Result<BTreeMap<String, Login>> {
                 entry.publication = Some(Arc::new(grant));
                 false
             }
-            Some(_) => return Err(invalid()),
         };
         if fields.next().is_some()
             || !ids.insert(id)
@@ -365,7 +364,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn bounded_probe(
+    pub(crate) fn bounded_probe(
         cmd: &mut std::process::Command,
         limit: std::time::Duration,
     ) -> io::Result<std::process::Output> {
@@ -399,6 +398,56 @@ pub(crate) mod tests {
             std::time::Duration::from_millis(50),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    pub(crate) async fn check_replica(root: &Path, db: crate::Shared) {
+        fixtures::certificate(root);
+        fixtures::registry(root, "valid", 42);
+        let path = root.join("roles");
+        let records = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\n9 manager", " replication:vedb_2:pub:t=16384\n9 manager");
+        fs::write(&path, records).unwrap();
+        let auth = Auth::from_files(
+            root,
+            42,
+            root.join("server.crt"),
+            root.join("server.key"),
+            path,
+        )
+        .unwrap();
+        assert_eq!(auth.system_id(), 42);
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let task = tokio::spawn(crate::listener::listen(
+            socket,
+            db,
+            true,
+            Arc::new(Semaphore::new(4 << 20)),
+            Some(auth),
+        ));
+        let mut cmd = fixtures::client(root, port, "valid");
+        cmd.args([
+            "-U",
+            "reader",
+            "-d",
+            "dbname=postgres replication=database",
+            "-c",
+            "IDENTIFY_SYSTEM",
+        ]);
+        let result = tokio::task::spawn_blocking(move || {
+            bounded_probe(&mut cmd, std::time::Duration::from_secs(8))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        task.abort();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("logical replication requires primary"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -472,6 +521,37 @@ pub(crate) mod tests {
                 .unwrap()
                 .replace("\n9 manager", " replication:vedb_2:pub:t=16384\n9 manager");
             fs::write(file, registry).unwrap();
+            for (login, query) in [
+                ("manager", "SELECT * FROM vedb_create_logical_slot()"),
+                ("reader", "SELECT * FROM vedb_slot_snapshot()"),
+            ] {
+                let result = bounded_probe(
+                    command().args(["-U", login, "-c", query]),
+                    std::time::Duration::from_secs(8),
+                )
+                .unwrap();
+                let text = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    !result.status.success() && text.contains("capture-enabled primary"),
+                    "{text}"
+                );
+            }
+            let foreign = bounded_probe(
+                command().args([
+                    "-U",
+                    "reader",
+                    "-d",
+                    "dbname=other replication=database",
+                    "-c",
+                    "IDENTIFY_SYSTEM",
+                ]),
+                std::time::Duration::from_secs(8),
+            )
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&foreign.stderr)
+                    .contains("replication unavailable on SQL listeners")
+            );
             let identify = |login: &str| {
                 bounded_probe(
                     command().args([
@@ -533,6 +613,9 @@ pub(crate) mod tests {
             format!("{record}\n7 other {verifier}"),
             format!("{record}\n8 app {verifier}"),
             format!("{record} extra"),
+            format!(
+                "{record} replication:vedb_2:pub:t=16384\n8 other {verifier} replication:vedb_2:other:u=16387"
+            ),
             format!("{record}\n8 other invalid"),
             "x".repeat(65536),
         ] {
@@ -552,6 +635,16 @@ pub(crate) mod tests {
 
 #[test]
 fn pgoutput_registry_rejects_ambiguous_permissions() {
+    let mut spec = format!("replication:vedb_1:{}:", "_".repeat(63));
+    for i in 0..64 {
+        if i != 0 {
+            spec.push(',');
+        }
+        spec.push_str(&format!("t_{i}={}", 16384 + 3 * i));
+    }
+    assert_eq!(publication(&spec).unwrap().tables.len(), 64);
+    assert!(publication(&format!("{spec},extra=16576")).is_err());
+    assert!(publication(&spec.replace("vedb_1:", "vedb_1:_")).is_err());
     let p = publication("replication:vedb_2:pub:t=16384,u=16387").unwrap();
     assert_eq!(p.slot, 2);
     assert_eq!(p.name, "pub");
@@ -562,6 +655,10 @@ fn pgoutput_registry_rejects_ambiguous_permissions() {
         "replication:vedb_1:pub:t=16384,t=16387",
         "replication:vedb_1:pub:t=16383",
         "replication:vedb_1:pub:t=16385",
+        "replication:vedb_1:pub:t=16381",
+        "replication:vedb_1:pub:0t=16384",
+        "replication:vedb_1:pub:9=16384",
+        "replication:vedb_1:pub:=16384",
         "replication:vedb_1:pub:t=16384:admin",
         "replication:vedb_1:pub:",
         "replication:vedb_1:public.*:t=16384",
