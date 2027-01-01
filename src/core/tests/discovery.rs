@@ -1931,3 +1931,66 @@ fn discovery_large_catalog_point_lookups_and_alias_boundaries() {
         assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, code);
     }
 }
+
+#[test]
+fn discovery_sql_aliases_and_composite_io_contracts() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    assert_eq!(
+        one(run(
+            "select to_regtype('int')::oid, to_regtype('int[]')::oid, \
+                 to_regtype('decimal')::oid, to_regtype('decimal[]')::oid, \
+                 to_regtype('pg_catalog.int'),to_regtype('timestamp with time zone')::oid"
+        )),
+        ["23", "1007", "1700", "1231", "NULL", "1184"]
+    );
+    assert_eq!(
+        one(run(
+            "select typname from pg_type where typinput='int4in' and typoutput='int4out'"
+        )),
+        ["int4"]
+    );
+    run("create table payload(v int)");
+    let fields = "select typtype,typcategory,typlen,typbyval,typalign,typstorage, \
+                  typinput,typoutput,typreceive,typsend from pg_type where typname=";
+    assert_eq!(
+        one(run(&format!("{fields}'payload'"))),
+        [
+            "c",
+            "C",
+            "-1",
+            "f",
+            "d",
+            "x",
+            "record_in",
+            "record_out",
+            "record_recv",
+            "record_send"
+        ]
+    );
+    assert_eq!(
+        one(run(&format!("{fields}'_payload'"))),
+        [
+            "b",
+            "A",
+            "-1",
+            "f",
+            "d",
+            "x",
+            "array_in",
+            "array_out",
+            "array_recv",
+            "array_send"
+        ]
+    );
+    assert_eq!(
+        one(run(
+            "select t.typarray=a.oid, a.typelem=t.oid, t.typrelid=c.oid, \
+                 c.reltype=t.oid, a.typrelid, a.typarray, t.typelem \
+                 from pg_type t join pg_type a on a.oid=t.typarray \
+                 join pg_class c on c.reltype=t.oid where t.typname='payload'"
+        )),
+        ["t", "t", "t", "t", "0", "0", "0"]
+    );
+}
