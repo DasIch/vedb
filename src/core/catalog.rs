@@ -568,7 +568,7 @@ impl Heap {
         plan: &sql::typed::Metadata,
     ) -> Result<Vec<sql::Row>, Diagnostic> {
         use sql::{
-            Scalar::{Bool, Integer, Null, Text},
+            Scalar::{Bool, Integer, Lsn, Null, Text},
             typed::Source,
         };
         let fail = |code, message| Diagnostic {
@@ -699,7 +699,22 @@ impl Heap {
                 }
                 Source::Publication => {
                     if let Some(p) = publication {
-                        emit("", vec![Text(p.name.clone()), Bool(false)])?;
+                        // Registry publications have no catalog OID or owning SQL role.
+                        emit(
+                            "",
+                            vec![
+                                Null,
+                                Text(p.name.clone()),
+                                Null,
+                                Bool(false),
+                                Bool(true),
+                                Bool(true),
+                                Bool(true),
+                                Bool(false),
+                                Bool(false),
+                                Text("n".into()),
+                            ],
+                        )?;
                     }
                 }
                 Source::Slots => {
@@ -708,10 +723,9 @@ impl Heap {
                         &session.database_name,
                         request.context.slot_info,
                     ) {
-                        let lsn = |n: u64| Text(format!("{:X}/{:X}", n >> 32, n as u32));
                         let (restart, ack, status, reason) = match info {
                             SlotInfo::Available { ack, restart } => {
-                                (lsn(restart), lsn(ack), "reserved", Null)
+                                (Lsn(restart), Lsn(ack), "reserved", Null)
                             }
                             SlotInfo::Expired => (Null, Null, "lost", Text("wal_removed".into())),
                         };
@@ -721,15 +735,26 @@ impl Heap {
                                 Text(format!("vedb_{}", p.slot)),
                                 Text("pgoutput".into()),
                                 Text("logical".into()),
+                                session
+                                    .database_oid()
+                                    .map_or(Null, |id| Integer(i64::from(id))),
                                 Text(database.to_string()),
                                 Bool(false),
                                 Bool(session.slot_active),
+                                Null, // No dedicated WAL sender process.
+                                Null, // No transaction or catalog XID horizons.
                                 Null,
                                 restart,
                                 ack,
                                 Text(status.into()),
+                                Null, // Retention is a shared input budget, not WAL bytes.
+                                Bool(false),
+                                Null,
+                                Null, // Inactive timestamps are not retained.
                                 Bool(false),
                                 reason,
+                                Bool(false),
+                                Bool(false),
                             ],
                         )?;
                     }

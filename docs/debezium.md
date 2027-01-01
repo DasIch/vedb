@@ -58,16 +58,42 @@ vacuum, replayed all 96 rows and consumed 32 updates. Idle timeout and a checkpo
 connection reported the invalidation and delivered no records.
 
 On VEDB the connector reaches
-`PostgresConnector.checkLoginReplicationRoles` and encounters a syntax
-error at position 93 of the membership query. It uses
+`PostgresConnector.checkLoginReplicationRoles` and encounters
+`unsupported catalog source` on its membership query. It uses
 `array_position(ARRAY(SELECT ...))` with a correlated role membership
 lookup. Subsequent queries in the PostgreSQL trace also depend on
 derived tables, enum aggregation, type casts and JDBC metadata functions
 outside the supported SQL subset. The login can inspect its own role,
-publication and slot. The slot view exposes a 12-column subset with text
-LSNs and null `catalog_xmin`. The publication login sees FULL identity
-on configured relation OIDs. Metadata queries accept up to three text or
-varchar parameters.
+publication and slot. The publication login sees FULL identity on
+configured relation OIDs.
+
+## Publication and slot discovery
+
+The [libpq probes](../tests/debezium/discovery.py) compare the ten
+`pg_publication` and 21 `pg_replication_slots` fields with PostgreSQL 18.
+They check simple and prepared results, including empty results, Describe,
+unknown-column SQLSTATE `42703`, binary LSNs and changes in slot activity.
+Clients that read `SELECT *` by position must adopt the PostgreSQL 18
+column order. The LSN columns now have type `pg_lsn` and `catalog_xmin`
+has type `xid`. Use column names across upgrades.
+
+* Registry publications have no catalog identity or owning SQL role.
+  `oid` and `pubowner` are NULL. VEDB publishes explicit tables and
+  streams inserts, updates and deletes. It reports `pubtruncate=false`
+  and publishes no generated columns.
+* VEDB reports the database OID used by monitoring. It has no separate
+  sender process, XID horizons, WAL byte allowance, two-phase decoding
+  position or recorded deactivation time. `active_pid`, `xmin`,
+  `catalog_xmin`, `safe_wal_size`, `two_phase_at` and `inactive_since`
+  are NULL. The PostgreSQL standby synchronization and failover flags
+  are false. Promotion preserves the slot through replicated state.
+* Compare LSNs within one history. The PostgreSQL control retains WAL
+  starting at or before the confirmed position. VEDB reports the first
+  decoder input still needed, or the next log index if none is pinned.
+  In this workload that index follows the confirmed commit. An open
+  writer can retain earlier inputs. After retention expiry VEDB returns
+  NULL for both positions and reports `wal_removed`. The control expires
+  by `idle_timeout` and retains both positions.
 
 ## What the wire comparison checks
 

@@ -388,6 +388,12 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     );
     let empty = |mut set: Output| assert_eq!(set.pull_rows(&mut [vec![]]).unwrap(), Some(0));
     empty(step(&mut core, &mut owner, publication).unwrap());
+    assert_eq!(
+        one(step(&mut core, &mut reader, "select * from pg_publication").unwrap()),
+        [
+            "NULL", "vedb_pub", "NULL", "f", "t", "t", "t", "f", "f", "n"
+        ]
+    );
     let identity = "SELECT relreplident FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname=$1 and c.relname=$2";
     let query = sql::Query::prepare(identity, Some(1043)).unwrap().0;
     let names = [Some("public"), Some("cdc_a")];
@@ -412,12 +418,21 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     let row = one(fetch(&core, &reader, query.bind_texts(&values)));
     assert_eq!(row[0], name);
     assert_eq!(row[1], "pgoutput");
-    assert_eq!(row[5], "f");
-    assert_eq!(row[7], format!("0/{:X}", core.applied + 1));
-    assert_eq!(row[8], format!("0/{id:X}"));
+    assert_eq!(
+        &row[2..10],
+        ["logical", "1", "db", "f", "f", "NULL", "NULL", "NULL"]
+    );
+    assert_eq!(
+        &row[12..],
+        [
+            "reserved", "NULL", "f", "NULL", "NULL", "f", "NULL", "f", "f"
+        ]
+    );
+    assert_eq!(row[10], format!("0/{:X}", core.applied + 1));
+    assert_eq!(row[11], format!("0/{id:X}"));
     reader.slot_active = true;
     assert_eq!(
-        one(fetch(&core, &reader, query.bind_texts(&values)))[5],
+        one(fetch(&core, &reader, query.bind_texts(&values)))[6],
         "t"
     );
     assert!(
@@ -436,7 +451,8 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     let next = core.applied + 1;
     core.slots.invalidate();
     let expired = one(fetch(&core, &reader, query.bind_texts(&values)));
-    assert_eq!(&expired[7..], ["NULL", "NULL", "lost", "f", "wal_removed"]);
+    assert_eq!(&expired[10..13], ["NULL", "NULL", "lost"]);
+    assert_eq!(expired[18], "wal_removed");
     let drop = core.decide(&Session::default(), SlotRequest::Drop(id), next);
     core.apply_committed(next, &drop.proposal.unwrap()).unwrap();
     empty(fetch(&core, &reader, query.bind_texts(&values)));
@@ -1437,4 +1453,17 @@ fn catalog_function_binding_rejects_unknown_names_and_wrong_argument_types() {
         let err = sql::Query::prepare(&sql, None).err().unwrap();
         assert_eq!((err.code, err.position), ("42883", 8), "{sql}");
     }
+}
+
+#[test]
+fn logical_positions_retain_both_unsigned_halves() {
+    let high = sql::Scalar::Lsn(0xfedc_ba98_0000_000a);
+    assert_eq!(high.text(), "FEDCBA98/A");
+    assert_eq!(sql::Type::PgLsn.size(), 8);
+    assert_eq!(sql::Type::PgLsn.name(), "pg_lsn");
+    assert_eq!(
+        high.binary(sql::Type::PgLsn),
+        [254, 220, 186, 152, 0, 0, 0, 10]
+    );
+    assert!(sql::Scalar::Lsn(u32::MAX.into()) < sql::Scalar::Lsn(1 << 32));
 }
