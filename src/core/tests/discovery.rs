@@ -725,3 +725,24 @@ fn default_path_locks_only_the_resolved_private_destination() {
     step(&mut core, &mut user, "set search_path = app").unwrap();
     assert_eq!(lock(&user), "app.t");
 }
+
+#[test]
+fn session_select_establishes_a_snapshot_only_on_execution() {
+    let mut core = Core::default();
+    let mut reader = Session::default();
+    step(
+        &mut core,
+        &mut reader,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    step(&mut core, &mut reader, "show transaction isolation level").unwrap();
+    assert!(reader.transaction.snapshot.is_none());
+    let sql = "select current_schema()";
+    let (describe, _, _) = sql::Query::prepare(sql, None).unwrap();
+    let description = core.decide(&reader, describe, core.applied + 1);
+    description.reply.unwrap();
+    assert!(description.session.transaction.snapshot.is_none());
+    step(&mut core, &mut reader, sql).unwrap();
+    assert!(reader.transaction.snapshot.is_some());
+}

@@ -150,6 +150,17 @@ def isolation_reports_snapshot_semantics(targets, extended):
                 assert visible() == [[b"1"]] * (i if level == "repeatable read" else i + 1)
                 assert read("ROLLBACK") == b"ROLLBACK"
                 assert read("SHOW transaction_isolation") == b"read committed"
+            # SHOW is a utility command. A session SELECT, even without
+            # FROM, fixes the snapshot before the first table access.
+            for i, select_schema in enumerate((True, False), start=3):
+                assert read("BEGIN ISOLATION LEVEL REPEATABLE READ") == b"BEGIN"
+                assert read("SHOW TRANSACTION ISOLATION LEVEL") == b"repeatable read"
+                if select_schema:
+                    assert read("SELECT current_schema()") == b"public"
+                assert run(writer, "INSERT INTO visible VALUES (1)", extended) == b"INSERT 0 1"
+                assert visible() == [[b"1"]] * (i if select_schema else i + 1)
+                assert read("ROLLBACK") == b"ROLLBACK"
+
 
 def generated_session_projections(targets, extended):
     rng = random.Random(285)

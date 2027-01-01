@@ -41,6 +41,7 @@ impl Heap {
             && matches!(
                 statement,
                 Bound::Local(_)
+                    | Bound::Metadata(..)
                     | Bound::Scalar(..)
                     | Bound::Single(..)
                     | Bound::Point(..)
