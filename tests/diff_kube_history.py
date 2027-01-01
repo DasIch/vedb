@@ -205,3 +205,60 @@ def test_numeric_sqlstate_is_not_a_replay_barrier():
     result.get_value.return_value = None
     with pytest.raises(ValueError):
         applied_index(healthy)
+
+
+def test_matrix_evidence():
+    from copy import deepcopy
+    from kube_history import FAULTS, PredicateMismatch, validate_matrix
+
+    matrix = []
+    for fault in FAULTS:
+        for record in sources():
+            level = record["isolation"]
+            record.update(simulator_faults=record["faults"], faults=[fault], injection="vedb-0")
+            for i, event in enumerate(record["events"]):
+                event.update(service="vedb-repl" if i % 26 >= 20 else "vedb", ambiguous=i == 13)
+            before = [92, 93, 94, 95]
+            record["predicate"] = dict(isolation=level, before=before, wakeup=True,
+                                       after=before if level == "REPEATABLE READ" else [92, 93, 95])
+            for number in (1, 2):
+                for service in ("vedb", "vedb-repl"):
+                    for key in ("k", "k+0"):
+                        record["predicate"][f"{number}:{service}:{key}>=46"] = [92, 93, 95]
+                        record["predicate"][f"{number}:{service}:{key}=9"] = [18, 19, 94]
+            matrix.append(record)
+    validate_matrix(sources(), matrix)
+    with pytest.raises(ValueError, match="missing cells"):
+        validate_matrix(sources(), matrix[:-1])
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_matrix(sources(), matrix + matrix[:1])
+
+    for i in (4, 25, 30):
+        bad = deepcopy(matrix)
+        events = bad[0]["events"]
+        for event in events:
+            event["invoke"] *= 2
+            event["complete"] *= 2
+        events[i]["complete"] = events[i+1]["complete"] + 1
+        with pytest.raises(ValueError, match="unexpected statement overlap"):
+            validate_matrix(sources(), bad)
+
+    for section, key, value in [("predicate", "3:vedb:k=9", []),
+                                ("predicate", "wakeup", False),
+                                ("predicate", "after", [92, 93, 94, 95]),
+                                ("events", 13, {"ambiguous": False}),
+                                ("events", 21, {"service": "vedb"})]:
+        bad = deepcopy(matrix)
+        if section == "events":
+            bad[0][section][key].update(value)
+        else:
+            bad[0][section][key] = value
+        with pytest.raises(AssertionError):
+            validate_matrix(sources(), bad)
+
+    label = "1:vedb-repl:k+0>=46"
+    matrix[1]["predicate"][label].append(96)
+    with pytest.raises(PredicateMismatch) as error:
+        validate_matrix(sources(), matrix)
+    assert error.value.witness == dict(observation=label, expected=[92, 93, 95],
+                                       actual=[92, 93, 95, 96])

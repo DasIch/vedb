@@ -40,7 +40,9 @@ update must resume after the blocker rolls back. The driver confirms the
 dependency through `vedb_blocking_pids` before releasing it. After the
 fault, both listeners must return exactly IDs 92, 93 and 95 for the range
 and 18, 19 and 94 for key 9 by both simple and computed predicates.
-These small cases use explicit expected multisets outside Elle.
+These small cases use explicit expected multisets outside Elle. Each
+round keeps its own observations. For example, `1:vedb-repl:k+0>=46`
+records the first replica range scan using the computed predicate.
 
 ## Execute the matrix
 
@@ -66,7 +68,7 @@ Supply the deployed server revision in SERVER_SHA.
 xvfb-run -a timeout -k 30s 45m python tests/kube_history.py \
   tests/fixtures/registers.jsonl target/observations \
   --disposable-namespace "$NAMESPACE" --prefix drill1 --server-build "$SERVER_SHA"
-python tests/history.py target/observations/observed.jsonl
+python tests/check_kube_history.py tests/fixtures/registers.jsonl target/observations/observed.jsonl
 cat target/observations/elle.log
 ```
 
@@ -86,9 +88,17 @@ observations, seed, server revision and Elle log. Expect eight lines in
 `observed.jsonl`, one per fault and level. The driver stops at the first
 failure. For a register violation compare `failed.json` with
 `minimized.json`, which greedily removes redundant reads while retaining
-the violation. For predicate failures the report retains the small
-observed multisets. For Elle failures inspect the reported input line.
+the violation. For a predicate mismatch, `minimized.json` identifies the
+first mismatching multiset, its expected values, cell, seed and table prefix.
+For Elle failures inspect the reported input line.
 Preserve partial logs and label any cells skipped after failure.
+
+The matrix checker runs before Elle and can also recheck archived logs
+with the matching simulator input. It requires each fault and level once,
+checks the statement schedule, service assignments, held and lost replies,
+wakeup flag and all predicate observations, and reruns the register oracle.
+It checks recorded observations. Confirm actual fault delivery from the
+deployment logs. Older logs without round numbers need a fresh run.
 
 ## Reproduce locally
 
@@ -100,6 +110,8 @@ VEDB_BUILD=$(git rev-parse HEAD) VEDB_REGISTER_HISTORY=target/pair.jsonl \
   HEGEL_SEED=146 VEDB_REGISTER_ACTIONS='[24,128,96,30,160,161,162,34,30]' \
   cargo test --locked --lib generated_registers
 python -m pytest tests/diff_kube_history.py
+python tests/check_kube_history.py tests/fixtures/registers.jsonl \
+  target/service-{partition,kill,restart,transfer}.jsonl
 (cd tests/elle && clojure -M check.clj ../../target/service-{partition,kill,restart,transfer}.jsonl)
 ```
 

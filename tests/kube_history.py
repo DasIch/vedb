@@ -21,6 +21,7 @@ BARRIER = "SHOW vedb_applied_index"
 
 def schedule(source):
     """Validate the entire two-writer schedule before sending any SQL."""
+    require(source["target"], "three-voter-registers")
     level = source["isolation"]
     events = source["events"]
     if level not in LEVELS or not 1 <= len(events) <= 26 * 16 or len(events) % 26:
@@ -101,6 +102,28 @@ def connection(connect, replica=False, barrier=0):
         time.sleep(0.25)
 
 
+class PredicateMismatch(AssertionError):
+    """One exact multiset is enough to demonstrate the mismatch."""
+
+    def __init__(self, label, expected, actual):
+        self.witness = dict(observation=label, expected=expected, actual=actual)
+        super().__init__(self.witness)
+
+
+def expected_rows(label, level):
+    if label == "before" or (label == "after" and level == "REPEATABLE READ"):
+        return [92, 93, 94, 95]
+    if label.endswith("=9"):
+        return [18, 19, 94]
+    return [92, 93, 95]
+
+
+def check_rows(report, label):
+    expected = expected_rows(label, report["isolation"])
+    if report[label] != expected:
+        raise PredicateMismatch(label, expected, report[label])
+
+
 def predicates(connect, table, report):
     level = report["isolation"]
     begin = f"BEGIN ISOLATION LEVEL {level}"
@@ -117,13 +140,13 @@ def predicates(connect, table, report):
         require(run(writer, "COMMIT"), b"COMMIT")
         require(run(reader, begin), b"BEGIN")
         report["before"] = values(reader, query)
-        require(report["before"], [92, 93, 94, 95])
+        check_rows(report, "before")
         require(run(writer, begin), b"BEGIN")
         move = f"UPDATE {table} SET k=9,v='{'x' * 3000}' WHERE id=94"
         require(run(writer, move), b"UPDATE 1")
         require(run(writer, "COMMIT"), b"COMMIT")
         report["after"] = values(reader, query)
-        require(report["after"], [92, 93, 95] if level == LEVELS[0] else report["before"])
+        check_rows(report, "after")
         require(run(reader, "COMMIT"), b"COMMIT")
         # Do not release the blocker until the server confirms the dependency.
         require(run(writer, begin), b"BEGIN")
@@ -138,12 +161,69 @@ def predicates(connect, table, report):
         report["wakeup"] = True
 
 
-def verify_predicate(conn, table, report, service):
+def probes(service, round_number):
     for expr in ("k", "k+0"):
-        for predicate, expected in ((">=46", [92, 93, 95]), ("=9", [18, 19, 94])):
-            rows = values(conn, f"SELECT id FROM {table} WHERE {expr}{predicate}")
-            report[f"{service}:{expr}{predicate}"] = rows
-            require(rows, expected)
+        for predicate in (">=46", "=9"):
+            yield f"{round_number}:{service}:{expr}{predicate}", expr + predicate
+
+
+def verify_predicate(conn, table, report, service, round_number):
+    for label, condition in probes(service, round_number):
+        report[label] = values(conn, f"SELECT id FROM {table} WHERE {condition}")
+        check_rows(report, label)
+
+
+def source_schedules(sources):
+    if [s["isolation"] for s in sources] != list(LEVELS):
+        raise ValueError("supply one pair of simulator traces in RC, RR order")
+    if any(sources[0][key] != sources[1][key] for key in ("seed", "faults", "build")):
+        raise ValueError("expected a matching simulator pair")
+    return {s["isolation"]: schedule(s) for s in sources}
+
+
+def validate_matrix(sources, observations):
+    """Recheck all eight cells against the original simulator schedules."""
+    schedules = source_schedules(sources)
+    server_builds = set()
+    remaining = {(fault, level) for fault in FAULTS for level in LEVELS}
+    for result in observations:
+        fault, = result["faults"]
+        level = result["isolation"]
+        if (fault, level) not in remaining:
+            raise ValueError(f"duplicate or unknown cell {fault} {level}")
+        remaining.remove((fault, level))
+        server_builds.add(result.get("server_build"))
+        if len(server_builds) != 1:
+            raise ValueError("mixed server builds")
+        require(result["build"], sources[0]["build"])
+        require(result["seed"], sources[0]["seed"])
+        require(result["simulator_faults"], sources[0]["faults"])
+        if not result.get("injection"):
+            raise ValueError("missing fault injection")
+        require(schedule(result), schedules[level])
+        events = result["events"]
+        for i, event in enumerate(events):
+            require(event["service"], "vedb-repl" if i % 26 >= 20 else "vedb")
+            require(event["ambiguous"], i == 13)
+            if i % 26 == 10:
+                if event["complete"] <= events[i+1]["complete"]:
+                    raise ValueError("expected held COMMIT")
+            elif i + 1 < len(events) and event["complete"] >= events[i+1]["invoke"]:
+                raise ValueError("unexpected statement overlap")
+        report = result["predicate"]
+        require(report["isolation"], level)
+        require(report["wakeup"], True)
+        check_rows(report, "before")
+        check_rows(report, "after")
+        labels = {"isolation", "wakeup", "before", "after"}
+        for number in range(1, len(events) // 26 + 1):
+            for service_name in ("vedb", "vedb-repl"):
+                for label, _ in probes(service_name, number):
+                    labels.add(label)
+                    check_rows(report, label)
+        require(set(report), labels)
+    if remaining:
+        raise ValueError(f"missing cells {sorted(remaining)}")
 
 
 def replay(source, fault, name, connect, inject, result):
@@ -197,7 +277,7 @@ def replay(source, fault, name, connect, inject, result):
                 require(finish(held), b"COMMIT")
                 events[-2]["complete"] = time.monotonic_ns()
             if pos in (19, 25):
-                verify_predicate(conn, probe, result["predicate"], event["service"])
+                verify_predicate(conn, probe, result["predicate"], event["service"], i // 26 + 1)
             if pos == 25:
                 stack.close()
                 sessions.clear()
@@ -243,12 +323,10 @@ def main():
         parser.error("run inside the disposable namespace")
     drill = Drill(args.disposable_namespace)
     sources = [json.loads(line) for line in args.source.read_text().splitlines()]
-    if [s["isolation"] for s in sources] != list(LEVELS):
-        parser.error("supply one pair of simulator traces in RC, RR order")
-    for source in sources:
-        schedule(source)
-    if sources[0]["seed"] != sources[1]["seed"] or sources[0]["faults"] != sources[1]["faults"]:
-        parser.error("expected a matching simulator pair")
+    try:
+        source_schedules(sources)
+    except ValueError as error:
+        parser.error(str(error))
     args.output.mkdir()
     with (args.output / "observed.jsonl").open("x") as log:
         for i, fault in enumerate(FAULTS):
@@ -260,9 +338,15 @@ def main():
                     (args.output / "failed.json").write_text(json.dumps(result, indent=2))
                     if isinstance(error, Violation):
                         (args.output / "minimized.json").write_text(json.dumps(minimize(result)))
+                    elif isinstance(error, PredicateMismatch):
+                        witness = dict(error.witness, seed=result["seed"], fault=fault,
+                                       isolation=result["isolation"], prefix=result["prefix"])
+                        (args.output / "minimized.json").write_text(json.dumps(witness))
                     raise
                 print(json.dumps(result), file=log, flush=True)
                 print(fault, result["isolation"], result["seed"], len(result["events"]), flush=True)
+    with (args.output / "observed.jsonl").open() as log:
+        validate_matrix(sources, map(json.loads, log))
     with (args.output / "elle.log").open("x") as report:
         subprocess.run(["clojure", "-M", "check.clj", (args.output / "observed.jsonl").resolve()],
                        cwd=Path(__file__).resolve().parent / "elle", timeout=300,
