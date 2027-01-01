@@ -1111,3 +1111,133 @@ fn malformed_catalog_inputs_fail_before_rows_escape() {
         );
     }
 }
+
+#[test]
+fn catalog_visible_oid_tracks_later_tables_and_projection_descriptors() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    run("create table first_table(a int)");
+    run("create table another(a int)");
+    let set = run(
+        "select c.relname::text,1::int,2+1,exists(select a.attname from pg_attribute a where a.attrelid=c.oid),array(select a.attname from pg_attribute a where a.attrelid=c.oid) from pg_class c where c.relname='another' and pg_table_is_visible(c.oid)",
+    );
+    assert_eq!(
+        set.fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.ty))
+            .collect::<Vec<_>>(),
+        [
+            ("relname", sql::Type::Text),
+            ("int4", sql::Type::Int4),
+            ("?column?", sql::Type::Int4),
+            ("exists", sql::Type::Bool),
+            ("array", sql::Type::NameArray)
+        ]
+    );
+    assert_eq!(one(set), ["another", "1", "3", "t", "{a}"]);
+    assert_eq!(
+        one(run(
+            "select case when v.x=1 then v.x else null end from (select 1 as x) v"
+        )),
+        ["1"]
+    );
+}
+
+#[test]
+fn catalog_array_positions_and_case_respect_element_types() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let set=step(&mut core,&mut user,
+        "select array_position(array['a'::name,'b'::name],'b'::name),array_position(array[true,false],false),case when v.i is not null then v.i else 0 end from (select 42 as i) v"
+    ).unwrap();
+    assert_eq!(one(set), ["2", "2", "42"]);
+}
+
+#[test]
+fn catalog_projection_limits_charge_payloads_before_returning_rows() {
+    let core = Core::default();
+    let user = Session::default();
+    for width in [32, 33] {
+        let text = format!(
+            "select {} from (select 1 as x) q",
+            vec!["q.x"; width].join(",")
+        );
+        let result = sql::Query::prepare(&text, None);
+        if width == 32 {
+            assert!(result.is_ok())
+        } else {
+            assert_eq!(result.err().unwrap().code, "54000")
+        }
+    }
+    let (stmt, _, _) = sql::Query::prepare("select $1::text from (select 1 as x) q", None).unwrap();
+    let fetch = |value: &str| {
+        core.decide(&user, stmt.bind_texts(&[Some(value)]), core.applied + 1)
+            .reply
+    };
+    let fits = "a".repeat(90 * 1024);
+    assert_eq!(one(fetch(&fits).unwrap()), [fits]);
+    assert_eq!(fetch(&"é".repeat(48 * 1024)).err().unwrap().code, "54000");
+    assert_eq!(one(fetch("again").unwrap()), ["again"]);
+}
+
+#[test]
+fn catalog_predicates_and_escaped_patterns_follow_three_valued_logic() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (expr, expected) in [
+        ("1 in (2,null)", "NULL"),
+        ("1 in (1,null)", "t"),
+        ("1 in (2,3)", "f"),
+        ("null in (null,2)", "NULL"),
+        ("true or null", "t"),
+        ("false or null", "NULL"),
+        ("false and null", "f"),
+        ("true and null", "NULL"),
+        ("not false", "t"),
+        ("not true", "f"),
+        ("1<1", "f"),
+        ("1>1", "f"),
+        ("1!=2", "t"),
+        ("2+3", "5"),
+        ("1=any(array[2,null])", "NULL"),
+        ("1=any(array[1,null])", "t"),
+        ("'pg_x' like 'pg/_%' escape '/'", "t"),
+        ("'pgxx' like 'pg/_%' escape '/'", "f"),
+        ("'abc' like 'a_c'", "t"),
+        ("'abc' like '%b%'", "t"),
+        ("'ab' like 'ab%'", "t"),
+        ("'a%' like 'a/%' escape '/'", "t"),
+        ("'xyz' not like 'x%'", "f"),
+        ("'xyz' like ''", "f"),
+        ("'' like '%'", "t"),
+        ("'é' like '_'", "t"),
+    ] {
+        let sql = format!("select {expr} from (select 1 as x) q");
+        assert_eq!(
+            one(step(&mut core, &mut user, &sql).unwrap()),
+            [expected],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn catalog_ordered_aggregation_sorts_and_pads_unequal_expansions() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let set=step(&mut core,&mut user,
+        "select array_agg(v.i order by v.n),array_agg(v.n order by v.n),array_agg(v.x order by v.i),array_agg(v.ord order by v.i)
+         from (select unnest(array[2,1,3]) as i,unnest(array[1,2]) as n,42 as x,generate_subscripts(array[2,1,3],1) as ord) v"
+    ).unwrap();
+    assert_eq!(one(set), ["{2,1,3}", "{1,2,NULL}", "{42,42,42}", "{2,1,3}"]);
+    let mut ordered = step(
+        &mut core,
+        &mut user,
+        "select v.i from (select unnest(array[3,null,1]) as i) v order by v.i",
+    )
+    .unwrap();
+    let mut rows = [vec![], vec![], vec![]];
+    assert_eq!(ordered.pull_rows(&mut rows).unwrap(), Some(3));
+    assert_eq!(rows.map(|r| r[0].text()), ["1", "3", "NULL"]);
+}
