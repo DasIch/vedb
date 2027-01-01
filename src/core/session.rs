@@ -309,3 +309,23 @@ impl State {
         }
     }
 }
+
+#[test]
+fn monitoring_snapshot_preserves_login_across_database_recreation() {
+    // Recreating a database changes its incarnation even if the login and
+    // database names are unchanged. Only the database OID should change.
+    for (incarnation, expected) in [(41, 42), (73, 74)] {
+        let mut session =
+            Session::new(DatabaseId(incarnation)).authenticated(RoleId::new(17).unwrap());
+        session.set_login("analyst", "reports", None);
+        assert_eq!(session.database_name(), Some("reports"));
+        assert_eq!(session.database_oid(), Some(expected));
+        assert_eq!(session.role_oid(), Some(17));
+    }
+
+    // Exhausted OID ranges must never alias a live database or role.
+    let outside = Session::new(DatabaseId(u32::MAX.into()))
+        .authenticated(RoleId::new(u64::from(u32::MAX) + 1).unwrap());
+    assert_eq!(outside.database_oid(), None);
+    assert_eq!(outside.role_oid(), None);
+}
