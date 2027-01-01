@@ -6,6 +6,10 @@ use super::*;
 pub(crate) enum Source {
     Class,
     Namespace,
+    Session,
+    Publication,
+    Slots,
+    Roles,
     Types,
     Tables,
     Columns,
@@ -22,6 +26,39 @@ impl Source {
                 ("relnamespace", Oid),
                 ("relkind", Char),
                 ("reltype", Oid),
+                ("relreplident", Char),
+            ],
+            Self::Session => &[
+                ("version", Text),
+                ("current_user", Name),
+                ("current_database", Name),
+                ("current_catalog", Name),
+                ("pg_is_in_recovery", Bool),
+            ],
+            Self::Publication => &[("pubname", Name), ("puballtables", Bool)],
+            Self::Slots => &[
+                ("slot_name", Name),
+                ("plugin", Name),
+                ("slot_type", Text),
+                ("database", Name),
+                ("temporary", Bool),
+                ("active", Bool),
+                ("catalog_xmin", Text),
+                ("restart_lsn", Text),
+                ("confirmed_flush_lsn", Text),
+                ("wal_status", Text),
+                ("two_phase", Bool),
+                ("invalidation_reason", Text),
+            ],
+            Self::Roles => &[
+                ("oid", Oid),
+                ("rolname", Name),
+                ("rolsuper", Bool),
+                ("rolinherit", Bool),
+                ("rolcreaterole", Bool),
+                ("rolcreatedb", Bool),
+                ("rolcanlogin", Bool),
+                ("rolreplication", Bool),
             ],
             Self::Namespace => &[("oid", Oid), ("nspname", Name)],
             Self::Types => &[
@@ -72,6 +109,9 @@ impl Source {
         Some((
             match *words.get(offset)? {
                 "pg_class" => Self::Class,
+                "pg_publication" => Self::Publication,
+                "pg_replication_slots" => Self::Slots,
+                "pg_roles" => Self::Roles,
                 "pg_namespace" => Self::Namespace,
                 "pg_type" => Self::Types,
                 "pg_attribute" => Self::Attribute,
@@ -125,7 +165,7 @@ fn literal(ty: Type, mut value: String) -> Result<Scalar, Diagnostic> {
             value.truncate(value.floor_char_boundary(1));
             Ok(Scalar::Text(value))
         }
-        Type::Varchar => Ok(Scalar::Text(value)),
+        Type::Text | Type::Varchar => Ok(Scalar::Text(value)),
         _ => Err(error("0A000", "unsupported catalog comparison")),
     }
 }
@@ -133,6 +173,7 @@ fn literal(ty: Type, mut value: String) -> Result<Scalar, Diagnostic> {
 enum Filter {
     Values(usize, Vec<Scalar>),
     TypeParameter,
+    Text(usize, usize),
 }
 
 pub(crate) struct Metadata {
@@ -145,15 +186,28 @@ pub(crate) struct Metadata {
 }
 
 impl Metadata {
-    pub fn text_parameter(&self) -> bool {
+    pub fn text_count(&self) -> usize {
+        self.filters
+            .iter()
+            .map(|f| match f {
+                Filter::TypeParameter => 1,
+                Filter::Text(_, i) => i + 1,
+                Filter::Values(..) => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn resolves_type(&self) -> bool {
         self.filters
             .iter()
             .any(|f| matches!(f, Filter::TypeParameter))
     }
 
-    pub fn matches(&self, row: &Row) -> bool {
+    pub fn matches(&self, row: &Row, params: &[Option<std::sync::Arc<str>>]) -> bool {
         self.filters.iter().all(|f| match f {
             Filter::Values(slot, values) => values.contains(&row[*slot]),
+            Filter::Text(slot,i) => matches!(&row[*slot], Scalar::Text(s) if params.get(*i).and_then(Option::as_deref) == Some(s.as_str())),
             // The binder resolves to_regtype through the session search path.
             Filter::TypeParameter => true,
         })
@@ -202,26 +256,66 @@ impl Parser<'_> {
 
     pub(super) fn metadata(&mut self) -> Result<Option<Statement>, Diagnostic> {
         let Some(from) = self.words.iter().position(|t| *t == "from") else {
-            return Ok(None);
+            let source = Source::Session;
+            if !source.fields().iter().any(|(name, _)| *name == self.peek()) {
+                return Ok(None);
+            }
+            let mut fields = vec![];
+            let projection = self.list(|p| {
+                let Some((index, &(name, ty))) = source
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| *n == p.peek())
+                else {
+                    return Err(p.syntax());
+                };
+                p.at += 1;
+                if !matches!(name, "current_user" | "current_catalog") {
+                    p.require("(")?;
+                    p.require(")")?;
+                }
+                if fields.len() == MAX_OUTPUT {
+                    return Err(error("54000", "too many projected fields"));
+                }
+                fields.push(Field {
+                    name: name.into(),
+                    ty,
+                });
+                Ok(index)
+            })?;
+            return Ok(Some(Statement::Metadata(Box::new(Metadata {
+                source,
+                fields,
+                projection,
+                filters: vec![],
+                joined: false,
+                order: None,
+            }))));
         };
         let Some((source, len)) = Source::from(&self.words[from + 1..]) else {
             return Ok(None);
         };
-        let projection = self.list(|p| {
-            let column = p.column_name()?;
-            let regtype = p.take(":");
-            if regtype {
-                for part in [":", "regtype", ":", ":", "text"] {
-                    p.require(part)?;
+        let star = source == Source::Slots && self.take("*");
+        let projection = if star {
+            vec![]
+        } else {
+            self.list(|p| {
+                let column = p.column_name()?;
+                let regtype = p.take(":");
+                if regtype {
+                    for part in [":", "regtype", ":", ":", "text"] {
+                        p.require(part)?;
+                    }
                 }
-            }
-            let alias = if p.take("as") {
-                Some(p.sql[p.ident()?].to_ascii_lowercase())
-            } else {
-                None
-            };
-            Ok((column, regtype, alias))
-        })?;
+                let alias = if p.take("as") {
+                    Some(p.sql[p.ident()?].to_ascii_lowercase())
+                } else {
+                    None
+                };
+                Ok((column, regtype, alias))
+            })?
+        };
         if projection.len() > MAX_OUTPUT {
             return Err(error("54000", "too many projected fields"));
         }
@@ -277,7 +371,8 @@ impl Parser<'_> {
             let l = resolve(self.column_name()?)?;
             let regex = self.catalog_operator()?;
             let r = resolve(self.column_name()?)?;
-            if regex || !matches!((l, r), (2, 5) | (5, 2)) {
+            let namespace_oid = source.fields().len();
+            if regex || (l, r) != (2, namespace_oid) && (r, l) != (2, namespace_oid) {
                 return Err(error("0A000", "expected namespace equality"));
             }
         }
@@ -289,6 +384,15 @@ impl Parser<'_> {
             filters: vec![],
             order: None,
         };
+        if star {
+            for (i, (_, name, ty)) in columns.iter().enumerate() {
+                plan.projection.push(i);
+                plan.fields.push(Field {
+                    name: (*name).into(),
+                    ty: *ty,
+                });
+            }
+        }
         for (column, regtype, alias) in projection {
             let i = resolve(column)?;
             let (_, name, ty) = columns[i];
@@ -305,6 +409,24 @@ impl Parser<'_> {
         }
         if self.take("where") {
             loop {
+                // The external login registry has no inherited memberships.
+                if source == Source::Roles && self.take("pg_has_role") {
+                    self.require("(")?;
+                    let name = self.catalog_literal()?;
+                    self.require(",")?;
+                    self.require("oid")?;
+                    self.require(",")?;
+                    if !self.catalog_literal()?.eq_ignore_ascii_case("member") {
+                        return Err(error("0A000", "expected role membership test"));
+                    }
+                    self.require(")")?;
+                    plan.filters
+                        .push(Filter::Values(1, vec![Scalar::Text(name)]));
+                    if self.take("and") {
+                        continue;
+                    }
+                    break;
+                }
                 let slot = resolve(self.column_name()?)?;
                 let regex = self.catalog_operator()?;
                 let ty = columns[slot].2;
@@ -339,6 +461,12 @@ impl Parser<'_> {
                     self.require("$1")?;
                     self.require(")")?;
                     Filter::TypeParameter
+                } else if matches!(ty, Type::Name | Type::Varchar | Type::Text)
+                    && matches!(self.peek(), "$1" | "$2" | "$3")
+                {
+                    let i = usize::from(self.peek().as_bytes()[1] - b'1');
+                    self.at += 1;
+                    Filter::Text(slot, i)
                 } else if numeric
                     && self
                         .peek()
@@ -354,6 +482,16 @@ impl Parser<'_> {
                 if !self.take("and") {
                     break;
                 }
+            }
+        }
+        for i in 0..plan.text_count() {
+            if !(i == 0 && plan.resolves_type())
+                && !plan
+                    .filters
+                    .iter()
+                    .any(|f| matches!(f, Filter::Text(_, index) if *index == i))
+            {
+                return Err(error("42P18", "could not determine parameter type"));
             }
         }
         if self.take("order") {

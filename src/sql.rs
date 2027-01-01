@@ -344,6 +344,12 @@ pub(crate) fn parse(sql: &str) -> Result<Syntax, Diagnostic> {
         ["select", "$1", ":", ":", "int" | "integer" | "int4"] if at(2).end == at(3).start => {
             Statement::Parameter(at(1), true)
         }
+        [
+            "select",
+            "version" | "current_user" | "current_database" | "current_catalog"
+            | "pg_is_in_recovery",
+            ..,
+        ] => typed::parse(sql, &tokens, &spans, boundary)?,
         ["select", ..]
             if tokens.iter().enumerate().any(|(i, t)| {
                 numeric::literal(t)
