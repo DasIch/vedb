@@ -103,11 +103,11 @@ impl Storage {
         if !self.has(raw) {
             return false;
         }
-        if sql::relation_parts(raw).0.is_some() || !session.path().any(|s| s == "pg_temp") {
+        if sql::relation_parts(raw).0.is_some() || !session.path(heap).any(|s| s == "pg_temp") {
             return true;
         }
         let table = raw.to_ascii_lowercase();
-        for schema in session.path() {
+        for schema in session.path(heap) {
             if schema == "pg_temp" {
                 return true;
             }
@@ -134,7 +134,7 @@ impl Storage {
                 match sql::relation_parts(&query[t.clone()]).0 {
                     Some(schema) => schema.eq_ignore_ascii_case("pg_temp"),
                     None => {
-                        session.path().find(|&s| {
+                        session.path(heap).find(|&s| {
                             matches!(s, "public" | "pg_temp")
                                 || heap
                                     .lookup(
@@ -222,7 +222,7 @@ impl Session {
     /// The listener must never acquire shared relation or row locks for a
     /// private name, even when it shadows a permanent relation.
     pub fn private_statement(&self, request: &sql::Query) -> bool {
-        (!self.temp.current.is_empty() || self.path().any(|s| s == "pg_temp"))
+        (!self.temp.current.is_empty() || self.configured_path().split(',').any(|s| s == "pg_temp"))
             && sql::parse(request.text()).is_ok_and(|s| {
                 self.temp.heap.upgrade().is_some_and(|heap| {
                     self.temp

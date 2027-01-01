@@ -35,12 +35,13 @@ impl Heap {
             _ => current.last_commit,
         };
         let mut snapshot = current.transaction.snapshot.clone();
-        if current.transaction.repeatable
+        if current.transaction.isolation == sql::Isolation::RepeatableRead
             && snapshot.is_none()
             && !matches!(request.phase, sql::Phase::Describe)
             && matches!(
                 statement,
                 Bound::Local(_)
+                    | Bound::Metadata(..)
                     | Bound::Scalar(..)
                     | Bound::Single(..)
                     | Bound::Point(..)
@@ -239,7 +240,7 @@ impl Heap {
             }
             Bound::SearchPath(path) => {
                 result.tag = if path.is_some() { "SET" } else { "RESET" }.into();
-                let path = path.unwrap_or_else(|| "public".into());
+                let path = path.unwrap_or_else(|| sql::DEFAULT_SEARCH_PATH.into());
                 let mut change = success(session, result, None);
                 change.session.temp.heap = Arc::downgrade(&core.heap);
                 if matches!(session, State::Idle) {
@@ -294,14 +295,14 @@ impl Heap {
                 result.tag = "SHOW".into();
                 return success(session, result, None);
             }
-            Bound::Begin(rr) => {
+            Bound::Begin(level) => {
                 if matches!(session, State::Idle) {
                     session = State::Active(None);
                 }
                 result.tag = "BEGIN".into();
                 let mut begin = success(session, result, None);
                 if matches!(current.transaction.state, State::Idle) {
-                    begin.session.transaction.repeatable = rr;
+                    begin.session.transaction.isolation = level;
                 }
                 return begin;
             }
@@ -472,7 +473,9 @@ impl Heap {
                 } else {
                     Command::Catalog(change, writer).encode()
                 };
-                return success(session, result, Some(redo));
+                let mut next = success(session, result, Some(redo));
+                next.session.temp.heap = Arc::downgrade(&core.heap);
+                return next;
             }
             Bound::Update(update::Write {
                 keys: _,

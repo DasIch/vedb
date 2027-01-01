@@ -281,7 +281,7 @@ impl Core {
                             .ok_or("snapshot budget exhausted")?;
                         session.transaction = Transaction {
                             state: State::Active(None),
-                            repeatable: true,
+                            isolation: sql::Isolation::RepeatableRead,
                             snapshot: Some(pin),
                             ..Default::default()
                         };
@@ -529,7 +529,7 @@ mod tests {
         assert!(execute(&mut core, Acknowledge(ids[0], 0)).is_err());
         let snap = core.decide(&Session::default(), Snapshot(ids[0]), 10);
         assert!(snap.reply.is_ok());
-        assert!(snap.session.transaction.repeatable);
+        assert!(snap.session.transaction.isolation == sql::Isolation::RepeatableRead);
         assert!(core.decide(&snap.session, Poll(ids[0]), 10).reply.is_err());
         core.abort_open();
         assert_eq!(execute(&mut core, Poll(ids[0])).unwrap_err(), EXPIRED);

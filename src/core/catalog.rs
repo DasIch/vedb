@@ -502,7 +502,9 @@ impl Heap {
         if let Some(schema) = schema {
             find(relation_key(schema, table))
         } else {
-            session.path().find_map(|s| find(relation_key(s, table)))
+            session
+                .path(self)
+                .find_map(|s| find(relation_key(s, table)))
         }
     }
 
@@ -520,7 +522,7 @@ impl Heap {
         } else {
             (
                 session
-                    .path()
+                    .path(self)
                     .find(|&s| s == "public" || schema(s).is_some())
                     .ok_or_else(|| schema_error("3F000", "no schema selected"))?,
                 name.as_str(),
@@ -546,6 +548,17 @@ fn schema_error(code: &'static str, message: &'static str) -> Diagnostic {
     }
 }
 impl Heap {
+    pub(super) fn schema_visible(&self, session: &Session, name: &str) -> bool {
+        matches!(name, "public" | "pg_catalog" | "information_schema")
+            || self
+                .lookup(
+                    session.database,
+                    &format!(".{name}"),
+                    session.transaction.state.writer(),
+                )
+                .is_some_and(|schema| session.can_inspect(schema.owner))
+    }
+
     /// Resolve under the same heap guard and writer as ordinary table binding.
     /// The relation root survives every rename and is never allocated twice.
     pub(super) fn metadata(
@@ -576,10 +589,8 @@ impl Heap {
         let mut rows = vec![];
         let mut budget = 96 * 1024usize;
         // Driver parameters are text, not prevalidated SQL token spans.
-        let selected = request
-            .text_values
-            .first()
-            .and_then(Option::as_deref)
+        let selected = plan
+            .type_name(request.text_values.first().and_then(Option::as_deref))
             .and_then(|value| {
                 let name = value.trim().to_ascii_lowercase();
                 let (schema, table) = match name.split_once('.') {
@@ -650,6 +661,10 @@ impl Heap {
                             database.clone(),
                             database,
                             Bool(session.replica),
+                            session
+                                .path(self)
+                                .find(|name| self.schema_visible(session, name))
+                                .map_or(Null, |s| Text(s.into())),
                         ],
                     )?;
                 }

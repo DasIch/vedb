@@ -17,6 +17,13 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    pub(crate) fn session_name(token: &str) -> bool {
+        Self::Session
+            .fields()
+            .iter()
+            .any(|(name, _)| *name == token)
+    }
+
     fn fields(self) -> &'static [(&'static str, Type)] {
         use Type::*;
         match self {
@@ -34,6 +41,7 @@ impl Source {
                 ("current_database", Name),
                 ("current_catalog", Name),
                 ("pg_is_in_recovery", Bool),
+                ("current_schema", Name),
             ],
             Self::Publication => &[("pubname", Name), ("puballtables", Bool)],
             Self::Slots => &[
@@ -172,11 +180,17 @@ fn literal(ty: Type, mut value: String) -> Result<Scalar, Diagnostic> {
 
 enum Filter {
     Values(usize, Vec<Scalar>),
-    TypeParameter,
     Text(usize, usize),
 }
 
+#[derive(PartialEq)]
+enum Regtype {
+    Parameter,
+    Literal(String),
+}
+
 pub(crate) struct Metadata {
+    regtype: Option<Regtype>,
     pub source: Source,
     pub fields: Vec<Field>,
     projection: Vec<usize>,
@@ -190,26 +204,32 @@ impl Metadata {
         self.filters
             .iter()
             .map(|f| match f {
-                Filter::TypeParameter => 1,
                 Filter::Text(_, i) => i + 1,
                 Filter::Values(..) => 0,
             })
             .max()
             .unwrap_or(0)
+            .max(usize::from(matches!(
+                self.regtype,
+                Some(Regtype::Parameter)
+            )))
     }
 
     pub fn resolves_type(&self) -> bool {
-        self.filters
-            .iter()
-            .any(|f| matches!(f, Filter::TypeParameter))
+        self.regtype.is_some()
+    }
+
+    pub fn type_name<'a>(&'a self, parameter: Option<&'a str>) -> Option<&'a str> {
+        match self.regtype.as_ref()? {
+            Regtype::Parameter => parameter,
+            Regtype::Literal(name) => Some(name),
+        }
     }
 
     pub fn matches(&self, row: &Row, params: &[Option<std::sync::Arc<str>>]) -> bool {
         self.filters.iter().all(|f| match f {
             Filter::Values(slot, values) => values.contains(&row[*slot]),
             Filter::Text(slot,i) => matches!(&row[*slot], Scalar::Text(s) if params.get(*i).and_then(Option::as_deref) == Some(s.as_str())),
-            // The binder resolves to_regtype through the session search path.
-            Filter::TypeParameter => true,
         })
     }
 
@@ -257,11 +277,20 @@ impl Parser<'_> {
     pub(super) fn metadata(&mut self) -> Result<Option<Statement>, Diagnostic> {
         let Some(from) = self.words.iter().position(|t| *t == "from") else {
             let source = Source::Session;
-            if !source.fields().iter().any(|(name, _)| *name == self.peek()) {
+            let first = self.at + if self.catalog_prefix() { 2 } else { 0 };
+            if !self
+                .words
+                .get(first)
+                .is_some_and(|s| Source::session_name(s))
+            {
                 return Ok(None);
             }
             let mut fields = vec![];
             let projection = self.list(|p| {
+                let qualified = p.catalog_prefix();
+                if qualified {
+                    p.at += 2;
+                }
                 let Some((index, &(name, ty))) = source
                     .fields()
                     .iter()
@@ -271,7 +300,12 @@ impl Parser<'_> {
                     return Err(p.syntax());
                 };
                 p.at += 1;
-                if !matches!(name, "current_user" | "current_catalog") {
+                if qualified && matches!(name, "current_user" | "current_catalog") {
+                    return Err(p.syntax());
+                }
+                if !matches!(name, "current_user" | "current_catalog")
+                    && (name != "current_schema" || qualified || p.peek() == "(")
+                {
                     p.require("(")?;
                     p.require(")")?;
                 }
@@ -289,6 +323,7 @@ impl Parser<'_> {
                 fields,
                 projection,
                 filters: vec![],
+                regtype: None,
                 joined: false,
                 order: None,
             }))));
@@ -382,6 +417,7 @@ impl Parser<'_> {
             fields: vec![],
             projection: vec![],
             filters: vec![],
+            regtype: None,
             order: None,
         };
         if star {
@@ -458,9 +494,24 @@ impl Parser<'_> {
                     Filter::Values(slot, values)
                 } else if source == Source::Types && slot == 0 && self.take("to_regtype") {
                     self.require("(")?;
-                    self.require("$1")?;
+                    let name = if self.take("$1") {
+                        Regtype::Parameter
+                    } else {
+                        Regtype::Literal(self.catalog_literal()?)
+                    };
                     self.require(")")?;
-                    Filter::TypeParameter
+                    if plan
+                        .regtype
+                        .as_ref()
+                        .is_some_and(|existing| existing != &name)
+                    {
+                        return Err(error("0A000", "multiple type lookups"));
+                    }
+                    plan.regtype = Some(name);
+                    if self.take("and") {
+                        continue;
+                    }
+                    break;
                 } else if matches!(ty, Type::Name | Type::Varchar | Type::Text)
                     && matches!(self.peek(), "$1" | "$2" | "$3")
                 {
@@ -485,7 +536,7 @@ impl Parser<'_> {
             }
         }
         for i in 0..plan.text_count() {
-            if !(i == 0 && plan.resolves_type())
+            if !(i == 0 && matches!(plan.regtype, Some(Regtype::Parameter)))
                 && !plan
                     .filters
                     .iter()

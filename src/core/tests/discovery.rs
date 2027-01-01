@@ -550,3 +550,199 @@ fn discovery_rejects_cross_schema_parameter_and_non_equality_join() {
         ["t"]
     );
 }
+
+#[test]
+fn session_functions_follow_visible_schemas_and_transactional_path() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    owner.set_login("owner", "db", None);
+    let mut peer = actor(2);
+    let query = "select pg_catalog.version(),current_database(),pg_catalog.current_schema()";
+    for session in [&mut owner, &mut peer] {
+        step(&mut core, session, "set search_path = missing,app,public").unwrap();
+    }
+    let startup = one(step(&mut core, &mut owner, query).unwrap());
+    assert!(startup[0].starts_with("PostgreSQL 18."));
+    assert_eq!(startup[1..], ["db", "public"]);
+    assert_eq!(
+        one(step(&mut core, &mut owner, "select pg_catalog.version()").unwrap()),
+        startup[..1]
+    );
+    step(&mut core, &mut owner, "begin").unwrap();
+    step(&mut core, &mut owner, "create schema app").unwrap();
+    assert_eq!(one(step(&mut core, &mut owner, query).unwrap())[2], "app");
+    step(&mut core, &mut owner, "commit").unwrap();
+    let schema = "select current_schema()";
+    assert_eq!(one(step(&mut core, &mut peer, schema).unwrap()), ["public"]);
+    for name in ["pg_catalog", "information_schema", "public"] {
+        step(
+            &mut core,
+            &mut owner,
+            &format!("set search_path = {name},app"),
+        )
+        .unwrap();
+        assert_eq!(one(step(&mut core, &mut owner, schema).unwrap()), [name]);
+    }
+    step(&mut core, &mut owner, "set search_path = missing").unwrap();
+    assert_eq!(
+        grouped(step(&mut core, &mut owner, schema).unwrap()).unwrap(),
+        [vec![sql::Scalar::Null]]
+    );
+    for bad in [
+        "select pg_catalog.current_user",
+        "select pg_catalog.current_schema",
+        "select version(),pg_catalog.nope()",
+        "select pg_catalog.version(",
+    ] {
+        assert!(sql::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn driver_literal_lookup_uses_the_named_composite() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for sql in [
+        "create table first_type(i int)",
+        "create table other_type(i int)",
+    ] {
+        step(&mut core, &mut user, sql).unwrap();
+    }
+    let lookup = "select typname from pg_type where oid = to_regtype('first_type')";
+    assert_eq!(
+        one(step(&mut core, &mut user, lookup).unwrap()),
+        ["first_type"]
+    );
+    let mismatch = format!("{lookup} and oid = to_regtype($1)");
+    assert!(sql::parse(&mismatch).is_err());
+    let missing = lookup.replace("first_type", "hstore");
+    assert!(
+        grouped(step(&mut core, &mut user, &missing).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn show_isolation_tracks_the_outer_transaction() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for level in ["read committed", "read uncommitted", "repeatable read"] {
+        step(
+            &mut core,
+            &mut user,
+            &format!("begin isolation level {level}"),
+        )
+        .unwrap();
+        step(&mut core, &mut user, "begin").unwrap();
+        let show = step(&mut core, &mut user, "show transaction isolation level").unwrap();
+        assert_eq!(show.text.as_deref(), Some(level));
+        assert_eq!(show.fields[0].name, "transaction_isolation");
+        step(&mut core, &mut user, "commit").unwrap();
+        let show = step(&mut core, &mut user, "show transaction_isolation").unwrap();
+        assert_eq!(show.text.as_deref(), Some("read committed"));
+    }
+}
+
+#[test]
+fn default_path_uses_the_login_schema_and_resets_transactionally() {
+    let mut core = Core::default();
+    let mut user = actor(1);
+    user.set_login("alice", "db", None);
+    step(&mut core, &mut user, "create schema alice").unwrap();
+    let schema = "select current_schema";
+    for (command, expected) in [
+        ("begin", "alice"),
+        ("set search_path = public", "public"),
+        ("commit", "public"),
+        ("begin", "public"),
+        ("reset search_path", "alice"),
+        ("rollback", "public"),
+        ("set search_path = default", "alice"),
+    ] {
+        step(&mut core, &mut user, command).unwrap();
+        assert_eq!(one(step(&mut core, &mut user, schema).unwrap()), [expected]);
+    }
+    user.set_login("alice,other", "db", None);
+    assert_eq!(one(step(&mut core, &mut user, schema).unwrap()), ["public"]);
+}
+
+#[test]
+fn inaccessible_login_schema_never_shadows_public_on_the_default_path() {
+    let mut core = Core::default();
+    let mut alice = actor(2);
+    alice.set_login("alice", "db", None);
+    let mut owner = actor(1);
+    for command in [
+        "create schema alice",
+        "create table alice.t(v int)",
+        "create sequence alice.serial start 6",
+    ] {
+        step(&mut core, &mut owner, command).unwrap();
+    }
+    for command in [
+        "create table t(v int)",
+        "insert into t values(3)",
+        "create sequence serial start 42",
+        "set search_path = missing",
+        "reset search_path",
+    ] {
+        step(&mut core, &mut alice, command).unwrap();
+    }
+    assert_eq!(
+        one(step(&mut core, &mut alice, "select current_schema()").unwrap()),
+        ["public"]
+    );
+    for query in ["select v from public.t", "select v from t"] {
+        assert_eq!(
+            step(&mut core, &mut alice, query).unwrap().collect_rows(),
+            [3]
+        );
+    }
+    let next = "select nextval('serial')";
+    let mut reply = step(&mut core, &mut alice, next).unwrap();
+    if reply.tag.is_empty() {
+        reply = step(&mut core, &mut alice, next).unwrap();
+    }
+    assert_eq!(reply.collect_rows(), [42]);
+}
+
+#[test]
+fn default_path_locks_only_the_resolved_private_destination() {
+    let mut core = Core::default();
+    let mut user = actor(1);
+    user.set_login("alice", "db", None);
+    let lock = |session: &Session| session.lock_relation("t".into());
+    assert_eq!(lock(&user), "t");
+    step(&mut core, &mut user, "begin").unwrap();
+    step(&mut core, &mut user, "create table t(v int)").unwrap();
+    assert_eq!(lock(&user), "public.t");
+    step(&mut core, &mut user, "create schema alice").unwrap();
+    step(&mut core, &mut user, "create table t(v int)").unwrap();
+    assert_eq!(lock(&user), "alice.t");
+    assert_eq!(user.lock_relation("public.t".into()), "public.t");
+    assert_eq!(user.lock_relation("missing".into()), "missing");
+    step(&mut core, &mut user, "set search_path = app").unwrap();
+    assert_eq!(lock(&user), "app.t");
+}
+
+#[test]
+fn session_select_establishes_a_snapshot_only_on_execution() {
+    let mut core = Core::default();
+    let mut reader = Session::default();
+    step(
+        &mut core,
+        &mut reader,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    step(&mut core, &mut reader, "show transaction isolation level").unwrap();
+    assert!(reader.transaction.snapshot.is_none());
+    let sql = "select current_schema()";
+    let (describe, _, _) = sql::Query::prepare(sql, None).unwrap();
+    let description = core.decide(&reader, describe, core.applied + 1);
+    description.reply.unwrap();
+    assert!(description.session.transaction.snapshot.is_none());
+    step(&mut core, &mut reader, sql).unwrap();
+    assert!(reader.transaction.snapshot.is_some());
+}

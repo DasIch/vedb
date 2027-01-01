@@ -1,3 +1,4 @@
 pytest>=8,<10
 hypothesis>=6,<7
-psycopg[binary]>=3.2,<4
+psycopg[binary]==3.3.11
+SQLAlchemy==2.0.59

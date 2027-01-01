@@ -290,7 +290,9 @@ ROLLBACK;
 SELECT * FROM numbers;
 ```
 
-Plain `BEGIN` and `BEGIN ISOLATION LEVEL READ UNCOMMITTED` use the same isolation level. Each statement sees earlier
+Plain `BEGIN` defaults to READ COMMITTED. `SHOW TRANSACTION ISOLATION LEVEL`
+reports the requested level, including READ UNCOMMITTED. Both levels use
+the same visibility rules. Each statement sees earlier
 inserts, updates and deletes in its transaction and other sessions' commits as of statement
 start. Use `COMMIT` to keep changes. Without a savepoint, when a statement fails, the listener
 aborts provisional writes before releasing locks. The transaction block
@@ -300,7 +302,8 @@ and transaction metadata. If the connection drops during a commit,
 
 Use `BEGIN ISOLATION LEVEL REPEATABLE READ` on either SQL listener to
 keep the same snapshot of table rows from the first query until transaction
-end. The primary also sees its own writes. If another transaction updated or deleted a matching row after the snapshot,
+end. A session query such as `SELECT current_schema()` establishes this
+snapshot. A `SHOW` command or a statement description alone leaves it unset. The primary also sees its own writes. If another transaction updated or deleted a matching row after the snapshot,
 an attempt to update or delete it fails with
 SQLSTATE `40001`. Roll back and retry the whole transaction. Two transactions
 can still read the same rows and change disjoint rows successfully.
@@ -308,7 +311,8 @@ can still read the same rows and change disjoint rows successfully.
 ### Savepoints
 
 Use an explicit transaction and up to 16 nested savepoints. Each level
-holds a copy of the session's current lock grants. Use unquoted names.
+holds a copy of the session's current lock grants. Savepoint names can be
+unquoted or double-quoted and can use up to 63 bytes.
 Both query protocols accept the following sequence.
 
 ```sql
@@ -485,6 +489,16 @@ to read a user table with the same name.
   including SQL literals. Backend identities and query text stay local
   to SQL and never become telemetry dimensions.
 
+## Initialize the SQLAlchemy PostgreSQL dialect
+
+The [startup comparison](../tests/diff_startup.py) uses SQLAlchemy 2.0.59
+with psycopg 3.3.11. The stock `postgresql+psycopg` dialect reads
+`pg_catalog.version()`, `current_schema()`, the transaction isolation level
+and `standard_conforming_strings`. Its optional hstore lookup returns no
+rows on a fresh database. Connection reuse and reconnect after disposal
+work independently of table reflection. General reflection queries still
+require additional catalog and SQL support.
+
 ## Discover a table
 
 Use the current database's catalog to connect a table to its composite
@@ -516,7 +530,9 @@ subset.
 `tests/diff_discovery.py` compares the psycopg `TypeInfo.fetch` composite
 type lookup and the table-selection query captured from
 `pg_dump -t public.discovery` against PostgreSQL 18. The lookup accepts
-one text parameter to `to_regtype($1)`. The dump query supports literal
+one text parameter to `to_regtype($1)` or a string literal in its place.
+Both forms resolve table row types. Built-in types such as `int4` still
+return no rows in this lookup. The dump query supports literal
 names in anchored patterns. Both lookups cover a schema-qualified rename
 with a same-named table later in the search path, including rollback and
 commit from a second session. Full dump generation is untested.
@@ -705,16 +721,22 @@ SELECT abs(v) FROM t;
 RESET search_path;
 ```
 
-The default path is `public`. Lookup skips missing schemas. Unqualified
+The default path searches a schema named after the login when it exists
+and is accessible, then `public`. Both `RESET search_path` and
+`SET search_path = DEFAULT` restore this order. An explicit
+`SET search_path = public` searches only `public`. `current_schema()`
+returns the first accessible schema on the path or NULL when there is none.
+Lookup skips missing schemas. Unqualified
 creation uses the first existing schema. Only the schema owner or an
 administrator can create tables in a user schema. Table privileges apply
 to reads. Both schema creation and path changes roll back with the transaction.
 Schema names can use 62 bytes. A qualified catalog key including the dot
 can use 63 bytes. Same-named tables in different schemas share a conservative
-table lock key. The creator can access its uncommitted CREATE or RENAME
-destination without taking that shared lock when the name is qualified or
-the search path contains exactly one schema. With a longer search path,
-qualify the destination to avoid waiting on a same-named table.
+table lock key. A writer can access its own uncommitted CREATE or RENAME
+destination without taking the shared lock. On a longer search path the
+listener resolves an unqualified name against the writer's catalog before
+checking for that exact private destination. Unresolved names and other
+sessions' tables still use the shared lock.
 System views retain precedence for unqualified names.
 
 The [PG18 comparison](../tests/diff_search_path.py) covers integer and
