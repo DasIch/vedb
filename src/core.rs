@@ -30,6 +30,8 @@ use redo::Command;
 mod bind;
 mod join;
 mod logical;
+mod slots;
+pub use slots::{SlotReply, SlotRequest};
 mod plan;
 mod purge;
 mod savepoint;
@@ -120,6 +122,7 @@ pub(crate) struct Core {
     pub(crate) index_active: bool,
     pub(crate) unlogged_active: bool,
     pub(crate) overflow_active: bool,
+    slots: slots::Slots,
     fenced: bool,
     heap: Arc<Mutex<Heap>>,
 }
@@ -197,6 +200,7 @@ impl Core {
     }
 
     pub(crate) fn abort_open(&mut self) {
+        self.slots.invalidate();
         self.heap.lock().unwrap().transactions.abort_open();
     }
 
@@ -285,9 +289,34 @@ impl Core {
             }
             _ => (),
         }
+        let owner = match &command {
+            Command::Update(_, _, _, writer, _) | Command::Image(_, _, _, writer) => {
+                writer.unwrap_or(0)
+            }
+            _ => 0,
+        };
+        let finish = match command {
+            Command::Mark(writer, cut) if cut != 0 => Some((writer, cut, None)),
+            Command::Outcome(writer, commit) => Some((writer, 0, commit.then_some(lsn))),
+            Command::Slot(id, ack) => {
+                if !self.logical_active || data != inner {
+                    return Err("invalid slot control");
+                }
+                self.slots
+                    .control(id, ack, lsn, !heap.transactions.open.is_empty())?;
+                None
+            }
+            _ => None,
+        };
         heap.apply(lsn, command, beyond, source)?;
         if beyond {
             return Ok(false);
+        }
+        if let Some(input) = logical {
+            self.slots.record(lsn, owner, input);
+        }
+        if let Some((writer, cut, commit)) = finish {
+            self.slots.finish(writer, cut, commit);
         }
         heap.sweep_local |= sweep_local && !heap.local_rows.is_empty();
         heap.install_overflow(change, lsn);
@@ -305,10 +334,14 @@ impl Core {
     }
 
     pub fn decide(&self, current: &Session, query: impl Into<sql::Query>, index: u64) -> Decision {
+        let query = query.into();
+        if let Some(request) = query.slot {
+            return self.slot_decision(current, request, index);
+        }
         self.heap
             .lock()
             .unwrap()
-            .decide(self, current, query.into(), index)
+            .decide(self, current, query, index)
     }
 }
 
@@ -361,7 +394,7 @@ impl Heap {
                 );
             }
             Command::Mark(writer, cut) => return self.mark(lsn, writer, cut, false),
-            Command::Noop => return Ok(()),
+            Command::Noop | Command::Slot(..) => return Ok(()),
             Command::Outcome(writer, commit) => {
                 return self.transactions.finish(writer, commit, lsn, validate_only);
             }

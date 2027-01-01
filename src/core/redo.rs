@@ -4,6 +4,7 @@ const VERSION: u8 = 1;
 const PAGE_VERSION: u8 = 1;
 const AUTO: u8 = 1;
 const PROVISIONAL: u8 = 2;
+const SLOT: u8 = 51;
 const MARK: u8 = 6;
 const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
@@ -43,6 +44,7 @@ const PENDING_CATALOG: u8 = 33;
 
 pub(crate) enum Command<'a> {
     Noop,
+    Slot(u64, u64),
     Database(super::namespace::Change),
 
     Reserve(super::Relation, i64, i64),
@@ -89,6 +91,12 @@ impl Command<'_> {
                 let mut data = vec![VERSION, MARK];
                 data.extend(writer.to_le_bytes());
                 data.extend(cut.to_le_bytes());
+                data
+            }
+            Self::Slot(id, ack) => {
+                let mut data = vec![VERSION, SLOT];
+                data.extend(id.to_le_bytes());
+                data.extend(ack.to_le_bytes());
                 data
             }
             Self::Noop => vec![],
@@ -347,6 +355,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
 pub(super) fn decode_inner(data: &[u8]) -> Result<Command<'_>, InvalidRedo> {
     match data {
         [] | ACTIVATE | ACTIVATE_INDEX | ACTIVATE_LOGICAL => Ok(Command::Noop),
+        [VERSION, SLOT, body @ ..] if body.len() == 16 => {
+            Ok(Command::Slot(word(body), word(&body[8..])))
+        }
         [VERSION, MARK, body @ ..] if body.len() == 16 => {
             Ok(Command::Mark(word(body), word(&body[8..])))
         }

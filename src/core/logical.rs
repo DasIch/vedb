@@ -5,7 +5,7 @@ use super::*;
 
 const TAG: u8 = 7;
 const VERSION: u8 = 1;
-const LIMIT: usize = 48 * 1024;
+pub(super) const LIMIT: usize = 48 * 1024;
 const INVALID: &str = "invalid logical input";
 const TOO_LARGE: &str = "logical batch exceeds 48 KiB";
 

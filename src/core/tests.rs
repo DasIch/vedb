@@ -364,7 +364,8 @@ fn checkpoint_reserves_one_full_update_with_update_header() {
         + overflow::MAX_RECORD
         + usize::from(u8::MAX) * descriptor
         + update::MAX_ROWS * size_of::<[u64; 2]>();
-    let reservation = growth + headers.len() + record.len() + size_of_val(&outcome);
+    let slot = 48 * 1024 + 3 * 8 + 2;
+    let reservation = growth + slot + headers.len() + record.len() + size_of_val(&outcome);
     assert_eq!(Core::MAX_CHECKPOINT_GROWTH, reservation as u64);
 }
 

@@ -26,6 +26,7 @@ impl Query {
 /// Parameters travel as typed values, never as interpolated SQL.
 #[derive(Clone)]
 pub struct Query {
+    pub(crate) slot: Option<crate::SlotRequest>,
     pub(crate) context: ExecutionContext,
     pub(crate) text_value: Option<Arc<str>>,
     pub(crate) zone: chrono_tz::Tz,
@@ -38,6 +39,7 @@ pub struct Query {
 impl<T: AsRef<str> + ?Sized> From<&T> for Query {
     fn from(sql: &T) -> Self {
         Self {
+            slot: None,
             sql: sql.as_ref().into(),
             zone: Default::default(),
             context: Default::default(),
@@ -135,6 +137,7 @@ impl Query {
         Ok((
             Self {
                 sql: sql.into(),
+                slot: None,
                 context: Default::default(),
                 zone: Default::default(),
                 text_value: None,
@@ -269,6 +272,7 @@ impl Query {
     pub fn bind(&self, value: Option<i32>) -> Self {
         Self {
             sql: self.sql.clone(),
+            slot: None,
             context: Default::default(),
             zone: Default::default(),
             text_value: None,

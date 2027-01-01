@@ -300,3 +300,124 @@ fn logical_capture_excludes_unlogged_rows() {
     }
     assert_eq!(events(&sim.members[0].node.voter, start).unwrap(), [row(6)]);
 }
+
+#[test]
+fn logical_slot_snapshot_recycling_and_promotion() {
+    use crate::SlotRequest::*;
+    let dir = tempfile::tempdir().unwrap();
+    let boot = |offline| durable_quorum::boot(dir.path(), &Default::default(), offline);
+    let mut sim = boot(None);
+    assert_eq!(sim.elect(), 0);
+    for member in &mut sim.members {
+        member.rollout.logical_requested = true;
+    }
+    let mut a = Session::default();
+    let mut b = Session::default();
+    let mut consumer = Session::default();
+    sim.sql(0, &mut a, "create table t(v int)");
+    for _ in 0..30 {
+        sim.tick();
+    }
+    let id = sim
+        .execute(0, &mut consumer, Create.into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap()
+        .id;
+    sim.sql(0, &mut a, "insert into t values(0)");
+    sim.sql(0, &mut a, "begin");
+    sim.sql(0, &mut a, "insert into t values(1)");
+    let first = sim.members[0].node.core.applied;
+    sim.sql(0, &mut a, "savepoint s");
+    sim.sql(0, &mut a, "insert into t values(2)");
+    sim.sql(0, &mut a, "rollback to s");
+    let cut = sim
+        .execute(0, &mut consumer, Snapshot(id).into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap();
+    assert!(cut.through > first);
+    sim.sql(0, &mut b, "insert into t values(3)");
+    let short = sim.members[0].node.core.applied;
+    assert_eq!(sim.sql(0, &mut consumer, "select v from t"), [0]);
+    sim.sql(0, &mut consumer, "commit");
+    sim.execute(0, &mut consumer, Acknowledge(id, cut.through).into())
+        .unwrap();
+    let batch = sim
+        .execute(0, &mut consumer, Poll(id).into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap();
+    assert_eq!(batch.through, short);
+    assert_eq!(batch.restart, first);
+    assert_eq!(batch.batches.len(), 1);
+    assert!(batch.batches[0].ends_with(&3i32.to_be_bytes()));
+    sim.execute(0, &mut consumer, Acknowledge(id, short).into())
+        .unwrap();
+    let pinned = sim
+        .execute(0, &mut consumer, Poll(id).into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap();
+    assert!(pinned.batches.is_empty());
+    assert_eq!(pinned.restart, first);
+    assert_eq!(pinned.pinned_bytes * 2, batch.pinned_bytes);
+    eprintln!(
+        "retained {} bytes before feedback, {} after, spill 0",
+        batch.pinned_bytes, pinned.pinned_bytes
+    );
+    for r in &mut sim.members {
+        r.node.journal.recycle.test_limits(1, None);
+    }
+    for _ in 0..30 {
+        sim.tick();
+    }
+    for r in &mut sim.members {
+        assert!(r.node.journal.recycle.index >= short);
+        r.node.journal.recycle.test_limits(u64::MAX, None);
+    }
+    sim.sql(0, &mut a, "insert into t values(4)");
+    sim.sql(0, &mut a, "commit");
+    let commit = sim.members[0].node.core.applied;
+    let lost = sim
+        .execute(0, &mut consumer, Poll(id).into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap();
+    assert_eq!(lost.through, commit);
+    assert_eq!(lost.batches.len(), 2);
+    assert!(lost.batches[0].ends_with(&1i32.to_be_bytes()));
+    assert!(lost.batches[1].ends_with(&4i32.to_be_bytes()));
+    for _ in 0..10 {
+        sim.tick();
+    }
+    drop(sim);
+    let mut sim = boot(Some(0));
+    let leader = sim.elect();
+    let mut fresh = Session::default();
+    let again = sim
+        .execute(leader, &mut fresh, Poll(id).into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap();
+    assert_eq!(again.acknowledged, short);
+    assert_eq!(again.restart, first);
+    assert_eq!(again.through, commit);
+    assert_eq!(again.batches, lost.batches);
+    sim.execute(leader, &mut fresh, Acknowledge(id, commit).into())
+        .unwrap();
+    let empty = sim
+        .execute(leader, &mut fresh, Poll(id).into())
+        .unwrap()
+        .slot
+        .take()
+        .unwrap();
+    assert_eq!(empty.pinned_bytes, 0);
+    assert!(empty.batches.is_empty());
+}

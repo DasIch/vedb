@@ -10,6 +10,7 @@ pub struct Output {
     pub(crate) continuation: super::Continuation,
 }
 pub struct ResultSet {
+    pub slot: Option<Box<crate::SlotReply>>,
     // A suspended portal retains the table image after lock processing.
     pub(crate) temp_credit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 
@@ -43,6 +44,7 @@ impl Output {
             unique_keys: vec![],
             continuation: Default::default(),
             result: ResultSet {
+                slot: None,
                 temp_credit: None,
                 fields: vec![],
                 ordering: vec![],
