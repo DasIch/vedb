@@ -1521,6 +1521,9 @@ fn discovery_distinguishes_login_capabilities_from_role_membership() {
         ("select pg_has_role(41::oid,41::oid,'invalid')", "22023"),
         ("select pg_has_role('admin','invalid')", "22023"),
         ("select pg_has_role(true,'member')", "42883"),
+        ("select pg_has_role('member') from pg_roles", "42883"),
+        ("select pg_has_role('cdc',true,'member')", "42883"),
+        ("select has_database_privilege('postgres',1::oid)", "42883"),
         (
             "select has_database_privilege('cdc','postgres',false)",
             "42883",

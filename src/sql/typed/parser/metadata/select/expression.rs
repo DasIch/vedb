@@ -390,21 +390,23 @@ impl Parser<'_> {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
                 ("bool_and", [item]) if item.field.ty == Type::Bool => Type::Bool,
-                ("pg_has_role" | "has_database_privilege", [_, _] | [_, _, _])
-                    if args[..args.len() - 1].iter().all(|arg| {
-                        matches!(
-                            arg.field.ty,
-                            Type::Text
-                                | Type::Varchar
-                                | Type::Name
-                                | Type::Oid
-                                | Type::Int4
-                                | Type::Int2
-                        )
-                    }) && matches!(
-                        args[args.len() - 1].field.ty,
-                        Type::Text | Type::Varchar | Type::Name
-                    ) =>
+                ("pg_has_role" | "has_database_privilege", [objects @ .., privilege])
+                    if matches!(objects, [_] | [_, _])
+                        && objects.iter().all(|arg| {
+                            matches!(
+                                arg.field.ty,
+                                Type::Text
+                                    | Type::Varchar
+                                    | Type::Name
+                                    | Type::Oid
+                                    | Type::Int4
+                                    | Type::Int2
+                            )
+                        })
+                        && matches!(
+                            privilege.field.ty,
+                            Type::Text | Type::Varchar | Type::Name
+                        ) =>
                 {
                     Type::Bool
                 }
