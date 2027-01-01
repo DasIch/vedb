@@ -172,6 +172,7 @@ fn encode(row: Row, record: &mut Vec<u8>) -> Result<(), Diagnostic> {
             Scalar::Timestamptz(_) => (5, value.binary(Type::Timestamptz)),
             Scalar::Text(s) => (6, s.into_bytes()),
             Scalar::Bytea(v) => (7, v),
+            Scalar::Registered(..) => return Err(error("0A000", "catalog values cannot spill")),
         };
         if record.len() + 3 + data.len() > MAX_RECORD {
             return Err(error("54000", "spill row too wide"));

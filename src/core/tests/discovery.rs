@@ -21,7 +21,7 @@ fn discovery_uses_database_scoped_identity_and_transactional_acl() {
     let mut reader = actor(2);
     step(&mut core, &mut owner, "create table t(v int, note text)").unwrap();
     let classes = "select relname, oid, reltype from pg_catalog.pg_class";
-    let types = "select typname, oid, typrelid from pg_type";
+    let types = "select typname, oid, typrelid from pg_type where typtype='c'";
     let columns =
         "select column_name, data_type from information_schema.columns order by ordinal_position";
     let attrs = "select attname,attrelid,atttypid from pg_attribute order by attnum";
@@ -1437,4 +1437,285 @@ fn catalog_function_binding_rejects_unknown_names_and_wrong_argument_types() {
         let err = sql::Query::prepare(&sql, None).err().unwrap();
         assert_eq!((err.code, err.position), ("42883", 8), "{sql}");
     }
+}
+
+#[test]
+fn discovery_inventory_matches_wire_types_and_reverse_links() {
+    use sql::{
+        Scalar::{Integer, Registered},
+        Type::*,
+        typed::Source,
+    };
+    for source in [
+        Source::Types,
+        Source::Routines,
+        Source::Operators,
+        Source::Casts,
+        Source::Collations,
+    ] {
+        assert!(
+            source
+                .inventory()
+                .windows(2)
+                .all(|pair| pair[0][0] < pair[1][0])
+        );
+    }
+    let types = Source::Types.inventory();
+    let procs = Source::Routines.inventory();
+    for ty in [
+        Regproc,
+        Regtype,
+        Json,
+        Int2Vector,
+        OidVector,
+        BoolArray,
+        NameArray,
+        Int2Array,
+        Int4Array,
+        TextArray,
+        VarcharArray,
+        OidArray,
+        Char,
+        Name,
+        Oid,
+        Xid,
+        Inet,
+        Varchar,
+        Bool,
+        Bytea,
+        Int8,
+        Int2,
+        Int4,
+        Text,
+        Numeric,
+        Timestamp,
+        Timestamptz,
+        Float4,
+    ] {
+        let row = types.iter().find(|r| r[0] == Integer(ty as i64)).unwrap();
+        assert_eq!(row[7], Integer(i64::from(ty.size())));
+    }
+    for row in types {
+        assert_eq!(row[5], Integer(11));
+        if row[2] != Integer(0) {
+            assert!(types.iter().any(|a| a[0] == row[2] && a[13] == row[0]));
+        }
+        for item in &row[14..20] {
+            let Registered(id, name) = item else { panic!() };
+            assert_eq!(item.binary(Regproc), id.to_be_bytes());
+            assert!(
+                *id == 0
+                    || procs
+                        .iter()
+                        .any(|r| r[0] == Integer(i64::from(*id)) && r[1].text() == *name)
+            );
+        }
+    }
+    for row in procs {
+        assert!(types.iter().any(|t| t[0] == row[18]));
+        for arg in row[17].text().split_ascii_whitespace() {
+            assert!(types.iter().any(|t| t[0].text() == arg));
+        }
+    }
+    assert_eq!(Integer(1).binary(Float4), 1f32.to_be_bytes());
+    assert!(!types.iter().any(|r| r[1].text() == "float8"));
+}
+
+#[test]
+fn discovery_builtin_sanity_controls_and_driver_queries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    for (sql, expected) in [
+        (
+            "select oid,typarray,typinput,typoutput from pg_type where typname='int4'",
+            vec!["23", "1007", "int4in", "int4out"],
+        ),
+        (
+            "select oid from pg_type where oid=to_regtype('int4')",
+            vec!["23"],
+        ),
+        ("select proname from pg_proc where oid=1242", vec!["boolin"]),
+        ("select collname from pg_collation where oid=950", vec!["C"]),
+        (
+            "select oprcode from pg_operator where oid=96",
+            vec!["int4eq"],
+        ),
+        (
+            "select castmethod from pg_cast where castsource=23 and casttarget=20",
+            vec!["f"],
+        ),
+        (
+            "select 'pg_catalog.int4in'::regproc::oid, 'int4[]'::regtype, 'pg_catalog.int4'::regtype",
+            vec!["42", "integer[]", "integer"],
+        ),
+        (
+            "select format_type(23,null),format_type(1184,0),format_type(1700,655366),format_type(1043,14),format_type(1007,-1)",
+            vec![
+                "integer",
+                "timestamp(0) with time zone",
+                "numeric(10,2)",
+                "character varying(10)",
+                "integer[]",
+            ],
+        ),
+        (
+            "select pg_type_is_visible(23), pg_type_is_visible(9999999), to_regtype('absent'),format_type(9999999,null),format_type(0,null)",
+            vec!["t", "NULL", "NULL", "???", "-"],
+        ),
+        (
+            "select 1397::regproc,0::regproc,9999999::regproc,42::regproc,9999999::regtype,null::regtype",
+            vec!["1397", "-", "9999999", "int4in", "9999999", "NULL"],
+        ),
+        (
+            "select current_schemas(true),current_schemas(false)",
+            vec!["{pg_catalog,public}", "{public}"],
+        ),
+    ] {
+        assert_eq!(one(run(sql)), expected, "{sql}");
+    }
+    assert_eq!(
+        one(run(
+            "select p.proname from pg_operator o join pg_proc p on o.oprcode=p.oid where o.oid=96"
+        )),
+        ["int4eq"]
+    );
+    assert_eq!(
+        one(run(
+            "select p.proname from pg_type t join pg_proc p on p.oid=t.typinput where t.oid=23"
+        )),
+        ["int4in"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_type_is_visible('integer'::regtype),format_type(null,null)"
+        )),
+        ["t", "NULL"]
+    );
+    for sql in [
+        include_str!("../../../tests/catalog/type_sanity.sql"),
+        include_str!("../../../tests/catalog/opr_sanity.sql"),
+        "select enumlabel,enumsortorder from pg_enum",
+        "select rngtypid,rngsubtype from pg_range",
+    ] {
+        assert!(grouped(run(sql)).unwrap().is_empty());
+    }
+    for sql in [
+        include_str!("../../../tests/catalog/jdbc_types.sql"),
+        include_str!("../../../tests/catalog/enums_types.sql"),
+    ] {
+        let rows = grouped(run(sql)).unwrap();
+        assert_eq!(rows.len(), sql::typed::Source::Types.inventory().len());
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(&sql::Scalar::Integer(23)))
+        );
+    }
+}
+
+#[test]
+fn discovery_custom_type_names_and_errors() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for sql in [
+        "create schema east",
+        "create table east.x(a integer)",
+        "create table public.x(a integer)",
+    ] {
+        step(&mut core, &mut user, sql).unwrap();
+    }
+    for (path, first, second) in [
+        ("east,public", "x", "public.x"),
+        ("public,east", "east.x", "x"),
+    ] {
+        step(&mut core, &mut user, &format!("set search_path={path}")).unwrap();
+        assert_eq!(one(step(&mut core,&mut user,"select to_regtype('east.x'),to_regtype('public.x'),to_regtype('east.x[]'),to_regtype('public._x')").unwrap()),
+            [first.into(),second.into(),format!("{first}[]"),format!("{second}[]")]);
+        assert_eq!(
+            one(step(
+                &mut core,
+                &mut user,
+                "select typname from pg_type where oid=to_regtype('east.x[]')"
+            )
+            .unwrap()),
+            ["_x"]
+        );
+        assert_eq!(
+            one(step(
+                &mut core,
+                &mut user,
+                "select format_type('east.x'::regtype,null),format_type('public.x'::regtype,null)"
+            )
+            .unwrap()),
+            [first, second]
+        );
+    }
+    for (sql, code) in [
+        ("select 'abs'::regproc", "42725"),
+        ("select 'nosuch'::regproc", "42883"),
+        ("select 'nosuch'::regtype", "42704"),
+        (
+            "select distinct on (typname) oid from pg_type order by oid",
+            "42P10",
+        ),
+        (
+            "select t.oid from pg_type t join pg_namespace n using (absent)",
+            "42703",
+        ),
+        (
+            "select current_schemas(true) from generate_series(1,999999) as s(r) join pg_type t on t.oid=s.r",
+            "54000",
+        ),
+        (
+            "select current_schemas(true) from generate_series('a',1) as s(r) join pg_type t on t.oid=s.r",
+            "42883",
+        ),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut user, sql).err().unwrap().code,
+            code,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn discovery_catalog_path_handles_shadowed_builtin_names() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut user, sql).unwrap();
+    run("create schema east");
+    run("create table east.int4(a integer)");
+    run("create table east.text(a integer)");
+    let sql = "select pg_type_is_visible(23), pg_type_is_visible(25), format_type(23,null),format_type(25,null),'pg_catalog.text'::regtype, 'int4'::regtype";
+    run("set search_path=east,pg_catalog");
+    assert_eq!(
+        one(run(sql)),
+        [
+            "f",
+            "f",
+            "integer",
+            "pg_catalog.text",
+            "pg_catalog.text",
+            "int4"
+        ]
+    );
+    assert_eq!(
+        one(run(
+            "select typtype from pg_type where oid=to_regtype('int4')"
+        )),
+        ["c"]
+    );
+    run("set search_path=pg_catalog,east");
+    assert_eq!(
+        one(run(sql)),
+        ["t", "t", "integer", "text", "text", "integer"]
+    );
+    assert_eq!(
+        one(run(
+            "select typtype from pg_type where oid=to_regtype('int4')"
+        )),
+        ["b"]
+    );
 }

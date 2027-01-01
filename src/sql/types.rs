@@ -4,6 +4,8 @@ use super::{Diagnostic, numeric::Numeric};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Type {
+    Regproc = 24,
+    Float4 = 700,
     Regtype = 2206,
     Json = 114,
     Int2Vector = 22,
@@ -36,7 +38,7 @@ impl Type {
     pub fn size(self) -> i16 {
         match self {
             Self::Bool | Self::Char => 1,
-            Self::Regtype => 4,
+            Self::Regtype | Self::Regproc | Self::Float4 => 4,
             Self::Name => 64,
             Self::Int2 => 2,
             Self::Int4 | Self::Oid | Self::Xid => 4,
@@ -70,6 +72,8 @@ impl Type {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Regtype => "regtype",
+            Self::Regproc => "regproc",
+            Self::Float4 => "float4",
             Self::Json => "json",
             Self::Int2Vector => "int2vector",
             Self::OidVector => "oidvector",
@@ -110,6 +114,8 @@ pub enum Scalar {
     Null,
     Bool(bool),
     Integer(i64),
+    /// An OID alias carries both the wire identity and snapshot-specific spelling.
+    Registered(u32, String),
     Numeric(Numeric),
     Timestamp(chrono::NaiveDateTime),
     Timestamptz(chrono::DateTime<chrono_tz::Tz>),
@@ -193,7 +199,7 @@ impl Scalar {
             Self::Numeric(n) => n.text(),
             Self::Timestamp(t) => super::temporal::display(*t),
             Self::Timestamptz(t) => super::temporal::display_instant(t),
-            Self::Text(s) => s.clone(),
+            Self::Text(s) | Self::Registered(_, s) => s.clone(),
             Self::Bytea(b) => {
                 use std::fmt::Write;
                 let mut s = String::from("\\x");
@@ -214,16 +220,9 @@ impl Scalar {
         }
         match self {
             Self::Bool(b) => vec![*b as u8],
-            Self::Text(name) if ty == Type::Regtype => match name.as_str() {
-                "integer" => 23u32,
-                "smallint" => 21,
-                "bigint" => 20,
-                "boolean" => 16,
-                "oid" => 26,
-                _ => 25,
-            }
-            .to_be_bytes()
-            .to_vec(),
+            Self::Registered(oid, _) => oid.to_be_bytes().to_vec(),
+            // The inventory has only integral costs and row estimates.
+            Self::Integer(n) if ty == Type::Float4 => (*n as f32).to_be_bytes().to_vec(),
             Self::Numeric(n) => n.binary(),
             Self::Integer(n) => n.to_be_bytes()[8 - ty.size() as usize..].to_vec(),
             Self::Timestamp(t) => super::temporal::binary(*t),

@@ -1,6 +1,7 @@
 //! Discovery queries over supported user objects. The namespace join can
 //! be evaluated per row because every admitted relation has one namespace.
 use super::*;
+mod builtin;
 mod select;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -12,6 +13,12 @@ pub(crate) enum Source {
     Slots,
     Roles,
     Types,
+    Routines,
+    Operators,
+    Casts,
+    Collations,
+    Enums,
+    Ranges,
     Tables,
     Columns,
     Attribute,
@@ -70,14 +77,13 @@ impl Source {
                 ("rolreplication", Bool),
             ],
             Self::Namespace => &[("oid", Oid), ("nspname", Name)],
-            Self::Types => &[
-                ("oid", Oid),
-                ("typname", Name),
-                ("typarray", Oid),
-                ("typdelim", Char),
-                ("typrelid", Oid),
-                ("typnamespace", Oid),
-            ],
+            Self::Types
+            | Self::Routines
+            | Self::Operators
+            | Self::Casts
+            | Self::Collations
+            | Self::Enums
+            | Self::Ranges => self.inventory_fields(),
             Self::Tables => &[
                 ("table_schema", Name),
                 ("table_name", Name),
@@ -123,6 +129,12 @@ impl Source {
                 "pg_roles" => Self::Roles,
                 "pg_namespace" => Self::Namespace,
                 "pg_type" => Self::Types,
+                "pg_proc" => Self::Routines,
+                "pg_operator" => Self::Operators,
+                "pg_cast" => Self::Casts,
+                "pg_collation" => Self::Collations,
+                "pg_enum" => Self::Enums,
+                "pg_range" => Self::Ranges,
                 "pg_attribute" => Self::Attribute,
                 _ => return None,
             },
@@ -206,7 +218,7 @@ impl Metadata {
         Self {
             source,
             fields: vec![],
-            projection: (0..source.fields().len()).collect(),
+            projection: (0..source.fields().len() + usize::from(source == Source::Types)).collect(),
             filters: vec![],
             regtype: None,
             joined: false,

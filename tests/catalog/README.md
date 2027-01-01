@@ -19,7 +19,7 @@ The inventory includes declared PostgreSQL types. For each column we
 compare the name, wire type OID and type modifier via libpq Describe,
 so a domain exposed as its base type is compared on equal terms.
 A passing description says nothing about row coverage. For example,
-the int4 row is missing even though pg_type.oid can be described.
+the initial inventory could describe pg_type.oid while missing the int4 row.
 
 `observations.txt` records versions, statements, field metadata, SQLSTATE
 and raw rows for the query cases. We compare unordered rows with
@@ -56,3 +56,30 @@ statement, fixture, expected result and reason under that same tag.
 The reduced view fixture is attempted separately. DDL failure records a
 gap even when the reference SELECT works. Unrecognized errors, reference
 failures and missing required setup fail the run.
+
+## Built-in type discovery
+
+The [inventory script](../../src/sql/typed/parser/metadata/builtin/inventory.sql)
+selects PostgreSQL 18 bootstrap identities for the supported SQL and wire
+types, their arrays, routine signatures, casts, operators and collations.
+Regenerate the TSV files in that directory with
+`psql -X -v ON_ERROR_STOP=1 -f inventory.sql` against a fresh PostgreSQL 18
+database. The last query must return zero missing type references. Files
+are ordered by OID for joins. The server reads these immutable rows from
+its binary. Existing transactional relation identities supply composite
+and array OIDs in each database.
+
+Wire metadata includes descriptor-only and pseudo-types such as float4
+for enum ordering and cstring for routine arguments. These rows do not
+enable new stored column types, casts or extension installation. The
+enum and range providers describe empty results. User-defined domains,
+enums and ranges and the full SQLAlchemy reflection sequence remain
+outside this probe.
+
+Run `python -m pytest -q tests/diff_builtin_types.py tests/diff_catalog_matrix.py`.
+The pgJDBC and Debezium queries use the PostgreSQL 18 trace after role
+verification. Compare every advertised built-in row by exact OID, retaining
+NULLs and the distinction between arrays and ordinary types. The tests
+also check regproc and regtype binary values, explicit catalog precedence,
+and user type links across rename. The int4 and boolin controls accompany
+the type_sanity, opr_sanity and attribute type checks.

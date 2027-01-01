@@ -27,6 +27,10 @@ fn array(ty: Type) -> ResultOf<Type> {
     })
 }
 
+fn numeric(ty: Type) -> bool {
+    ty.integer() || matches!(ty, Type::Oid | Type::Regproc | Type::Regtype | Type::Float4)
+}
+
 fn value(name: &str, ty: Type, kind: Node) -> Value {
     Value {
         field: Field {
@@ -36,7 +40,7 @@ fn value(name: &str, ty: Type, kind: Node) -> Value {
         kind,
     }
 }
-fn call(op: &str, ty: Type, args: Vec<Value>) -> Value {
+pub(super) fn call(op: &str, ty: Type, args: Vec<Value>) -> Value {
     value("?column?", ty, Node::Call(op.into(), args))
 }
 
@@ -51,6 +55,13 @@ impl Parser<'_> {
         depth_check(depth)?;
         let mut left = self.catalog_atom(slots, depth + 1, params)?;
         loop {
+            if self.take("[") {
+                let index = self.catalog_expr(slots, depth + 1, params, 0)?;
+                self.require("]")?;
+                let ty = element(left.field.ty)?;
+                left = call("subscript", ty, vec![left, index]);
+                continue;
+            }
             if self.take(":") {
                 if !self.adjacent(":") {
                     return Err(self.syntax());
@@ -68,12 +79,16 @@ impl Parser<'_> {
                 ["like", ..] => (3, "like", 1),
                 ["!", "=", ..] | ["<", ">", ..] => (3, "!=", 2),
                 ["=", "any", ..] => (3, "any", 2),
+                ["not", "in", ..] => (3, "notin", 2),
+                ["<", "=", ..] => (3, "<=", 2),
+                [">", "=", ..] => (3, ">=", 2),
                 ["in", ..] => (3, "in", 1),
                 ["=", ..] => (3, "=", 1),
                 ["<", ..] => (3, "<", 1),
                 [">", ..] => (3, ">", 1),
                 ["|", "|", ..] => (4, "||", 2),
                 ["+", ..] => (5, "+", 1),
+                ["-", ..] => (5, "-", 1),
                 _ => break,
             };
             if prec < min {
@@ -84,7 +99,7 @@ impl Parser<'_> {
                 self.require(word)?;
             }
             let mut args = vec![left];
-            if op == "in" {
+            if matches!(op, "in" | "notin") {
                 self.require("(")?;
                 args.extend(self.list(|p| p.catalog_expr(slots, depth + 1, params, 0))?);
                 self.require(")")?;
@@ -96,12 +111,14 @@ impl Parser<'_> {
             }
             if op == "any" {
                 let target = element(args[1].field.ty)?;
-                let numeric = |ty: Type| ty.integer() || ty == Type::Oid;
                 if numeric(args[0].field.ty) != numeric(target) {
                     return Err(error("42883", "incompatible array comparison"));
                 }
             }
-            if matches!(op, "=" | "!=" | "<" | ">" | "in" | "and" | "or") {
+            if matches!(
+                op,
+                "=" | "!=" | "<" | ">" | "<=" | ">=" | "in" | "notin" | "and" | "or"
+            ) {
                 let ty = if matches!(op, "and" | "or") {
                     Type::Bool
                 } else {
@@ -123,7 +140,6 @@ impl Parser<'_> {
                         *v = eval::cast(v.clone(), ty)?;
                         arg.field.ty = ty;
                     }
-                    let numeric = |ty: Type| ty.integer() || ty == Type::Oid;
                     if !matches!(op, "and" | "or")
                         && ((arg.field.ty == Type::Bool) != (ty == Type::Bool)
                             || numeric(arg.field.ty) != numeric(ty))
@@ -144,7 +160,7 @@ impl Parser<'_> {
                 op,
                 match op {
                     "||" => Type::Text,
-                    "+" => Type::Int4,
+                    "+" | "-" => Type::Int4,
                     _ => Type::Bool,
                 },
                 args,
@@ -162,6 +178,7 @@ impl Parser<'_> {
             "name" => Type::Name,
             "oid" => Type::Oid,
             "regtype" => Type::Regtype,
+            "regproc" => Type::Regproc,
             "int2vector" => Type::Int2Vector,
             "oidvector" => Type::OidVector,
             word => Type::parse(word)
@@ -171,6 +188,9 @@ impl Parser<'_> {
         if self.take("[") {
             self.require("]")?;
             ty = array(ty)?;
+        }
+        if matches!(ty, Type::Regtype | Type::Regproc) {
+            return Ok(value(ty.name(), ty, Node::Cast(Box::new(v))));
         }
         if let Node::Literal(Scalar::Text(s)) = &v.kind {
             let literal = eval::cast(Scalar::Text(s.clone()), ty).map_err(|e| {
@@ -337,7 +357,7 @@ impl Parser<'_> {
                 Node::Literal(Scalar::Text(self.catalog_literal()?)),
             ));
         }
-        if self.peek().starts_with(|c: char| c.is_ascii_digit()) {
+        if self.peek() == "-" || self.peek().starts_with(|c: char| c.is_ascii_digit()) {
             return Ok(value(
                 "?column?",
                 Type::Int4,
@@ -383,7 +403,11 @@ impl Parser<'_> {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
                 ("bool_and", [item]) if item.field.ty == Type::Bool => Type::Bool,
-                ("pg_table_is_visible", [_]) => Type::Bool,
+                ("pg_table_is_visible" | "pg_type_is_visible", [_]) => Type::Bool,
+                ("current_schemas", [_]) => Type::NameArray,
+                ("format_type", [_, _]) => Type::Text,
+                ("to_regtype", [_]) => Type::Regtype,
+                ("array_upper" | "array_lower", [_, _]) => Type::Int4,
                 ("unnest", [v]) => element(v.field.ty)?,
                 ("generate_subscripts" | "array_position", [_, _]) => Type::Int4,
                 ("json_build_object", _) => Type::Json,
