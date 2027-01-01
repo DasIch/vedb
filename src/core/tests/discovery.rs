@@ -1241,3 +1241,44 @@ fn catalog_ordered_aggregation_sorts_and_pads_unequal_expansions() {
     assert_eq!(ordered.pull_rows(&mut rows).unwrap(), Some(3));
     assert_eq!(rows.map(|r| r[0].text()), ["1", "3", "NULL"]);
 }
+
+#[test]
+fn catalog_array_text_accepts_the_limit_and_requires_complete_items() {
+    let core = Core::default();
+    let user = Session::default();
+    let (stmt, _, _) =
+        sql::Query::prepare("select array_position($1::text[],'last')", None).unwrap();
+    let fetch = |value: &str| {
+        core.decide(&user, stmt.bind_texts(&[Some(value)]), core.applied + 1)
+            .reply
+    };
+    let full = format!("{{{},last}}", vec!["x"; 255].join(","));
+    assert_eq!(one(fetch(&full).unwrap()), ["256"]);
+    for raw in [r#"{one,"two}"#, r#"{one,two\}"#, r#"{"}"#, r#"{\}"#] {
+        assert_eq!(fetch(raw).err().unwrap().code, "22P02", "{raw}");
+    }
+    assert_eq!(one(fetch(r#"{one\,two,last}"#).unwrap()), ["2"]);
+}
+
+#[test]
+fn catalog_outer_join_preserves_slots_for_following_sources() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create table sample(a integer)").unwrap();
+    let sql = "select c.relname,a.attname,n.nspname from pg_class c
+             left join pg_attribute a on a.attrelid=c.oid and a.attnum=2
+             join pg_namespace n on n.oid=c.relnamespace where c.relname='sample'";
+    assert_eq!(
+        one(step(&mut core, &mut user, sql).unwrap()),
+        ["sample", "NULL", "public"]
+    );
+    for items in ["null,1", "1,null"] {
+        let text = format!(
+            "select array_agg(v.i order by v.i) from (select unnest(array[{items}]) as i) v"
+        );
+        assert_eq!(
+            one(step(&mut core, &mut user, &text).unwrap()),
+            ["{1,NULL}"]
+        );
+    }
+}

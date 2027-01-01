@@ -164,7 +164,9 @@ fn elements(v: &Scalar, ty: Type) -> ResultOf<Row> {
             _ => item.push(c),
         }
     }
-    if quote || escaped || !item.is_empty() {
+    // The sentinel comma flushes a complete item. A dangling escape or
+    // unclosed quote instead consumes that comma as part of the item.
+    if !item.is_empty() {
         return Err(bad());
     }
     Ok(out)
