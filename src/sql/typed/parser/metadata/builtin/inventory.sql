@@ -40,7 +40,7 @@ CREATE FUNCTION pg_temp.r(regproc) RETURNS text LANGUAGE sql
 AS $$ SELECT $1::oid::text || ':' || $1::text $$;
 
 \copy (SELECT oid,typname,typarray,typdelim,typrelid,typnamespace,typowner,typlen,typbyval,typtype,typcategory,typispreferred,typisdefined,typelem,pg_temp.r(typinput),pg_temp.r(typoutput),pg_temp.r(typreceive),pg_temp.r(typsend),pg_temp.r(typmodin),pg_temp.r(typmodout),typalign,typstorage,typnotnull,typbasetype,typtypmod,typndims,typcollation,typdefault,format_type(oid,null) FROM types ORDER BY oid) TO types.tsv
-\copy (SELECT oid,proname,pronamespace,proowner,prolang,procost,prorows,provariadic,prokind,prosecdef,proleakproof,proisstrict,proretset,provolatile,proparallel,pronargs,pronargdefaults,proargtypes,prorettype FROM routines ORDER BY oid) TO routines.tsv
+\copy (SELECT oid,proname,pronamespace,proowner,prolang,procost,prorows,provariadic,prokind,prosecdef,proleakproof,proisstrict,proretset,provolatile,proparallel,pronargs,pronargdefaults,proargtypes,prorettype,p.oid::regproc::text,EXISTS (SELECT FROM pg_proc q WHERE q.pronamespace=p.pronamespace AND q.proname=p.proname AND q.oid<>p.oid) FROM routines p ORDER BY p.oid) TO routines.tsv
 \copy (SELECT oid,oprname,oprnamespace,oprowner,oprkind,oprcanmerge,oprcanhash,oprleft,oprright,oprresult,oprcom,oprnegate,pg_temp.r(oprcode) FROM operators ORDER BY oid) TO operators.tsv
 \copy (SELECT oid,castsource,casttarget,castfunc,castcontext,castmethod FROM casts ORDER BY oid) TO casts.tsv
 \copy (SELECT oid,collname,collnamespace,collowner,collprovider,collisdeterministic,collencoding,collcollate,collctype,colllocale,collicurules,collversion FROM pg_collation WHERE oid IN (100,950,951) ORDER BY oid) TO collations.tsv

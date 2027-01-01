@@ -1566,7 +1566,14 @@ fn discovery_builtin_sanity_controls_and_driver_queries() {
         ),
         (
             "select 1397::regproc,0::regproc,9999999::regproc,42::regproc,9999999::regtype,null::regtype",
-            vec!["1397", "-", "9999999", "int4in", "9999999", "NULL"],
+            vec![
+                "pg_catalog.abs",
+                "-",
+                "9999999",
+                "int4in",
+                "9999999",
+                "NULL",
+            ],
         ),
         (
             "select current_schemas(true),current_schemas(false)",
@@ -2025,5 +2032,50 @@ fn discovery_oid_alias_inputs_use_declared_and_inferred_types() {
         "select 'int4'::regtype='int4'",
     ] {
         assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, "22P02");
+    }
+}
+
+#[test]
+fn discovery_full_namespace_ambiguity_and_type_syntax() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for name in ["unnest", "pg_catalog.unnest", "bool", "pg_catalog.bool"] {
+        let sql = format!("select '{name}'::regproc");
+        assert_eq!(
+            step(&mut core, &mut user, &sql).err().unwrap().code,
+            "42725"
+        );
+    }
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select 1397::regproc,2331::regproc,2557::regproc,1402::regproc"
+        )
+        .unwrap()),
+        [
+            "pg_catalog.abs",
+            "pg_catalog.unnest",
+            "pg_catalog.bool",
+            "\"current_schema\""
+        ]
+    );
+    for (name, expected) in [
+        ("pg_catalog.int[]", "NULL"),
+        ("\"int\"[]", "NULL"),
+        ("pg_catalog . int4", "integer"),
+        ("timestamp  with time zone", "timestamp with time zone"),
+        ("int4 [ ]", "integer[]"),
+        ("int4[5]", "integer[]"),
+        ("int4 ARRAY", "integer[]"),
+        ("int4 ARRAY[3]", "integer[]"),
+        ("\"pg_catalog\" . \"int4\" [5]", "integer[]"),
+    ] {
+        let sql = format!("select to_regtype('{name}')");
+        assert_eq!(
+            one(step(&mut core, &mut user, &sql).unwrap()),
+            [expected],
+            "{name}"
+        );
     }
 }

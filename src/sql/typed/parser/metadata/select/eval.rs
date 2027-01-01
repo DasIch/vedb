@@ -791,50 +791,77 @@ fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
         .map(Scalar::text))
 }
 
-fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
-    use Scalar::Registered;
-    if value == Null {
-        return Ok(Null);
+// Scan identifiers before normalizing separators. Quoted type names
+// bypass SQL aliases. All dimensions share the same array identity.
+fn alias_name(raw: &str, ty: Type) -> ResultOf<(String, bool)> {
+    let mut tokens = scan::tokens(raw)?
+        .into_iter()
+        .map(|span| &raw[span])
+        .collect::<Vec<_>>();
+    let mut array = false;
+    if ty == Type::Regtype {
+        while tokens.last() == Some(&"]") {
+            tokens.pop();
+            if tokens.last().is_some_and(|s| s.parse::<u32>().is_ok()) {
+                tokens.pop();
+            }
+            if tokens.pop() != Some("[") {
+                return Err(error("42601", "invalid array dimension"));
+            }
+            array = true;
+        }
+        if tokens.len() > 1
+            && tokens
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case("array"))
+        {
+            tokens.pop();
+            array = true;
+        }
     }
-    let raw = oid(&value).text();
-    let mut text = raw.trim().to_ascii_lowercase();
-    if ty == Type::Regtype && text.ends_with("[]") {
-        text = format!("{}[]", text.trim_end_matches("[]").trim_end());
-    }
-    let quoted_name = text.rsplit('.').next().is_some_and(|s| s.starts_with('"'));
-    if raw.contains('"') {
-        let mut quoted = false;
-        for c in raw.chars() {
-            if c == '"' {
-                quoted = !quoted;
-            } else if quoted && c.is_ascii_uppercase() {
+    let mut text = String::new();
+    let mut quoted_name = false;
+    let mut previous_word = false;
+    for token in tokens {
+        let quoted = token.starts_with('"');
+        let word = quoted || token.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if previous_word && word {
+            text.push(' ');
+        }
+        previous_word = word;
+        if quoted {
+            let name = &token[1..token.len() - 1];
+            if !identifier(name) {
                 return Err(if ty == Type::Regtype {
                     error("42704", "unknown type")
                 } else {
                     error("42883", "unknown function")
                 });
             }
-        }
-        if quoted {
-            return Err(error("42601", "unterminated quoted name"));
-        }
-        let mut parts = vec![];
-        for part in text.split('.') {
-            let base = part.strip_suffix("[]").unwrap_or(part);
-            if let Some(name) = base.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                && identifier(name)
-                && name != "char"
-            {
-                parts.push(format!("{name}{}", &part[base.len()..]));
-            } else {
-                parts.push(part.to_string());
+            text.push_str(name);
+            quoted_name = true;
+        } else {
+            if token == "." {
+                quoted_name = false;
             }
+            text.push_str(&token.to_ascii_lowercase());
         }
-        text = parts.join(".");
+    }
+    if array {
+        text.push_str("[]");
     }
     if ty == Type::Regtype {
         text = Metadata::type_spelling(&text)?;
     }
+    Ok((text, quoted_name))
+}
+
+fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
+    use Scalar::Registered;
+    if value == Null {
+        return Ok(Null);
+    }
+    let (text, quoted_name) = alias_name(&oid(&value).text(), ty)?;
     let number = if text == "-" {
         Some(0)
     } else {
@@ -845,34 +872,21 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
     }
     let row_name = |row: &Row| {
         let Integer(id) = row[0] else { unreachable!() };
-        let name = if ty == Type::Regtype {
-            row.last().unwrap().text()
-        } else {
-            row[1].text()
-        };
+        let name = row.last().unwrap().text();
         Registered(id as u32, name)
     };
     if ty == Type::Regproc {
         let bare = text.strip_prefix("pg_catalog.").unwrap_or(&text);
-        let mut routines = Source::Routines.inventory().iter().filter(|r| {
-            number.map_or_else(|| r[1].text() == bare, |n| r[0] == Integer(i64::from(n)))
-        });
-        if let Some(r) = routines.next() {
-            if routines.next().is_some() {
+        if let Some(r) = Source::Routines
+            .inventory()
+            .iter()
+            .find(|r| number.map_or_else(|| r[1].text() == bare, |n| r[0] == Integer(i64::from(n))))
+        {
+            if number.is_none() && r.last() == Some(&Bool(true)) {
                 return Err(error("42725", "ambiguous function name"));
             }
-            let name = r[1].text();
-            if let Some(n) = number
-                && Source::Routines
-                    .inventory()
-                    .iter()
-                    .filter(|r| r[1].text() == name)
-                    .count()
-                    > 1
-            {
-                return Ok(Registered(n, text));
-            }
-            return Ok(row_name(r));
+            let Integer(id) = r[0] else { unreachable!() };
+            return Ok(Registered(id as u32, r[r.len() - 2].text()));
         }
     } else {
         // Quoted names use pg_type.typname, never SQL aliases like integer.

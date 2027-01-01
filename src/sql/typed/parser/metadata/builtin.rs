@@ -161,6 +161,11 @@ impl Source {
                 if self == Self::Types {
                     row.push(Text(cells.next().expect("type spelling").into()));
                 }
+                if self == Self::Routines {
+                    // Name resolution sees overloads outside the admitted subset.
+                    row.push(Text(cells.next().expect("routine spelling").into()));
+                    row.push(Bool(cells.next().expect("routine ambiguity") == "t"));
+                }
                 assert!(cells.next().is_none());
                 row
             })
@@ -259,7 +264,7 @@ impl Metadata {
             };
             n == bare
                 || (schema.is_none() && (n == canonical || display == canonical))
-                || canonical
+                || bare
                     .strip_suffix("[]")
                     .is_some_and(|elem| n.strip_prefix('_') == Some(elem))
         })

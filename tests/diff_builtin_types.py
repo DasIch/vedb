@@ -47,6 +47,9 @@ def probe_type_projections(shared_targets, extended):
             "select 'int4'::regtype::int4, 'int4in'::regproc::int4, to_regtype('\"int4\"'), to_regtype('int4[][]')",
             "select to_regtype('\"integer\"'),to_regtype('\"int4\"'),'\"int4in\"'::regproc",
             "select typname from pg_type where typinput='int4in'::regproc and typoutput='int4out'::regproc",
+            "select 1397::regproc,2331::regproc,2557::regproc,1402::regproc",
+            "select to_regtype('pg_catalog.int[]'), to_regtype('\"int\"[]'), to_regtype('pg_catalog . int4'), to_regtype('timestamp  with time zone')",
+            "select to_regtype('int4 [ ]'), to_regtype('int4[5]'),to_regtype('int4 ARRAY'),to_regtype('int4 ARRAY[3]'),to_regtype('\"pg_catalog\" . \"int4\" [5]')",
             "select oid,proargtypes,prorettype from pg_proc where proname='array_agg' order by oid",
             "select oid,proargtypes from pg_proc where proname='generate_series' and prorettype in (20,23,1700) order by oid",
             "select oid from pg_type where oid in ('int4'::regtype)",
@@ -61,6 +64,10 @@ def probe_type_projections(shared_targets, extended):
                           ("select 'array_agg'::regproc", b"42725"),
                           ("select typname from pg_type where typinput='int4in'", b"22P02"),
                           ("select 'int4'::regtype='int4'", b"22P02"),
+                          ("select 'unnest'::regproc", b"42725"),
+                          ("select 'pg_catalog.unnest'::regproc", b"42725"),
+                          ("select 'bool'::regproc", b"42725"),
+                          ("select 'pg_catalog.bool'::regproc", b"42725"),
                           ("select true::regtype", b"42846"),
                           ("select 'generate_series'::regproc", b"42725"),
                           ("select to_regtype('varchar(bad)')", b"42601"),
@@ -81,6 +88,12 @@ def probe_type_projections(shared_targets, extended):
 
 def probe_driver_queries(shared_targets, extended):
     with session(shared_targets[0]) as pg, session(shared_targets[1]) as db:
+        routine_sql = "select oid,oid::regproc from pg_proc"
+        reference = dict(fetch(pg, routine_sql, extended)[4])
+        routines = fetch(db, routine_sql, extended)[4]
+        assert len(routines) >= 393
+        for oid, spelling in routines:
+            assert reference[oid] == spelling, oid
         for sql in [JDBC, ENUMS]:
             ref = fetch(pg, sql, extended)
             actual = fetch(db, sql, extended)
@@ -109,7 +122,9 @@ def probe_driver_queries(shared_targets, extended):
             assert [description.param_type(i) for i in range(description.nparams)] == [26, 23, 16, 26]
             result = conn.exec_prepared(b"", [b"1184", b"2", b"false", b"23"])
             assert observe(result)[4] == [[b"timestamp(2) with time zone", b"{public}", b"t"]]
-        for sql, parameters in [(DRIVER, [b"hstore", b"int4", b"hstore", b"23", b"varchar(42)", b"decimal[]"]), (ENUMS + " AND t.oid=$1", [b"23"])]:
+        for sql, parameters in [(DRIVER, [b"hstore", b"int4", b"hstore", b"23", b"varchar(42)", b"decimal[]",
+                                  b"pg_catalog.int[]", b'"int"[]', b"pg_catalog . int4",
+                                  b"timestamp  with time zone", b"int4 [ ]", b"int4[5]", b"int4 ARRAY"]), (ENUMS + " AND t.oid=$1", [b"23"])]:
             for conn in [pg, db]:
                 result = conn.prepare(b"", sql.encode())
                 assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
