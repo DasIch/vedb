@@ -9,6 +9,7 @@ import time
 from psycopg import pq
 
 from compare import KEYS, ddl, invalidate, large, postgres, purge, setup
+from discovery import discover, reject_lsn_casts
 from voters import execute, voters
 
 
@@ -140,8 +141,14 @@ def confirmed(root, port, password, cluster, slot, saved):
 def run(root, db, port, password, reference=None):
     cluster = reference is not None
     slot = setup(db, cluster)
+    def inspect(**state):
+        with reader(root, port, password, cluster) as catalog:
+            return discover(catalog, cluster, slot, **state)
+
+    initial = inspect()
     start = snapshot(root, port, password, cluster)
     with stream(root, port, password, slot, start) as conn:
+        inspect(active=True)
         db.execute("COMMIT")
         ddl(db.execute)
         saved, first = transactions(conn, [3, 1])
@@ -149,15 +156,20 @@ def run(root, db, port, password, reference=None):
         assert conn.put_copy_data(status) == 1
         assert conn.flush() == 0
         confirmed(root, port, password, cluster, slot, saved)
+        assert saved > initial
+        inspect(active=True, saved=saved)
     large(db.execute)
     with stream(root, port, password, slot, saved) as conn:
+        inspect(active=True, saved=saved)
         _, delivered = transactions(conn, [len(KEYS)])
         # Disconnect without feedback for this transaction.
     purge(db, cluster)
     if cluster:
         port = db.port
     confirmed(root, port, password, cluster, slot, saved)
+    inspect(saved=saved)
     with stream(root, port, password, slot) as conn:
+        inspect(active=True, saved=saved)
         _, replay = transactions(conn, [len(KEYS)] + [1] * 32)
         assert delivered == replay[:1]
     if cluster:
@@ -165,6 +177,7 @@ def run(root, db, port, password, reference=None):
             assert actual == expected, f"different pgoutput transaction {i}"
         print("Matched PG18 pgoutput descriptors, row bytes, boundaries and replay", flush=True)
     invalidate(db.execute, cluster)
+    inspect(expired=True)
     with stream(root, port, password, slot, saved, expired=True):
         pass
     if cluster:
@@ -178,6 +191,7 @@ def run(root, db, port, password, reference=None):
             assert db.execute(f"SELECT vedb_drop_logical_slot('{slot}')") == "t"
             reply = execute(conn, query)
             assert reply.status == pq.ExecStatus.TUPLES_OK and reply.ntuples == 0
+            reject_lsn_casts(conn)
     return first + replay
 
 

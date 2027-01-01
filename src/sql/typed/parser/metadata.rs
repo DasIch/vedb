@@ -46,20 +46,40 @@ impl Source {
                 ("pg_is_in_recovery", Bool),
                 ("current_schema", Name),
             ],
-            Self::Publication => &[("pubname", Name), ("puballtables", Bool)],
+            Self::Publication => &[
+                ("oid", Oid),
+                ("pubname", Name),
+                ("pubowner", Oid),
+                ("puballtables", Bool),
+                ("pubinsert", Bool),
+                ("pubupdate", Bool),
+                ("pubdelete", Bool),
+                ("pubtruncate", Bool),
+                ("pubviaroot", Bool),
+                ("pubgencols", Char),
+            ],
             Self::Slots => &[
                 ("slot_name", Name),
                 ("plugin", Name),
                 ("slot_type", Text),
+                ("datoid", Oid),
                 ("database", Name),
                 ("temporary", Bool),
                 ("active", Bool),
-                ("catalog_xmin", Text),
-                ("restart_lsn", Text),
-                ("confirmed_flush_lsn", Text),
+                ("active_pid", Int4),
+                ("xmin", Xid),
+                ("catalog_xmin", Xid),
+                ("restart_lsn", PgLsn),
+                ("confirmed_flush_lsn", PgLsn),
                 ("wal_status", Text),
+                ("safe_wal_size", Int8),
                 ("two_phase", Bool),
+                ("two_phase_at", PgLsn),
+                ("inactive_since", Timestamptz),
+                ("conflicting", Bool),
                 ("invalidation_reason", Text),
+                ("failover", Bool),
+                ("synced", Bool),
             ],
             Self::Members => &[
                 ("oid", Oid),
@@ -379,7 +399,7 @@ impl Parser<'_> {
         let Some((source, len)) = Source::from(&self.words[from + 1..]) else {
             return Ok(None);
         };
-        let star = source == Source::Slots && self.take("*");
+        let star = matches!(source, Source::Slots | Source::Publication) && self.take("*");
         let projection = if star {
             vec![]
         } else {

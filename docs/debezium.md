@@ -79,11 +79,39 @@ with 42501 before and after VEDB promotion. PostgreSQL still permits
 rejects this one with 55000. See [login roles](postgresql-18.md#inspect-login-roles)
 for how VEDB maps registry capabilities.
 
-The login can inspect its own publication and slot.
-The slot view exposes a 12-column subset with text
-LSNs and null `catalog_xmin`. The publication login sees FULL identity
-on configured relation OIDs. Metadata queries accept up to three text or
-varchar parameters.
+The replication login can inspect its publication and slot. It sees FULL
+identity on configured relation OIDs.
+
+## Publication and slot discovery
+
+The [libpq probes](../tests/debezium/discovery.py) compare the ten
+`pg_publication` and 21 `pg_replication_slots` fields with PostgreSQL 18.
+They check simple and prepared results, including empty results, Describe,
+unknown-column SQLSTATE `42703`, binary LSNs and changes in slot activity.
+Clients that read `SELECT *` by position must adopt the PostgreSQL 18
+column order. The LSN columns now have type `pg_lsn` and `catalog_xmin`
+has type `xid`. Use column names across upgrades. The former text
+predicate `WHERE restart_lsn = '0/A'` now returns SQLSTATE `0A000`.
+Read the position and compare it in the client until VEDB supports
+`pg_lsn` predicates.
+
+* Registry publications have no catalog identity or owning SQL role.
+  `oid` and `pubowner` are NULL. VEDB publishes explicit tables and
+  streams inserts, updates and deletes. It reports `pubtruncate=false`
+  and publishes no generated columns.
+* VEDB reports the database OID used by monitoring. It has no separate
+  sender process, XID horizons, WAL byte allowance, two-phase decoding
+  position or recorded deactivation time. `active_pid`, `xmin`,
+  `catalog_xmin`, `safe_wal_size`, `two_phase_at` and `inactive_since`
+  are NULL. The PostgreSQL standby synchronization and failover flags
+  are false. Promotion preserves the slot through replicated state.
+* Compare LSNs within one history. The PostgreSQL control retains WAL
+  starting at or before the confirmed position. VEDB reports the first
+  decoder input still needed, or the next log index if none is pinned.
+  In this workload that index follows the confirmed commit. An open
+  writer can retain earlier inputs. After retention expiry VEDB returns
+  NULL for both positions and reports `wal_removed`. The control expires
+  by `idle_timeout` and retains both positions.
 
 ## What the wire comparison checks
 
