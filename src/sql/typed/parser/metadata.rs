@@ -20,6 +20,7 @@ pub(crate) enum Source {
     Operators,
     Casts,
     Collations,
+    Extensions,
     Enums,
     Ranges,
     Tables,
@@ -158,6 +159,7 @@ impl Source {
             | Self::Operators
             | Self::Casts
             | Self::Collations
+            | Self::Extensions
             | Self::Enums
             | Self::Ranges => self.inventory_fields(),
             Self::Tables => &[
@@ -251,6 +253,7 @@ impl Source {
                 "pg_operator" => Self::Operators,
                 "pg_cast" => Self::Casts,
                 "pg_collation" => Self::Collations,
+                "pg_extension" => Self::Extensions,
                 "pg_enum" => Self::Enums,
                 "pg_range" => Self::Ranges,
                 "pg_attribute" => Self::Attribute,

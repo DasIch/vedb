@@ -41,16 +41,18 @@ def expressions(seed):
 
 
 def extensions(conn):
-    # No extension catalog exists yet. Check the user relation namespace,
-    # transaction state, and rollback of an independent write.
+    inventory = "SELECT extname FROM pg_extension ORDER BY extname"
+    before = observe(conn, inventory)
+    assert before[2] is None
     assert observe(conn, "CREATE TABLE sentinel(v int)")[1] == b"CREATE TABLE"
     for clause in ("", "IF NOT EXISTS "):
         assert observe(conn, "BEGIN")[1] == b"BEGIN"
         assert observe(conn, "INSERT INTO sentinel VALUES (1)")[1] == b"INSERT 0 1"
-        assert observe(conn, f"CREATE EXTENSION {clause}hstore")[2] == b"0A000"
+        assert observe(conn, f"CREATE EXTENSION {clause}third_party_fixture")[2] == b"0A000"
         assert conn.transaction_status == pq.TransactionStatus.INERROR
         assert observe(conn, "ROLLBACK")[1] == b"ROLLBACK"
-        assert observe(conn, "SELECT * FROM hstore")[2] == b"42P01"
+        assert observe(conn, inventory) == before
+        assert observe(conn, "SELECT * FROM third_party_fixture")[2] == b"42P01"
         assert observe(conn, "SELECT * FROM sentinel")[5] == []
 
 

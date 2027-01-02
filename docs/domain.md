@@ -1,7 +1,7 @@
 # VEDB ubiquitous language
 
 Use these terms in issues, design discussions, code and reviews. The model
-describes current behavior. A box represents a domain concept and an arrow
+describes current behavior unless a term is marked as a target. A box represents a domain concept and an arrow
 reads as a sentence. For example, a session connects to one database.
 The arrows describe relationships, not execution order.
 
@@ -36,6 +36,8 @@ classDiagram
     Transaction --> Snapshot : reads through
     Transaction --> "0..1" Writer : acquires for writes or explicit ID requests
     Database --> Catalog : scopes
+    Catalog --> "0..*" ExtensionInstallation : records per database (target)
+    ExtensionInstallation --> FirstPartyExtension : selects a version of
     Catalog --> Relation : binds names to
     Catalog --> ColumnDefault : supplies missing trailing values from
     TableRewrite --> Relation : replaces visible rows in
@@ -86,6 +88,8 @@ classDiagram
     CaptureBarrier --> LogicalInput : enables
     RedoCommand --> "0..1" LogicalInput : carries
     LogicalInput --> Relation : identifies
+    Database --> "0..*" Subscription : receives changes through (target)
+    Subscription --> Publication : follows at the publisher (target)
     Publication --> "1..*" Relation : selects by identity
     Session --> "0..1" LoginRole : authenticates as
     LoginRole <|-- ReplicationLogin
@@ -144,6 +148,8 @@ and [snapshot pins](../src/core/snapshot.rs).
 | --- | --- |
 | Column default | A constant stored in a catalog version for an added column. It supplies the value for older rows and for inserts that omit the column or specify DEFAULT. |
 | Table rewrite | A physical replacement of a relation's visible rows under a new column layout. One writer publishes the replacement versions and catalog change together, preserving homes and integer keys. |
+| FirstPartyExtension | Extension shipped with PostgreSQL, including optional builds. [ADR 003](adr/003-extension-boundary.md) defines the compatibility target. |
+| ExtensionInstallation | Database-local record of an installed extension, its version, owner, namespace and member dependencies. This is a compatibility target under [ADR 003](adr/003-extension-boundary.md). |
 | Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
 | Range partition | A named child relation covering a lower-inclusive, upper-exclusive interval of its parent’s first integer column. A visible row version belongs to the interval containing its key. Its home stays in the parent heap across key changes. |
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |
@@ -177,6 +183,7 @@ See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/
 | Capture barrier | A committed redo command that enables logical capture with no open writers. Decoding can begin at this position. |
 | Logical input | The versioned relation, schema and row data in a captured mutation. It preserves old and new values after heap and overflow reclamation. The writer outcome and savepoint history determine which changes survive. |
 | Logical LSN | A Raft log index within one history. A transaction streams at the index of its committed outcome. A snapshot includes committed effects through its applied index. |
+| Subscription | Database-local configuration for consuming changes from publications on a logical replication publisher. This is a compatibility target under [ADR 033](adr/033-logical-change-capture.md). |
 | Publication | A named set of permanent public tables in postgres, identified by table name and catalog OID. Its pgoutput stream includes the complete old row for each update or delete. |
 | Login role | A cluster-wide identity in the external SQL login registry. A session sees the role names, IDs and capabilities from its authentication snapshot. |
 | Replication login | A login role bound to one publication and one logical slot. Streaming also requires SELECT on every published table. |

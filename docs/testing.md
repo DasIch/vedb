@@ -103,6 +103,58 @@ After `cargo build --locked`, run `python -m pytest` for all pytest cases.
 Use `python -m pytest --collect-only -q` to list case IDs or
 `python -m pytest tests/diff_update.py -k ROLLBACK` to select cases.
 
+### Upstream compatibility
+
+[Tracker #309](https://github.com/DasIch/vedb/issues/309) stays open while failures remain.
+Install PostgreSQL 18.7 including its server headers, PGXS, pg_regress and
+contrib extensions, PL/Perl, PL/Python 3 and PL/Tcl, plus Make and a C compiler. Put that installation's
+bin directory first on PATH. Use an unprivileged account on a disposable
+test host. The upstream tests execute SQL as a database superuser, compile
+the PostgreSQL regression module and run client commands.
+
+```sh
+cargo build --locked
+.venv/bin/python -m pytest tests/diff_pg_regress.py tests/diff_extensions.py tests/diff_sqlalchemy.py tests/diff_reflection.py tests/diff_catalog_matrix.py
+```
+
+The visibility job runs these checks through the differential suite.
+First use downloads the pinned source archives. For offline use cache
+`target/upstream/postgresql-18.7.tar.bz2` and
+`target/reflection/sqlalchemy-2.0.59.tar.gz`. The runners check SHA-256
+before extraction. Each database uses disposable storage.
+
+- Review `target/pg-regress/{pg,vedb}-extensions.json` for the first-party
+  inventory and lifecycle checks. PostgreSQL exercises all 60. VEDB requires
+  installation of 49 and checks rejection of each of the 11
+  [storage exclusions](adr/003-extension-boundary.md#storage-exclusions).
+  Excluded cases are counted separately. Missing optional packages fail
+  the reference run. Installation alone does not certify member behavior.
+- Inspect `target/pg-regress/{pg,vedb}/` for the 235-script schedule,
+  per-script results and upstream diffs. Compare raw-results.json with
+  results.json. A trailing psql quit command triggers review even when
+  upstream accepts the output. A setup failure can affect later scripts.
+  The reference enables prepared transactions. Separately verify VEDB
+  rejects external two-phase transactions and arbitrary C functions
+  while allowing ordinary protocol prepared statements.
+- Inspect `target/reflection/{pg,vedb}-suite.log` and the matching JSON for
+  the complete SQLAlchemy test tree. The stock run retains upstream provisioning.
+  Review suite-comparison.json for paired outcomes, including missing
+  cases and reference failures. SQLAlchemy is the only mandatory external
+  ecosystem suite. Other driver and connector checks remain regression tests.
+  Missing results, nonzero exits, unexecuted cases and unreviewed skips or
+  expected failures block the comparison even when both runs agree. The separate
+  [reflection run](../tests/reflection/README.md) isolates fixture failures.
+- The [catalog matrix](../tests/catalog/README.md) checks both inventory
+  stability and successful comparisons. Updating its baseline cannot clear failures.
+
+Keep raw upstream results under [ADR 001](adr/001-compatibility-boundary.md#accounting-for-compatibility-results).
+An architectural difference requires per-assertion evidence. A failed
+reference needs independent confirmation of an upstream defect before
+exemption. No such defect exemptions are currently granted. The runners
+still block on unclassified raw failures, including scripts mixing
+out-of-scope assertions with ordinary SQL. Track remaining classification
+work under [#326](https://github.com/DasIch/vedb/issues/326).
+
 Name new differential suites `tests/diff_<name>.py`. The `targets` fixture
 starts a fresh PostgreSQL and VEDB pair per case. Use `shared_targets` only
 when cases can safely share a module's servers. Keep dependent steps in one

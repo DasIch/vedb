@@ -20,7 +20,6 @@ missing-relation 42P01	r pg_catalog.pg_conversion	oid:oid, conname:name, conname
 missing-relation 42P01	r pg_catalog.pg_db_role_setting	setdatabase:oid, setrole:oid, setconfig:text[]
 missing-relation 42P01	r pg_catalog.pg_default_acl	oid:oid, defaclrole:oid, defaclnamespace:oid, defaclobjtype:"char", defaclacl:aclitem[]
 missing-relation 42P01	r pg_catalog.pg_event_trigger	oid:oid, evtname:name, evtevent:name, evtowner:oid, evtfoid:oid, evtenabled:"char", evttags:text[]
-missing-relation 42P01	r pg_catalog.pg_extension	oid:oid, extname:name, extowner:oid, extnamespace:oid, extrelocatable:boolean, extversion:text, extconfig:oid[], extcondition:text[]
 missing-relation 42P01	r pg_catalog.pg_foreign_data_wrapper	oid:oid, fdwname:name, fdwowner:oid, fdwhandler:oid, fdwvalidator:oid, fdwacl:aclitem[], fdwoptions:text[]
 missing-relation 42P01	r pg_catalog.pg_foreign_server	oid:oid, srvname:name, srvowner:oid, srvfdw:oid, srvtype:text, srvversion:text, srvacl:aclitem[], srvoptions:text[]
 missing-relation 42P01	r pg_catalog.pg_foreign_table	ftrelid:oid, ftserver:oid, ftoptions:text[]
@@ -196,6 +195,7 @@ pass	r pg_catalog.pg_database	oid:oid, datname:name, encoding:integer, datistemp
 pass	r pg_catalog.pg_depend	classid:oid, objid:oid, objsubid:integer, refclassid:oid, refobjid:oid, refobjsubid:integer, deptype:"char"
 pass	r pg_catalog.pg_description	objoid:oid, classoid:oid, objsubid:integer, description:text
 pass	r pg_catalog.pg_enum	oid:oid, enumtypid:oid, enumsortorder:real, enumlabel:name
+pass	r pg_catalog.pg_extension	oid:oid, extname:name, extowner:oid, extnamespace:oid, extrelocatable:boolean, extversion:text, extconfig:oid[], extcondition:text[]
 pass	r pg_catalog.pg_index	indexrelid:oid, indrelid:oid, indnatts:smallint, indnkeyatts:smallint, indisunique:boolean, indnullsnotdistinct:boolean, indisprimary:boolean, indisexclusion:boolean, indimmediate:boolean, indisclustered:boolean, indisvalid:boolean, indcheckxmin:boolean, indisready:boolean, indislive:boolean, indisreplident:boolean, indkey:int2vector, indcollation:oidvector, indclass:oidvector, indoption:int2vector, indexprs:pg_node_tree, indpred:pg_node_tree
 pass	r pg_catalog.pg_inherits	inhrelid:oid, inhparent:oid, inhseqno:integer, inhdetachpending:boolean
 pass	r pg_catalog.pg_namespace	oid:oid, nspname:name

@@ -22,6 +22,10 @@ may fail before they run your first query.
 | Extended protocol | Prepared reads, inserts, table definitions, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
 | Replicas | Read-only sessions that may see older data | [Elections](../tests/election.py) |
 
+Commit durability is fixed. `SHOW synchronous_commit` returns `on`.
+SET accepts `on` and DEFAULT, and RESET restores the same policy.
+VEDB rejects `off` with SQLSTATE `0A000`.
+
 Start with `dbname=postgres`. A missing or empty name defaults to the login
 name. Unknown names fail with `3D000` on either listener.
 
@@ -39,8 +43,14 @@ catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 1024 tokens and
-expressions allow 32 levels of nesting. Applications that need stronger isolation or
-[PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
+expressions allow 32 levels of nesting. Applications that need stronger isolation
+or extensions cannot use this subset.
+
+[ADR 003](adr/003-extension-boundary.md) covers 49 of the 60 extensions shipped
+with PostgreSQL 18.7, including optional builds. It excludes 11 storage,
+cache and log extensions and arbitrary user-defined C functions.
+This checkout exposes an empty pg_extension catalog and still rejects `CREATE EXTENSION` with SQLSTATE `0A000`.
+Third-party extensions remain outside the target.
 
 ## Key discovery
 
@@ -49,7 +59,8 @@ declared primary and unique keys. The two information schema views
 `table_constraints` and `key_column_usage` apply the caller's table grants.
 A SELECT grant permits column discovery. Only owners, administrators and
 roles with INSERT see table constraints through that view.
-[ADR 022](adr/022-access-control.md) also limits catalog visibility.
+This checkout also hides ungranted tables in pg_class. This remains a
+compatibility gap under [ADR 022](adr/022-access-control.md).
 
 `pg_sequence`, `pg_sequences` and `pg_depend` describe sequence parameters
 and identity ownership. `pg_inherits` and `pg_partitioned_table` expose
@@ -580,7 +591,7 @@ Catalog joins can follow leading OID equalities inside conjunctions while
 checking the entire join predicate. In extended catalog queries, cast
 the parameter explicitly as `$1::regclass` to supply a text relation name
 or a four-byte binary OID. The full upstream module
-also covers unsupported DDL and extensions and reports those separately.
+also covers unsupported DDL and extensions. Failures block the compatibility check.
 
 ## Discover a table
 

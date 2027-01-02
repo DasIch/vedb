@@ -394,7 +394,11 @@ impl Select {
             });
         }
         let mut groups = BTreeMap::<Row, Vec<Row>>::new();
-        let aggregate = self.projection.iter().any(Value::aggregate);
+        let aggregate = self
+            .projection
+            .iter()
+            .chain(&self.order)
+            .any(Value::aggregate);
         if aggregate && self.group.is_empty() {
             groups.insert(vec![], vec![]);
         }
@@ -596,6 +600,7 @@ impl Value {
                     _ => Ok(rows.pop().map_or(Null, |mut r| r.remove(0))),
                 }
             }
+            Node::CountAll => Ok(Integer(group.len() as i64)),
             Node::Aggregate(op, arg, order) => {
                 let mut pairs = vec![];
                 for row in group {

@@ -280,17 +280,19 @@ def exercise(root, postgres, connections):
         barrier = position(owner)
         wait(lambda: position(readers[1]) >= barrier)
 
+    catalog_gaps = []
+
     def discovery(visible):
         catch_up()
         catalog = b"SELECT relname,relkind FROM pg_class WHERE relnamespace=2200 AND relkind='r'"
         assert pg_reader.exec_(catalog).ntuples == 1
-        if visible:
-            assert compare(pg_reader, readers, catalog) is None
-        else:
-            # ADR 022 hides user relations without object privileges.
-            for reader in readers:
-                result = reader.exec_(catalog)
-                assert result.status == pq.ExecStatus.TUPLES_OK and result.ntuples == 0
+        # Keep exercising authorization after a metadata mismatch. Never
+        # normalize away names that PostgreSQL exposes to an unrelated role.
+        for reader in readers:
+            try:
+                assert compare(pg_reader, [reader], catalog) is None
+            except AssertionError as mismatch:
+                catalog_gaps.append((visible, str(mismatch)))
         for query in (
             b"SELECT table_name, table_type FROM information_schema.tables "
             b"WHERE table_schema='public' ORDER BY table_name",
@@ -426,6 +428,7 @@ def exercise(root, postgres, connections):
         assert compare(pg_owner, [connect(target(i), "app")], scan) == b"42501"
 
     namespace_round(target(follower))
+    assert not catalog_gaps, catalog_gaps
 
 
 def supervise(arguments, timeout):

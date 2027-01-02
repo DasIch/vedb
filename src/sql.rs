@@ -238,6 +238,20 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
                 .ok_or_else(|| diagnostic(sql, &span, "22023", "invalid value for TimeZone"))?;
             Statement::Zone(Some(zone), tokens[1] == "local")
         }
+        // ADR 005 fixes the commit policy. Accept requests for that policy
+        // without changing the durability or session state.
+        ["show", "synchronous_commit"] => Statement::Setting("synchronous_commit", "on"),
+        ["reset", "synchronous_commit"] => Statement::SynchronousCommit { reset: true },
+        ["set", "synchronous_commit", "=" | "to", value]
+        | [
+            "set",
+            "session" | "local",
+            "synchronous_commit",
+            "=" | "to",
+            value,
+        ] if matches!(*value, "on" | "default") || value.eq_ignore_ascii_case("'on'") => {
+            Statement::SynchronousCommit { reset: false }
+        }
         ["show", "lock_timeout"] => Statement::ShowTimeout,
         ["reset", "lock_timeout"] => Statement::ResetTimeout,
         ["set", "lock_timeout", "=" | "to", "-", _] => {
@@ -284,7 +298,7 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
             }
             _ => return Err(unsupported(&span)),
         },
-        ["prepare", "transaction", ..] => {
+        ["prepare", "transaction", ..] | ["commit" | "rollback", "prepared", ..] => {
             return Err(diagnostic(
                 sql,
                 &span,

@@ -56,13 +56,13 @@ jobs:
 
   visibility:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: |
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-18
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18 postgresql-plperl-18 postgresql-plpython3-18 postgresql-pltcl-18
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
           python3 -m venv .venv
           .venv/bin/pip install -r tests/requirements.txt
@@ -79,6 +79,12 @@ jobs:
         with:
           name: catalog-matrix
           path: target/catalog-matrix/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgresql-regression
+          path: target/pg-regress/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()

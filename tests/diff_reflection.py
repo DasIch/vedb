@@ -30,8 +30,9 @@ OID = "test_get_table_oid"
 def isolated_environment(monkeypatch):
     # Explicit socket addresses must never be overridden by a libpq service
     # or inherited TCP address. Bound setup and Inspector work as well.
-    for key in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
-        monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if key.startswith(("PG", "VEDB_", "PYTEST_")):
+            monkeypatch.delenv(key)
 
     def timeout(*_):
         raise TimeoutError("SQLAlchemy reflection deadline exceeded")
@@ -64,7 +65,7 @@ def url(target):
                          query=psycopg.conninfo.conninfo_to_dict(target))
 
 
-def setup(target, db, required):
+def setup(target, db, phase):
     with psycopg.connect(target, user="postgres", dbname="postgres", autocommit=True) as conn:
         if db == "pg":
             assert conn.info.server_version == 180007
@@ -78,7 +79,6 @@ def setup(target, db, required):
                 provision[extension] = "installed"
             except psycopg.Error as error:
                 provision[extension] = dict(state=error.sqlstate, sql=sql, reason=str(error))
-        phase = "required" if required else "full"
         (REPORT / f"{db}-{phase}-setup.json").write_text(json.dumps(provision, indent=2))
         return provision["btree_gist"] == "installed"
 
@@ -117,8 +117,8 @@ def check(cases, code, db, required, gist):
         if case["category"] != "wrong result":
             error = case["first_error"]
             assert error["state"] and error["replay"], case
-    if required or db == "pg":
-        assert not failed, failed
+    assert not failed, f"{len(failed)} failures on {db}, see {REPORT}"
+    assert all(case["status"] in {"passed", "skipped"} for case in cases.values())
 
 
 def test_upstream():
@@ -130,10 +130,12 @@ def test_upstream():
         for required in (True, False):
             with servers() as targets:
                 for db, target in zip(("pg", "vedb"), targets):
-                    gist = setup(target, db, required)
+                    gist = setup(target, db, "required" if required else "full")
                     outcomes.append((*suite(root, target, db, required), db, required, gist))
         for args in outcomes:
             check(*args)
+        reference, candidate = outcomes[-2][0], outcomes[-1][0]
+        assert {node.replace("psycopg_18_7", "psycopg_18_0") for node in reference} == set(candidate)
 
 
 def inspect_fixture(target, db):

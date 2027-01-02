@@ -30,7 +30,7 @@ in both directions and check the attribute owner before replacing those
 OIDs with identities. Built-in OIDs stay exact. Empty consistency
 results require positive controls for the catalogs they cover.
 
-Any change to the checked outcomes fails the comparison, including
+Any failing catalog group or change to the checked outcomes fails the comparison, including
 a new exclusion, a missing case or an improvement. Inspect
 `diff -u tests/catalog/baseline.tsv target/catalog-matrix/matrix.tsv`
 and review observations before committing a deliberate baseline update.
@@ -41,7 +41,7 @@ and omitted cases.
 
 The SQL excerpts come from [PostgreSQL REL_18_7](https://github.com/postgres/postgres/tree/f5c41f6681c910b3f69951bf6fb97c6d74605d25/src/test/regress/sql)
 at f5c41f6681c910b3f69951bf6fb97c6d74605d25. See [COPYRIGHT](COPYRIGHT).
-Only the following selection is in scope. No whole regression script runs.
+The matrix uses the excerpts below. The independent [core regression gate](../diff_pg_regress.py) runs the full schedule.
 
 | File and lines | Fixture | Expected PostgreSQL result |
 | --- | --- | --- |

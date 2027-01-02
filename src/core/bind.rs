@@ -10,6 +10,9 @@ pub(super) enum Bound {
     Timeout(u32, bool),
     Zone(Option<chrono_tz::Tz>, bool),
     ResetTimeout,
+    SynchronousCommit {
+        reset: bool,
+    },
     ShowTimeout,
     HeapStats,
     AppliedIndex,
@@ -328,6 +331,7 @@ impl Heap {
                 },
             ),
             Statement::ShowZone => Bound::Setting("TimeZone", request.zone.name()),
+            Statement::SynchronousCommit { reset } => Bound::SynchronousCommit { reset },
             Statement::ResetTimeout => Bound::ResetTimeout,
             Statement::Timeout(ms, local) => Bound::Timeout(ms, local),
             Statement::ShowTimeout => Bound::ShowTimeout,

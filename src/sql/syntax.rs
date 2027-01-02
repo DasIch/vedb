@@ -65,6 +65,7 @@ pub(crate) enum Statement {
     ShowZone,
     ShowIsolation,
     ResetTimeout,
+    SynchronousCommit { reset: bool },
     ShowTimeout,
     HeapStats,
     AppliedIndex,

@@ -104,6 +104,7 @@ impl Query {
             Statement::Lock(..) => (Kind::Lock, None),
             Statement::SearchPath(_)
             | Statement::Zone(..)
+            | Statement::SynchronousCommit { .. }
             | Statement::ResetTimeout
             | Statement::Timeout(..) => (Kind::Setting, None),
             Statement::ShowIsolation
