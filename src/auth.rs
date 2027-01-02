@@ -567,7 +567,8 @@ pub(crate) mod tests {
         .unwrap();
         // Exercise the post-handshake mapping with a known CN.
         let leaf = CertificateDer::from_pem_file(cert).unwrap();
-        let (server, _client) = tokio::io::duplex(128);
+        let (server, client) = tokio::io::duplex(128);
+        drop(client); // Unexpected password or SCRAM I/O must fail immediately.
         let mut conn: Connection = tokio::io::BufWriter::new(Box::new(server));
         for (user, peer) in [
             ("app", None),
