@@ -3294,3 +3294,82 @@ fn discovery_namespace_join_and_nested_constant_validation() {
         "42883"
     );
 }
+
+#[test]
+fn discovery_partition_dependency_targets() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table parent(k bigint primary key) partition by range(k)");
+    run("create table leaf partition of parent for values from (0) to (4)");
+    let parent = one(run(
+        "select oid,conrelid,conindid from pg_constraint where conname='parent_pkey'",
+    ));
+    let leaf = one(run(
+        "select oid,conrelid,conindid,conparentid from pg_constraint where conname='leaf_pkey'",
+    ));
+    assert_eq!(leaf[3], parent[0]);
+    assert_eq!(
+        one(run(
+            "select constraint_type from information_schema.table_constraints where constraint_name='parent_pkey'"
+        )),
+        ["PRIMARY KEY"]
+    );
+    let mut edge = |class, obj: &str, sub, target, kind: &str, reference: &str, column| {
+        let sql = format!(
+            "select refobjid,refobjsubid from pg_depend where classid={class} and objid={obj} and objsubid={sub} and refclassid={target} and deptype='{kind}'"
+        );
+        assert_eq!(
+            one(run(&sql)),
+            [reference.to_owned(), format!("{column}")],
+            "{sql}"
+        );
+    };
+    edge(1259, &leaf[1], 0, 1259, "a", &parent[1], 0);
+    edge(1259, &parent[1], 1, 1259, "i", &parent[1], 0);
+    edge(1259, &leaf[2], 0, 2606, "i", &leaf[0], 0);
+    edge(2606, &leaf[0], 0, 1259, "a", &leaf[1], 1);
+    for (class, i) in [(1259, 2), (2606, 0)] {
+        edge(class, &leaf[i], 0, class, "P", &parent[i], 0);
+        edge(class, &leaf[i], 0, 1259, "S", &leaf[1], 0);
+    }
+}
+
+#[test]
+fn discovery_sequence_types_and_helper_signatures() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create sequence numbered as integer").unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select data_type,min_value,max_value from pg_sequences where sequencename='numbered'"
+        )
+        .unwrap()),
+        ["integer", "1", "2147483647"]
+    );
+    for (sql, types) in [
+        ("select pg_get_indexdef($1,$2,$3)", vec![26, 23, 16]),
+        ("select pg_get_serial_sequence($1,$2)", vec![25, 25]),
+    ] {
+        assert_eq!(
+            sql::Query::prepare(sql, None).unwrap().0.catalog_types(),
+            Some(types)
+        );
+    }
+    for sql in [
+        "select pg_get_indexdef(true)",
+        "select pg_get_indexdef(0,false,true)",
+        "select pg_get_indexdef(0,0,1)",
+        "select pg_get_serial_sequence(true,'id')",
+        "select pg_get_serial_sequence('t',false)",
+    ] {
+        assert_eq!(
+            sql::Query::prepare(sql, None).err().unwrap().code,
+            "42883",
+            "{sql}"
+        );
+    }
+}

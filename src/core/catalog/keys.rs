@@ -24,7 +24,9 @@ fn opclass(ty: Type) -> i64 {
 // are independent, with two slots per relation for a key and NOT NULL.
 fn generated(oid: i64, slot: i64) -> Result<i64, Diagnostic> {
     let id = 16386 + (oid - 16384) * 6 + slot * 3;
-    if id > i64::from(u32::MAX) - 2 {
+    // Both id and u32::MAX are multiples of three, so a smaller ID
+    // always leaves two more positions for the constraint OIDs.
+    if id >= i64::from(u32::MAX) {
         return Err(schema_error(
             "54000",
             "generated relation OID range exhausted",
@@ -34,16 +36,12 @@ fn generated(oid: i64, slot: i64) -> Result<i64, Diagnostic> {
 }
 
 fn generated_name(table: &str, column: Option<&str>, suffix: &str) -> String {
-    // All supported identifiers are ASCII. Trim the longer component first.
-    let mut left = table.len();
-    let mut right = column.map_or(0, str::len);
-    while left + right + suffix.len() + 1 + usize::from(column.is_some()) > 63 {
-        if left > right {
-            left -= 1;
-        } else {
-            right -= 1;
-        }
-    }
+    // Identifiers are ASCII. Split the remaining bytes evenly, giving
+    // the table the odd byte and either name any space the other leaves.
+    let budget = 63 - suffix.len() - 1 - usize::from(column.is_some());
+    let column_len = column.map_or(0, str::len);
+    let left = table.len().min(budget - column_len.min(budget / 2));
+    let right = column_len.min(budget - left);
     let table = &table[..left];
     match column {
         Some(col) => format!("{table}_{}_{suffix}", &col[..right]),
@@ -373,7 +371,7 @@ impl Keys<'_> {
         };
         let ty = t.fields[i].ty;
         let limit = def.limit(ty)?;
-        let (min, max) = if def.step > 0 {
+        let (min, max) = if def.step.is_positive() {
             (1, limit)
         } else {
             (limit, -1)
@@ -451,6 +449,10 @@ fn generated_identity_limits_and_name_truncation() {
         (3, 63, "key", 3, 55),
         (50, 50, "not_null", 27, 26),
         (29, 29, "key", 29, 29),
+        (30, 30, "key", 29, 29),
+        (26, 28, "not_null", 26, 27),
+        (28, 26, "not_null", 27, 26),
+        (3, 5, "key", 3, 5),
     ] {
         let table = "t".repeat(table);
         let column = "c".repeat(col);
