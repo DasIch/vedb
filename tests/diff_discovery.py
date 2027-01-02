@@ -204,7 +204,7 @@ def test_system_relation_links(targets):
                     for i in range(result.ntuples)]
 
         classes = ("select oid,relname,relnamespace,relnatts,relkind,reltype,relreplident,"
-                   "relowner,relpersistence,relispartition from pg_class")
+                   "relowner,relpersistence,relispartition,relam,reloptions from pg_class")
         relations = rows(classes)
         ids = ",".join(str(int(row[0])) for row in relations)
         assert sorted(relations) == sorted(rows(f"{classes} where oid in ({ids})", pg))
