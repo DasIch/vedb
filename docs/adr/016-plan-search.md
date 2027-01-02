@@ -10,6 +10,16 @@ Fast-path simple cases such as single-table primary-key equality. Use cost-based
 
 Keep optimization in the Rust functional core. Separate logical query semantics and legality checks, cardinality estimation, physical plan costing, and search policy. Give a strategy an immutable planning context (query, catalog/statistics snapshot, required physical properties and budget); return an executable physical plan in a common representation plus search diagnostics. The executor consumes that representation independently of the strategy. Keep strategy-specific bookkeeping such as DP tables, beam frontiers or future memos private. Select strategies explicitly in tests and benchmarks; this internal seam does not require a public plugin ABI or an end-user tuning interface.
 
+## PostgreSQL EXPLAIN compatibility
+
+Support PostgreSQL 18 EXPLAIN options, field meanings and text, JSON,
+XML and YAML formats. Report the actual VEDB plan. Operator choices,
+plan shape, costs, estimates, timings and execution statistics can differ.
+Validate format, fields and internal consistency, including actual row
+counts under ANALYZE. Compare query results and side effects independently.
+Record plan-specific differences per [ADR 001](001-compatibility-boundary.md)
+without suppressing other assertions in the same script.
+
 ## Alternatives considered
 
 A width-one greedy fallback spends less CPU but can discard useful paths early. PostgreSQL's genetic search explores more diverse orders; memo-based rule exploration offers broader transformations at greater implementation cost. Preserve the ability to evaluate either independently of executor changes.

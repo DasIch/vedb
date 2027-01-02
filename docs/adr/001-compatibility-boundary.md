@@ -12,6 +12,49 @@ An application that works against vanilla PostgreSQL 18 should be able to switch
 
 Preserve PostgreSQL defaults and the semantics of each requested isolation level, including snapshot visibility, concurrent writes, savepoints, failed-transaction state and SQLSTATEs. Stronger guarantees, such as greater commit durability, are appropriate defaults when they preserve application behavior. Offer improvements that change observable semantics as explicit opt-ins.
 
+## Scope and evidence
+
+SQLAlchemy is the only external application framework required for the
+current compatibility milestone. Run the stock test tree with the same
+driver and configuration on both databases. Existing connector and driver
+checks remain regression tests. PostgreSQL's own tools and tests retain
+their separate requirements.
+
+Support migration in both directions with stock PostgreSQL 18 pg_dump,
+psql and pg_restore. Restore plain SQL and archive dumps into fresh databases.
+Compare schemas, data, constraints, sequences, ownership and grants with
+equivalent roles and dependencies provisioned. Include supported extensions.
+This is logical migration, independent of physical backup formats.
+
+Support all combinations of server and client encodings, locale providers
+and collations available in the equivalent PostgreSQL 18 reference
+environment. Record build options, locale data and library versions.
+Compare conversion errors, round trips, ordering and uniqueness through
+scans and indexes. Preserve replica agreement during upgrades.
+
+### Accounting for compatibility results
+
+Require zero failures for in-scope behavior. Keep the complete upstream
+inventory, original assertions, raw outcomes and reference results. Report
+passed, failed, skipped, unexecuted and exempt cases separately. A script
+that exits successfully without exercising its assertions proves nothing.
+An unexpected skip, timeout, missing dependency, unclassified difference
+or regression blocks certification. Apply these rules to both suites.
+
+- For an architectural difference, record each affected case or assertion,
+  the exact ADR provision, the observed difference and its rationale.
+  Test equivalent behavior independently wherever applicable. If there is
+  no equivalent, explain why and test the documented boundary. A fixture
+  failure never exempts dependent cases automatically.
+- A failure on PostgreSQL blocks certification until root-cause analysis
+  resolves it or independent reproduction confirms an upstream defect.
+  Record versions, a minimal reproducer, supporting evidence and a retest
+  condition. Exempt only the confirmed defect. Any additional VEDB failure
+  remains blocking.
+
+Review exceptions on upstream changes. Never count them as passes or
+use missing implementation as grounds for an exemption.
+
 ## Alternatives considered
 
 - **Binary compatibility** would also bind page formats and extension ABIs. That would constrain storage and execution choices beyond the application migration contract.
@@ -203,7 +246,11 @@ Support prepared transactions?
 
 #### Recommendation and rationale
 
-Support local atomic transactions and savepoints via undo markers. Defer externally prepared transactions: orphaned participants retain locks across leadership changes.
+Support local atomic transactions and savepoints via undo markers.
+Externally prepared transactions (XA and two-phase commit) are outside
+the compatibility contract because orphaned participants retain locks
+across leadership changes. SQL prepared statements and protocol Parse
+and Bind remain in scope.
 
 #### Alternatives not recommended now
 
@@ -211,7 +258,7 @@ Best-effort prepared state in RAM breaks XA; durable 2PC is feasible but adds op
 
 #### Review gate
 
-Roll back nested savepoints across unique violations; check that prior writes survive rollback to the savepoint and subsequent writes can commit. Reject PREPARE TRANSACTION explicitly and verify that no prepared state or locks remain after rollback.
+Roll back nested savepoints across unique violations; check that prior writes survive rollback to the savepoint and subsequent writes can commit. Reject PREPARE TRANSACTION, COMMIT PREPARED and ROLLBACK PREPARED explicitly. Verify that no prepared state or locks remain after rollback. Exercise normal prepared statements separately.
 
 #### References
 
@@ -254,7 +301,7 @@ Status: Accepted · Area: Operations
 
 #### Decision and rationale
 
-Keep physical WAL internal. Target PostgreSQL 18 logical replication using built-in pgoutput so existing CDC clients can migrate unchanged. Treat publications, logical slots, replication commands, message formats, catalog discovery, permissions, replica identity and consumer feedback as parts of the public interface. Scope compatibility claims to tested connector workflows.
+Keep physical WAL internal. Target PostgreSQL 18 logical replication using built-in pgoutput so existing CDC clients can migrate unchanged. Treat publications, logical slots, replication commands, message formats, catalog discovery, permissions, replica identity and consumer feedback as parts of the public interface. Verify both publisher and subscriber behavior under [ADR 033](033-logical-change-capture.md). Scope compatibility claims to tested workflows.
 
 Provide a consistent snapshot-to-stream handoff and durable LSN resume positions across elections. Preserve transaction boundaries, required old row values and decoding dependencies until safe to reclaim. Allow redelivery after disconnect; invalidate a slot explicitly if retention limits preclude resumption. Document any retention default differing from PostgreSQL.
 

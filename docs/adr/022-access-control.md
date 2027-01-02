@@ -12,12 +12,26 @@ Use established TLS and SCRAM libraries for PG clients, mutual TLS for nodes, an
 
 ### Catalog visibility
 
-VEDB filters user relations in both `pg_catalog` and `information_schema`.
-Owners and administrators can inspect them, as can roles with SELECT or
-INSERT. PostgreSQL also exposes names in `pg_class` to roles without
-table privileges. VEDB deliberately hides those names and their attribute
-and default rows. System relation definitions remain visible. Temporary
-tables belong to the creating session alone.
+Match PostgreSQL 18 visibility by default for each catalog and information
+schema view. In particular, a role can discover names in pg_class without
+permission to read the table. Preserve PostgreSQL's restrictions on
+sensitive fields and data access. Offer stricter metadata filtering only
+as an explicit opt-in. This supersedes the earlier default of hiding
+ungranted relations. Before rollout, document the newly visible metadata.
+
+Compare pg_class, pg_attribute, pg_attrdef and information_schema through
+libpq as owner, administrator and unrelated role before grant, after grant
+and after revocation. Check actual SELECT and INSERT authorization separately.
+
+### Client authentication scope
+
+Support modern PostgreSQL 18 client authentication methods. Exclude
+deprecated or insecure methods from required compatibility, including MD5,
+cleartext password exchange over unencrypted connections and unauthenticated
+trust. Record each method, transport and prerequisite in the release matrix.
+Verify success, rejection and prevention of unintended fallback against
+equivalently configured servers. This scope leaves local development
+configuration and Raft peer authentication unchanged.
 
 ## Alternatives not recommended now
 

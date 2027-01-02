@@ -88,6 +88,8 @@ classDiagram
     CaptureBarrier --> LogicalInput : enables
     RedoCommand --> "0..1" LogicalInput : carries
     LogicalInput --> Relation : identifies
+    Database --> "0..*" Subscription : receives changes through (target)
+    Subscription --> Publication : follows at the publisher (target)
     Publication --> "1..*" Relation : selects by identity
     Session --> "0..1" LoginRole : authenticates as
     LoginRole <|-- ReplicationLogin
@@ -181,6 +183,7 @@ See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/
 | Capture barrier | A committed redo command that enables logical capture with no open writers. Decoding can begin at this position. |
 | Logical input | The versioned relation, schema and row data in a captured mutation. It preserves old and new values after heap and overflow reclamation. The writer outcome and savepoint history determine which changes survive. |
 | Logical LSN | A Raft log index within one history. A transaction streams at the index of its committed outcome. A snapshot includes committed effects through its applied index. |
+| Subscription | Database-local configuration for consuming changes from publications on a logical replication publisher. This is a compatibility target under [ADR 033](adr/033-logical-change-capture.md). |
 | Publication | A named set of permanent public tables in postgres, identified by table name and catalog OID. Its pgoutput stream includes the complete old row for each update or delete. |
 | Login role | A cluster-wide identity in the external SQL login registry. A session sees the role names, IDs and capabilities from its authentication snapshot. |
 | Replication login | A login role bound to one publication and one logical slot. Streaming also requires SELECT on every published table. |

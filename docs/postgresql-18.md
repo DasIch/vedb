@@ -42,8 +42,9 @@ of up to 63 bytes starting with a letter. Requests allow 1024 tokens and
 expressions allow 32 levels of nesting. Applications that need stronger isolation
 or extensions cannot use this subset.
 
-[ADR 003](adr/003-extension-boundary.md) sets a compatibility target of all
-60 extensions shipped with PostgreSQL 18.7, including optional builds.
+[ADR 003](adr/003-extension-boundary.md) covers 49 of the 60 extensions shipped
+with PostgreSQL 18.7, including optional builds. It excludes 11 storage,
+cache and log extensions and arbitrary user-defined C functions.
 This checkout still rejects `CREATE EXTENSION` with SQLSTATE `0A000`.
 Third-party extensions remain outside the target.
 
