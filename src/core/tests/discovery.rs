@@ -3170,7 +3170,13 @@ fn discovery_visibility_respects_the_first_user_oid_and_catalog_precedence() {
     );
     // Implicit pg_catalog still precedes a sequence with the same spelling.
     run("create sequence pg_class");
-    assert_eq!(one(run("select pg_table_is_visible(1259)")), ["t"]);
+    let visible =
+        "select relkind from pg_class where relname='pg_class' and pg_table_is_visible(oid)";
+    assert_eq!(one(run(visible)), ["r"]);
+    run("set search_path=public,pg_catalog");
+    assert_eq!(one(run(visible)), ["S"]);
+    run("set search_path=pg_catalog,public");
+    assert_eq!(one(run(visible)), ["r"]);
 }
 
 #[test]

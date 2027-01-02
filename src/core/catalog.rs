@@ -624,39 +624,6 @@ impl Heap {
                     })
                     .collect(),
                 |scan| self.metadata(session, request, &scan),
-                |name, oid| {
-                    let path = session.path(self).collect::<Vec<_>>();
-                    let temp = (!path.contains(&"pg_temp")).then_some("pg_temp");
-                    let catalog = (!path.contains(&"pg_catalog")).then_some("pg_catalog");
-                    for schema in temp.into_iter().chain(catalog).chain(path) {
-                        let namespace = match schema {
-                            "pg_temp" | "pg_temp_1" => {
-                                if let Ok(table) = session.temp.source(name) {
-                                    return temporary_oid(table.generation).ok() == Some(oid);
-                                }
-                                continue;
-                            }
-                            "pg_catalog" => 11,
-                            "information_schema" => 13699,
-                            _ => {
-                                if let Some((_, binding)) =
-                                    self.resolve_parts(session, Some(schema), name)
-                                {
-                                    return oid == 16384 + 3 * binding.relation.1 as i64;
-                                }
-                                continue;
-                            }
-                        };
-                        if let Some(row) = Source::Class
-                            .inventory()
-                            .iter()
-                            .find(|row| row[1].text() == name && row[2] == Integer(namespace))
-                        {
-                            return row[0] == Integer(oid);
-                        }
-                    }
-                    false
-                },
             );
         }
         let publication = session

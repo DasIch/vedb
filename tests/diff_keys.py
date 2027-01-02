@@ -145,6 +145,11 @@ def generated_objects(target, extended):
                                "where relname='quoted_between_key'"))
         assert run(conn, "alter table east.quoted rename to changed") == b"ALTER TABLE"
         yield query("select pg_get_indexdef('quoted_between_key'::regclass)")
+        assert run(conn, "create sequence public.pg_class") == b"CREATE SEQUENCE"
+        for path in ("public", "public,pg_catalog", "pg_catalog,public"):
+            assert run(conn, f"set search_path = {path}") == b"SET"
+            yield query("select relkind,pg_table_is_visible(oid) from pg_catalog.pg_class "
+                        "where relname='pg_class' order by relkind")
 
 
 def test_generated_objects(targets, extended):
