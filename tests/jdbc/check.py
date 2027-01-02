@@ -84,7 +84,7 @@ def check(root):
                 replay(pg, db, (root / "postgres.log").read_text())
             actual = run(root, db.port, db.admin if admin else db.password, user, mode, True)
             if not admin:
-                # ADR 022 hides ungranted tables even from catalog queries.
+                # Known ADR 022 gap. VEDB still hides ungranted tables.
                 assert "|postgres|west|a_b|" in expected and "|postgres|public|visible|" in expected
                 expected = "".join(line for line in expected.splitlines(keepends=True)
                                    if not line.startswith(("|postgres|east|", "|postgres|west|")))
