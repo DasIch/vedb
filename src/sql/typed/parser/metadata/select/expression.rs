@@ -43,6 +43,16 @@ fn numeric(ty: Type) -> bool {
         )
 }
 
+// xid8 uses an integer scalar internally, but PostgreSQL resolves its
+// comparisons only against xid8. Likewise a pg_lsn is a distinct type.
+fn comparable(left: Type, right: Type) -> bool {
+    if matches!(left, Type::Xid8 | Type::PgLsn) || matches!(right, Type::Xid8 | Type::PgLsn) {
+        left == right
+    } else {
+        (left == Type::Bool) == (right == Type::Bool) && numeric(left) == numeric(right)
+    }
+}
+
 fn comparison_literal(arg: &mut Value, target: Type) -> ResultOf<()> {
     if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut arg.kind {
         *v = eval::cast(v.clone(), target)?;
@@ -146,9 +156,23 @@ impl Parser<'_> {
             {
                 return Err(error("42883", "regular expression requires text"));
             }
+            if args.iter().any(|a| a.field.ty == Type::Xid8)
+                && (matches!(op, "+" | "-" | "like" | "notlike")
+                    || (op == "||"
+                        && !args.iter().any(|a| {
+                            matches!(a.field.ty, Type::Text | Type::Varchar | Type::Name)
+                        })))
+            {
+                return Err(diagnostic(
+                    self.sql,
+                    &operator,
+                    "42883",
+                    "unsupported xid8 operator",
+                ));
+            }
             if op == "any" {
                 let target = element(args[1].field.ty)?;
-                if numeric(args[0].field.ty) != numeric(target) {
+                if !comparable(args[0].field.ty, target) {
                     return Err(error("42883", "incompatible array comparison"));
                 }
             }
@@ -184,10 +208,7 @@ impl Parser<'_> {
                         *v = eval::cast(v.clone(), ty)?;
                         arg.field.ty = ty;
                     }
-                    if !matches!(op, "and" | "or")
-                        && ((arg.field.ty == Type::Bool) != (ty == Type::Bool)
-                            || numeric(arg.field.ty) != numeric(ty))
-                    {
+                    if !matches!(op, "and" | "or") && !comparable(arg.field.ty, ty) {
                         return Err(diagnostic(
                             self.sql,
                             &operator,
@@ -254,6 +275,18 @@ impl Parser<'_> {
         }
         let registered = |t| matches!(t, Type::Regclass | Type::Regtype | Type::Regproc);
         let strings = |t| matches!(t, Type::Text | Type::YesOrNo | Type::Varchar | Type::Name);
+        if ty == Type::Xid8 && v.field.ty == Type::Xid8 {
+            return Ok(v);
+        }
+        if (ty == Type::Xid8 && !strings(v.field.ty)) || (v.field.ty == Type::Xid8 && !strings(ty))
+        {
+            return Err(diagnostic(
+                self.sql,
+                &self.spans[at],
+                "42846",
+                "unsupported xid8 cast",
+            ));
+        }
         if (registered(ty)
             && !(strings(v.field.ty)
                 || v.field.ty.integer()

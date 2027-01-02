@@ -88,8 +88,12 @@ On the primary, `pg_current_wal_lsn()` reports the applied log index.
 The connector reads `pg_current_xact_id()` in an explicit transaction.
 This allocates a durable writer on first use and returns its identity as
 `xid8`. The ID is independent of the wire transaction ID derived from the
-commit position. `CURRENT_TIMESTAMP` uses the SQL listener's transaction
-start time.
+commit position. This allocation writes a durable undo marker even when
+the transaction never changes a table. Its catalog record and writer
+outcome survive commit or rollback and remain in checkpoints. Repeated
+requests within one transaction reuse the marker. Allow for catalog
+growth when repeatedly starting new consumers. `CURRENT_TIMESTAMP` uses
+the SQL listener's transaction start time.
 
 The [role comparison](../tests/debezium/roles.py) uses PostgreSQL 18
 `pg_config` and libpq. It checks simple and prepared results, including

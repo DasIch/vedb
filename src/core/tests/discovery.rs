@@ -3804,3 +3804,44 @@ fn connector_transaction_id_is_lazy_and_rolls_back_with_writes() {
     step(&mut core, &mut user, "commit").unwrap();
     assert_eq!(rows(&core, &user), [4]);
 }
+
+#[test]
+fn connector_rejects_invalid_xid8_operators_before_allocating_a_writer() {
+    let mut core = Core::default();
+    for (expression, code) in [
+        ("pg_current_xact_id() + 1", "42883"),
+        ("1 - pg_current_xact_id()", "42883"),
+        ("pg_current_xact_id() = pg_current_wal_lsn()", "42883"),
+        ("pg_current_wal_lsn() <> pg_current_xact_id()", "42883"),
+        ("pg_current_xact_id() in (1,2)", "42883"),
+        ("pg_current_xact_id() like '1'", "42883"),
+        ("pg_current_xact_id() = any(array['1'])", "42883"),
+        ("pg_current_xact_id() || pg_current_xact_id()", "42883"),
+        ("pg_current_xact_id()::int", "42846"),
+        ("pg_current_xact_id() = 1::xid8", "42846"),
+    ] {
+        let sql = format!("select {expression}");
+        assert_eq!(
+            sql::Query::prepare(&sql, None).err().unwrap().code,
+            code,
+            "{sql}"
+        );
+        let mut reader = Session::default();
+        step(&mut core, &mut reader, "begin").unwrap();
+        let decision = core.decide(&reader, sql.as_str(), 1);
+        assert_eq!(decision.reply.err().unwrap().code, code, "{sql}");
+        assert!(decision.proposal.is_none());
+        assert!(decision.session.transaction.state.writer().is_none());
+    }
+    let mut reader = Session::default();
+    step(&mut core, &mut reader, "begin").unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select pg_current_xact_id()::xid8 = '1', pg_current_xact_id()::text"
+        )
+        .unwrap()),
+        ["t", "1"]
+    );
+}
