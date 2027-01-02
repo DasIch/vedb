@@ -3809,6 +3809,23 @@ fn connector_transaction_id_is_lazy_and_rolls_back_with_writes() {
 fn connector_rejects_invalid_xid8_operators_before_allocating_a_writer() {
     let mut core = Core::default();
     for (expression, code) in [
+        ("pg_current_xact_id() = '18446744073709551616'", "22003"),
+        ("pg_current_xact_id() = '09'", "22P02"),
+        ("not pg_current_xact_id()", "42804"),
+        ("1 where pg_current_xact_id()", "42804"),
+        (
+            "1 from (select 1) a join (select 1) b on pg_current_xact_id()",
+            "42804",
+        ),
+        ("(array['x'])[pg_current_xact_id()]", "42804"),
+        ("array_position(array['x'],pg_current_xact_id())", "42883"),
+        (
+            "generate_subscripts(array['x'],pg_current_xact_id())",
+            "42883",
+        ),
+        ("unnest(pg_current_xact_id())", "42883"),
+        ("array[1,'1'::xid8]", "42804"),
+        ("nullif(pg_current_xact_id(),1)", "42883"),
         ("pg_current_xact_id() + 1", "42883"),
         ("1 - pg_current_xact_id()", "42883"),
         ("pg_current_xact_id() = pg_current_wal_lsn()", "42883"),
@@ -3844,4 +3861,21 @@ fn connector_rejects_invalid_xid8_operators_before_allocating_a_writer() {
         .unwrap()),
         ["t", "1"]
     );
+}
+
+#[test]
+fn connector_xid8_preserves_unsigned_identity_and_json_spelling() {
+    let mut core = Core::default();
+    let mut reader = Session::default();
+    step(&mut core, &mut reader, "begin").unwrap();
+    let mut result = step(&mut core, &mut reader, "select json_build_object('id',pg_current_xact_id()), '-1'::xid8, '077'::xid8, ' 0xF '::xid8, '18446744073709551615'::xid8").unwrap();
+    let mut rows = [vec![]];
+    assert_eq!(result.pull_rows(&mut rows).unwrap(), Some(1));
+    let row = &rows[0];
+    assert_eq!(row[0].text(), r#"{"id" : "1"}"#);
+    assert_eq!(row[1].binary(sql::Type::Xid8), u64::MAX.to_be_bytes());
+    assert_eq!(row[1], row[4]);
+    assert_eq!(row[1].text(), u64::MAX.to_string());
+    assert_eq!(row[2].text(), "63");
+    assert_eq!(row[3].text(), "15");
 }

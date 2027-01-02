@@ -399,7 +399,7 @@ impl<'a> Parser<'a> {
                     Some(expression::call("=", Type::Bool, keys))
                 } else {
                     self.require("on")?;
-                    Some(self.catalog_expr(&slots, depth, params, 0)?)
+                    Some(self.catalog_expr(&slots, depth, params, 0)?.boolean()?)
                 };
                 joins.push(Join {
                     input,

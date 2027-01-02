@@ -43,13 +43,25 @@ fn numeric(ty: Type) -> bool {
         )
 }
 
-// xid8 uses an integer scalar internally, but PostgreSQL resolves its
-// comparisons only against xid8. Likewise a pg_lsn is a distinct type.
+// Both xid8 and pg_lsn comparisons require matching types.
 fn comparable(left: Type, right: Type) -> bool {
     if matches!(left, Type::Xid8 | Type::PgLsn) || matches!(right, Type::Xid8 | Type::PgLsn) {
         left == right
     } else {
         (left == Type::Bool) == (right == Type::Bool) && numeric(left) == numeric(right)
+    }
+}
+
+impl Value {
+    pub(super) fn boolean(mut self) -> ResultOf<Self> {
+        if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut self.kind {
+            *v = eval::cast(v.clone(), Type::Bool)?;
+            self.field.ty = Type::Bool;
+        }
+        if self.field.ty != Type::Bool {
+            return Err(error("42804", "expected boolean"));
+        }
+        Ok(self)
     }
 }
 
@@ -91,6 +103,9 @@ impl Parser<'_> {
             if self.take("[") {
                 let index = self.catalog_expr(slots, depth + 1, params, 0)?;
                 self.require("]")?;
+                if !index.field.ty.integer() {
+                    return Err(error("42804", "array subscript must be an integer"));
+                }
                 let ty = element(left.field.ty)?;
                 left = call("subscript", ty, vec![left, index]);
                 continue;
@@ -354,7 +369,7 @@ impl Parser<'_> {
             return Ok(call(
                 "not",
                 Type::Bool,
-                vec![self.catalog_expr(slots, depth, params, 3)?],
+                vec![self.catalog_expr(slots, depth, params, 3)?.boolean()?],
             ));
         }
         if self.take("case") {
@@ -484,6 +499,12 @@ impl Parser<'_> {
                     .map_or(Type::Text, |a| a.field.ty);
                 for a in &mut args {
                     if let Node::Literal(v) = &mut a.kind {
+                        if (a.field.ty == Type::Xid8 || elem == Type::Xid8)
+                            && !matches!(v, Scalar::Text(_) | Scalar::Null)
+                            && a.field.ty != elem
+                        {
+                            return Err(error("42804", "incompatible array elements"));
+                        }
                         *v = eval::cast(v.clone(), elem).map_err(|e| {
                             let pos = self.spans[..self.at]
                                 .iter()
@@ -639,7 +660,7 @@ impl Parser<'_> {
                 "pg_get_indexdef" => &[Type::Oid, Type::Int4, Type::Bool],
                 "pg_get_serial_sequence" => &[Type::Text, Type::Text],
                 "pg_get_expr" => &[Type::PgNodeTree, Type::Oid, Type::Bool],
-                "array_upper" | "array_lower" if args.len() == 2 => {
+                "array_upper" | "array_lower" | "generate_subscripts" if args.len() == 2 => {
                     if element(args[0].field.ty).is_err() {
                         return Err(diagnostic(self.sql, &span, "42883", "expected array"));
                     }
@@ -681,6 +702,11 @@ impl Parser<'_> {
                     }
                 }
             }
+            if let ("array_position", [array, needle]) = (first, args.as_mut_slice()) {
+                let target =
+                    element(array.field.ty).map_err(|_| error("42883", "expected array"))?;
+                comparison_literal(needle, target)?;
+            }
             if let ("nullif", [left, right]) = (first, args.as_mut_slice()) {
                 comparison_literal(right, left.field.ty)?;
             }
@@ -720,7 +746,9 @@ impl Parser<'_> {
                 | ("pg_get_serial_sequence", [_, _]) => Type::Text,
                 ("pg_get_expr", [_, _] | [_, _, _]) => Type::Text,
                 ("array_upper" | "array_lower", [_, _]) => Type::Int4,
-                ("unnest", [v]) => element(v.field.ty)?,
+                ("unnest", [v]) => {
+                    element(v.field.ty).map_err(|_| error("42883", "expected array"))?
+                }
                 ("generate_subscripts" | "array_position", [_, _]) => Type::Int4,
                 ("json_build_object", _) => Type::Json,
                 _ => {

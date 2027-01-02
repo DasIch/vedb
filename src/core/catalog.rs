@@ -716,10 +716,7 @@ impl Heap {
                             allocate.set(true);
                             index
                         });
-                        xid = Integer(
-                            i64::try_from(writer)
-                                .map_err(|_| fail("22003", "transaction ID out of range"))?,
-                        );
+                        xid = sql::Scalar::Xid8(writer);
                     }
                     if plan.reads_session("pg_current_wal_lsn") && session.replica {
                         return Err(fail("55000", "recovery is in progress"));

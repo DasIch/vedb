@@ -265,7 +265,7 @@ impl Source {
 
 // PostgreSQL parses quoted OIDs with base zero. For example, '040000'
 // denotes 16384, while '016384' contains an invalid octal digit.
-fn oid_literal(raw: &str) -> Result<Scalar, Diagnostic> {
+fn unsigned_digits(raw: &str) -> Option<(bool, u32, &str)> {
     let raw = raw.trim_ascii();
     let negative = raw.starts_with('-');
     let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
@@ -279,9 +279,13 @@ fn oid_literal(raw: &str) -> Result<Scalar, Diagnostic> {
     } else {
         (10, digits)
     };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
-        return Err(error("22P02", "invalid input syntax for type oid"));
-    }
+    (!digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)))
+        .then_some((negative, radix, digits))
+}
+
+fn oid_literal(raw: &str) -> Result<Scalar, Diagnostic> {
+    let (negative, radix, digits) =
+        unsigned_digits(raw).ok_or_else(|| error("22P02", "invalid input syntax for type oid"))?;
     let overflow = || error("22003", "oid out of range");
     let magnitude = u32::from_str_radix(digits, radix).map_err(|_| overflow())?;
     if negative && magnitude > 1 << 31 {

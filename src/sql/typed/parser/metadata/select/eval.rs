@@ -52,13 +52,16 @@ pub(super) fn cast(v: Scalar, ty: Type) -> ResultOf<Scalar> {
             }))
         }
         Type::Oid => oid_literal(&v.text()),
-        Type::Xid8 if matches!(v, Text(_)) => v
-            .text()
-            .parse::<i64>()
-            .ok()
-            .filter(|n| *n >= 0)
-            .map(Integer)
-            .ok_or_else(|| error("22P02", "invalid xid8")),
+        Type::Xid8 => {
+            let Text(raw) = v else {
+                return Err(error("42846", "unsupported xid8 cast"));
+            };
+            let (negative, radix, digits) =
+                unsigned_digits(&raw).ok_or_else(|| error("22P02", "invalid xid8"))?;
+            let n = u64::from_str_radix(digits, radix)
+                .map_err(|_| error("22003", "xid8 out of range"))?;
+            Ok(Scalar::Xid8(if negative { n.wrapping_neg() } else { n }))
+        }
         Type::Name | Type::YesOrNo | Type::Varchar | Type::Char => literal(ty, v.text()),
         _ if expression::element(ty).is_ok() => {
             let values = elements(&v, ty)?;
