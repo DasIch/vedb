@@ -39,8 +39,13 @@ catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 1024 tokens and
-expressions allow 32 levels of nesting. Applications that need stronger isolation or
-[PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
+expressions allow 32 levels of nesting. Applications that need stronger isolation
+or extensions cannot use this subset.
+
+[ADR 003](adr/003-extension-boundary.md) sets a compatibility target of all
+60 extensions shipped with PostgreSQL 18.7, including optional builds.
+This checkout still rejects `CREATE EXTENSION` with SQLSTATE `0A000`.
+Third-party extensions remain outside the target.
 
 ## Key discovery
 
