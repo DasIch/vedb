@@ -18,7 +18,6 @@ from servers import servers
 
 def run(root, target, db, password):
     path = REPORT / f"{db}-suite.json"
-    path.unlink(missing_ok=True)
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).with_name("reflection").resolve()),
                SUITE_RESULT=str(path))
     port = int(psycopg.conninfo.conninfo_to_dict(target)["port"])
@@ -41,6 +40,8 @@ def test_sqlalchemy(monkeypatch):
         if key.startswith(("PG", "VEDB_", "PYTEST_")):
             monkeypatch.delenv(key)
     REPORT.mkdir(parents=True, exist_ok=True)
+    for name in ("pg-suite", "vedb-suite", "suite-comparison", "suite-summary"):
+        (REPORT / f"{name}.json").unlink(missing_ok=True)
     outcomes = {}
     for db in ("pg", "vedb"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -69,7 +70,7 @@ def compare_cases(reference, candidate):
         if pg not in ("passed", "skipped", "xfailed"):
             status = "reference-review"
         elif pg == vedb:
-            status = pg
+            status = "passed" if pg == "passed" else "unclassified-review"
         elif vedb == "passed":
             status = "reference-review"
         else:
@@ -110,4 +111,11 @@ def test_reference_failure_is_not_an_exemption():
     cases = compare_cases(pg, vedb)
     assert cases["both"]["status"] == cases["reference"]["status"] == "reference-review"
     assert cases["missing"] == {"pg": "passed", "vedb": "missing", "status": "candidate-review"}
-    assert cases["skip"]["status"] == "skipped"
+    assert cases["skip"]["status"] == "unclassified-review"
+
+
+@pytest.mark.parametrize("state", ["skipped", "xfailed"])
+def test_shared_exceptions_need_review(state):
+    cases = {"one": "passed", "two": state}
+    with pytest.raises(AssertionError):
+        check(dict.fromkeys(("pg", "vedb"), (0, cases)))

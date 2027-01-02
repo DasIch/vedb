@@ -141,8 +141,8 @@ before extraction. Each database uses disposable storage.
   Review suite-comparison.json for paired outcomes, including missing
   cases and reference failures. SQLAlchemy is the only mandatory external
   ecosystem suite. Other driver and connector checks remain regression tests.
-  Missing results, nonzero exits, unexecuted cases and newly skipped or
-  expected-failing cases block the comparison. The separate
+  Missing results, nonzero exits, unexecuted cases and unreviewed skips or
+  expected failures block the comparison even when both runs agree. The separate
   [reflection run](../tests/reflection/README.md) isolates fixture failures.
 - The [catalog matrix](../tests/catalog/README.md) checks both inventory
   stability and successful comparisons. Updating its baseline cannot clear failures.

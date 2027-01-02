@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.request import urlopen
@@ -41,13 +42,47 @@ def prepare(tmp):
     return root, pgxs.parents[1] / "test/regress/pg_regress"
 
 
+def reset_reports(out):
+    out.mkdir(parents=True, exist_ok=True)
+    for name in ("results.json", "raw-results.json", "schedule.log", "regression.diffs", "regression.out"):
+        (out / name).unlink(missing_ok=True)
+    for result in (out / "results").glob("*.out"):
+        result.unlink()
+
+
+def run_schedule(cmd, root, out, names, timeout=600):
+    pending = json.dumps(dict.fromkeys(names, "unexecuted"), indent=2)
+    for name in ("raw-results.json", "results.json"):
+        (out / name).write_text(pending)
+    with (out / "schedule.log").open("w") as log:
+        try:
+            return subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT,
+                                  timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log.write(f"Schedule timed out after {timeout} seconds\n")
+            raise
+
+
+def test_timeout_invalidates_previous_pass(tmp_path):
+    reports = [tmp_path / name for name in ("results.json", "raw-results.json")]
+    for path in reports:
+        path.write_text(json.dumps({"one": "passed"}))
+    reset_reports(tmp_path)
+    assert not any(path.exists() for path in reports)
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_schedule([sys.executable, "-c", "import time; time.sleep(10)"],
+                     tmp_path, tmp_path, ["one"], timeout=0.1)
+    for path in reports:
+        assert json.loads(path.read_text()) == {"one": "unexecuted"}
+
+
 @pytest.mark.parametrize("db", ["pg", "vedb"])
 def test_schedule(db, monkeypatch):
     for key in list(os.environ):
         if key.startswith(("PG", "VEDB_")):
             monkeypatch.delenv(key)
     out = REPORT / db
-    out.mkdir(parents=True, exist_ok=True)
+    reset_reports(out)
     with tempfile.TemporaryDirectory() as tmp:
         root, runner = prepare(tmp)
         schedule = root / "parallel_schedule"
@@ -65,11 +100,7 @@ def test_schedule(db, monkeypatch):
                    "--host=" + address["host"], "--port=" + address["port"],
                    f"--schedule={schedule}", f"--inputdir={root}", f"--dlpath={root}",
                    f"--outputdir={out}"]
-            for name in names:
-                (out / "results" / f"{name}.out").unlink(missing_ok=True)
-            with (out / "schedule.log").open("w") as log:
-                result = subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT,
-                                        timeout=600)
+            result = run_schedule(cmd, root, out, names)
             transcript = (out / "schedule.log").read_text()
             rows = re.findall(r"^(not ok|ok) +[0-9]+ +[+-] +(\S+)", transcript, re.M)
             outcomes = dict.fromkeys(names, "unexecuted")

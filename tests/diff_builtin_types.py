@@ -33,6 +33,8 @@ def probe_type_projections(shared_targets, extended):
             "select oid,typname from pg_type where typname='absent'",
             "select typbasetype,typtypmod,typnotnull,typdefault,typcollation from pg_type where typtype='d' and typnamespace=11",
             "select enumlabel,enumsortorder from pg_enum",
+            "select 1 from pg_extension where extname='pageinspect' order by count(*)",
+            "select oid from pg_type where oid=23 group by 1",
             "select count(*) from pg_type where oid in (23,25)",
             "select oid,reltype from pg_class where relname='pg_extension'",
             "select oid,extname,extowner,extnamespace,extrelocatable,extversion,extconfig,extcondition from pg_extension where extname='citext'",
@@ -72,6 +74,9 @@ def probe_type_projections(shared_targets, extended):
             assert fetch(pg, sql, extended) == fetch(db, sql, extended), sql
         for sql, code in [("select count(*) from pg_extension where count(*)=0", b"42803"),
                           ("select count(*) from pg_extension group by count(*)", b"42803"),
+                          ("select oid from pg_type where oid=23 order by count(*)", b"42803"),
+                          ("select count(*) from pg_extension group by 1", b"42803"),
+                          ("select count(*) as n from pg_extension group by n", b"42803"),
                           ("select min(count(*)) from pg_extension", b"42803"),
                           ("select e.oid from pg_extension e join pg_type t on count(*)=0", b"42803"),
                           ("select 'abs'::regproc", b"42725"),

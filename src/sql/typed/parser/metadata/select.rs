@@ -472,17 +472,45 @@ impl<'a> Parser<'a> {
             self.require("by")?;
             self.list(|p| {
                 let name = p.peek();
-                if !slots.iter().any(|s| s.field.name == name)
+                let target = if matches!(
+                    p.words.get(p.at + 1).copied(),
+                    None | Some("," | ")" | "order" | "limit" | "union")
+                ) && !slots.iter().any(|s| s.field.name == name)
                     && let Some(v) = projection.iter().find(|v| v.field.name == name)
-                    && let Node::Column(i) = v.kind
                 {
                     p.at += 1;
-                    return Ok(Value {
-                        field: v.field.clone(),
-                        kind: Node::Column(i),
-                    });
+                    v
+                } else {
+                    let expr = p.catalog_expr(&slots, depth, params, 0)?;
+                    let Node::Literal(literal) = &expr.kind else {
+                        return Ok(expr);
+                    };
+                    if expr.field.name != "?column?" {
+                        return Ok(expr);
+                    }
+                    let Scalar::Integer(n) = literal else {
+                        return Err(error("42601", "non-integer constant in GROUP BY"));
+                    };
+                    usize::try_from(*n)
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| projection.get(i))
+                        .ok_or_else(|| error("42P10", "GROUP BY position outside select list"))?
+                };
+                if target.aggregate() {
+                    return Err(error(
+                        "42803",
+                        "aggregate functions are not allowed in GROUP BY",
+                    ));
                 }
-                p.catalog_expr(&slots, depth, params, 0)
+                Ok(Value {
+                    field: target.field.clone(),
+                    kind: match &target.kind {
+                        Node::Column(i) => Node::Column(*i),
+                        Node::Literal(v) => Node::Literal(v.clone()),
+                        _ => return Err(error("0A000", "unsupported GROUP BY expression")),
+                    },
+                })
             })?
         } else {
             vec![]
@@ -576,7 +604,7 @@ impl<'a> Parser<'a> {
                 "WHERE must be boolean",
             ));
         }
-        if projection.iter().any(Value::aggregate) || !group.is_empty() {
+        if projection.iter().chain(&order).any(Value::aggregate) || !group.is_empty() {
             for v in projection.iter().chain(&order) {
                 if !v.grouped(&group, &(outer.len()..slots.len()), false) {
                     return Err(diagnostic(

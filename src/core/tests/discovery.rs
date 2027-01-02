@@ -3894,6 +3894,11 @@ fn catalog_count_validates_empty_inputs_and_aggregate_placement() {
             "select count(*) from pg_extension where extname='pageinspect'",
             "0",
         ),
+        (
+            "select 1 from pg_extension where extname='pageinspect' order by count(*)",
+            "1",
+        ),
+        ("select oid from pg_type where oid=23 group by 1", "23"),
         ("select count(*) from pg_type where oid in (23,25)", "2"),
     ] {
         assert_eq!(one(step(&mut core, &mut session, sql).unwrap()), [expected]);
@@ -3901,6 +3906,9 @@ fn catalog_count_validates_empty_inputs_and_aggregate_placement() {
     for sql in [
         "select count(*) from pg_extension where count(*)=0",
         "select count(*) from pg_extension group by count(*)",
+        "select oid from pg_type where oid=23 order by count(*)",
+        "select count(*) from pg_extension group by 1",
+        "select count(*) as n from pg_extension group by n",
         "select min(count(*)) from pg_extension",
         "select e.oid from pg_extension e join pg_type t on count(*)=0",
     ] {

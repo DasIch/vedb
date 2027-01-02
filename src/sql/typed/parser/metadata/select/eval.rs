@@ -394,7 +394,11 @@ impl Select {
             });
         }
         let mut groups = BTreeMap::<Row, Vec<Row>>::new();
-        let aggregate = self.projection.iter().any(Value::aggregate);
+        let aggregate = self
+            .projection
+            .iter()
+            .chain(&self.order)
+            .any(Value::aggregate);
         if aggregate && self.group.is_empty() {
             groups.insert(vec![], vec![]);
         }
