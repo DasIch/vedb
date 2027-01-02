@@ -1,6 +1,16 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+fn server_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vedb"));
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"VEDB_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 #[test]
 fn invalid_configuration_stops_startup() {
     for (settings, expected) in [
@@ -57,13 +67,7 @@ fn invalid_configuration_stops_startup() {
             std::fs::create_dir(dir.path().join("vedb-data")).unwrap();
             std::fs::write(dir.path().join("vedb-data/sql-auth-required"), "").unwrap();
         }
-        let mut server = Command::new(env!("CARGO_BIN_EXE_vedb"));
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"VEDB_") {
-                server.env_remove(key);
-            }
-        }
-        let mut child = server
+        let mut child = server_command()
             .current_dir(dir.path())
             .env("VEDB_PORT", "0")
             .envs(settings)
@@ -85,5 +89,80 @@ fn invalid_configuration_stops_startup() {
             !output.status.success() && error.contains(expected),
             "{error}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[path = "fixtures/sql_auth.rs"]
+mod fixtures;
+
+#[cfg(unix)]
+#[test]
+fn configured_sql_method_controls_the_tls_login() {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for method in ["password", "scram-sha-256"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fixtures::certificate(root);
+        fixtures::registry(root, "valid", 0);
+        let log = root.join("startup.log");
+        let mut server = Server(
+            server_command()
+                .current_dir(root)
+                .env("VEDB_PORT", "0")
+                .env("VEDB_SQL_AUTH", method)
+                .env("VEDB_SQL_CERT", "server.crt")
+                .env("VEDB_SQL_KEY", "server.key")
+                .env("VEDB_SQL_ROLES", "roles")
+                .stdout(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let port = loop {
+            let output = std::fs::read_to_string(&log).unwrap();
+            if let Some(address) = output
+                .strip_suffix('\n')
+                .and_then(|line| line.strip_prefix("Listening on "))
+            {
+                break address.parse::<std::net::SocketAddr>().unwrap().port();
+            }
+            assert!(
+                server.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{output}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut client = fixtures::client(root, port, "valid");
+        client.env_remove("PGSERVICE").env("PGREQUIREAUTH", method);
+        if method == "password" {
+            client.env("PGCHANNELBINDING", "disable");
+        }
+        let result = fixtures::sql(&mut client, "SELECT 1");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"1\n");
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &server.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        while server.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.0.wait().unwrap().success());
     }
 }
