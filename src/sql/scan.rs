@@ -128,6 +128,12 @@ pub(crate) fn tokens(sql: &str) -> Result<Vec<Span>, Diagnostic> {
     Ok(spans)
 }
 
+// Input must be a complete scanner token. A parameter such as $1 is
+// not a dollar-quoted literal.
+pub(super) fn is_text(token: &str) -> bool {
+    token.starts_with('\'') || tag(token).is_some()
+}
+
 pub(super) fn text(token: &str) -> String {
     if token.starts_with('\'') {
         token[1..token.len() - 1].replace("''", "'")

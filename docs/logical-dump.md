@@ -8,12 +8,15 @@ on the same machine. From the repository root, run
 .venv/bin/python -m pytest -v tests/diff_dump.py tests/logical_dump.py
 ```
 
-The visibility suite includes the nine controls in `diff_dump.py`. Six
+The visibility suite includes the eleven controls in `diff_dump.py`. Six
 restore PostgreSQL dumps into fresh PostgreSQL databases. One loads an
 independent SQL file with stock psql on both servers and compares binary
 values, NULLs, duplicates and result metadata. Two compare startup settings,
 empty search paths, schema visibility and transaction outcomes on both
-servers through simple and extended libpq queries.
+servers through simple and extended libpq queries. Two more generate
+112 statements per protocol with seed 336. They compare quoted values,
+SESSION and DEFAULT, schema selection, and SQLSTATE and cursor position
+for malformed commands.
 
 The PostgreSQL 18.7 tools can apply their session defaults on VEDB. For
 example, zero disables each timeout and UTF8 preserves the wire encoding.

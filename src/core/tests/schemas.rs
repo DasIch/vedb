@@ -638,3 +638,59 @@ fn dump_settings_preserve_table_privileges() {
     access_step(&mut core, &mut owner, "grant select on t to reader", 2);
     step(&mut core, &mut reader, "select * from public.t").unwrap();
 }
+
+#[test]
+fn dump_parameters_reject_bad_tokens_at_their_character_positions() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "SET SESSION \"client_encoding\" = $$UTF8$$",
+        "SET default_table_access_method = $tag$heap$tag$",
+        "SET row_security TO 'off'",
+        "SET SESSION row_security TO DEFAULT",
+        "SELECT pg_catalog.set_config('search_path',$π$public$π$,false)",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    assert_eq!(
+        step(&mut core, &mut session, "SHOW \"row_security\"")
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("on")
+    );
+    for (before, token) in [
+        ("SET /* π */ statement_timeout = ", ""),
+        ("SET SESSION row_security TO ", ";"),
+        ("SET statement_timeout = ", ")"),
+        ("SET row_security = on ", "junk"),
+        ("SET SESSION client_encoding = 'UTF8' ", "junk"),
+        ("SELECT pg_catalog.set_config('search_path', '', ", ""),
+        ("SELECT pg_catalog.set_config('search_path', '', ", ")"),
+        ("SELECT pg_catalog.set_config('search_path', '', false", ";"),
+    ] {
+        let error = sql::parse(&format!("{before}{token}")).err().unwrap();
+        assert_eq!(
+            (error.code, error.position),
+            ("42601", before.chars().count() + 1)
+        );
+    }
+    for sql in [
+        "SET extra_float_digits TO -1",
+        "SET DateStyle TO ISO, DMY",
+        "SET SESSION row_security TO 'not-a-bool'",
+        "SET SESSION client_encoding TO 'LATIN1'",
+        "SET SESSION statement_timeout TO 7",
+    ] {
+        assert_eq!(sql::parse(sql).err().unwrap().code, "0A000", "{sql}");
+    }
+    for sql in [
+        "SET row_security TO $1",
+        "SET default_table_access_method = $tag$HEAP$tag$",
+        "SET client_encoding TO 'UTF8''junk'",
+        "SELECT pg_catalog.set_config('search_path',$1,false)",
+        "SELECT pg_catalog.set_config('search_path','public',true)",
+    ] {
+        assert!(sql::parse(sql).is_err(), "{sql}");
+    }
+}

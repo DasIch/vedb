@@ -1,5 +1,8 @@
 """PostgreSQL controls for the logical migration release checks."""
+import random
+
 import pytest
+from psycopg import pq
 
 from comparison import observe
 from logical_dump import execute, isolate, round_trip, tool
@@ -84,3 +87,51 @@ def test_dump_session_settings(request, monkeypatch, extended):
         ]:
             expected = replay(ref, sql)
             assert replay(db, sql) == expected, sql
+
+
+def generated_parameters(seed):
+    rng = random.Random(seed)
+    values = [
+        ("client_encoding", "UTF8"), ("row_security", "off"),
+        ("extra_float_digits", "3"), ("statement_timeout", "0"),
+        ("client_min_messages", "warning"), ("check_function_bodies", "false"),
+        ("standard_conforming_strings", "on"), ("default_table_access_method", "heap"),
+    ]
+    rng.shuffle(values)
+    for i, (name, value) in enumerate(values):
+        key = f'"{name}"' if i % 2 else name.upper()
+        sign = rng.choice(["TO", "="])
+        prefix = rng.choice(["/* π */", "/* 名 */", "/* é /* ; */ */"])
+        start = f"SET SESSION {prefix} {key} {sign} "
+        quote = ["'", "$tag$", "$$", "$π$"][i % 4]
+        yield start + quote + value + quote, None
+        yield f"SHOW {key}", None
+        yield start + "DEFAULT", None
+        yield f"SHOW {key}", None
+        for bad in [quote + value, "1x", ")", ";", value + " trailing"]:
+            yield start + bad, b"42601"
+        path = rng.choice(["", "public", f"missing{i}"])
+        call = f"SELECT {prefix} pg_catalog.set_config('search_path', {quote}{path}{quote}, "
+        yield call + "false)", None
+        yield "SELECT current_schema()", None
+        for bad in ["false", ")", ""]:
+            yield call + bad, b"42601"
+
+
+def test_generated_dump_parameters(request, monkeypatch, extended):
+    if supervised(request):
+        return
+    isolate(monkeypatch)
+
+    def replay(conn, sql):
+        result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
+        return observe(result), result.error_field(pq.DiagnosticField.STATEMENT_POSITION)
+
+    seed = 336
+    with servers() as (pg, vedb), session(pg) as ref, session(vedb) as db:
+        for sql, state in generated_parameters(seed):
+            expected = replay(ref, sql)
+            assert expected[0][2] == state, (seed, sql, expected)
+            if state:
+                assert expected[1] is not None, (seed, sql)
+            assert replay(db, sql) == expected, (seed, sql)

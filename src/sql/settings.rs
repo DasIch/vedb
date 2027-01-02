@@ -58,6 +58,10 @@ pub(crate) struct Change {
 
 impl Key {
     pub(super) fn find(name: &str) -> Option<Self> {
+        let name = name
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(name);
         SPECS
             .iter()
             .position(|spec| spec.name.eq_ignore_ascii_case(name))
@@ -72,12 +76,12 @@ impl Key {
         }
     }
 
-    pub(super) fn change(self, raw: &str) -> Option<Change> {
+    pub(super) fn change(self, raw: &str, original: &str) -> Option<Change> {
         let spec = &SPECS[self.0];
-        let text = raw
-            .strip_prefix('\'')
-            .and_then(|v| v.strip_suffix('\''))
-            .unwrap_or(raw);
+        // Preserve the spelling of quoted names such as the table access
+        // method. Unquoted identifiers use the scanner's folded form.
+        let literal = super::scan::is_text(raw).then(|| super::scan::text(original));
+        let text = literal.as_deref().unwrap_or(raw);
         let canonical = match (spec.default, text) {
             ("heap", name) if name != "heap" && raw != "default" => return None,
             ("ISO, MDY", v) if v.eq_ignore_ascii_case("iso") => "ISO, MDY",

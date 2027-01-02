@@ -170,6 +170,14 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
     let at = |i: usize| spans[i].clone();
     let name = |s: &str| s.len() <= 63 && s.is_ascii() && s.as_bytes()[0].is_ascii_alphabetic();
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
+    let missing_value = || {
+        diagnostic(
+            sql,
+            &(boundary..boundary),
+            "42601",
+            "unexpected end of statement",
+        )
+    };
     let savepoint = || {
         let i = tokens.len() - 1;
         let token = tokens[i];
@@ -235,9 +243,14 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
             ",",
             value,
             ",",
-            "false",
-            ")",
-        ] if value.starts_with('\'') => {
+            tail @ ..,
+        ] if scan::is_text(value) => {
+            match tail {
+                ["false", ")"] => (),
+                [] | ["false"] => return Err(missing_value()),
+                [")"] => return Err(diagnostic(sql, &at(9), "42601", "missing argument")),
+                _ => return Err(unsupported(&span)),
+            }
             let path = scan::text(&sql[at(7)]);
             if !path.is_empty() && !typed::identifier(&path) {
                 return Err(unsupported(&span));
@@ -293,17 +306,35 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
         ["reset", key] if let Some(key) = settings::Key::find(key) => {
             Statement::SetParameter(key.reset())
         }
-        ["set", key, "=" | "to", value] | ["set", "session", key, "=" | "to", value]
+        ["set", key, "=" | "to", tail @ ..] | ["set", "session", key, "=" | "to", tail @ ..]
             if let Some(key) = settings::Key::find(key) =>
         {
-            // Unquoted identifiers fold to lower case. Text arguments retain
-            // case for names such as the table access method.
-            let value = if value.starts_with('\'') {
-                &sql[at(tokens.len() - 1)]
-            } else {
-                value
+            let value = match tail {
+                [] => return Err(missing_value()),
+                [")"] => {
+                    return Err(diagnostic(
+                        sql,
+                        &at(tokens.len() - 1),
+                        "42601",
+                        "missing setting value",
+                    ));
+                }
+                [value] => *value,
+                ["+" | "-", ..] | [_, ",", ..] => return Err(unsupported(&span)),
+                _ => {
+                    return Err(diagnostic(
+                        sql,
+                        &at(tokens.len() - tail.len() + 1),
+                        "42601",
+                        "unexpected token after setting",
+                    ));
+                }
             };
-            Statement::SetParameter(key.change(value).ok_or_else(|| unsupported(&span))?)
+            let original = &sql[at(tokens.len() - 1)];
+            Statement::SetParameter(
+                key.change(value, original)
+                    .ok_or_else(|| unsupported(&span))?,
+            )
         }
         ["show", "wal_level"] => Statement::Setting("wal_level", "replica"),
         ["show", "server_encoding"] => Statement::Setting("server_encoding", "UTF8"),
