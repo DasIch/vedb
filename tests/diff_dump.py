@@ -1,15 +1,12 @@
 """PostgreSQL controls for the logical migration release checks."""
-import os
 import random
-import subprocess
 
 import pytest
 from psycopg import pq
-from psycopg.conninfo import make_conninfo
 
 from comparison import observe
-from diff_auth import endpoints, isolated_environment, login, query
-from logical_dump import execute, isolate, round_trip, tool
+from diff_auth import authenticated_servers, endpoints, isolated_environment, login, query
+from logical_dump import OWNER, execute, isolate, round_trip, tool, transfer
 from servers import servers
 from ssi_watchdog import supervised
 from sessions import session
@@ -22,6 +19,25 @@ def test_postgres_round_trip(tmp_path, request, monkeypatch, archive, contents):
         return
     isolate(monkeypatch)
     round_trip(tmp_path, "postgres", archive, contents)
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["plain", "custom"])
+def test_minimal_schema_restore(tmp_path, request, monkeypatch, archive):
+    """Use the release transfer path without requiring COPY support."""
+    if supervised(request):
+        return
+    isolate(monkeypatch)
+    with authenticated_servers() as (pg, vedb):
+        with login(pg, **OWNER) as source:
+            execute(source, "CREATE TABLE sample (id int)")
+            expected = observe(execute(source, "SELECT id FROM sample"))
+            execute(source, "INSERT INTO sample VALUES (42)")
+        transfer(tmp_path, pg, vedb, archive, "schema")
+        with login(vedb, **OWNER) as restored:
+            assert observe(execute(restored, "SELECT id FROM sample")) == expected
+        for endpoint in (pg, vedb):
+            with login(endpoint) as reader:
+                assert observe(query(reader, b"SELECT id FROM sample"))[2] == b"42501"
 
 
 def test_psql_restore_input(tmp_path, request, monkeypatch):
@@ -41,10 +57,10 @@ def test_psql_restore_input(tmp_path, request, monkeypatch):
 
     def restore(target):
         tool("psql", target, "-X", "-v", "ON_ERROR_STOP=1", "--file", path)
-        with session(target) as conn:
+        with login(target, **OWNER) as conn:
             return observe(execute(conn, "SELECT * FROM inventory.item ORDER BY id"))
 
-    with servers() as (pg, vedb):
+    with authenticated_servers() as (pg, vedb):
         expected = restore(pg)
         assert expected[-1] == [[b"1", b"\\x00ff27"], [b"2", None],
                                 [b"2", None], [b"3", b"\\x"]]
@@ -145,29 +161,22 @@ def test_generated_dump_parameters(request, monkeypatch, extended):
 def test_authenticated_restore(tmp_path, endpoints, archive):
     """Restore PostgreSQL table ownership, ACLs and rows with provisioned logins."""
     pg, vedb = endpoints
-    owner = dict(user="postgres", password="owner-pass")
     table = "public.custom_item" if archive else "public.plain_item"
     owned = table + "_owned"
-    with login(pg, **owner) as conn:
+    with login(pg, **OWNER) as conn:
         checked(conn, f"CREATE TABLE {table} (id bigint, payload bytea)")
         checked(conn, rf"INSERT INTO {table} VALUES (1,'\x00ff27'),(2,NULL),(2,NULL),(3,'\x')")
         checked(conn, f"GRANT SELECT ON TABLE {table} TO reader")
         checked(conn, f"CREATE TABLE {owned} (id bigint)")
         checked(conn, f"ALTER TABLE {owned} OWNER TO reader")
 
-    def client(name, endpoint, *args):
-        options = dict(endpoint, **owner)
-        env = dict(os.environ, PGPASSWORD=options.pop("password"))
-        subprocess.run([name, "--no-password", "--dbname", make_conninfo(**options), *args],
-                       env=env, check=True, timeout=60)
-
     path = tmp_path / "dump"
-    client("pg_dump", pg, "--table", table, "--table", owned, "--inserts", "--file", path,
-           "--format", "custom" if archive else "plain")
+    tool("pg_dump", pg, "--table", table, "--table", owned, "--inserts", "--file", path,
+         "--format", "custom" if archive else "plain")
     if archive:
-        client("pg_restore", vedb, "--exit-on-error", path)
+        tool("pg_restore", vedb, "--exit-on-error", path)
     else:
-        client("psql", vedb, "-X", "-v", "ON_ERROR_STOP=1", "--file", path)
+        tool("psql", vedb, "-X", "-v", "ON_ERROR_STOP=1", "--file", path)
 
     def verify(endpoint):
         with login(endpoint) as reader:
@@ -194,8 +203,7 @@ def test_qualified_grants(endpoints):
     seed = 336
     rng = random.Random(seed)
     pg, vedb = endpoints
-    owner = dict(user="postgres", password="owner-pass")
-    with login(pg, **owner) as ref, login(vedb, **owner) as db, \
+    with login(pg, **OWNER) as ref, login(vedb, **OWNER) as db, \
             login(pg) as pg_reader, login(vedb) as reader:
         for conn in (ref, db):
             checked(conn, "CREATE SCHEMA shadow")

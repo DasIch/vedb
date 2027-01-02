@@ -88,8 +88,15 @@ def isolated_environment():
 @pytest.fixture(scope="module")
 def endpoints(isolated_environment, request):
     method = getattr(request, "param", "scram-sha-256")
+    with authenticated_servers(method, parent="/tmp", sample=True) as pair:
+        yield pair
+
+
+@contextmanager
+def authenticated_servers(method="scram-sha-256", *, parent=None, sample=False):
+    """Supervised callers use the watchdog TMPDIR for cleanup after timeouts."""
     binary = Path("target/debug/vedb").resolve()
-    with tempfile.TemporaryDirectory(dir="/tmp") as work:
+    with tempfile.TemporaryDirectory(dir=parent) as work:
         root = Path(work)
         for name in ("server", "other"):
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -143,11 +150,12 @@ def endpoints(isolated_environment, request):
                                   connect_timeout=3, require_auth=method,
                                   channel_binding="require" if method == "scram-sha-256" else "prefer")
                     pair = [dict(common, port=p) for p in (port, vedb)]
-                    for endpoint in pair:
-                        with login(endpoint, user="postgres", password="owner-pass") as owner:
-                            command(owner, b"CREATE TABLE sample(i int)")
-                            command(owner, b"INSERT INTO sample VALUES (42)")
-                            command(owner, b"GRANT SELECT ON sample TO reader")
+                    if sample:
+                        for endpoint in pair:
+                            with login(endpoint, user="postgres", password="owner-pass") as owner:
+                                command(owner, b"CREATE TABLE sample(i int)")
+                                command(owner, b"INSERT INTO sample VALUES (42)")
+                                command(owner, b"GRANT SELECT ON sample TO reader")
                     yield pair
                 finally:
                     db.kill()
