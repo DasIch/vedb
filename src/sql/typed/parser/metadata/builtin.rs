@@ -4,6 +4,17 @@ use super::*;
 use Scalar::{Bool, Integer, Null, Registered, Text};
 use std::sync::OnceLock;
 
+struct AttributeLayout {
+    number: i64,
+    required: bool,
+    ty: i64,
+    collation: i64,
+    dimensions: i64,
+    length: i64,
+    modifier: i64,
+}
+type Attributes = std::collections::BTreeMap<(i64, &'static str), AttributeLayout>;
+
 impl Source {
     pub(super) fn inventory_fields(self) -> &'static [(&'static str, Type)] {
         use Type::*;
@@ -115,6 +126,67 @@ impl Source {
         }
     }
 
+    // PostgreSQL 18 bootstrap identities. Keep sorted by relation OID for joins.
+    fn relations() -> impl Iterator<Item = (Option<Self>, &'static str, i64, i64, i64, &'static str)>
+    {
+        use Source::*;
+        [
+            (Some(Types), "pg_type", 1247, 11, 71, "r"),
+            (Some(Attribute), "pg_attribute", 1249, 11, 75, "r"),
+            (Some(Routines), "pg_proc", 1255, 11, 81, "r"),
+            (Some(Class), "pg_class", 1259, 11, 83, "r"),
+            (Some(Members), "pg_auth_members", 1261, 11, 2843, "r"),
+            (Some(Databases), "pg_database", 1262, 11, 1248, "r"),
+            (Some(AttrDef), "pg_attrdef", 2604, 11, 10001, "r"),
+            (Some(Casts), "pg_cast", 2605, 11, 10043, "r"),
+            (Some(Description), "pg_description", 2609, 11, 10041, "r"),
+            (Some(Namespace), "pg_namespace", 2615, 11, 10047, "r"),
+            (Some(Operators), "pg_operator", 2617, 11, 10009, "r"),
+            (Some(Collations), "pg_collation", 3456, 11, 10095, "r"),
+            (Some(Enums), "pg_enum", 3501, 11, 10045, "r"),
+            (Some(Ranges), "pg_range", 3541, 11, 10101, "r"),
+            (Some(Publication), "pg_publication", 6104, 11, 10107, "r"),
+            (Some(Roles), "pg_roles", 12000, 11, 12002, "v"),
+            // Monitoring views have a separate executor. Discover all their
+            // PostgreSQL fields without routing reads through catalog scans.
+            (None, "pg_locks", 12073, 11, 12075, "v"),
+            (None, "pg_stat_activity", 12226, 11, 12228, "v"),
+            (Some(Slots), "pg_replication_slots", 12261, 11, 12263, "v"),
+            (Some(Columns), "columns", 13787, 13699, 13789, "v"),
+            (Some(Tables), "tables", 13916, 13699, 13918, "v"),
+        ]
+        .into_iter()
+    }
+
+    fn attributes() -> &'static Attributes {
+        static FIELDS: OnceLock<Attributes> = OnceLock::new();
+        FIELDS.get_or_init(|| {
+            include_str!("builtin/attributes.tsv")
+                .lines()
+                .map(|line| {
+                    let mut parts = line.split('\t');
+                    let id = parts.next().unwrap().parse::<i64>().unwrap();
+                    let name = parts.next().unwrap();
+                    let number = parts.next().unwrap().parse::<i64>().unwrap();
+                    let required = parts.next() == Some("t");
+                    let mut next = || parts.next().unwrap().parse::<i64>().unwrap();
+                    (
+                        (id, name),
+                        AttributeLayout {
+                            number,
+                            required,
+                            ty: next(),
+                            collation: next(),
+                            dimensions: next(),
+                            length: next(),
+                            modifier: next(),
+                        },
+                    )
+                })
+                .collect()
+        })
+    }
+
     pub(crate) fn inventory(self) -> &'static [Row] {
         macro_rules! table {
             ($file:literal) => {{
@@ -123,11 +195,82 @@ impl Source {
             }};
         }
         match self {
+            Self::Class => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    Self::relations()
+                        .map(|(_, name, id, ns, ty, kind)| {
+                            // relnatts counts the full PG layout even when only
+                            // a subset of columns can be projected by VEDB.
+                            let natts = Self::attributes()
+                                .keys()
+                                .filter(|(oid, _)| *oid == id)
+                                .count();
+                            vec![
+                                Integer(id),
+                                Text(name.into()),
+                                Integer(ns),
+                                Text(kind.into()),
+                                Integer(ty),
+                                Text("n".into()),
+                                Integer(10),
+                                Text("p".into()),
+                                Integer(natts as i64),
+                                Bool(false),
+                            ]
+                        })
+                        .collect()
+                })
+            }
+            Self::Attribute => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    let attributes = Self::attributes();
+                    Self::relations()
+                        .flat_map(|(src, _, id, ..)| {
+                            attributes.iter().filter_map(move |(&(relation, name), a)| {
+                                if relation != id
+                                    || src.is_some_and(|source| {
+                                        !source.fields().iter().any(|&(column, _)| column == name)
+                                    })
+                                {
+                                    return None;
+                                }
+                                Some(vec![
+                                    Integer(id),
+                                    Text(name.into()),
+                                    Integer(a.ty),
+                                    Integer(a.number),
+                                    Integer(a.modifier),
+                                    Bool(a.required),
+                                    Bool(false),
+                                    Text(String::new()),
+                                    Text(String::new()),
+                                    Bool(false),
+                                    Integer(a.collation),
+                                    Integer(a.length),
+                                    Integer(a.dimensions),
+                                ])
+                            })
+                        })
+                        .collect()
+                })
+            }
             Self::Types => table!("builtin/types.tsv"),
             Self::Routines => table!("builtin/routines.tsv"),
             Self::Operators => table!("builtin/operators.tsv"),
             Self::Casts => table!("builtin/casts.tsv"),
-            Self::Collations => table!("builtin/collations.tsv"),
+            Self::Collations => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    let mut rows = self.read_inventory(include_str!("builtin/collations.tsv"));
+                    let mut ascii = rows[1].clone();
+                    ascii[0] = Integer(16382);
+                    ascii[1] = Text("vedb_ascii".into());
+                    rows.push(ascii);
+                    rows
+                })
+            }
             _ => &[],
         }
     }
@@ -261,6 +404,9 @@ impl Metadata {
             let Text(display) = r.last().unwrap() else {
                 unreachable!()
             };
+            if r[5] == Integer(13699) {
+                return display == &name;
+            }
             n == bare
                 || (schema.is_none() && (n == canonical || display == canonical))
                 || bare

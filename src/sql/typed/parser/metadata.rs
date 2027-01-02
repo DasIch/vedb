@@ -24,6 +24,8 @@ pub(crate) enum Source {
     Tables,
     Columns,
     Attribute,
+    AttrDef,
+    Description,
 }
 
 impl Source {
@@ -44,6 +46,10 @@ impl Source {
                 ("relkind", Char),
                 ("reltype", Oid),
                 ("relreplident", Char),
+                ("relowner", Oid),
+                ("relpersistence", Char),
+                ("relnatts", Int2),
+                ("relispartition", Bool),
             ],
             Self::Session => &[
                 ("version", Text),
@@ -126,6 +132,7 @@ impl Source {
                 ("table_schema", Name),
                 ("table_name", Name),
                 ("table_type", Varchar),
+                ("table_catalog", Name),
             ],
             Self::Columns => &[
                 ("table_schema", Name),
@@ -133,12 +140,40 @@ impl Source {
                 ("column_name", Name),
                 ("ordinal_position", Int4),
                 ("data_type", Varchar),
+                ("column_default", Varchar),
+                ("is_nullable", YesOrNo),
+                ("is_identity", YesOrNo),
+                ("identity_generation", Varchar),
+                ("collation_name", Name),
+                ("udt_name", Name),
+                ("table_catalog", Name),
+            ],
+            Self::AttrDef => &[
+                ("oid", Oid),
+                ("adrelid", Oid),
+                ("adnum", Int2),
+                ("adbin", PgNodeTree),
+            ],
+            Self::Description => &[
+                ("objoid", Oid),
+                ("classoid", Oid),
+                ("objsubid", Int4),
+                ("description", Text),
             ],
             Self::Attribute => &[
                 ("attrelid", Oid),
                 ("attname", Name),
                 ("atttypid", Oid),
                 ("attnum", Int2),
+                ("atttypmod", Int4),
+                ("attnotnull", Bool),
+                ("atthasdef", Bool),
+                ("attidentity", Char),
+                ("attgenerated", Char),
+                ("attisdropped", Bool),
+                ("attcollation", Oid),
+                ("attlen", Int2),
+                ("attndims", Int2),
             ],
         }
     }
@@ -176,6 +211,8 @@ impl Source {
                 "pg_enum" => Self::Enums,
                 "pg_range" => Self::Ranges,
                 "pg_attribute" => Self::Attribute,
+                "pg_attrdef" => Self::AttrDef,
+                "pg_description" => Self::Description,
                 _ => return None,
             },
             offset + 1,
@@ -226,7 +263,7 @@ fn literal(ty: Type, mut value: String) -> Result<Scalar, Diagnostic> {
             value.truncate(value.floor_char_boundary(1));
             Ok(Scalar::Text(value))
         }
-        Type::Text | Type::Varchar => Ok(Scalar::Text(value)),
+        Type::Text | Type::YesOrNo | Type::Varchar => Ok(Scalar::Text(value)),
         _ => Err(error("0A000", "unsupported catalog comparison")),
     }
 }
@@ -586,7 +623,7 @@ impl Parser<'_> {
                         continue;
                     }
                     break;
-                } else if matches!(ty, Type::Name | Type::Varchar | Type::Text)
+                } else if matches!(ty, Type::Name | Type::YesOrNo | Type::Varchar | Type::Text)
                     && matches!(self.peek(), "$1" | "$2" | "$3")
                 {
                     let i = usize::from(self.peek().as_bytes()[1] - b'1');

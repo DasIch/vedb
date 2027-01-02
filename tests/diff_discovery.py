@@ -2,7 +2,7 @@
 import pytest
 from psycopg import pq
 
-from discovery import DRIVER, DUMP
+from discovery import DRIVER, DUMP, information_schema_mapping
 from sessions import run, session
 
 
@@ -113,3 +113,163 @@ def test_relation_discovery(targets, driver):
     pg, vedb = targets
     expected = list(schedule(pg, driver))
     assert list(schedule(vedb, driver)) == expected
+
+
+def relation_details(target, extended):
+    from comparison import observe
+
+    with session(target) as writer, session(target) as peer:
+        for sql in (
+            "create schema east",
+            "create table east.sample(id int primary key,note text)",
+            "create table public.sample(id int)",
+            "alter table east.sample add column score int default -7",
+            "create unlogged table scratch(v int)",
+            "create table parts(v int) partition by range(v)",
+            "create table first_part partition of parts for values from (0) to (10)",
+            "create table generated(id int generated always as identity)",
+        ):
+            result = writer.exec_(sql.encode())
+            assert result.status == pq.ExecStatus.COMMAND_OK, (sql, result.error_message)
+        assert run(peer, "create temp table local_only(v int)") == b"CREATE TABLE"
+        assert run(peer, "set search_path = east,public") == b"SET"
+        for sql in (
+            """select to_regclass('sample'),to_regclass('public.sample'),
+               to_regclass('"east"."sample"'),to_regclass('absent')""",
+            """select c.relname,c.relkind,c.relpersistence,c.relnatts,c.relispartition,
+               pg_table_is_visible(c.oid) from pg_class c
+               where c.relname in ('sample','parts','first_part','scratch','local_only')
+               and c.relkind in ('p','r') order by c.relname,c.oid""",
+            """select a.attnum,a.attname,a.atttypid,a.atttypmod,a.attnotnull,
+               a.atthasdef,a.attidentity,a.attgenerated,a.attisdropped,a.attcollation,
+               pg_get_expr(d.adbin,d.adrelid)
+               from pg_attribute a left join pg_attrdef d
+               on a.attrelid=d.adrelid and a.attnum=d.adnum
+               where a.attrelid='east.sample'::regclass and a.attnum>0 order by a.attnum""",
+            """select column_name,ordinal_position,data_type,is_nullable,column_default,
+               is_identity,identity_generation,udt_name from information_schema.columns
+               where table_name='sample' and table_schema='east' order by ordinal_position""",
+            """select column_name,is_identity,identity_generation,is_nullable
+               from information_schema.columns where table_name='generated'""",
+            "select oid,relname from pg_class where oid=1259",
+            "select attname,atttypid from pg_attribute where attrelid=1259 and attname='oid'",
+        ):
+            if extended:
+                result = peer.prepare(b"", sql.encode())
+                assert result.status == pq.ExecStatus.COMMAND_OK, (sql, result.error_message)
+                description = observe(peer.describe_prepared(b""))[3]
+                result = peer.exec_prepared(b"", [])
+                assert description == observe(result)[3]
+            else:
+                result = peer.exec_(sql.encode())
+            assert result.ntuples, (sql, result.error_message)
+            yield sql, observe(result)
+
+        assert run(peer, "select 'absent'::regclass", extended) == b"42P01"
+        lookup = b"select to_regclass($1)::oid"
+        assert peer.prepare(b"lookup", lookup).status == pq.ExecStatus.COMMAND_OK
+
+        def oid(name):
+            result = peer.exec_prepared(b"lookup", [name])
+            assert result.ntuples == 1, result.error_message
+            return result.get_value(0, 0)
+
+        original = oid(b"east.sample")
+        assert original and oid(b"sample") == original
+        for end in ("rollback", "commit"):
+            assert run(writer, "begin") == b"BEGIN"
+            assert run(writer, "alter table east.sample rename to renamed") == b"ALTER TABLE"
+            assert oid(b"east.sample") == original
+            assert run(writer, end) == end.upper().encode()
+            assert oid(b"east.sample" if end == "rollback" else b"east.renamed") == original
+        assert run(writer, "drop table east.renamed") == b"DROP TABLE"
+        assert oid(b"east.renamed") is None
+        assert run(writer, "create table east.renamed(v int)") == b"CREATE TABLE"
+        assert oid(b"east.renamed") not in (None, original)
+
+
+def test_relation_details(targets, extended):
+    pg, vedb = targets
+    for reference, actual in zip(relation_details(pg, extended),
+                                 relation_details(vedb, extended), strict=True):
+        assert reference == actual
+
+
+def test_system_relation_links(targets):
+    with session(targets[1]) as conn, session(targets[0]) as pg:
+        def rows(sql, client=conn):
+            result = client.exec_(sql.encode())
+            assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+            return [tuple(result.get_value(i, j) for j in range(result.nfields))
+                    for i in range(result.ntuples)]
+
+        classes = ("select oid,relname,relnamespace,relnatts,relkind,reltype,relreplident,"
+                   "relowner,relpersistence,relispartition from pg_class")
+        relations = rows(classes)
+        mapping = information_schema_mapping(conn, pg)
+
+        def normalize(row, positions):
+            return tuple(mapping.get(value, value) if i in positions else value
+                         for i, value in enumerate(row))
+
+        normalized = [normalize(row, (0, 2, 5)) for row in relations]
+        ids = ",".join(str(int(row[0])) for row in normalized)
+        assert sorted(normalized) == sorted(rows(f"{classes} where oid in ({ids})", pg))
+        namespaces = dict(rows("select oid,nspname from pg_namespace"))
+        expected = set(b"pg_type pg_attribute pg_proc pg_class pg_auth_members pg_database "
+                       b"pg_attrdef pg_cast pg_description pg_namespace pg_operator pg_collation "
+                       b"pg_enum pg_range pg_publication pg_roles pg_locks pg_stat_activity pg_replication_slots columns tables".split())
+        assert {name for _, name, *_ in relations} == expected
+        for oid, name, ns, count, *_ in relations:
+            assert namespaces[ns] == (b"pg_catalog" if name.startswith(b"pg_")
+                                      else b"information_schema")
+            query = ("select attnum,attname,atttypid,attcollation,attndims,attlen,atttypmod,attnotnull "
+                     "from pg_attribute where attrelid=")
+            linked = rows(query + str(int(oid)))
+            assert linked and len(linked) == len({n for n, *_ in linked})
+            assert all(1 <= int(n) <= int(count) for n, *_ in linked)
+            reference = rows(query + f"{int(mapping.get(oid, oid))} and attnum>0", pg)
+            assert len(reference) == int(count)
+            assert {normalize(row, (2,)) for row in linked} <= set(reference)
+            if name in (b"pg_locks", b"pg_stat_activity"):
+                assert len(linked) == len(reference)
+            if name == b"pg_class":
+                assert count == b"34"
+                assert (b"1", b"oid", b"26") in [r[:3] for r in linked]
+                assert (b"18", b"relkind", b"18") in [r[:3] for r in linked]
+
+
+def test_catalog_visibility_and_defaults(targets, extended):
+    from comparison import observe
+
+    def execute(target):
+        with session(target) as conn:
+            def snapshot(sql):
+                result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
+                assert result.ntuples, (sql, result.error_message)
+                return observe(result)
+
+            yield snapshot("select 0::regclass,to_regclass('-'),to_regclass('-')::oid")
+            yield snapshot("select to_regclass('pg_catalog.pg_locks'),"
+                           "to_regclass('pg_catalog.pg_stat_activity')")
+            visibility = ("select pg_type_is_visible('information_schema.columns'::regtype),"
+                          "to_regtype('columns')")
+            yield snapshot(visibility)
+            assert run(conn, "set search_path=information_schema,public") == b"SET"
+            yield snapshot(visibility)
+            yield snapshot("select attname,attcollation from pg_attribute "
+                           "where attrelid='information_schema.columns'::regclass "
+                           "and attname in ('is_nullable','is_identity') order by attname")
+            yield snapshot("select relnatts from pg_class where oid=1259")
+            assert run(conn, "set search_path=public") == b"SET"
+            assert run(conn, "create table defaults(v int)") == b"CREATE TABLE"
+            assert run(conn, "alter table defaults add column n int default 7") == b"ALTER TABLE"
+            yield snapshot("select pg_get_expr(adbin,999999),pg_get_expr(adbin,0) from pg_attrdef "
+                           "where adrelid='defaults'::regclass")
+            assert run(conn, "select pg_table_is_visible(1259) or 'unknown_relation'::regclass=1",
+                       extended) == b"42P01"
+            assert run(conn, "create temp table pg_class(k int)") == b"CREATE TABLE"
+            assert run(conn, "set search_path=pg_catalog,pg_temp,public") == b"SET"
+            yield snapshot("select to_regclass('pg_class')::oid,pg_table_is_visible(1259)")
+
+    assert list(execute(targets[0])) == list(execute(targets[1]))

@@ -193,6 +193,8 @@ impl Query {
                     Text,
                     Oid,
                     Regproc,
+                    Regclass,
+                    PgNodeTree,
                     Regtype,
                     Varchar,
                     Int2Array,

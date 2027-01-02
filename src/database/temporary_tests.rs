@@ -429,3 +429,100 @@ fn portal_result_owns_temporary_image_credit() {
     drop(portal);
     assert_eq!(pool.available_permits(), 1 << 20);
 }
+
+#[test]
+fn discovery_catalog_tracks_temporary_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut session = Session::default();
+    let mut query = |sql: &str| db.execute_in(&mut session, sql).unwrap().collect_rows();
+    query("create table staging(v int)");
+    let public = query("select to_regclass('staging')::oid");
+    let mut previous = public.clone();
+    for _ in 0..2 {
+        query("create temp table staging(v int)");
+        assert_eq!(
+            query(
+                "select ordinal_position from information_schema.columns where table_schema='pg_temp_1' and table_name='staging'"
+            ),
+            [1]
+        );
+        assert_eq!(
+            query(
+                "select case when table_type='LOCAL TEMPORARY' then 1 else 0 end from information_schema.tables where table_name='staging' and table_schema='pg_temp_1'"
+            ),
+            [1]
+        );
+        let temporary = query("select to_regclass('staging')::oid");
+        assert_eq!(temporary.len(), 1);
+        assert!(temporary[0] > 0);
+        assert_ne!(temporary, previous);
+        assert_eq!(
+            query("select to_regclass('pg_temp.staging')::oid"),
+            temporary
+        );
+        assert_eq!(
+            query("select oid from pg_class where relpersistence='t'"),
+            temporary
+        );
+        assert_eq!(query("select to_regclass('public.staging')::oid"), public);
+        previous = temporary;
+        query("drop table staging");
+        assert_eq!(query("select to_regclass('staging')::oid"), public);
+    }
+}
+
+#[test]
+fn discovery_catalog_reports_identity_modes_and_unlogged_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create unlogged table stage(k int primary key)")
+        .unwrap();
+    assert_eq!(
+        db.execute("select relnatts from pg_class where relname='stage' and relpersistence='u'")
+            .unwrap()
+            .collect_rows(),
+        [1]
+    );
+    for (name, mode, flag) in [
+        ("automatic", "always", "a"),
+        ("optional", "by default", "d"),
+    ] {
+        db.execute(&format!(
+            "create table {name}(k int generated {mode} as identity)"
+        ))
+        .unwrap();
+        let attributes = format!(
+            "select attnum from pg_attribute where attrelid='{name}'::regclass and attidentity='{flag}' and attnotnull"
+        );
+        assert_eq!(db.execute(&attributes).unwrap().collect_rows(), [1]);
+        let columns = format!(
+            "select ordinal_position from information_schema.columns where table_name='{name}' and is_nullable='NO' and is_identity='YES' and identity_generation='{}'",
+            mode.to_uppercase()
+        );
+        assert_eq!(db.execute(&columns).unwrap().collect_rows(), [1]);
+    }
+}
+
+#[test]
+fn discovery_catalog_can_precede_temporary_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create temp table pg_class(k int)").unwrap();
+    db.execute("set search_path=pg_catalog,pg_temp,public")
+        .unwrap();
+    assert_eq!(
+        db.execute("select to_regclass('pg_class')::oid")
+            .unwrap()
+            .collect_rows(),
+        [1259]
+    );
+    assert_eq!(
+        db.execute(
+            "select oid from pg_catalog.pg_class where oid=1259 and pg_table_is_visible(oid)"
+        )
+        .unwrap()
+        .collect_rows(),
+        [1259]
+    );
+}

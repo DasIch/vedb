@@ -52,7 +52,7 @@ pub(super) fn cast(v: Scalar, ty: Type) -> ResultOf<Scalar> {
             }))
         }
         Type::Oid => oid_literal(&v.text()),
-        Type::Name | Type::Varchar | Type::Char => literal(ty, v.text()),
+        Type::Name | Type::YesOrNo | Type::Varchar | Type::Char => literal(ty, v.text()),
         _ if expression::element(ty).is_ok() => {
             let values = elements(&v, ty)?;
             Ok(pack(&values, ty))
@@ -208,13 +208,14 @@ impl Metadata {
                 .zip(params)
                 .map(|(&ty, v)| {
                     let value = v.as_ref().map_or(Null, |s| Text(s.to_string()));
-                    if ty == Type::Regtype {
+                    if matches!(ty, Type::Regtype | Type::Regclass) {
                         alias(value, ty, Some(&ctx))
                     } else {
                         cast(value, ty)
                     }
                 })
                 .collect::<ResultOf<Row>>()?;
+            select.validate_constants(&ctx)?;
             return select.rows(&ctx, &[]);
         }
         // The direct prepared driver lookup shares the scalar resolver, including
@@ -273,7 +274,60 @@ fn push_key(predicate: &Value, base: usize, ctx: &Context, scan: &mut Metadata) 
     }
 }
 
+// Constant regclass inputs are resolved before filtering or short-circuiting.
+impl Value {
+    fn validate_constants(&self, ctx: &Context) -> ResultOf<()> {
+        match &self.kind {
+            Node::Cast(inner)
+                if self.field.ty == Type::Regclass
+                    && matches!(inner.kind, Node::Literal(Text(_))) =>
+            {
+                self.eval(ctx, &[], &[])?;
+            }
+            Node::Cast(inner) => inner.validate_constants(ctx)?,
+            Node::Call(_, args) => {
+                for arg in args {
+                    arg.validate_constants(ctx)?;
+                }
+            }
+            Node::Aggregate(_, arg, order) => {
+                arg.validate_constants(ctx)?;
+                for key in order {
+                    key.validate_constants(ctx)?;
+                }
+            }
+            Node::Subquery(_, query) => query.validate_constants(ctx)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
 impl Select {
+    fn validate_constants(&self, ctx: &Context) -> ResultOf<()> {
+        for value in self
+            .projection
+            .iter()
+            .chain(&self.filter)
+            .chain(&self.group)
+            .chain(&self.order)
+        {
+            value.validate_constants(ctx)?;
+        }
+        for join in &self.joins {
+            if let Some(on) = &join.on {
+                on.validate_constants(ctx)?;
+            }
+            match &join.input {
+                Input::Derived(q) => q.validate_constants(ctx)?,
+                Input::Series(first, last) => {
+                    first.validate_constants(ctx)?;
+                    last.validate_constants(ctx)?;
+                }
+                Input::Table(_) => {}
+            }
+        }
+        Ok(())
+    }
     fn rows(&self, ctx: &Context, outer: &[Scalar]) -> ResultOf<Vec<Row>> {
         let mut inputs = vec![];
         for join in &self.joins {
@@ -282,7 +336,7 @@ impl Select {
                     let mut scan = Metadata::scan(*source);
                     // Avoid materializing unrelated composite descriptors for
                     // point lookups. The normal filter still checks each row.
-                    if *source == Source::Types
+                    if matches!(*source, Source::Types | Source::Class | Source::Attribute)
                         && self.joins.len() == 1
                         && let Some(predicate) = &self.filter
                     {
@@ -433,7 +487,10 @@ impl Value {
                 .ok_or_else(|| error("42P02", "missing parameter")),
             Node::Cast(v) => {
                 let item = v.eval(ctx, row, group)?;
-                if matches!(self.field.ty, Type::Regtype | Type::Regproc) {
+                if matches!(
+                    self.field.ty,
+                    Type::Regtype | Type::Regproc | Type::Regclass
+                ) {
                     alias(item, self.field.ty, Some(ctx))
                 } else {
                     cast(item, self.field.ty)
@@ -481,10 +538,16 @@ impl Value {
                     let condition = args[0].eval(ctx, row, group)?;
                     return args[if condition == Bool(true) { 1 } else { 2 }].eval(ctx, row, group);
                 }
-                let values = args
-                    .iter()
-                    .map(|v| v.eval(ctx, row, group))
-                    .collect::<ResultOf<Row>>()?;
+                // Skip correlated subqueries once the preceding predicate
+                // has decided the result, preserving SQL three-valued logic.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    let v = arg.eval(ctx, row, group)?;
+                    if (op == "and" && v == Bool(false)) || (op == "or" && v == Bool(true)) {
+                        return Ok(v);
+                    }
+                    values.push(v);
+                }
                 evaluate(op, &values, args, self.field.ty, ctx)
             }
         }
@@ -568,11 +631,33 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         _ if v.contains(&Null) => Null,
         "pg_has_role" | "has_database_privilege" => privilege(ctx, op, v)?,
         "in" | "notin" => Bool(op == "notin"),
+        "pg_get_expr" => {
+            let id = oid(&v[1]);
+            if id == Integer(0) || Source::Class.inventory().iter().any(|r| r[0] == id) {
+                v[0].clone()
+            } else {
+                let mut scan = Metadata::scan(Source::Class);
+                scan.filters.push(Filter::Values(0, vec![id]));
+                if (ctx.scan)(scan)?.is_empty() {
+                    Null
+                } else {
+                    v[0].clone()
+                }
+            }
+        }
+        "to_regclass" => match regclass(v[0].clone(), ctx) {
+            Err(e) if matches!(e.code, "42P01" | "3F000") => Null,
+            x => x?,
+        },
         "to_regtype" => to_regtype(v[0].clone(), ctx)?,
         "pg_type_is_visible" => {
             let id = oid(&v[0]);
             if let Some(r) = Source::Types.inventory().iter().find(|r| r[0] == id) {
-                Bool(!shadowed(ctx, &r[1])?)
+                if r[5] == Integer(13699) {
+                    Bool(info_visible(ctx, &r[1])?)
+                } else {
+                    Bool(!shadowed(ctx, &r[1])?)
+                }
             } else {
                 type_display(ctx, &id)?.map_or(Null, |s| Bool(!s.contains('.')))
             }
@@ -645,8 +730,11 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         ),
         "pg_table_is_visible" => {
             let mut result = Null;
-            for r in (ctx.scan)(Metadata::scan(Source::Class))? {
-                if r[0] == v[0]
+            let mut scan = Metadata::scan(Source::Class);
+            scan.filters.push(Filter::Values(0, vec![oid(&v[0])]));
+            let dynamic = (ctx.scan)(scan)?;
+            for r in Source::Class.inventory().iter().chain(&dynamic) {
+                if r[0] == oid(&v[0])
                     && let Integer(oid) = r[0]
                 {
                     result = Bool((ctx.visible)(&r[1].text(), oid));
@@ -751,7 +839,7 @@ struct Rows<'a> {
     dynamic: Vec<Row>,
 }
 impl Rows<'_> {
-    // All immutable tables are sorted by their unique leading OID. Following
+    // Immutable tables are sorted by leading OID, which can repeat. Following
     // these links must not spend the expression budget on a Cartesian product.
     fn candidates(&self, left: &[Scalar]) -> &[Row] {
         if let Some(Value {
@@ -764,10 +852,9 @@ impl Rows<'_> {
             && let Some(key) = left.get(*a.min(b))
         {
             let key = oid(key);
-            return match self.fixed.binary_search_by(|row| row[0].cmp(&key)) {
-                Ok(i) => &self.fixed[i..=i],
-                Err(_) => &[],
-            };
+            let start = self.fixed.partition_point(|row| row[0] < key);
+            let end = self.fixed.partition_point(|row| row[0] <= key);
+            return &self.fixed[start..end];
         }
         self.fixed
     }
@@ -819,11 +906,77 @@ fn shadowed(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
         .any(|r| r[1] == *name && !r.last().unwrap().text().contains('.')))
 }
 
+fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
+    let raw = oid(&value).text();
+    let (text, _) =
+        alias_name(&raw, Type::Regclass).map_err(|_| error("42P01", "unknown relation"))?;
+    let number = text.parse::<u32>().ok();
+    if number == Some(0) || text == "-" {
+        return Ok(Scalar::Registered(0, "-".into()));
+    }
+    let (schema, name) = text
+        .split_once('.')
+        .map_or((None, text.as_str()), |(s, n)| (Some(s), n));
+    let schemas = (ctx.scan)(Metadata::scan(Source::Namespace))?;
+    let mut scan = Metadata::scan(Source::Class);
+    scan.filters.push(if let Some(n) = number {
+        Filter::Values(0, vec![Integer(n.into())])
+    } else {
+        Filter::Values(1, vec![Text(name.into())])
+    });
+    let dynamic = (ctx.scan)(scan)?;
+    for row in Source::Class.inventory().iter().chain(&dynamic) {
+        let Integer(id) = row[0] else { unreachable!() };
+        if number.map_or_else(|| row[1].text() != name, |n| id != i64::from(n)) {
+            continue;
+        }
+        let Some(ns) = schemas.iter().find(|r| r[0] == row[2]) else {
+            continue;
+        };
+        let namespace = ns[1].text();
+        let bare = row[1].text();
+        let visible = (ctx.visible)(&bare, id);
+        if number.is_none()
+            && !schema.map_or(visible, |s| {
+                s == namespace || (s == "pg_temp" && namespace == "pg_temp_1")
+            })
+        {
+            continue;
+        }
+        return Ok(Scalar::Registered(
+            id as u32,
+            if visible {
+                bare
+            } else {
+                format!("{namespace}.{bare}")
+            },
+        ));
+    }
+    number
+        .map(|n| Scalar::Registered(n, n.to_string()))
+        .ok_or_else(|| error("42P01", "unknown relation"))
+}
+
 fn to_regtype(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
     match alias(value, Type::Regtype, Some(ctx)) {
         Err(e) if e.code == "42704" => Ok(Null),
         x => x,
     }
+}
+
+fn info_visible(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
+    let Some(index) = ctx.path.iter().position(|s| *s == "information_schema") else {
+        return Ok(false);
+    };
+    if index == 0 {
+        return Ok(true);
+    }
+    let schemas = (ctx.scan)(Metadata::scan(Source::Namespace))?;
+    let composites = (ctx.scan)(Metadata::lookup_type(name.clone()))?;
+    Ok(!schemas.iter().any(|ns| {
+        ctx.path[..index].contains(&ns[1].text().as_str())
+            && composites.iter().any(|row| row[5] == ns[0])
+    }))
 }
 
 fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
@@ -833,6 +986,9 @@ fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
             && let Some(element) = type_display(ctx, &row[13])?
         {
             return Ok(Some(format!("{element}[]")));
+        }
+        if row[5] == Integer(13699) && info_visible(ctx, &row[1])? {
+            return Ok(Some(row[1].text()));
         }
         if row[1] == *display && shadowed(ctx, &row[1])? {
             return Ok(Some(format!("pg_catalog.{}", display.text())));
@@ -918,6 +1074,12 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
     if value == Null {
         return Ok(Null);
     }
+    if ty == Type::Regclass {
+        return regclass(
+            value,
+            ctx.ok_or_else(|| error("42P01", "unknown relation"))?,
+        );
+    }
     let (text, quoted_name) = alias_name(&oid(&value).text(), ty)?;
     let number = if text == "-" {
         Some(0)
@@ -952,6 +1114,18 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
         } else {
             Metadata::builtin_type(&text)
         };
+        if let Some(ctx) = ctx
+            && (text.starts_with("information_schema.")
+                || (!text.contains('.') && ctx.path.contains(&"information_schema")))
+            && let Some(r) = Metadata::builtin_type(&format!(
+                "information_schema.{}",
+                text.rsplit('.').next().unwrap()
+            ))
+            && (text.contains('.') || info_visible(ctx, &r[1])?)
+        {
+            let Integer(n) = r[0] else { unreachable!() };
+            return Ok(Registered(n as u32, type_display(ctx, &r[0])?.unwrap()));
+        }
         if let Some(r) = builtin {
             if let Some(ctx) = ctx
                 && shadowed(ctx, &r[1])?
@@ -1032,4 +1206,24 @@ fn format_type(ctx: &Context, id: Scalar, modifier: &Scalar) -> ResultOf<Scalar>
         _ => return Ok(Text(name)),
     };
     Ok(Text(display + suffix))
+}
+
+#[test]
+fn discovery_to_regclass_propagates_catalog_budget_failures() {
+    let ctx = Context {
+        scan: &|_| Err(exhausted()),
+        visible: &|_, _| false,
+        params: vec![],
+        path: vec![],
+        remaining: Cell::new(1024),
+    };
+    let err = evaluate(
+        "to_regclass",
+        &[Text("sample".into())],
+        &[],
+        Type::Regclass,
+        &ctx,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "54000");
 }

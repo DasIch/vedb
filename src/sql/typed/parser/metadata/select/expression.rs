@@ -36,7 +36,11 @@ fn infer(slot: &mut Option<Type>, ty: Type) -> ResultOf<()> {
 }
 
 fn numeric(ty: Type) -> bool {
-    ty.integer() || matches!(ty, Type::Oid | Type::Regproc | Type::Regtype | Type::Float4)
+    ty.integer()
+        || matches!(
+            ty,
+            Type::Oid | Type::Regproc | Type::Regclass | Type::Regtype | Type::Float4
+        )
 }
 
 fn value(name: &str, ty: Type, kind: Node) -> Value {
@@ -143,7 +147,7 @@ impl Parser<'_> {
                 };
                 // PostgreSQL resolves unknown comparison operands against
                 // the OID operators, not the alias input routines.
-                let ty = if matches!(ty, Type::Regtype | Type::Regproc) {
+                let ty = if matches!(ty, Type::Regclass | Type::Regtype | Type::Regproc) {
                     Type::Oid
                 } else {
                     ty
@@ -202,6 +206,7 @@ impl Parser<'_> {
             "name" => Type::Name,
             "oid" => Type::Oid,
             "regtype" => Type::Regtype,
+            "regclass" => Type::Regclass,
             "regproc" => Type::Regproc,
             "int2vector" => Type::Int2Vector,
             "oidvector" => Type::OidVector,
@@ -213,7 +218,9 @@ impl Parser<'_> {
             self.require("]")?;
             ty = array(ty)?;
         }
-        if v.field.ty == Type::PgLsn && !matches!(ty, Type::Text | Type::Name | Type::Varchar) {
+        if v.field.ty == Type::PgLsn
+            && !matches!(ty, Type::Text | Type::Name | Type::YesOrNo | Type::Varchar)
+        {
             return Err(diagnostic(
                 self.sql,
                 &self.spans[at],
@@ -221,8 +228,8 @@ impl Parser<'_> {
                 "cannot cast type pg_lsn",
             ));
         }
-        let registered = |t| matches!(t, Type::Regtype | Type::Regproc);
-        let strings = |t| matches!(t, Type::Text | Type::Varchar | Type::Name);
+        let registered = |t| matches!(t, Type::Regclass | Type::Regtype | Type::Regproc);
+        let strings = |t| matches!(t, Type::Text | Type::YesOrNo | Type::Varchar | Type::Name);
         if (registered(ty)
             && !(strings(v.field.ty)
                 || v.field.ty.integer()
@@ -466,7 +473,9 @@ impl Parser<'_> {
                 "pg_type_is_visible" => &[Type::Oid],
                 "current_schemas" => &[Type::Bool],
                 "format_type" => &[Type::Oid, Type::Int4],
-                "to_regtype" => &[Type::Text],
+                "to_regtype" | "to_regclass" => &[Type::Text],
+                "pg_table_is_visible" => &[Type::Oid],
+                "pg_get_expr" => &[Type::PgNodeTree, Type::Oid, Type::Bool],
                 "array_upper" | "array_lower" if args.len() == 2 => {
                     if element(args[0].field.ty).is_err() {
                         return Err(diagnostic(self.sql, &span, "42883", "expected array"));
@@ -492,11 +501,12 @@ impl Parser<'_> {
                                 Type::Int2
                                     | Type::Int4
                                     | Type::Int8
+                                    | Type::Regclass
                                     | Type::Regtype
                                     | Type::Regproc,
                                 Type::Oid
                             ) | (Type::Int2, Type::Int4)
-                                | (Type::Name | Type::Varchar, Type::Text)
+                                | (Type::Name | Type::YesOrNo | Type::Varchar, Type::Text)
                         ) => {}
                     _ => {
                         return Err(diagnostic(
@@ -518,6 +528,7 @@ impl Parser<'_> {
                             matches!(
                                 arg.field.ty,
                                 Type::Text
+                                    | Type::YesOrNo
                                     | Type::Varchar
                                     | Type::Name
                                     | Type::Oid
@@ -527,7 +538,7 @@ impl Parser<'_> {
                         })
                         && matches!(
                             privilege.field.ty,
-                            Type::Text | Type::Varchar | Type::Name
+                            Type::Text | Type::YesOrNo | Type::Varchar | Type::Name
                         ) =>
                 {
                     Type::Bool
@@ -536,6 +547,8 @@ impl Parser<'_> {
                 ("current_schemas", [_]) => Type::NameArray,
                 ("format_type", [_, _]) => Type::Text,
                 ("to_regtype", [_]) => Type::Regtype,
+                ("to_regclass", [_]) => Type::Regclass,
+                ("pg_get_expr", [_, _] | [_, _, _]) => Type::Text,
                 ("array_upper" | "array_lower", [_, _]) => Type::Int4,
                 ("unnest", [v]) => element(v.field.ty)?,
                 ("generate_subscripts" | "array_position", [_, _]) => Type::Int4,

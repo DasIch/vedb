@@ -20,11 +20,13 @@ fn discovery_uses_database_scoped_identity_and_transactional_acl() {
     let mut owner = actor(1);
     let mut reader = actor(2);
     step(&mut core, &mut owner, "create table t(v int, note text)").unwrap();
-    let classes = "select relname, oid, reltype from pg_catalog.pg_class";
-    let types = "select typname, oid, typrelid from pg_type where typtype='c'";
+    let classes = "select relname, oid, reltype from pg_catalog.pg_class where relnamespace=2200";
+    let types =
+        "select typname, oid, typrelid from pg_type where typtype='c' and typnamespace=2200";
     let columns =
         "select column_name, data_type from information_schema.columns order by ordinal_position";
-    let attrs = "select attname,attrelid,atttypid from pg_attribute order by attnum";
+    let attrs =
+        "select attname,attrelid,atttypid from pg_attribute where attrelid=16384 order by attnum";
     for sql in [classes, types, columns, attrs] {
         assert!(query(&mut core, &mut reader, sql).is_empty());
     }
@@ -189,7 +191,9 @@ fn dump_selection_and_typed_predicates() {
         ["v"]
     );
     assert_eq!(
-        one(run("select attname from pg_attribute where attnum='1'")),
+        one(run(
+            "select attname from pg_attribute where attrelid=16384 and attnum='1'"
+        )),
         ["v"]
     );
     assert_eq!(
@@ -292,7 +296,8 @@ fn discovery_order_prefers_output_alias_unless_qualified() {
         step(&mut core, &mut user, q).unwrap();
     }
     for (key, expected) in [("oid", ["a", "z"]), ("c.oid", ["z", "a"])] {
-        let q = format!("select relname as oid from pg_class c order by {key}");
+        let q =
+            format!("select relname as oid from pg_class c where relnamespace=2200 order by {key}");
         let mut set = step(&mut core, &mut user, &q).unwrap();
         let mut rows = [vec![], vec![]];
         assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(2));
@@ -382,7 +387,12 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
     let mut owner = actor(1);
     step(&mut core, &mut owner, "create table cdc_a(id int)").unwrap();
-    let oid = one(step(&mut core, &mut owner, "select oid from pg_class").unwrap())[0]
+    let oid = one(step(
+        &mut core,
+        &mut owner,
+        "select oid from pg_class where relname='cdc_a'",
+    )
+    .unwrap())[0]
         .parse()
         .unwrap();
     let next = core.applied + 1;
@@ -580,7 +590,7 @@ fn discovery_rejects_cross_schema_parameter_and_non_equality_join() {
         one(step(
             &mut core,
             &mut user,
-            "select relname from pg_class where relkind='r'"
+            "select relname from pg_class where relkind='r' and relname='t'"
         )
         .unwrap()),
         ["t"]
@@ -811,7 +821,7 @@ fn catalog_joins_bind_each_source_before_scanning() {
     );
     assert_eq!(
         one(run(
-            "select t.typname from pg_class c join pg_type t on c.oid=t.typrelid"
+            "select t.typname from pg_class c join pg_type t on c.oid=t.typrelid where c.relnamespace=2200"
         )),
         ["sample"]
     );
@@ -1663,7 +1673,7 @@ fn discovery_inventory_matches_wire_types_and_reverse_links() {
         assert_eq!(row[7], Integer(i64::from(ty.size())));
     }
     for row in types {
-        assert_eq!(row[5], Integer(11));
+        assert!(matches!(row[5], Integer(11 | 13699)));
         if row[2] != Integer(0) {
             assert!(types.iter().any(|a| a[0] == row[2] && a[13] == row[0]));
         }
@@ -2313,7 +2323,10 @@ fn discovery_text_payloads_fill_the_catalog_snapshot_budget_exactly() {
         let name = format!("t{i:0digits$}", digits = width - 1);
         step(&mut core, &mut user, &format!("create table {name}(v int)")).unwrap();
     }
-    let sql = format!("select {} from pg_class", ["relname"; 32].join(","));
+    let sql = format!(
+        "select {} from pg_class where relnamespace=2200",
+        ["relname"; 32].join(",")
+    );
     let rows = grouped(step(&mut core, &mut user, &sql).unwrap()).unwrap();
     assert_eq!(rows.len(), 48);
     assert!(
@@ -2430,4 +2443,409 @@ fn discovery_regtype_labels_and_composite_visibility() {
     assert_eq!(set.fields[0].name, "regtype");
     assert_eq!(set.fields[1].name, "oid");
     assert_eq!(one(set), ["integer", "sample", "t"]);
+}
+
+#[test]
+fn discovery_projects_defaults_and_system_relation_links() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table sample(id int primary key,note text)");
+    run("alter table sample add column score int default 7");
+    assert_eq!(one(run("select to_regclass('sample')")), ["sample"]);
+    assert_eq!(one(run("select to_regclass('absent')")), ["NULL"]);
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(1259),to_regclass('pg_class')::oid"
+        )),
+        ["t", "1259"]
+    );
+    assert_eq!(
+        one(run(
+            "select attname,atttypid from pg_attribute where attrelid=1259 and attname='oid'"
+        )),
+        ["oid", "26"]
+    );
+    assert_eq!(
+        one(run(
+            "select c.relname,a.atttypid from pg_class c join pg_attribute a on c.oid=a.attrelid where c.oid=1259 and a.attname='relname'"
+        )),
+        ["pg_class", "19"]
+    );
+    assert_eq!(
+        one(run(
+            "select attnotnull,attcollation from pg_attribute where attrelid='sample'::regclass and attname='note'"
+        )),
+        ["f", "100"]
+    );
+    assert_eq!(
+        one(run(
+            "select is_nullable,is_identity,column_default from information_schema.columns where column_name='id'"
+        )),
+        ["NO", "NO", "NULL"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_get_expr(adbin,adrelid),adnum from pg_attrdef"
+        )),
+        ["7", "3"]
+    );
+    assert_eq!(
+        one(run(
+            "select column_default from information_schema.columns where column_name='score'"
+        )),
+        ["7"]
+    );
+    run("create table parts(v int) partition by range(v)");
+    run("create table part partition of parts for values from (0) to (10)");
+    assert_eq!(
+        one(run(
+            "select relkind,relispartition from pg_class where relname='parts'"
+        )),
+        ["p", "f"]
+    );
+    assert_eq!(
+        one(run(
+            "select relkind,relispartition from pg_class where relname='part'"
+        )),
+        ["r", "t"]
+    );
+}
+
+#[test]
+fn discovery_references_real_catalog_positions_and_types() {
+    use sql::{Scalar::Integer, typed::Source};
+    let types = Source::Types.inventory();
+    let classes = Source::Class.inventory();
+    for class in classes {
+        assert!(
+            types
+                .iter()
+                .any(|t| t[0] == class[4] && t[4] == class[0] && t[5] == class[2])
+        );
+    }
+    for t in types.iter().filter(|t| t[4] != Integer(0)) {
+        assert!(classes.iter().any(|c| c[4] == t[0] && c[0] == t[4]));
+    }
+    for a in Source::Attribute.inventory() {
+        assert!(types.iter().any(|t| t[0] == a[2]), "{}", a[1].text());
+    }
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("set search_path = information_schema,public");
+    assert_eq!(
+        one(run(
+            "select to_regclass('columns'),pg_table_is_visible(13787)"
+        )),
+        ["columns", "t"]
+    );
+    run("set search_path = public");
+    assert_eq!(
+        one(run(
+            "select attnum from pg_attribute where attrelid=1259 and attname='relkind'"
+        )),
+        ["18"]
+    );
+    run("create sequence seq");
+    assert_eq!(
+        one(run(
+            "select array_agg(attname order by attnum) from pg_attribute where attrelid='seq'::regclass"
+        )),
+        ["{last_value,log_cnt,is_called}"]
+    );
+    run("create table t(k text collate vedb_ascii unique)");
+    assert_eq!(
+        one(run(
+            "select collation_name from information_schema.columns where table_name='t'"
+        )),
+        ["vedb_ascii"]
+    );
+    assert_eq!(
+        one(run(
+            "select c.collname from pg_attribute a join pg_collation c on c.oid=a.attcollation where a.attrelid='t'::regclass"
+        )),
+        ["vedb_ascii"]
+    );
+    run("create table d(v int)");
+    run("alter table d add column n int default -7");
+    assert_eq!(
+        one(run("select pg_get_expr(adbin,adrelid) from pg_attrdef")),
+        ["'-7'::integer"]
+    );
+}
+
+#[test]
+fn discovery_catalog_namespace_and_expression_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        one(run(
+            "select attnotnull from pg_attribute where attrelid=1259 and attname='oid'"
+        )),
+        ["t"]
+    );
+    assert_eq!(
+        one(run(
+            "select to_regclass('pg_class')::oid,1259::regclass,pg_table_is_visible(1259)"
+        )),
+        ["1259", "pg_class", "t"]
+    );
+    run("create table public.pg_class(k int)");
+    assert_eq!(one(run("select to_regclass('pg_class')::oid")), ["1259"]);
+    run("set search_path = public, pg_catalog");
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(1259),to_regclass('pg_catalog.pg_class')"
+        )),
+        ["f", "pg_catalog.pg_class"]
+    );
+    assert_eq!(one(run("select to_regclass('pg_class')::oid")), ["16384"]);
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(16384),pg_table_is_visible(9999999)"
+        )),
+        ["t", "NULL"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(1259) and ('unknown_'||'relation')::regclass=1"
+        )),
+        ["f"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(16384) or ('unknown_'||'relation')::regclass=1"
+        )),
+        ["t"]
+    );
+    assert_eq!(one(run("select format_type('23',null)")), ["integer"]);
+    assert_eq!(
+        sql::Query::prepare("select format_type(true,1)", None)
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
+    assert_eq!(
+        sql::Query::prepare("select format_type($1,$2)", None)
+            .unwrap()
+            .0
+            .catalog_types(),
+        Some(vec![26, 23])
+    );
+    assert_eq!(
+        sql::typed::Metadata::builtin_type("information_schema.yes_or_no").unwrap()[0].text(),
+        "13726"
+    );
+    assert!(sql::typed::Metadata::builtin_type("yes_or_no").is_none());
+}
+
+#[test]
+fn discovery_information_schema_visibility_and_constant_casts() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let visibility =
+        "select pg_type_is_visible('information_schema.columns'::regtype),to_regtype('columns')";
+    assert_eq!(
+        one(step(&mut core, &mut user, visibility).unwrap()),
+        ["f", "NULL"]
+    );
+    step(
+        &mut core,
+        &mut user,
+        "set search_path = information_schema,public",
+    )
+    .unwrap();
+    assert_eq!(
+        one(step(&mut core, &mut user, visibility).unwrap()),
+        ["t", "columns"]
+    );
+    step(&mut core, &mut user, "set search_path=public").unwrap();
+    for sql in [
+        "select pg_table_is_visible(1259) or 'unknown_relation'::regclass=1",
+        "select pg_table_is_visible(999999) and 'unknown_relation'::regclass=1",
+    ] {
+        assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, "42P01");
+    }
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        one(run("select relnatts from pg_class where oid=1259")),
+        ["34"]
+    );
+    for name in ["is_nullable", "is_identity"] {
+        assert_eq!(
+            one(run(&format!(
+                "select attcollation from pg_attribute where attrelid=13787 and attname='{name}'"
+            ))),
+            ["950"]
+        );
+    }
+    run("create table d(v int)");
+    run("alter table d add column n int default 7");
+    assert_eq!(
+        one(run(
+            "select pg_get_expr(adbin,999999),pg_get_expr(adbin,0),pg_get_expr(adbin,adrelid) from pg_attrdef"
+        )),
+        ["NULL", "7", "7"]
+    );
+}
+
+#[test]
+fn discovery_monitoring_views_and_attribute_layouts() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        one(run(
+            "select 0::regclass,to_regclass('-'),to_regclass('-')::oid"
+        )),
+        ["-", "-", "0"]
+    );
+    for name in ["pg_stat_activity", "pg_locks"] {
+        assert_eq!(
+            one(run(&format!("select to_regclass('pg_catalog.{name}')"))),
+            [name]
+        );
+        assert_eq!(
+            one(run(&format!(
+                "select atttypid from pg_attribute where attrelid='pg_catalog.{name}'::regclass and attname='pid'"
+            ))),
+            ["23"]
+        );
+    }
+    for (id, name, expected) in [
+        (13787, "column_default", ["13716", "950", "0"]),
+        (13787, "ordinal_position", ["13713", "0", "0"]),
+        (13787, "table_name", ["13718", "950", "0"]),
+        (2604, "adbin", ["194", "950", "0"]),
+        (1255, "proargtypes", ["30", "0", "1"]),
+    ] {
+        assert_eq!(
+            one(run(&format!(
+                "select atttypid,attcollation,attndims from pg_attribute where attrelid={id} and attname='{name}'"
+            ))),
+            expected
+        );
+    }
+}
+
+#[test]
+fn discovery_nested_alias_inputs_are_checked_before_short_circuiting() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "select pg_table_is_visible(1259) or 'missing'::regclass::oid=1",
+        "select pg_table_is_visible(1259) or 'missing'::regclass::text='other'",
+        "select 'missing'::regclass::oid from pg_description",
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, sql).err().unwrap().code,
+            "42P01",
+            "{sql}"
+        );
+    }
+    let mut descriptions = step(
+        &mut core,
+        &mut session,
+        "select objoid,classoid,objsubid,description from pg_description",
+    )
+    .unwrap();
+    assert_eq!(descriptions.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    assert_eq!(sql::Type::PgNodeTree.name(), "pg_node_tree");
+    assert_eq!(sql::Type::YesOrNo.name(), "yes_or_no");
+}
+
+#[test]
+fn discovery_type_display_obeys_namespace_precedence_without_renaming_integers() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let display = "select 23::regtype,13789::regtype,pg_type_is_visible(13789)";
+    assert_eq!(
+        one(run(display)),
+        ["integer", "information_schema.columns", "f"]
+    );
+    run("set search_path=public,information_schema");
+    assert_eq!(one(run(display)), ["integer", "columns", "t"]);
+    run("create table public.columns(v int)");
+    assert_eq!(
+        one(run(display)),
+        ["integer", "information_schema.columns", "f"]
+    );
+    run("set search_path=information_schema,public");
+    assert_eq!(one(run(display)), ["integer", "columns", "t"]);
+    run("create schema hidden");
+    run("create table hidden.sample(id int)");
+    assert_eq!(
+        one(run(
+            "select to_regclass('hidden.sample'),to_regclass('sample'),999999::regclass"
+        )),
+        ["hidden.sample", "NULL", "999999"]
+    );
+    run("set search_path=public,hidden");
+    assert_eq!(one(run("select to_regclass('sample')")), ["sample"]);
+}
+
+#[test]
+fn discovery_namespace_join_and_nested_constant_validation() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (name, schema) in [
+        ("columns", "information_schema"),
+        ("pg_class", "pg_catalog"),
+    ] {
+        let sql = format!(
+            "select n.nspname from pg_class c left join pg_namespace n on n.oid operator(pg_catalog.=) c.relnamespace where c.relname='{name}'"
+        );
+        assert_eq!(one(step(&mut core, &mut session, &sql).unwrap()), [schema]);
+    }
+    for sql in [
+        "select array_agg('absent'::regclass::oid) from pg_description",
+        "select array_agg(objoid order by 'absent'::regclass) from pg_description",
+        "select pg_table_is_visible(1259) or exists(select 'absent'::regclass from pg_description)",
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, sql).err().unwrap().code,
+            "42P01",
+            "{sql}"
+        );
+    }
+    step(
+        &mut core,
+        &mut session,
+        "set search_path=information_schema,public",
+    )
+    .unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut session,
+            "select to_regtype('public.columns'),to_regtype('columns')"
+        )
+        .unwrap()),
+        ["NULL", "columns"]
+    );
+    assert_eq!(
+        sql::Query::prepare("select pg_table_is_visible($1)", None)
+            .unwrap()
+            .0
+            .catalog_types(),
+        Some(vec![26])
+    );
+    assert_eq!(
+        sql::Query::prepare("select pg_table_is_visible(false)", None)
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
 }

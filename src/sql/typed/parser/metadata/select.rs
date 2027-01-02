@@ -41,6 +41,10 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "array_upper"
                 | "array_lower"
                 | "regproc"
+                | "regclass"
+                | "to_regclass"
+                | "pg_get_expr"
+                | "pg_table_is_visible"
         )
     });
     (!words.contains(&"from") && (words.contains(&"regtype") || words.contains(&"to_regtype")))
