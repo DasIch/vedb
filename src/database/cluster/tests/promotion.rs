@@ -108,12 +108,54 @@ fn promotion_replays_catalog_and_rows_with_one_outcome() {
                 identity
             );
         }
+        let cached = Query::prepare("select oid from pg_class where relname=$1", None)
+            .unwrap()
+            .0;
+        let lifecycle = |sim: &mut Sim, client: &mut Session| {
+            let fetch = |sim: &mut Sim, client: &mut Session, name| {
+                sim.execute(successor, client, cached.bind_texts(&[Some(name)]))
+                    .unwrap()
+                    .collect_rows()
+            };
+            assert_eq!(fetch(sim, client, original), identity);
+            let mut writer = Session::default();
+            sim.sql(successor, &mut writer, "create table fresh(v int)");
+            let first = fetch(sim, client, "fresh");
+            assert_eq!(first.len(), 1);
+            for end in ["rollback", "commit"] {
+                sim.sql(successor, &mut writer, "begin");
+                sim.sql(
+                    successor,
+                    &mut writer,
+                    "alter table fresh rename to renamed",
+                );
+                assert_eq!(fetch(sim, client, "fresh"), first);
+                sim.sql(successor, &mut writer, end);
+                assert_eq!(
+                    fetch(
+                        sim,
+                        client,
+                        if end == "commit" { "renamed" } else { "fresh" }
+                    ),
+                    first
+                );
+            }
+            sim.sql(successor, &mut writer, "drop table renamed");
+            assert!(fetch(sim, client, "renamed").is_empty());
+            sim.sql(successor, &mut writer, "create table renamed(v int)");
+            let second = fetch(sim, client, "renamed");
+            assert_eq!(second.len(), 1);
+            assert_ne!(second, first);
+            sim.sql(successor, &mut writer, "drop table renamed");
+        };
+        lifecycle(&mut sim, &mut client);
         let core = &sim.members[successor].node.core;
         assert!(core.unfinished().is_empty());
         let image = core.checkpoint(u64::MAX).unwrap();
         let restored = Core::restore(core.applied, &image).unwrap();
         assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
         sim.members[successor].node.core = restored;
+        lifecycle(&mut sim, &mut client);
         assert_eq!(sim.sql(successor, &mut client, &lookup), identity);
     }
 }

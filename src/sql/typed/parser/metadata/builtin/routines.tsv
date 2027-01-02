@@ -70,6 +70,10 @@
 183	int42mi	11	10	12	1	0	0	f	f	f	t	f	i	s	2	0	23 21	23	int42mi	f
 184	oideq	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oideq	f
 185	oidne	11	10	12	1	0	0	f	f	t	t	f	i	s	2	0	26 26	16	oidne	f
+195	pg_node_tree_in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	194	pg_node_tree_in	f
+196	pg_node_tree_out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	194	2275	pg_node_tree_out	f
+197	pg_node_tree_recv	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	2281	194	pg_node_tree_recv	f
+198	pg_node_tree_send	11	10	12	1	0	0	f	f	f	t	f	s	s	1	0	194	17	pg_node_tree_send	f
 200	float4in	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	2275	700	float4in	f
 201	float4out	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	700	2275	float4out	f
 212	int4um	11	10	12	1	0	0	f	f	f	t	f	i	s	1	0	23	23	int4um	f
@@ -372,6 +376,8 @@
 2532	timestamptz_ne_timestamp	11	10	12	1	0	0	f	f	f	t	f	s	s	2	0	1184 1114	16	timestamptz_ne_timestamp	f
 2557	bool	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	23	16	pg_catalog.bool	t
 2558	int4	11	10	12	1	0	0	f	f	t	t	f	i	s	1	0	16	23	pg_catalog.int4	t
+2597	domain_in	11	10	12	1	0	0	f	f	f	f	f	s	s	3	0	2275 26 23	2276	domain_in	f
+2598	domain_recv	11	10	12	1	0	0	f	f	f	f	f	s	s	3	0	2281 26 23	2276	domain_recv	f
 2705	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 19 25	16	pg_catalog.pg_has_role	t
 2706	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	19 26 25	16	pg_catalog.pg_has_role	t
 2707	pg_has_role	11	10	12	1	0	0	f	f	f	t	f	s	s	3	0	26 19 25	16	pg_catalog.pg_has_role	t

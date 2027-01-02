@@ -136,8 +136,8 @@ impl Source {
             (Publication, "pg_publication", 6104, 11, 10107, "r"),
             (Roles, "pg_roles", 12000, 11, 12002, "v"),
             (Slots, "pg_replication_slots", 12261, 11, 12263, "v"),
-            (Columns, "columns", 13787, 13207, 13789, "v"),
-            (Tables, "tables", 13916, 13207, 13918, "v"),
+            (Columns, "columns", 13787, 13699, 13789, "v"),
+            (Tables, "tables", 13916, 13699, 13918, "v"),
         ]
         .into_iter()
     }
@@ -174,39 +174,46 @@ impl Source {
             Self::Attribute => {
                 static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
                 ROWS.get_or_init(|| {
+                    let attributes = include_str!("builtin/attributes.tsv")
+                        .lines()
+                        .map(|line| {
+                            let mut parts = line.split('\t');
+                            let id = parts.next().unwrap().parse::<i64>().unwrap();
+                            let name = parts.next().unwrap();
+                            let number = parts.next().unwrap().parse::<i64>().unwrap();
+                            ((id, name), (number, parts.next() == Some("t")))
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let attributes = &attributes;
                     Self::relations()
                         .flat_map(|(src, _, id, ..)| {
-                            src.fields()
-                                .iter()
-                                .enumerate()
-                                .map(move |(i, &(name, ty))| {
-                                    vec![
-                                        Integer(id),
-                                        Text(name.into()),
-                                        Integer(ty as i64),
-                                        Integer(i as i64 + 1),
-                                        Integer(-1),
-                                        Bool(true),
-                                        Bool(false),
-                                        Text(String::new()),
-                                        Text(String::new()),
-                                        Bool(false),
-                                        Integer(
-                                            if matches!(
-                                                ty,
-                                                Type::Text | Type::YesOrNo | Type::Varchar
-                                            ) {
-                                                100
-                                            } else if ty == Type::Name {
-                                                950
-                                            } else {
-                                                0
-                                            },
-                                        ),
-                                        Integer(ty.size().into()),
-                                        Integer(0),
-                                    ]
-                                })
+                            src.fields().iter().map(move |&(name, ty)| {
+                                let (number, required) = attributes[&(id, name)];
+                                vec![
+                                    Integer(id),
+                                    Text(name.into()),
+                                    Integer(ty as i64),
+                                    Integer(number),
+                                    Integer(-1),
+                                    Bool(required),
+                                    Bool(false),
+                                    Text(String::new()),
+                                    Text(String::new()),
+                                    Bool(false),
+                                    Integer(
+                                        if matches!(ty, Type::Text | Type::YesOrNo | Type::Varchar)
+                                        {
+                                            100
+                                        } else if ty == Type::Name {
+                                            950
+                                        } else {
+                                            0
+                                        },
+                                    ),
+                                    Integer(ty.size().into()),
+                                    Integer(0),
+                                ]
+                            })
                         })
                         .collect()
                 })
@@ -215,7 +222,17 @@ impl Source {
             Self::Routines => table!("builtin/routines.tsv"),
             Self::Operators => table!("builtin/operators.tsv"),
             Self::Casts => table!("builtin/casts.tsv"),
-            Self::Collations => table!("builtin/collations.tsv"),
+            Self::Collations => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    let mut rows = self.read_inventory(include_str!("builtin/collations.tsv"));
+                    let mut ascii = rows[1].clone();
+                    ascii[0] = Integer(16382);
+                    ascii[1] = Text("vedb_ascii".into());
+                    rows.push(ascii);
+                    rows
+                })
+            }
             _ => &[],
         }
     }
@@ -349,6 +366,9 @@ impl Metadata {
             let Text(display) = r.last().unwrap() else {
                 unreachable!()
             };
+            if r[5] == Integer(13699) {
+                return display == &name;
+            }
             n == bare
                 || (schema.is_none() && (n == canonical || display == canonical))
                 || bare

@@ -21,7 +21,8 @@ fn discovery_uses_database_scoped_identity_and_transactional_acl() {
     let mut reader = actor(2);
     step(&mut core, &mut owner, "create table t(v int, note text)").unwrap();
     let classes = "select relname, oid, reltype from pg_catalog.pg_class where relnamespace=2200";
-    let types = "select typname, oid, typrelid from pg_type where typtype='c'";
+    let types =
+        "select typname, oid, typrelid from pg_type where typtype='c' and typnamespace=2200";
     let columns =
         "select column_name, data_type from information_schema.columns order by ordinal_position";
     let attrs =
@@ -820,7 +821,7 @@ fn catalog_joins_bind_each_source_before_scanning() {
     );
     assert_eq!(
         one(run(
-            "select t.typname from pg_class c join pg_type t on c.oid=t.typrelid"
+            "select t.typname from pg_class c join pg_type t on c.oid=t.typrelid where c.relnamespace=2200"
         )),
         ["sample"]
     );
@@ -1672,7 +1673,7 @@ fn discovery_inventory_matches_wire_types_and_reverse_links() {
         assert_eq!(row[7], Integer(i64::from(ty.size())));
     }
     for row in types {
-        assert_eq!(row[5], Integer(11));
+        assert!(matches!(row[5], Integer(11 | 13699)));
         if row[2] != Integer(0) {
             assert!(types.iter().any(|a| a[0] == row[2] && a[13] == row[0]));
         }
@@ -2510,5 +2511,69 @@ fn discovery_projects_defaults_and_system_relation_links() {
             "select relkind,relispartition from pg_class where relname='part'"
         )),
         ["r", "t"]
+    );
+}
+
+#[test]
+fn discovery_references_real_catalog_positions_and_types() {
+    use sql::{Scalar::Integer, typed::Source};
+    let types = Source::Types.inventory();
+    let classes = Source::Class.inventory();
+    for class in classes {
+        assert!(
+            types
+                .iter()
+                .any(|t| t[0] == class[4] && t[4] == class[0] && t[5] == class[2])
+        );
+    }
+    for t in types.iter().filter(|t| t[4] != Integer(0)) {
+        assert!(classes.iter().any(|c| c[4] == t[0] && c[0] == t[4]));
+    }
+    for a in Source::Attribute.inventory() {
+        assert!(types.iter().any(|t| t[0] == a[2]), "{}", a[1].text());
+    }
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("set search_path = information_schema,public");
+    assert_eq!(
+        one(run(
+            "select to_regclass('columns'),pg_table_is_visible(13787)"
+        )),
+        ["columns", "t"]
+    );
+    run("set search_path = public");
+    assert_eq!(
+        one(run(
+            "select attnum from pg_attribute where attrelid=1259 and attname='relkind'"
+        )),
+        ["18"]
+    );
+    run("create sequence seq");
+    assert_eq!(
+        one(run(
+            "select array_agg(attname order by attnum) from pg_attribute where attrelid='seq'::regclass"
+        )),
+        ["{last_value,log_cnt,is_called}"]
+    );
+    run("create table t(k text collate vedb_ascii unique)");
+    assert_eq!(
+        one(run(
+            "select collation_name from information_schema.columns where table_name='t'"
+        )),
+        ["vedb_ascii"]
+    );
+    assert_eq!(
+        one(run(
+            "select c.collname from pg_attribute a join pg_collation c on c.oid=a.attcollation where a.attrelid='t'::regclass"
+        )),
+        ["vedb_ascii"]
+    );
+    run("create table d(v int)");
+    run("alter table d add column n int default -7");
+    assert_eq!(
+        one(run("select pg_get_expr(adbin,adrelid) from pg_attrdef")),
+        ["'-7'::integer"]
     );
 }

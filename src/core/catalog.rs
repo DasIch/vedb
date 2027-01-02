@@ -615,19 +615,30 @@ impl Heap {
                             .source(name)
                             .is_ok_and(|t| temporary_oid(t.generation).ok() == Some(oid));
                     }
-                    let user = self.resolve_parts(session, None, name);
-                    let system = Source::Class
-                        .inventory()
-                        .iter()
-                        .find(|row| row[1].text() == name && row[2] == Integer(11));
-                    if let Some(row) = system
-                        && user.as_ref().is_none_or(|(key, _)| {
-                            !precedes_catalog(key.split_once('.').map_or("public", |(s, _)| s))
-                        })
-                    {
-                        return row[0] == Integer(oid);
+                    let path = session.path(self).collect::<Vec<_>>();
+                    let implicit = (!path.contains(&"pg_catalog")).then_some("pg_catalog");
+                    for schema in implicit.into_iter().chain(path) {
+                        let namespace = match schema {
+                            "pg_catalog" => 11,
+                            "information_schema" => 13699,
+                            _ => {
+                                if let Some((_, binding)) =
+                                    self.resolve_parts(session, Some(schema), name)
+                                {
+                                    return oid == 16384 + 3 * binding.relation.1 as i64;
+                                }
+                                continue;
+                            }
+                        };
+                        if let Some(row) = Source::Class
+                            .inventory()
+                            .iter()
+                            .find(|row| row[1].text() == name && row[2] == Integer(namespace))
+                        {
+                            return row[0] == Integer(oid);
+                        }
                     }
-                    user.is_some_and(|(_, b)| oid == 16384 + 3 * b.relation.1 as i64)
+                    false
                 },
             );
         }
@@ -835,14 +846,14 @@ impl Heap {
             emit("pg_catalog", vec![Integer(11), Text("pg_catalog".into())])?;
             emit(
                 "information_schema",
-                vec![Integer(13207), Text("information_schema".into())],
+                vec![Integer(13699), Text("information_schema".into())],
             )?;
         }
         // Joined scans stream static inventory in the executor. A direct scan
         // uses the same rows here so filters run before snapshot accounting.
         if !plan.fields.is_empty() && matches!(plan.source, Source::Class | Source::Attribute) {
             for row in plan.source.inventory() {
-                let schema = if plan.source == Source::Class && row[2] == Integer(13207) {
+                let schema = if plan.source == Source::Class && row[2] == Integer(13699) {
                     "information_schema"
                 } else {
                     "pg_catalog"
@@ -912,7 +923,7 @@ impl Heap {
                 continue;
             }
             let sequence = binding.descriptor.starts_with("!@0/");
-            if sequence && plan.source != Source::Class {
+            if sequence && !matches!(plan.source, Source::Class | Source::Attribute) {
                 continue;
             }
             let (schema, table_name) = name.split_once('.').unwrap_or(("public", name.as_str()));
@@ -935,7 +946,21 @@ impl Heap {
                 | Source::Attribute
                 | Source::AttrDef => {
                     let descriptor = &binding.descriptor;
-                    let fields = tuple::fields(descriptor).map_err(storage_error)?;
+                    let fields = if sequence {
+                        [
+                            ("last_value", sql::Type::Int8),
+                            ("log_cnt", sql::Type::Int8),
+                            ("is_called", sql::Type::Bool),
+                        ]
+                        .into_iter()
+                        .map(|(name, ty)| sql::Field {
+                            name: name.into(),
+                            ty,
+                        })
+                        .collect()
+                    } else {
+                        tuple::fields(descriptor).map_err(storage_error)?
+                    };
                     let owner = binding
                         .owner
                         .map_or(Ok(10), |role| u32::try_from(role.0.get()))
@@ -975,7 +1000,11 @@ impl Heap {
                         },
                         child,
                         full: publication.is_some_and(|p| p.tables.contains_key(&(oid as u32))),
-                        constraint: unique::constraint(base),
+                        constraint: if collation::State::split(base).is_some() {
+                            Some(sql::Constraint::Ascii)
+                        } else {
+                            unique::constraint(base)
+                        },
                         identity,
                         defaults: binding.defaults().unwrap_or_default(),
                     }
@@ -1144,7 +1173,15 @@ impl Discovery<'_> {
                 .identity
                 .filter(|&(col, _)| col == i)
                 .map(|(_, always)| always);
-            let required = primary == Some(i) || identity.is_some();
+            let required = self.kind == "S" || primary == Some(i) || identity.is_some();
+            let ascii = self.constraint == Some(sql::Constraint::Ascii);
+            let expression = |n: i64| {
+                Text(if n < 0 {
+                    format!("'{n}'::integer")
+                } else {
+                    n.to_string()
+                })
+            };
             let row = match source {
                 Source::AttrDef => {
                     let Some(n) = default else { continue };
@@ -1153,7 +1190,7 @@ impl Discovery<'_> {
                     if id > u32::MAX.into() {
                         return Err(schema_error("54000", "default OID range exhausted"));
                     }
-                    vec![Integer(id), oid.clone(), ordinal, Text(n.to_string())]
+                    vec![Integer(id), oid.clone(), ordinal, expression(n)]
                 }
                 Source::Columns => vec![
                     schema(),
@@ -1172,13 +1209,17 @@ impl Discovery<'_> {
                         }
                         .into(),
                     ),
-                    default.map_or(Null, |n| Text(n.to_string())),
+                    default.map_or(Null, expression),
                     Text(if required { "NO" } else { "YES" }.into()),
                     Text(if identity.is_some() { "YES" } else { "NO" }.into()),
                     identity.map_or(Null, |always| {
                         Text(if always { "ALWAYS" } else { "BY DEFAULT" }.into())
                     }),
-                    Null,
+                    if ascii {
+                        Text("vedb_ascii".into())
+                    } else {
+                        Null
+                    },
                     Text(f.ty.name().into()),
                     database(),
                 ],
@@ -1200,7 +1241,13 @@ impl Discovery<'_> {
                     ),
                     Text(String::new()),
                     Bool(false),
-                    Integer(if f.ty == Type::Text { 100 } else { 0 }),
+                    Integer(if ascii {
+                        16382
+                    } else if f.ty == Type::Text {
+                        100
+                    } else {
+                        0
+                    }),
                     Integer(f.ty.size().into()),
                     Integer(0),
                 ],

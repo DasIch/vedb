@@ -123,7 +123,7 @@ def relation_details(target, extended):
             "create schema east",
             "create table east.sample(id int primary key,note text)",
             "create table public.sample(id int)",
-            "alter table east.sample add column score int default 7",
+            "alter table east.sample add column score int default -7",
             "create unlogged table scratch(v int)",
             "create table parts(v int) partition by range(v)",
             "create table first_part partition of parts for values from (0) to (10)",
@@ -205,13 +205,16 @@ def test_system_relation_links(targets):
 
         relations = rows("select oid,relname,relnamespace,relnatts from pg_class")
         namespaces = dict(rows("select oid,nspname from pg_namespace"))
-        attributes = rows("select attrelid,attnum,attname,atttypid from pg_attribute")
-        assert (b"1259", b"1", b"oid", b"26") in attributes
-        assert {b"pg_class", b"pg_attribute", b"pg_description", b"pg_attrdef"} <= {
-            name for _, name, _, _ in relations}
-        assert {oid for oid, *_ in relations} == {oid for oid, *_ in attributes}
+        expected = set(b"pg_type pg_attribute pg_proc pg_class pg_auth_members pg_database "
+                       b"pg_attrdef pg_cast pg_description pg_namespace pg_operator pg_collation "
+                       b"pg_enum pg_range pg_publication pg_roles pg_replication_slots columns tables".split())
+        assert {name for _, name, _, _ in relations} == expected
         for oid, name, ns, count in relations:
             assert namespaces[ns] == (b"pg_catalog" if name.startswith(b"pg_")
                                       else b"information_schema")
-            linked = [int(n) for relation, n, *_ in attributes if relation == oid]
-            assert linked and sorted(linked) == list(range(1, int(count) + 1))
+            linked = rows("select attnum,attname,atttypid from pg_attribute "
+                          f"where attrelid={int(oid)}")
+            assert linked and len(linked) == len({n for n, *_ in linked}) == int(count)
+            if name == b"pg_class":
+                assert (b"1", b"oid", b"26") in linked
+                assert (b"18", b"relkind", b"18") in linked
