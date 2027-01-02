@@ -20,7 +20,7 @@ on the release build. Pending rows block [#337](https://github.com/DasIch/vedb/i
 | scram-sha-256 without binding | TCP, verified TLS server certificate and SCRAM verifier | `test_login[scram-sha-256-disable]` |
 | reject | TCP without TLS to a listener requiring TLS | `test_server_rejection` cases `plaintext`, `binding-without-tls` and `plaintext-retry` for both methods |
 | password | Verified TLS and a server configured to request a password | `test_login[password-prefer]`, `test_login[password-disable]` and `test_no_password_fallback[password]` |
-| cert | TLS, trusted client CA, client certificate and role mapping | Pending client certificate verification and mapping |
+| cert | TLS, trusted client CA, client certificate and role mapping | Exact common name mapping in `test_login[cert-prefer]` and `test_client_cert_rejection` |
 | gss | TCP with Kerberos credentials, service keytab and principal map | Pending GSSAPI support and test realm |
 | sspi | TCP, Windows SSPI and mapped account | Pending Windows provider and runner |
 | oauth | Verified TLS, issuer, validator and libpq token acquisition | Pending provider and validator |
@@ -40,6 +40,14 @@ listener's TLS rejection. The fixture runs each rejection against both
 With [password mode](server.md#choose-the-sql-authentication-method),
 `test_no_password_fallback` also verifies that clients requiring SCRAM
 or channel binding refuse the connection.
+
+In [certificate mode](server.md#choose-the-sql-authentication-method),
+`test_client_cert_rejection` checks missing credentials, a certificate
+for another role, a matching certificate for an unknown role and plaintext
+connections. Each must fail with `28000`. An untrusted issuer fails during
+TLS. Clients requiring SCRAM or channel binding must refuse the connection.
+The VEDB fixture also rejects duplicate common names to avoid an ambiguous
+role mapping. Custom name maps remain outside this comparison.
 
 `test_binding_mismatch` connects stock libpq to each disposable server
 over two verified loopback TLS connections with different certificates.

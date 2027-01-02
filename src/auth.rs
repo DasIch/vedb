@@ -1,4 +1,4 @@
-//! SQL TLS and password methods use a cluster-scoped external login registry. Keep
+//! SQL TLS authentication methods use a cluster-scoped external login registry. Keep
 //! credential material out of user SQL, the journal and the Raft transport.
 use crate::{Connection, payload, send};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -36,6 +36,7 @@ pub struct Identity {
 
 pub enum LoginFailure {
     ChannelBinding,
+    Certificate,
     Credentials,
 }
 
@@ -58,10 +59,30 @@ impl From<PgWireError> for LoginFailure {
     }
 }
 
+enum Method {
+    Scram,
+    Password,
+    Cert(PathBuf),
+}
+
+fn common_name(cert: &CertificateDer<'_>) -> Option<String> {
+    use x509_cert::{
+        Certificate,
+        der::{Decode, asn1::ObjectIdentifier},
+    };
+    const CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+    let cert = Certificate::from_der(cert.as_ref()).ok()?;
+    let subject = cert.tbs_certificate().subject();
+    if subject.iter().filter(|attr| attr.oid == CN).count() != 1 {
+        return None;
+    }
+    Some(subject.common_name().ok()??.value().into_owned())
+}
+
 pub struct Auth {
     pub tls: TlsAcceptor,
     scram: ScramServerAuth,
-    password: bool,
+    method: Method,
     registry: PathBuf,
     cluster: u64,
     reads: Arc<Semaphore>,
@@ -215,11 +236,17 @@ impl Auth {
     pub fn load(data: &Path) -> io::Result<Option<Arc<Self>>> {
         let marker = data.join("sql-auth-required");
         let method = std::env::var_os("VEDB_SQL_AUTH");
-        let password = match method.as_deref() {
-            None => false,
-            Some(name) if name == "scram-sha-256" => false,
-            Some(name) if name == "password" => true,
-            _ => return Err(io::Error::other("invalid VEDB_SQL_AUTH")),
+        let client_ca = std::env::var_os("VEDB_SQL_CLIENT_CA");
+        let selected = match (method.as_deref(), client_ca) {
+            (None, None) => Method::Scram,
+            (Some(name), None) if name == "scram-sha-256" => Method::Scram,
+            (Some(name), None) if name == "password" => Method::Password,
+            (Some(name), Some(path)) if name == "cert" => Method::Cert(path.into()),
+            _ => {
+                return Err(io::Error::other(
+                    "invalid VEDB_SQL_AUTH or VEDB_SQL_CLIENT_CA",
+                ));
+            }
         };
         let vars = ["VEDB_SQL_CERT", "VEDB_SQL_KEY", "VEDB_SQL_ROLES"].map(std::env::var_os);
         let [Some(cert), Some(key), Some(roles)] = vars else {
@@ -238,7 +265,7 @@ impl Auth {
             cert.into(),
             key.into(),
             roles.into(),
-            password,
+            selected,
         )
         .map(Some)
     }
@@ -249,7 +276,7 @@ impl Auth {
         cert: PathBuf,
         key: PathBuf,
         registry_path: PathBuf,
-        password: bool,
+        method: Method,
     ) -> io::Result<Arc<Self>> {
         let marker = data.join("sql-auth-required");
         registry(&registry_path, cluster)?;
@@ -263,8 +290,28 @@ impl Auth {
             tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_safe_default_protocol_versions()
-        .map_err(|_| io::Error::other("invalid SQL TLS provider"))?
-        .with_no_client_auth()
+        .map_err(|_| io::Error::other("invalid SQL TLS provider"))?;
+        let config = if let Method::Cert(path) = &method {
+            use rustls::{RootCertStore, server::WebPkiClientVerifier};
+            let mut roots = RootCertStore::empty();
+            for ca in CertificateDer::pem_file_iter(path).map_err(tls_error)? {
+                roots
+                    .add(ca.map_err(tls_error)?)
+                    .map_err(io::Error::other)?;
+            }
+            // Let missing certificates reach startup so clients receive 28000.
+            // A supplied chain must pass verification during the handshake.
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                roots.into(),
+                rustls::crypto::aws_lc_rs::default_provider().into(),
+            )
+            .allow_unauthenticated()
+            .build()
+            .map_err(io::Error::other)?;
+            config.with_client_cert_verifier(verifier)
+        } else {
+            config.with_no_client_auth()
+        }
         .with_single_cert(chain, key)
         .map_err(|_| io::Error::other("invalid SQL TLS key pair"))?;
         let mut scram = ScramServerAuth::new();
@@ -279,7 +326,7 @@ impl Auth {
         Ok(Arc::new(Self {
             tls: TlsAcceptor::from(Arc::new(config)),
             scram,
-            password,
+            method,
             registry: registry_path,
             cluster,
             reads: Arc::new(Semaphore::new(8)),
@@ -305,16 +352,24 @@ impl Auth {
         &self,
         conn: &mut Connection,
         user: &str,
+        peer: Option<&CertificateDer<'_>>,
     ) -> Result<Identity, LoginFailure> {
         let login = self
             .snapshot()
             .await
             .and_then(|mut users| users.remove(user).ok_or_else(invalid));
-        let verifier = if self.password {
-            self.check_password(conn, login.as_ref().ok()).await?;
-            None
-        } else {
-            Some(self.check_scram(conn, login.as_ref().ok()).await?)
+        let verifier = match self.method {
+            Method::Cert(_) => {
+                if peer.and_then(common_name).as_deref() != Some(user) || login.is_err() {
+                    return Err(LoginFailure::Certificate);
+                }
+                None
+            }
+            Method::Password => {
+                self.check_password(conn, login.as_ref().ok()).await?;
+                None
+            }
+            Method::Scram => Some(self.check_scram(conn, login.as_ref().ok()).await?),
         };
         let login = login?;
         // A rotation during a handshake must invalidate the old challenge.
@@ -346,7 +401,7 @@ impl Auth {
             streaming: false,
         })
     }
-    // Startup requires TLS before dispatching either authentication method.
+    // Startup requires TLS before dispatching any authentication method.
     async fn check_password(
         &self,
         conn: &mut Connection,
@@ -487,9 +542,52 @@ pub(crate) mod tests {
             root.join("server.crt"),
             root.join("server.key"),
             root.join("roles"),
-            false,
+            Method::Scram,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn certificate_requires_a_matching_registered_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fixtures::certificate(root);
+        fixtures::registry(root, "valid", 0);
+        let path = root.join("roles");
+        let records = fs::read_to_string(&path).unwrap();
+        let cert = root.join("server.crt");
+        let auth = Auth::from_files(
+            root,
+            0,
+            cert.clone(),
+            root.join("server.key"),
+            path.clone(),
+            Method::Cert(cert.clone()),
+        )
+        .unwrap();
+        // Exercise the post-handshake mapping with a known CN.
+        let leaf = CertificateDer::from_pem_file(cert).unwrap();
+        let (server, client) = tokio::io::duplex(128);
+        drop(client); // Unexpected password or SCRAM I/O must fail immediately.
+        let mut conn: Connection = tokio::io::BufWriter::new(Box::new(server));
+        for (user, peer) in [
+            ("app", None),
+            ("manager", Some(&leaf)),
+            ("localhost", Some(&leaf)),
+        ] {
+            assert!(matches!(
+                auth.authenticate(&mut conn, user, peer).await,
+                Err(LoginFailure::Certificate)
+            ));
+        }
+        fs::write(path, records.replace("7 app ", "7 localhost ")).unwrap();
+        let identity = auth
+            .authenticate(&mut conn, "localhost", Some(&leaf))
+            .await
+            .ok()
+            .unwrap();
+        assert!(identity.role == RoleId::new(7).unwrap());
+        assert!(!identity.admin);
     }
 
     pub(crate) fn bounded_probe(
@@ -542,7 +640,7 @@ pub(crate) mod tests {
             root.join("server.crt"),
             root.join("server.key"),
             path,
-            false,
+            Method::Scram,
         )
         .unwrap();
         assert_eq!(auth.system_id(), 42);
@@ -603,7 +701,7 @@ pub(crate) mod tests {
     async fn password_requires_exact_frame_and_current_verifier() {
         let root = tempfile::tempdir().unwrap();
         let mut auth = fixture(root.path());
-        Arc::get_mut(&mut auth).unwrap().password = true;
+        Arc::get_mut(&mut auth).unwrap().method = Method::Password;
         for (tag, body, user, success) in [
             (b'p', &b"valid\0"[..], "app", true),
             (b'p', b"valid\0", "absent", false),
@@ -619,7 +717,7 @@ pub(crate) mod tests {
             let mut server: Connection = tokio::io::BufWriter::new(Box::new(server));
             send(&mut client, tag, body).await.unwrap();
             client.shutdown().await.unwrap();
-            let result = auth.authenticate(&mut server, user).await;
+            let result = auth.authenticate(&mut server, user, None).await;
             drop(server);
             assert_eq!(client.read_u8().await.unwrap(), b'R');
             assert_eq!(
@@ -674,7 +772,7 @@ pub(crate) mod tests {
             send(&mut client, b'Q', b"").await.unwrap();
             client.shutdown().await.unwrap();
             assert!(matches!(
-                auth.authenticate(&mut server, "app").await,
+                auth.authenticate(&mut server, "app", None).await,
                 Err(LoginFailure::Credentials)
             ));
             drop(server);
@@ -740,7 +838,7 @@ pub(crate) mod tests {
                     pending.flush().await.unwrap();
                 }
             };
-            let (result, ()) = tokio::join!(auth.authenticate(&mut server, "app"), exchange);
+            let (result, ()) = tokio::join!(auth.authenticate(&mut server, "app", None), exchange);
             if rotate {
                 assert!(matches!(result, Err(LoginFailure::Credentials)));
             } else {
