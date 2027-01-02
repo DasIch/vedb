@@ -5,6 +5,15 @@ use std::time::{Duration, Instant};
 fn invalid_configuration_stops_startup() {
     for (settings, expected) in [
         (vec![], "SQL authentication requires"),
+        (vec![("VEDB_SQL_AUTH", "trust")], "invalid VEDB_SQL_AUTH"),
+        (
+            vec![("VEDB_SQL_AUTH", "password")],
+            "SQL authentication requires",
+        ),
+        (
+            vec![("VEDB_SQL_AUTH", "scram-sha-256")],
+            "SQL authentication requires",
+        ),
         (
             vec![("VEDB_FOREGROUND_BYTES", "1Mb")],
             "invalid VEDB_FOREGROUND_BYTES",
