@@ -25,9 +25,32 @@ def test_catalog_driver_shapes(shared_targets, values, desc, quoted):
     with session(shared_targets[0]) as pg, session(shared_targets[1]) as db:
         for sql, state in cases:
             for extended in [False, True]:
-                results = [c.exec_params(sql.encode(), []) if extended else c.exec_(sql.encode())
-                           for c in (pg, db)]
-                assert all(r.error_field(pq.DiagnosticField.SQLSTATE) == state for r in results), sql
-                if state is None:
-                    assert results[0].ntuples == len(values)
-                    assert observe(results[0]) == observe(results[1]), sql
+                compare(pg, db, sql, state, extended, len(values))
+
+
+def test_catalog_sort_positions_and_trim(shared_targets, extended):
+    source = " from (select 2 as x union all select 1) v order by "
+    cases = [
+        ("select *" + source + "1 limit 1", None),
+        ("select x,0-x as y" + source + "(2) desc limit 1", None),
+        ("select x" + source + "0", b"42P10"),
+        ("select x" + source + "-1", b"42P10"),
+        ("select x" + source + "2", b"42P10"),
+        ("select x" + source + "'x'", b"42601"),
+        ("select trim(both 'i4' from typname) from pg_type where oid=23", None),
+        ("select trim(both 1 from 121) from pg_type where oid=23", b"42883"),
+        ("select trim(both 1 from '121') from pg_type where oid=23", b"42883"),
+        ("select trim(both '1' from 121) from pg_type where oid=23", b"42883"),
+    ]
+    with session(shared_targets[0]) as pg, session(shared_targets[1]) as db:
+        for sql, state in cases:
+            compare(pg, db, sql, state, extended, 1)
+
+
+def compare(pg, db, sql, state, extended, count):
+    results = [c.exec_params(sql.encode(), []) if extended else c.exec_(sql.encode())
+               for c in (pg, db)]
+    assert all(r.error_field(pq.DiagnosticField.SQLSTATE) == state for r in results), sql
+    if state is None:
+        assert results[0].ntuples == count
+        assert observe(results[0]) == observe(results[1]), sql

@@ -3481,6 +3481,14 @@ fn discovery_jdbc_catalog_expression_boundaries() {
     let mut user = Session::default();
     for (sql, expected) in [
         (
+            "select * from (select 2 as x union all select 1) v order by 1 limit 1",
+            vec!["1"],
+        ),
+        (
+            "select x,0-x from (select 2 as x union all select 1) v order by (2) desc limit 1",
+            vec!["1", "-1"],
+        ),
+        (
             "select nullif(1,'1'),case 1 when '1' then 5 else 6 end from pg_type where oid=23",
             vec!["NULL", "5"],
         ),
@@ -3553,6 +3561,12 @@ fn discovery_jdbc_catalog_expression_boundaries() {
             "0A000",
         ),
         ("select * from pg_type where oid=23", "0A000"),
+        ("select oid from pg_type order by 0", "42P10"),
+        ("select oid from pg_type order by -1", "42P10"),
+        ("select oid from pg_type order by 2", "42P10"),
+        ("select oid from pg_type order by 'oid'", "42601"),
+        ("select trim(both 1 from '121') from pg_type", "42883"),
+        ("select trim(both '1' from 121) from pg_type", "42883"),
         ("select nullif(1,true) from pg_type", "42883"),
         ("select * from (select 1 union all select true) v", "42804"),
         ("select * from (select 1 union all select 1,2) v", "42601"),

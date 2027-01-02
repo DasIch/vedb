@@ -473,6 +473,13 @@ impl<'a> Parser<'a> {
             self.list(|p| {
                 // A standalone sort name resolves against output labels first.
                 let start = p.at;
+                let output = |i: usize, v: &Value| Value {
+                    field: v.field.clone(),
+                    kind: match v.kind {
+                        Node::Column(j) => Node::Column(j),
+                        _ => Node::Output(i),
+                    },
+                };
                 let mut key = None;
                 if matches!(
                     p.words.get(start + 1).copied(),
@@ -488,20 +495,32 @@ impl<'a> Parser<'a> {
                         if found.next().is_some() {
                             return Err(error("42702", "ambiguous ORDER BY column"));
                         }
-                        key = Some(Value {
-                            field: v.field.clone(),
-                            kind: match v.kind {
-                                Node::Column(j) => Node::Column(j),
-                                _ => Node::Output(i),
-                            },
-                        });
+                        key = Some(output(i, v));
                     } else {
                         p.at = start;
                     }
                 }
-                let key = match key {
-                    Some(k) => k,
-                    None => p.catalog_expr(&slots, depth, params, 0)?,
+                let key = if let Some(k) = key {
+                    k
+                } else {
+                    let expr = p.catalog_expr(&slots, depth, params, 0)?;
+                    // Cast literals can fold into constants. Only bare constants
+                    // (including parenthesized ordinals) select output positions.
+                    if let Node::Literal(literal) = &expr.kind
+                        && expr.field.name == "?column?"
+                    {
+                        let Scalar::Integer(n) = literal else {
+                            return Err(error("42601", "non-integer constant in ORDER BY"));
+                        };
+                        let invalid = || error("42P10", "ORDER BY position outside select list");
+                        let i = usize::try_from(*n)
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .ok_or_else(invalid)?;
+                        output(i, projection.get(i).ok_or_else(invalid)?)
+                    } else {
+                        expr
+                    }
                 };
                 descending.push(!p.take("asc") && p.take("desc"));
                 Ok(key)

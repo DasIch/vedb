@@ -412,6 +412,12 @@ impl Parser<'_> {
             self.require("from")?;
             let arg = self.catalog_expr(slots, depth, params, 0)?;
             self.require(")")?;
+            if ![arg.field.ty, chars.field.ty]
+                .iter()
+                .all(|ty| matches!(ty, Type::Text | Type::Varchar | Type::Name | Type::YesOrNo))
+            {
+                return Err(error("42883", "TRIM requires text operands"));
+            }
             return Ok(value(
                 "btrim",
                 Type::Text,
