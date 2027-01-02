@@ -601,7 +601,11 @@ The composite type OID matches `reltype`. A rename preserves these IDs.
 Dropping and recreating a table allocates fresh IDs. A transaction sees
 its own rename while peers see the committed name. Extended queries retain
 the rows visible at Bind. Catalog snapshots have a 96 KiB result budget
-and return `54000` on overflow.
+and return `54000` on overflow. A query numbering columns over
+`pg_attribute` can include every built-in descriptor. The server reserves
+2 MiB from the foreground pool before evaluating that window and any
+enclosing projection. The credit stays with the result until release.
+Insufficient credit returns `53300`.
 
 The views cover supported tables in `public` and user schemas. Unqualified
 type lookups follow the session search path. Sequence rows appear in

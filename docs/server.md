@@ -57,8 +57,8 @@ update the header for the new cluster.
 ### Stream a publication
 
 The [PostgreSQL 18 comparison](debezium.md) exercises the wire protocol
-with libpq. Debezium 3.3.2.Final passes the role membership check and
-type discovery, then stops at the JDBC table lookup.
+with libpq. For the tested Debezium 3.3.2.Final configuration and
+snapshot restrictions, see the [connector settings](debezium.md#connector-settings-and-result).
 
 [Activate capture](upgrades.md#logical-slots) on all voters and enable
 TLS and SCRAM. Use the same registry on each voter. Reserve a dedicated

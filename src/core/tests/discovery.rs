@@ -384,8 +384,16 @@ fn logical_position_casts_reject_wrong_wire_types_at_prepare() {
 #[test]
 fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     let mut core = Core::default();
-    core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
     let mut owner = actor(1);
+    assert_eq!(
+        one(step(&mut core, &mut owner, "SHOW wal_level").unwrap()),
+        ["replica"]
+    );
+    core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
+    assert_eq!(
+        one(step(&mut core, &mut owner, "SHOW wal_level").unwrap()),
+        ["logical"]
+    );
     step(&mut core, &mut owner, "create table cdc_a(id int)").unwrap();
     let oid = one(step(
         &mut core,
@@ -474,8 +482,23 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
             "reserved", "NULL", "f", "NULL", "NULL", "f", "NULL", "f", "f"
         ]
     );
-    assert_eq!(row[10], format!("0/{:X}", core.applied + 1));
+    assert_eq!(row[10], format!("0/{id:X}"));
     assert_eq!(row[11], format!("0/{id:X}"));
+    let confirmed = "select vedb_confirmed_flush_lsn()";
+    assert_eq!(
+        one(step(&mut core, &mut reader, confirmed).unwrap()),
+        [row[11].clone()]
+    );
+    assert_eq!(
+        step(&mut core, &mut owner, confirmed).err().unwrap().code,
+        "55000"
+    );
+    reader.replica = true;
+    assert_eq!(
+        step(&mut core, &mut reader, confirmed).err().unwrap().code,
+        "55000"
+    );
+    reader.replica = false;
     reader.slot_active = true;
     assert_eq!(
         one(fetch(&core, &reader, query.bind_texts(&values)))[6],
@@ -496,6 +519,9 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     empty(fetch(&core, &owner, query.bind_texts(&values)));
     let next = core.applied + 1;
     core.slots.invalidate();
+    let error = step(&mut core, &mut reader, confirmed).err().unwrap();
+    assert_eq!(error.code, "55000");
+    assert_eq!(error.message, "logical slot expired, take a new snapshot");
     let expired = one(fetch(&core, &reader, query.bind_texts(&values)));
     assert_eq!(&expired[10..13], ["NULL", "NULL", "lost"]);
     assert_eq!(expired[18], "wal_removed");
@@ -3674,4 +3700,186 @@ fn discovery_jdbc_derived_table_boundaries() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn connector_snapshot_positions_follow_durable_writer_and_applied_prefix() {
+    let lsn = "select (case pg_is_in_recovery() when 't' then pg_last_wal_receive_lsn() else pg_current_wal_lsn() end) AS pg_current_wal_lsn";
+    let xid = "select (case pg_is_in_recovery() when 't' then '0'::xid8 else pg_current_xact_id() end) AS pg_current_txid";
+    let mut core = Core::default();
+    let mut reader = Session::default();
+    let mut other = Session::default();
+    step(&mut core, &mut other, "create table t(v int)").unwrap();
+    step(
+        &mut core,
+        &mut reader,
+        "begin isolation level repeatable read",
+    )
+    .unwrap();
+    for (q, name, ty) in [
+        (lsn, "pg_current_wal_lsn", sql::Type::PgLsn),
+        (xid, "pg_current_txid", sql::Type::Xid8),
+    ] {
+        let d = core.decide(&reader, sql::Query::prepare(q, None).unwrap().0, 2);
+        let output = d.reply.unwrap();
+        assert_eq!(output.fields[0].name, name);
+        assert_eq!(output.fields[0].ty, ty);
+        assert!(d.proposal.is_none());
+        assert!(d.session.transaction.state.writer().is_none());
+    }
+    assert_eq!(one(step(&mut core, &mut reader, lsn).unwrap()), ["0/1"]);
+    assert_eq!(one(step(&mut core, &mut reader, xid).unwrap()), ["2"]);
+    assert_eq!(reader.transaction.state.writer(), Some(2));
+    step(&mut core, &mut other, "insert into t values(3)").unwrap();
+    assert_eq!(one(step(&mut core, &mut reader, xid).unwrap()), ["2"]);
+    assert_eq!(one(step(&mut core, &mut reader, lsn).unwrap()), ["0/3"]);
+    step(&mut core, &mut reader, "commit").unwrap();
+    assert_eq!(core.applied, 4);
+    assert!(core.heap.lock().unwrap().transactions.open.is_empty());
+    reader.replica = true;
+    assert_eq!(one(step(&mut core, &mut reader, xid).unwrap()), ["0"]);
+    assert_eq!(one(step(&mut core, &mut reader, lsn).unwrap()), ["0/4"]);
+}
+
+#[test]
+fn connector_catalog_window_holds_admission_credit_until_released() {
+    let columns = include_str!("../../../tests/catalog/jdbc_columns.sql")
+        .replace("AND n.nspname LIKE 'east' AND c.relname LIKE 'a\\_b'", "");
+    let core = Core::default();
+    let mut reader = Session::default();
+    let budget = 2 * 1024 * 1024;
+    let pool = Arc::new(tokio::sync::Semaphore::new(budget - 1));
+    reader.set_temp_pool(pool.clone());
+    let run = || core.decide(&reader, columns.as_str(), 1).reply;
+    assert_eq!(run().err().unwrap().code, "53300");
+    pool.add_permits(1);
+    let mut output = run().unwrap();
+    assert_eq!(pool.available_permits(), 0);
+    let mut chunk = vec![vec![]; 512];
+    assert!(output.pull_rows(&mut chunk).unwrap().unwrap() > 300);
+    assert_eq!(run().err().unwrap().code, "53300");
+    drop(output);
+    assert_eq!(pool.available_permits(), budget);
+}
+
+#[test]
+fn connector_timestamp_uses_injected_transaction_start() {
+    let core = Core::default();
+    let reader = Session::default();
+    let mut query = sql::Query::from("SELECT CURRENT_TIMESTAMP");
+    let start = chrono::DateTime::from_timestamp_micros(1_000_001)
+        .unwrap()
+        .with_timezone(&chrono_tz::UTC);
+    query.set_transaction_start(Some(start));
+    let mut data = core.decide(&reader, query, 1).reply.unwrap();
+    let mut row = [vec![]];
+    assert_eq!(data.pull_rows(&mut row).unwrap(), Some(1));
+    assert_eq!(row[0], [sql::Scalar::Timestamptz(start)]);
+}
+
+#[test]
+fn connector_transaction_id_is_lazy_and_rolls_back_with_writes() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let id = "select pg_current_xact_id()";
+    assert_eq!(step(&mut core, &mut user, id).err().unwrap().code, "0A000");
+    step(&mut core, &mut user, "create table t(v int)").unwrap();
+    step(&mut core, &mut user, "begin").unwrap();
+    let skip = "select case when true then '7'::xid8 else pg_current_xact_id() end";
+    assert_eq!(one(step(&mut core, &mut user, skip).unwrap()), ["7"]);
+    assert!(user.transaction.state.writer().is_none());
+    let mut value = step(&mut core, &mut user, id).unwrap();
+    let mut row = [vec![]];
+    assert_eq!(value.pull_rows(&mut row).unwrap(), Some(1));
+    assert_eq!(row[0][0].binary(sql::Type::Xid8), 2u64.to_be_bytes());
+    step(&mut core, &mut user, "insert into t values(3)").unwrap();
+    assert_eq!(one(step(&mut core, &mut user, id).unwrap()), ["2"]);
+    step(&mut core, &mut user, "rollback").unwrap();
+    assert!(rows(&core, &user).is_empty());
+    assert!(core.heap.lock().unwrap().transactions.open.is_empty());
+    step(&mut core, &mut user, "begin").unwrap();
+    step(&mut core, &mut user, "insert into t values(4)").unwrap();
+    assert_eq!(one(step(&mut core, &mut user, id).unwrap()), ["5"]);
+    assert_eq!(core.applied, 5);
+    step(&mut core, &mut user, "commit").unwrap();
+    assert_eq!(rows(&core, &user), [4]);
+}
+
+#[test]
+fn connector_rejects_invalid_xid8_operators_before_allocating_a_writer() {
+    let mut core = Core::default();
+    for (expression, code) in [
+        ("pg_current_xact_id() = '18446744073709551616'", "22003"),
+        ("pg_current_xact_id() = '09'", "22P02"),
+        ("not pg_current_xact_id()", "42804"),
+        ("1 where pg_current_xact_id()", "42804"),
+        (
+            "1 from (select 1) a join (select 1) b on pg_current_xact_id()",
+            "42804",
+        ),
+        ("(array['x'])[pg_current_xact_id()]", "42804"),
+        ("array_position(array['x'],pg_current_xact_id())", "42883"),
+        (
+            "generate_subscripts(array['x'],pg_current_xact_id())",
+            "42883",
+        ),
+        ("unnest(pg_current_xact_id())", "42883"),
+        ("array[1,'1'::xid8]", "42804"),
+        ("array[pg_current_xact_id(),1]", "42804"),
+        // An unknown literal takes the xid8 input path before execution.
+        ("array[pg_current_xact_id(),'bad']", "22P02"),
+        ("nullif(pg_current_xact_id(),1)", "42883"),
+        ("pg_current_xact_id() + 1", "42883"),
+        ("1 - pg_current_xact_id()", "42883"),
+        ("pg_current_xact_id() = pg_current_wal_lsn()", "42883"),
+        ("pg_current_wal_lsn() <> pg_current_xact_id()", "42883"),
+        ("pg_current_xact_id() in (1,2)", "42883"),
+        ("pg_current_xact_id() like '1'", "42883"),
+        ("pg_current_xact_id() = any(array['1'])", "42883"),
+        ("pg_current_xact_id() || pg_current_xact_id()", "42883"),
+        ("pg_current_xact_id()::int", "42846"),
+        ("pg_current_xact_id() = 1::xid8", "42846"),
+    ] {
+        let sql = format!("select {expression}");
+        assert_eq!(
+            sql::Query::prepare(&sql, None).err().unwrap().code,
+            code,
+            "{sql}"
+        );
+        let mut reader = Session::default();
+        step(&mut core, &mut reader, "begin").unwrap();
+        let decision = core.decide(&reader, sql.as_str(), 1);
+        assert_eq!(decision.reply.err().unwrap().code, code, "{sql}");
+        assert!(decision.proposal.is_none());
+        assert!(decision.session.transaction.state.writer().is_none());
+    }
+    let mut reader = Session::default();
+    step(&mut core, &mut reader, "begin").unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select pg_current_xact_id()::xid8 = '1', pg_current_xact_id()::text, \
+             pg_current_xact_id() || 'foo', 'bar' || pg_current_xact_id()"
+        )
+        .unwrap()),
+        ["t", "1", "1foo", "bar1"]
+    );
+}
+
+#[test]
+fn connector_xid8_preserves_unsigned_identity_and_json_spelling() {
+    let mut core = Core::default();
+    let mut reader = Session::default();
+    step(&mut core, &mut reader, "begin").unwrap();
+    let mut result = step(&mut core, &mut reader, "select json_build_object('id',pg_current_xact_id()), '-1'::xid8, '077'::xid8, ' 0xF '::xid8, '18446744073709551615'::xid8").unwrap();
+    let mut rows = [vec![]];
+    assert_eq!(result.pull_rows(&mut rows).unwrap(), Some(1));
+    let row = &rows[0];
+    assert_eq!(row[0].text(), r#"{"id" : "1"}"#);
+    assert_eq!(row[1].binary(sql::Type::Xid8), u64::MAX.to_be_bytes());
+    assert_eq!(row[1], row[4]);
+    assert_eq!(row[1].text(), u64::MAX.to_string());
+    assert_eq!(row[2].text(), "63");
+    assert_eq!(row[3].text(), "15");
 }

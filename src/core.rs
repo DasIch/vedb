@@ -341,6 +341,7 @@ impl Core {
         if let Some(request) = query.slot {
             return self.slot_decision(current, request, index);
         }
+        query.context.applied = self.applied;
         if let Some(p) = &current.publication {
             query.context.slot_info = self.slots.discovery(p.slot, self.applied);
         }

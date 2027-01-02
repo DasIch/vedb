@@ -30,6 +30,11 @@ async fn schedule(extended: bool) {
     let mut a = Client::connect(addr, extended).await;
     let mut b = Client::connect(addr, extended).await;
     let mut observer = Client::connect(addr, extended).await;
+    assert_eq!(a.query("BEGIN").await, "BEGIN");
+    let timestamp = a.query("SELECT CURRENT_TIMESTAMP").await;
+    assert!(timestamp.contains(':'), "{timestamp}");
+    assert_eq!(a.query("SELECT CURRENT_TIMESTAMP").await, timestamp);
+    assert_eq!(a.query("COMMIT").await, "COMMIT");
     if extended {
         assert_eq!(a.query("BEGIN").await, "BEGIN");
         let sql = "SELECT pid FROM pg_stat_activity";

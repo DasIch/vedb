@@ -94,6 +94,18 @@ impl Storage {
         })
     }
 
+    pub(super) fn catalog_credit(&self) -> Result<Option<Arc<OwnedSemaphorePermit>>, Diagnostic> {
+        self.pool
+            .clone()
+            .or_else(|| self.embedded.upgrade())
+            .map(|pool| {
+                pool.try_acquire_many_owned(2 * 1024 * 1024)
+                    .map(Arc::new)
+                    .map_err(|_| error("53300", "catalog snapshot memory exhausted"))
+            })
+            .transpose()
+    }
+
     pub(super) fn reserve(&self) -> Result<Arc<OwnedSemaphorePermit>, Diagnostic> {
         let pool = self
             .pool

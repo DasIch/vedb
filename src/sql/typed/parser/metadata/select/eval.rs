@@ -52,6 +52,16 @@ pub(super) fn cast(v: Scalar, ty: Type) -> ResultOf<Scalar> {
             }))
         }
         Type::Oid => oid_literal(&v.text()),
+        Type::Xid8 => {
+            let Text(raw) = v else {
+                return Err(error("42846", "unsupported xid8 cast"));
+            };
+            let (negative, radix, digits) =
+                unsigned_digits(&raw).ok_or_else(|| error("22P02", "invalid xid8"))?;
+            let n = u64::from_str_radix(digits, radix)
+                .map_err(|_| error("22003", "xid8 out of range"))?;
+            Ok(Scalar::Xid8(if negative { n.wrapping_neg() } else { n }))
+        }
         Type::Name | Type::YesOrNo | Type::Varchar | Type::Char => literal(ty, v.text()),
         _ if expression::element(ty).is_ok() => {
             let values = elements(&v, ty)?;
@@ -189,6 +199,7 @@ impl Metadata {
 
     pub fn execute_catalog(
         &self,
+        budget: usize,
         params: &[Option<Arc<str>>],
         path: Vec<&str>,
         scan: impl Fn(Metadata) -> ResultOf<Vec<Row>>,
@@ -197,7 +208,7 @@ impl Metadata {
             params: vec![],
             path,
             scan: &scan,
-            remaining: Cell::new(96 * 1024),
+            remaining: Cell::new(budget),
         };
         if let Some(select) = &self.select {
             ctx.params = select
@@ -548,10 +559,10 @@ impl Value {
         match &self.kind {
             Node::Output(_) => Err(error("42803", "invalid output reference")),
             Node::Literal(v) => Ok(v.clone()),
-            Node::Session(i) => (ctx.scan)(Metadata::scan(Source::Session))?
+            Node::Session(i) => (ctx.scan)(Metadata::session_field(*i))?
                 .into_iter()
                 .next()
-                .and_then(|r| r.get(*i).cloned())
+                .and_then(|r| r.into_iter().next())
                 .ok_or_else(exhausted),
             Node::Column(i) => row
                 .get(*i)
@@ -904,10 +915,10 @@ fn like(s: &str, pattern: &str, escape: &str, ctx: &Context) -> ResultOf<bool> {
 fn privilege(ctx: &Context, op: &str, values: &[Scalar]) -> ResultOf<Scalar> {
     let (user, object, privilege) = match values {
         [object, privilege] => (
-            (ctx.scan)(Metadata::scan(Source::Session))?
+            (ctx.scan)(Metadata::session_field(1))?
                 .into_iter()
                 .next()
-                .and_then(|row| row.get(1).cloned())
+                .and_then(|row| row.into_iter().next())
                 .ok_or_else(exhausted)?,
             object,
             privilege,

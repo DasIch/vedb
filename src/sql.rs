@@ -266,6 +266,7 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
         ["show", "standard_conforming_strings"] => {
             Statement::Setting("standard_conforming_strings", "on")
         }
+        ["show", "wal_level"] => Statement::Setting("wal_level", "replica"),
         ["show", "client_encoding"] => Statement::Setting("client_encoding", "UTF8"),
         ["show", "server_encoding"] => Statement::Setting("server_encoding", "UTF8"),
         ["show", "vedb_applied_index"] => Statement::AppliedIndex,
@@ -426,6 +427,9 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
                             | "pg_get_serial_sequence"
                             | "to_regtype"
                             | "to_regclass"
+                            | "pg_current_xact_id"
+                            | "pg_current_wal_lsn"
+                            | "pg_last_wal_receive_lsn"
                             | "pg_table_is_visible"
                             | "pg_get_expr"
                             | "array_upper"

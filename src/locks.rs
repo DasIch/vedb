@@ -96,13 +96,13 @@ impl Locks {
             .register(self.owner, state, client);
     }
 
-    pub fn active(&self, state: &Session, query: &Query) {
+    pub fn active(&self, state: &Session, query: &Query) -> Option<graph::Instant> {
         let (database, epoch) = state.lock_scope();
         self.manager
             .graph
             .lock()
             .unwrap()
-            .active(self.owner, Scope(database, epoch), query.text());
+            .active(self.owner, Scope(database, epoch), query.text())
     }
 
     pub fn idle(&self, state: &Session) {
@@ -258,7 +258,7 @@ impl Locks {
     ) -> Result<ResultSet, Diagnostic> {
         let (database, epoch) = state.lock_scope();
         let scope = Scope(database, epoch);
-        self.active(state, &query);
+        query.set_transaction_start(self.active(state, &query));
         let mut inspect = None;
         let mut update = None;
         let mut rewrite = false;

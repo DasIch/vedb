@@ -35,6 +35,7 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             | Type::Oid
             | Type::Inet
             | Type::Xid
+            | Type::Xid8
             | Type::PgLsn => {
                 return Err(error("0A000", "catalog type cannot be stored"));
             }
@@ -389,6 +390,7 @@ pub(super) fn decode(
             | Type::Oid
             | Type::Inet
             | Type::Xid
+            | Type::Xid8
             | Type::PgLsn => {
                 return Err(invalid);
             }

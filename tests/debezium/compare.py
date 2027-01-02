@@ -50,6 +50,10 @@ def capture(root, port, password, slot, pause=False, expired=False):
     properties = root / "connector.properties"
     tls = (f"database.sslmode=verify-full\ndatabase.sslrootcert={root}/sql.pem"
            if (root / "sql.pem").exists() else "database.sslmode=disable")
+    if (root / "sql.pem").exists():
+        # Debezium retries NULL slot positions. Require a live VEDB slot
+        # on connect so a permanent invalidation surfaces immediately.
+        tls += "\ndatabase.initial.statements=SELECT vedb_confirmed_flush_lsn()"
     offsets = root / "offsets"
     if pause:
         # Simulate the last checkpoint surviving a consumer crash. Never

@@ -44,7 +44,12 @@ pub(super) enum Bound {
         RewriteVisibility,
         sql::typed::Plan,
     ),
-    Metadata(Vec<sql::Field>, Vec<sql::Row>),
+    Metadata(
+        Vec<sql::Field>,
+        Vec<sql::Row>,
+        bool,
+        Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ),
     View(sql::View, sql::typed::Plan),
     Single(sql::typed::Plan),
 }
@@ -360,8 +365,20 @@ impl Heap {
             }
             Statement::Setting(name, value) => Bound::Setting(name, value),
             Statement::Metadata(plan) => {
-                let rows = self.metadata(session, request, &plan)?;
-                Bound::Metadata(plan.fields, rows)
+                let allocate = std::cell::Cell::new(false);
+                let credit = if !matches!(request.phase, sql::Phase::Describe)
+                    && plan
+                        .select
+                        .as_ref()
+                        .is_some_and(|s| s.windowed_attributes())
+                {
+                    session.temp.catalog_credit()?
+                } else {
+                    None
+                };
+                let budget = credit.as_ref().map_or(96 * 1024, |c| c.num_permits());
+                let rows = self.metadata(session, request, &plan, index, &allocate, budget)?;
+                Bound::Metadata(plan.fields, rows, allocate.get(), credit)
             }
             Statement::View(view, select) => Bound::View(
                 view,

@@ -94,7 +94,7 @@ impl Heap {
         let mut result = Output::empty();
         let mut column = None;
         match &statement {
-            Bound::Metadata(fields, _) => result.fields = fields.clone(),
+            Bound::Metadata(fields, ..) => result.fields = fields.clone(),
             Bound::Join(join) => {
                 result
                     .relations
@@ -151,7 +151,14 @@ impl Heap {
             }
             Bound::Setting(name, value) => {
                 column = Some((*name).into());
-                result.text = Some((*value).into());
+                result.text = Some(
+                    if *name == "wal_level" && core.logical_active {
+                        "logical"
+                    } else {
+                        value
+                    }
+                    .to_string(),
+                );
             }
             Bound::AppliedIndex => {
                 column = Some("vedb_applied_index".into());
@@ -319,10 +326,14 @@ impl Heap {
                 result.tag = "SELECT 1".into();
                 return success(session, result, None);
             }
-            Bound::Metadata(_, rows) => {
+            Bound::Metadata(_, rows, allocate, credit) => {
+                result.temp_credit = credit;
                 result.tag = "SELECT".into();
                 result.rows = Rows::Metadata(rows.into_iter());
-                return success(session, result, None);
+                // Allocate an ordinary durable writer without a user-visible savepoint.
+                let proposal = allocate
+                    .then(|| Command::Mark(session.begin_write(index).unwrap(), 0).encode());
+                return success(session, result, proposal);
             }
             Bound::View(view, plan) => {
                 result.tag = "SELECT".into();
