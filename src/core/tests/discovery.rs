@@ -3825,6 +3825,9 @@ fn connector_rejects_invalid_xid8_operators_before_allocating_a_writer() {
         ),
         ("unnest(pg_current_xact_id())", "42883"),
         ("array[1,'1'::xid8]", "42804"),
+        ("array[pg_current_xact_id(),1]", "42804"),
+        // An unknown literal takes the xid8 input path before execution.
+        ("array[pg_current_xact_id(),'bad']", "22P02"),
         ("nullif(pg_current_xact_id(),1)", "42883"),
         ("pg_current_xact_id() + 1", "42883"),
         ("1 - pg_current_xact_id()", "42883"),
@@ -3856,10 +3859,11 @@ fn connector_rejects_invalid_xid8_operators_before_allocating_a_writer() {
         one(step(
             &mut core,
             &mut reader,
-            "select pg_current_xact_id()::xid8 = '1', pg_current_xact_id()::text"
+            "select pg_current_xact_id()::xid8 = '1', pg_current_xact_id()::text, \
+             pg_current_xact_id() || 'foo', 'bar' || pg_current_xact_id()"
         )
         .unwrap()),
-        ["t", "1"]
+        ["t", "1", "1foo", "bar1"]
     );
 }
 
