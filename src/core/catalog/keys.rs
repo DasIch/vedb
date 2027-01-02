@@ -238,6 +238,8 @@ impl Keys<'_> {
             Bool(t.child),
             Integer(if seq { 0 } else { 403 }),
             Null,
+            Integer(i64::from(kind == "i")),
+            Integer(if kind == "i" { 0 } else { -1 }),
         ]
     }
 

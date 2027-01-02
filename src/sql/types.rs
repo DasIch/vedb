@@ -5,6 +5,7 @@ use super::{Diagnostic, numeric::Numeric};
 #[repr(u32)]
 pub enum Type {
     Regproc = 24,
+    Record = 2249,
     Regclass = 2205,
     PgNodeTree = 194,
     Float4 = 700,
@@ -79,6 +80,7 @@ impl Type {
             Self::PgNodeTree => "pg_node_tree",
             Self::Regtype => "regtype",
             Self::Regproc => "regproc",
+            Self::Record => "record",
             Self::Float4 => "float4",
             Self::Json => "json",
             Self::Int2Vector => "int2vector",

@@ -3410,3 +3410,150 @@ fn discovery_ordinary_constraint_oid_slots_and_dependencies() {
         }
     }
 }
+
+#[test]
+fn discovery_jdbc_metadata_after_rename_and_rollback() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for sql in [
+        "create schema east",
+        "create schema west",
+        "create table east.a_b (id int primary key)",
+        "alter table east.a_b add column v int default 5",
+        "create table east.axb (other int)",
+        "create table west.a_b (name text, k int primary key)",
+    ] {
+        step(&mut core, &mut user, sql).unwrap();
+    }
+    let mut query = |sql: &str| {
+        let mut output = step(&mut core, &mut user, sql).unwrap();
+        let mut rows = vec![];
+        let mut buf = [vec![]];
+        while output.pull_rows(&mut buf).unwrap() == Some(1) {
+            rows.push(buf[0].iter().map(sql::Scalar::text).collect::<Vec<_>>());
+        }
+        rows
+    };
+    let tables = include_str!("../../../tests/catalog/jdbc_tables.sql");
+    let columns = include_str!("../../../tests/catalog/jdbc_columns.sql");
+    let keys = include_str!("../../../tests/catalog/jdbc_keys.sql");
+    let indexes = include_str!("../../../tests/catalog/jdbc_indexes.sql");
+    let attrs = include_str!("../../../tests/catalog/jdbc_attributes.sql");
+    assert_eq!(
+        query(tables),
+        [["NULL", "east", "a_b", "TABLE", "NULL", "", "", "", "", ""]]
+    );
+    let fields = query(columns);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(&fields[0][1..6], ["east", "a_b", "id", "23", "t"]);
+    assert_eq!(&fields[1][1..6], ["east", "a_b", "v", "23", "f"]);
+    assert_eq!(&fields[0][9..13], ["1", "NULL", "NULL", "NULL"]);
+    assert_eq!(&fields[1][9..13], ["2", "NULL", "NULL", "5"]);
+    assert_eq!(
+        query(keys),
+        [["NULL", "east", "a_b", "id", "1", "a_b_pkey"]]
+    );
+    assert_eq!(
+        query(indexes),
+        [[
+            "NULL", "east", "a_b", "f", "NULL", "a_b_pkey", "3", "1", "id", "A", "0", "1", "NULL",
+            "NULL"
+        ]]
+    );
+    assert_eq!(query(attrs).len(), 3);
+    query("begin");
+    query("alter table east.a_b rename to renamed");
+    assert!(query(columns).is_empty());
+    assert_eq!(query(&columns.replace("a\\_b", "renamed"))[0][2], "renamed");
+    query("rollback");
+    assert_eq!(query(columns), fields);
+}
+
+#[test]
+fn discovery_jdbc_catalog_expression_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (sql, expected) in [
+        (
+            "select * from (select 2 as x union all select 1) v order by x desc limit 1",
+            vec!["2"],
+        ),
+        (
+            "select case when false then 4 when true then 7 end from pg_type where oid=23",
+            vec!["7"],
+        ),
+        (
+            "select case null when null then 4 else 6 end from pg_type where oid=23",
+            vec!["6"],
+        ),
+        (
+            "select case typname when 'int2' then 1 when 'int4' then 2 end from pg_type where oid=23",
+            vec!["2"],
+        ),
+        (
+            "select nullif(typname,'int4'),nullif(typname,null) from pg_type where oid=23",
+            vec!["NULL", "int4"],
+        ),
+        (
+            "select trim(both 'xy' from 'xabcxy'), 3::smallint & 1::smallint from pg_type where oid=23",
+            vec!["abc", "1"],
+        ),
+        (
+            "select typname ~ '^int',typname !~ '^int',typname ~ '^x' from pg_type where oid=23",
+            vec!["t", "f", "f"],
+        ),
+        (
+            "select (v.k).x,(v.k).n from (select information_schema._pg_expandarray('3 2'::int2vector) as k) v where (v.k).n=2",
+            vec!["2", "2"],
+        ),
+        (
+            "select (information_schema._pg_expandarray('7'::int2vector)).x from pg_type where oid=23",
+            vec!["7"],
+        ),
+        (
+            "select x,row_number() over(partition by p order by x) as \"pos\" from (select 8 as x,1 as p union all select 9,2 union all select 7,1) v order by \"pos\" desc limit 1",
+            vec!["8", "2"],
+        ),
+    ] {
+        assert_eq!(
+            one(step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql} {e:?}"))),
+            expected,
+            "{sql}"
+        );
+    }
+    for (sql, state) in [
+        ("select * from (select 1 union all select true) v", "42804"),
+        ("select * from (select 1 union all select 1,2) v", "42804"),
+        ("select * from (select 1 as a) v limit -1", "2201W"),
+        (
+            "select oid as \"a\",oid as \"a\" from pg_type order by \"a\"",
+            "42702",
+        ),
+        ("select oid from pg_type order by \"bad\"", "42703"),
+        ("select typname ~ '^a.*' from pg_type", "0A000"),
+        ("select 1 & 2 from pg_type", "42883"),
+        (
+            "select information_schema._pg_expandarray(1) from pg_type",
+            "42883",
+        ),
+        (
+            "select information_schema._pg_expandarray(indkey) from pg_index",
+            "0A000",
+        ),
+        (
+            "select case when true then 1 else false end from pg_type",
+            "42804",
+        ),
+        ("select case when 1 then 1 end from pg_type", "42804"),
+        (
+            "select row_number() over(partition by oid order by oid),row_number() over(partition by oid order by oid) from pg_type",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut user, sql).err().unwrap().code,
+            state,
+            "{sql}"
+        );
+    }
+}

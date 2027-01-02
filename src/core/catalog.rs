@@ -1188,6 +1188,8 @@ impl Discovery<'_> {
                         Bool(self.child),
                         Integer(if self.kind == "r" { 2 } else { 0 }),
                         Null,
+                        Integer(0),
+                        Integer(-1),
                     ],
                 );
             }

@@ -90,6 +90,9 @@ impl Parser<'_> {
                 ["is", "null", ..] => (3, "isnull", 2),
                 ["not", "like", ..] => (3, "notlike", 2),
                 ["like", ..] => (3, "like", 1),
+                ["!", "~", ..] => (3, "!~", 2),
+                ["~", ..] => (3, "~", 1),
+                ["&", ..] => (4, "&", 1),
                 ["!", "=", ..] | ["<", ">", ..] => (3, "!=", 2),
                 ["=", "any", ..] => (3, "any", 2),
                 ["not", "in", ..] => (3, "notin", 2),
@@ -124,6 +127,13 @@ impl Parser<'_> {
                 if matches!(op, "like" | "notlike") && self.take("escape") {
                     args.push(self.catalog_expr(slots, depth + 1, params, prec + 1)?);
                 }
+            }
+            if matches!(op, "~" | "!~")
+                && !args
+                    .iter()
+                    .all(|arg| matches!(arg.field.ty, Type::Name | Type::Text | Type::Varchar))
+            {
+                return Err(error("42883", "regular expression requires text"));
             }
             if op == "any" {
                 let target = element(args[1].field.ty)?;
@@ -184,6 +194,8 @@ impl Parser<'_> {
                 match op {
                     "||" => Type::Text,
                     "+" | "-" => Type::Int4,
+                    "&" if args.iter().all(|v| v.field.ty == Type::Int2) => Type::Int2,
+                    "&" => return Err(error("42883", "expected smallint operands")),
                     _ => Type::Bool,
                 },
                 args,
@@ -301,30 +313,95 @@ impl Parser<'_> {
             ));
         }
         if self.take("case") {
-            self.require("when")?;
-            let test = self.catalog_expr(slots, depth, params, 0)?;
-            self.require("then")?;
-            let yes = self.catalog_expr(slots, depth, params, 0)?;
-            if test.field.ty != Type::Bool {
-                return Err(error("42804", "CASE condition must be boolean"));
+            let mut args = vec![];
+            let searched = self.peek() == "when";
+            if !searched {
+                args.push(self.catalog_expr(slots, depth, params, 0)?);
             }
-            let mut ty = yes.field.ty;
-            let no = if self.take("else") {
+            let mut ty = None;
+            loop {
+                self.require("when")?;
+                let test = self.catalog_expr(slots, depth, params, 0)?;
+                if searched && test.field.ty != Type::Bool {
+                    return Err(error("42804", "CASE condition must be boolean"));
+                }
+                args.push(test);
+                self.require("then")?;
+                let result = self.catalog_expr(slots, depth, params, 0)?;
+                args.push(result);
+                if self.peek() != "when" {
+                    break;
+                }
+            }
+            args.push(if self.take("else") {
                 self.catalog_expr(slots, depth, params, 0)?
             } else {
-                value("?column?", ty, Node::Literal(Scalar::Null))
-            };
+                value("?column?", Type::Text, Node::Literal(Scalar::Null))
+            });
             self.require("end")?;
-            if matches!(yes.kind, Node::Literal(Scalar::Null)) {
-                ty = no.field.ty;
-            }
-            if ty != no.field.ty && !matches!(no.kind, Node::Literal(Scalar::Null)) {
-                return Err(error("42804", "incompatible CASE branches"));
+            for result in args[usize::from(!searched)..args.len() - 1]
+                .iter()
+                .rev()
+                .step_by(2)
+                .chain(args.last())
+            {
+                if !matches!(result.kind, Node::Literal(Scalar::Null))
+                    && ty
+                        .replace(result.field.ty)
+                        .is_some_and(|t| t != result.field.ty)
+                {
+                    return Err(error("42804", "incompatible CASE branches"));
+                }
             }
             return Ok(value(
                 "case",
-                ty,
-                Node::Call("case".into(), vec![test, yes, no]),
+                ty.unwrap_or(Type::Text),
+                Node::Call("case".into(), args),
+            ));
+        }
+        if self.take("row_number") {
+            self.require("(")?;
+            self.require(")")?;
+            self.require("over")?;
+            self.require("(")?;
+            self.require("partition")?;
+            self.require("by")?;
+            let partition = self.catalog_expr(slots, depth, params, 0)?;
+            self.require("order")?;
+            self.require("by")?;
+            let order = self.catalog_expr(slots, depth, params, 0)?;
+            self.require(")")?;
+            return Ok(value(
+                "row_number",
+                Type::Int8,
+                Node::Call("row_number".into(), vec![partition, order]),
+            ));
+        }
+        if self.words[self.at..].starts_with(&["information_schema", ".", "_pg_expandarray"]) {
+            self.at += 3;
+            self.require("(")?;
+            let array = self.catalog_expr(slots, depth, params, 0)?;
+            self.require(")")?;
+            if array.field.ty != Type::Int2Vector {
+                return Err(error("42883", "expected smallint vector"));
+            }
+            return Ok(value(
+                "_pg_expandarray",
+                Type::Record,
+                Node::Call("expand".into(), vec![array]),
+            ));
+        }
+        if self.take("trim") {
+            self.require("(")?;
+            self.require("both")?;
+            let chars = self.catalog_expr(slots, depth, params, 0)?;
+            self.require("from")?;
+            let arg = self.catalog_expr(slots, depth, params, 0)?;
+            self.require(")")?;
+            return Ok(value(
+                "btrim",
+                Type::Text,
+                Node::Call("btrim".into(), vec![arg, chars]),
             ));
         }
         if self.take("cast") {
@@ -391,6 +468,31 @@ impl Parser<'_> {
                 return Err(self.syntax());
             };
             self.require(")")?;
+            if out.field.ty == Type::Record && self.take(".") {
+                if self.take("n") {
+                    if matches!(&out.kind,Node::Call(op,_) if op=="expand")
+                        && let Node::Call(_, args) = out.kind
+                    {
+                        return Ok(value("n", Type::Int4, Node::Call("ordinal".into(), args)));
+                    }
+                    return Ok(value(
+                        "n",
+                        Type::Int4,
+                        Node::Call("record_n".into(), vec![out]),
+                    ));
+                }
+                self.require("x")?;
+                if matches!(&out.kind,Node::Call(op,_) if op=="expand")
+                    && let Node::Call(_, args) = out.kind
+                {
+                    return Ok(value("x", Type::Int2, Node::Call("unnest".into(), args)));
+                }
+                return Ok(value(
+                    "x",
+                    Type::Int2,
+                    Node::Call("record_x".into(), vec![out]),
+                ));
+            }
             return Ok(out);
         }
         if let Some(&word) = self.words.get(self.at)
@@ -524,6 +626,12 @@ impl Parser<'_> {
             let ty = match (first, args.as_slice()) {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
+                ("nullif", [a, b])
+                    if a.field.ty == b.field.ty
+                        || matches!(b.kind, Node::Literal(Scalar::Text(_) | Scalar::Null)) =>
+                {
+                    a.field.ty
+                }
                 ("bool_and", [item]) if item.field.ty == Type::Bool => Type::Bool,
                 ("pg_has_role" | "has_database_privilege", [objects @ .., privilege])
                     if matches!(objects, [_] | [_, _])

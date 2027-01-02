@@ -75,6 +75,8 @@ impl Source {
                 ("relispartition", Bool),
                 ("relam", Oid),
                 ("reloptions", TextArray),
+                ("relpages", Int4),
+                ("reltuples", Float4),
             ],
             Self::Session => &[
                 ("version", Text),
