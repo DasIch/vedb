@@ -79,6 +79,17 @@ def test_projections(targets, extended):
             assert execute(pg) == execute(db), sql
 
 
+def test_regclass_bind(targets):
+    sql = b"SELECT relname FROM pg_class WHERE oid=$1::regclass"
+    for target in targets:
+        with session(target) as conn:
+            for fmt, value in [(0, b"pg_class"), (1, struct.pack("!I", 1259))]:
+                result = conn.exec_params(sql, [value], [2205], [fmt])
+                assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+                assert result.ntuples == 1
+                assert result.get_value(0, 0) == b"pg_class"
+
+
 def test_mixed_bind(targets):
     query = (b"select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace "
              b"where n.oid=$1::oid and c.relname=$2::text and $3::int=any($4::int[])")

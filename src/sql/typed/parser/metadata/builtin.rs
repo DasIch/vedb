@@ -242,10 +242,10 @@ impl Source {
                 static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
                 ROWS.get_or_init(|| {
                     [
-                        (1979, Type::Int2),
                         (1978, Type::Int4),
-                        (3124, Type::Int8),
+                        (1979, Type::Int2),
                         (1981, Type::Oid),
+                        (3124, Type::Int8),
                         (3126, Type::Text),
                     ]
                     .into_iter()

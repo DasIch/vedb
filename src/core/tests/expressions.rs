@@ -77,7 +77,7 @@ fn scalar_failures_and_limits() {
         ("SELECT $$a;b$$; SELECT 2", "0A000"),
         ("SET standard_conforming_strings = off", "0A000"),
         (&format!("SELECT {}1", "(".repeat(40)), "54001"),
-        (&format!("SELECT {}1", "1 + ".repeat(128)), "54000"),
+        (&format!("SELECT {}1", "1 + ".repeat(512)), "54000"),
     ] {
         let decision = core.decide(&session, sql, 1);
         assert!(decision.proposal.is_none());

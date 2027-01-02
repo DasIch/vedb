@@ -50,7 +50,9 @@ fn binary_catalog_value(data: &[u8], ty: u32) -> Result<String, Diagnostic> {
         16 if data.len() == 1 => (data[0] != 0).to_string(),
         21 => i16::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
         23 => i32::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
-        24 | 26 | 2206 => u32::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
+        24 | 26 | 2205 | 2206 => {
+            u32::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string()
+        }
         20 => i64::from_be_bytes(data.try_into().map_err(|_| bad())?).to_string(),
         1005 | 1007 | 1009 | 1015 | 1028 => {
             let mut array = Frame(data);
@@ -409,6 +411,7 @@ impl Extended {
                                 | 21
                                 | 23
                                 | 24
+                                | 2205
                                 | 2206
                                 | 25
                                 | 26

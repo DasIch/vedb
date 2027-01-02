@@ -38,7 +38,7 @@ connection fail with `08003`. Recreating a database starts with an empty
 catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
-of up to 63 bytes starting with a letter. Requests allow 256 tokens and
+of up to 63 bytes starting with a letter. Requests allow 1024 tokens and
 expressions allow 32 levels of nesting. Applications that need stronger isolation or
 [PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
 
@@ -291,7 +291,7 @@ SELECT $tag$a;b$tag$;
 ```
 
 Send several statements in one simple Query message to run them in an
-implicit transaction. The 256-token limit covers the entire message.
+implicit transaction. The 1024-token limit covers the entire message.
 VEDB checks syntax before executing any statement. At execution time,
 the first error stops the batch and rolls back the implicit transaction,
 including table definitions and writes. Empty statements are skipped.
@@ -571,8 +571,16 @@ with psycopg 3.3.11. The stock `postgresql+psycopg` dialect reads
 `pg_catalog.version()`, `current_schema()`, the transaction isolation level
 and `standard_conforming_strings`. Its optional hstore lookup returns no
 rows on a fresh database. Connection reuse and reconnect after disposal
-work independently of table reflection. General reflection queries still
-require additional catalog and SQL support.
+work independently of table reflection.
+
+The [reflection comparison](../tests/reflection/README.md) checks schema
+and table discovery, cross-schema OIDs, ordinary and identity columns,
+primary keys and single-column unique constraints with their indexes.
+Catalog joins can follow leading OID equalities inside conjunctions while
+checking the entire join predicate. In extended catalog queries, cast
+the parameter explicitly as `$1::regclass` to supply a text relation name
+or a four-byte binary OID. The full upstream module
+also covers unsupported DDL and extensions and reports those separately.
 
 ## Discover a table
 
