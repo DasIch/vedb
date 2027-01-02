@@ -441,6 +441,18 @@ fn discovery_catalog_tracks_temporary_generations() {
     let mut previous = public.clone();
     for _ in 0..2 {
         query("create temp table staging(v int)");
+        assert_eq!(
+            query(
+                "select ordinal_position from information_schema.columns where table_schema='pg_temp_1' and table_name='staging'"
+            ),
+            [1]
+        );
+        assert_eq!(
+            query(
+                "select case when table_type='LOCAL TEMPORARY' then 1 else 0 end from information_schema.tables where table_name='staging' and table_schema='pg_temp_1'"
+            ),
+            [1]
+        );
         let temporary = query("select to_regclass('staging')::oid");
         assert_eq!(temporary.len(), 1);
         assert!(temporary[0] > 0);

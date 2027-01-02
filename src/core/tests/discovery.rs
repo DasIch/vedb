@@ -2736,3 +2736,61 @@ fn discovery_monitoring_views_and_attribute_layouts() {
         );
     }
 }
+
+#[test]
+fn discovery_nested_alias_inputs_are_checked_before_short_circuiting() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "select pg_table_is_visible(1259) or 'missing'::regclass::oid=1",
+        "select pg_table_is_visible(1259) or 'missing'::regclass::text='other'",
+        "select 'missing'::regclass::oid from pg_description",
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, sql).err().unwrap().code,
+            "42P01",
+            "{sql}"
+        );
+    }
+    let mut descriptions = step(
+        &mut core,
+        &mut session,
+        "select objoid,classoid,objsubid,description from pg_description",
+    )
+    .unwrap();
+    assert_eq!(descriptions.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    assert_eq!(sql::Type::PgNodeTree.name(), "pg_node_tree");
+    assert_eq!(sql::Type::YesOrNo.name(), "yes_or_no");
+}
+
+#[test]
+fn discovery_type_display_obeys_namespace_precedence_without_renaming_integers() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let display = "select 23::regtype,13789::regtype,pg_type_is_visible(13789)";
+    assert_eq!(
+        one(run(display)),
+        ["integer", "information_schema.columns", "f"]
+    );
+    run("set search_path=public,information_schema");
+    assert_eq!(one(run(display)), ["integer", "columns", "t"]);
+    run("create table public.columns(v int)");
+    assert_eq!(
+        one(run(display)),
+        ["integer", "information_schema.columns", "f"]
+    );
+    run("set search_path=information_schema,public");
+    assert_eq!(one(run(display)), ["integer", "columns", "t"]);
+    run("create schema hidden");
+    run("create table hidden.sample(id int)");
+    assert_eq!(
+        one(run(
+            "select to_regclass('hidden.sample'),to_regclass('sample'),999999::regclass"
+        )),
+        ["hidden.sample", "NULL", "999999"]
+    );
+    run("set search_path=public,hidden");
+    assert_eq!(one(run("select to_regclass('sample')")), ["sample"]);
+}
