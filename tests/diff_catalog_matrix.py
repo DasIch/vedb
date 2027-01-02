@@ -172,6 +172,17 @@ def cases(pg, vedb, details):
         assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
     else:
         check("updatable_views", view_sql)
+    for conn in targets:
+        for ddl in [b"create schema east", b"create table east.a_b (id int primary key)",
+                    b"alter table east.a_b add column v int default 5"]:
+            result = conn.exec_(ddl)
+            assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message
+    columns = (ROOT / "jdbc_columns.sql").read_text()
+    for conn in targets:
+        code, _, rows = query(conn, columns)
+        assert not code and [row[1:5] for row in rows] == [
+            (b"east", b"a_b", b"id", b"23"), (b"east", b"a_b", b"v", b"23")]
+    check("jdbc-columns", columns, count=2)
     return [f"{outcome}\tcase {name}" for name, outcome in sorted(status.items())]
 
 

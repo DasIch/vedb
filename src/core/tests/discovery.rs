@@ -3426,3 +3426,252 @@ fn discovery_ordinary_constraint_oid_slots_and_dependencies() {
         }
     }
 }
+
+#[test]
+fn discovery_jdbc_metadata_after_rename_and_rollback() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for sql in [
+        "create schema east",
+        "create schema west",
+        "create table east.a_b (id int primary key)",
+        "alter table east.a_b add column v int default 5",
+        "create table east.axb (other int)",
+        "create table west.a_b (name text, k int primary key)",
+    ] {
+        step(&mut core, &mut user, sql).unwrap();
+    }
+    let mut query = |sql: &str| {
+        let mut output = step(&mut core, &mut user, sql).unwrap();
+        let mut rows = vec![];
+        let mut buf = [vec![]];
+        // The largest fixture is pgJDBC's lookup of three attributes.
+        for _ in 0..3 {
+            match output.pull_rows(&mut buf).unwrap() {
+                Some(0) => return rows,
+                Some(1) => rows.push(buf[0].iter().map(sql::Scalar::text).collect::<Vec<_>>()),
+                other => panic!("unexpected batch {other:?} for {sql}"),
+            }
+        }
+        assert_eq!(output.pull_rows(&mut buf).unwrap(), Some(0), "{sql}");
+        rows
+    };
+    let tables = include_str!("../../../tests/catalog/jdbc_tables.sql");
+    let columns = include_str!("../../../tests/catalog/jdbc_columns.sql");
+    let keys = include_str!("../../../tests/catalog/jdbc_keys.sql");
+    let indexes = include_str!("../../../tests/catalog/jdbc_indexes.sql");
+    let attrs = include_str!("../../../tests/catalog/jdbc_attributes.sql");
+    assert_eq!(
+        query(tables),
+        [["NULL", "east", "a_b", "TABLE", "NULL", "", "", "", "", ""]]
+    );
+    let fields = query(columns);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(&fields[0][1..6], ["east", "a_b", "id", "23", "t"]);
+    assert_eq!(&fields[1][1..6], ["east", "a_b", "v", "23", "f"]);
+    assert_eq!(&fields[0][9..13], ["1", "NULL", "NULL", "NULL"]);
+    assert_eq!(&fields[1][9..13], ["2", "NULL", "NULL", "5"]);
+    assert_eq!(
+        query(keys),
+        [["NULL", "east", "a_b", "id", "1", "a_b_pkey"]]
+    );
+    assert_eq!(
+        query(indexes),
+        [[
+            "NULL", "east", "a_b", "f", "NULL", "a_b_pkey", "3", "1", "id", "A", "0", "1", "NULL",
+            "NULL"
+        ]]
+    );
+    assert_eq!(query(attrs).len(), 3);
+    query("begin");
+    query("alter table east.a_b rename to renamed");
+    assert!(query(columns).is_empty());
+    assert_eq!(query(&columns.replace("a\\_b", "renamed"))[0][2], "renamed");
+    query("rollback");
+    assert_eq!(query(columns), fields);
+}
+
+#[test]
+fn discovery_jdbc_catalog_expression_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (sql, expected) in [
+        (
+            "select * from (select 2 as x union all select 1) v order by 1 limit 1",
+            vec!["1"],
+        ),
+        (
+            "select x,0-x from (select 2 as x union all select 1) v order by (2) desc limit 1",
+            vec!["1", "-1"],
+        ),
+        (
+            "select nullif(1,'1'),case 1 when '1' then 5 else 6 end from pg_type where oid=23",
+            vec!["NULL", "5"],
+        ),
+        (
+            "select oid as typname from pg_type where oid in (23,20) order by typname desc limit 1",
+            vec!["23"],
+        ),
+        (
+            "select oid as typname from pg_type where oid in (23,20) order by typname limit 1",
+            vec!["20"],
+        ),
+        (
+            "select oid as typname from pg_type where oid in (23,20) order by pg_type.typname limit 1",
+            vec!["23"],
+        ),
+        (
+            "select * from (select 2 as x union all select 1) v order by x desc limit 1",
+            vec!["2"],
+        ),
+        (
+            "select case when false then 4 when true then 7 end from pg_type where oid=23",
+            vec!["7"],
+        ),
+        (
+            "select case null when null then 4 else 6 end from pg_type where oid=23",
+            vec!["6"],
+        ),
+        (
+            "select case typname when 'int2' then 1 when 'int4' then 2 end from pg_type where oid=23",
+            vec!["2"],
+        ),
+        (
+            "select nullif(typname,'int4'),nullif(typname,null) from pg_type where oid=23",
+            vec!["NULL", "int4"],
+        ),
+        (
+            "select trim(both 'xy' from 'xabcxy'), 3::smallint & 1::smallint from pg_type where oid=23",
+            vec!["abc", "1"],
+        ),
+        (
+            "select typname ~ '^int',typname !~ '^int',typname ~ '^x' from pg_type where oid=23",
+            vec!["t", "f", "f"],
+        ),
+        (
+            "select (v.k).x,(v.k).n from (select information_schema._pg_expandarray('3 2'::int2vector) as k) v where (v.k).n=2",
+            vec!["2", "2"],
+        ),
+        (
+            "select (information_schema._pg_expandarray('7'::int2vector)).x from pg_type where oid=23",
+            vec!["7"],
+        ),
+        (
+            "select x,row_number() over(partition by p order by x) as \"pos\" from (select 8 as x,1 as p union all select 9,2 union all select 7,1) v order by \"pos\" desc limit 1",
+            vec!["8", "2"],
+        ),
+    ] {
+        assert_eq!(
+            one(step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql} {e:?}"))),
+            expected,
+            "{sql}"
+        );
+    }
+    for (sql, state) in [
+        (
+            "select * from (select 1 as x) a join (select 1 as x) b using (x)",
+            "0A000",
+        ),
+        (
+            "select row_number() over(partition by oid order by oid),unnest(array[1,2]) from pg_type where oid=23",
+            "0A000",
+        ),
+        ("select * from pg_type where oid=23", "0A000"),
+        ("select oid from pg_type order by 0", "42P10"),
+        ("select oid from pg_type order by -1", "42P10"),
+        ("select oid from pg_type order by 2", "42P10"),
+        ("select oid from pg_type order by 'oid'", "42601"),
+        ("select trim(both 1 from '121') from pg_type", "42883"),
+        ("select trim(both '1' from 121) from pg_type", "42883"),
+        ("select nullif(1,true) from pg_type", "42883"),
+        ("select * from (select 1 union all select true) v", "42804"),
+        ("select * from (select 1 union all select 1,2) v", "42601"),
+        (
+            "select * from (select 2 as x union all select oid::int4 from pg_type where oid=23 limit 0) v",
+            "0A000",
+        ),
+        (
+            "select * from (select 2 as x union all select oid::int4 from pg_type where oid=23 order by oid) v",
+            "0A000",
+        ),
+        ("select * from (select 1 as a) v limit -1", "2201W"),
+        (
+            "select oid as \"a\",oid as \"a\" from pg_type order by \"a\"",
+            "42702",
+        ),
+        ("select oid from pg_type order by \"bad\"", "42703"),
+        ("select typname ~ '^a.*' from pg_type", "0A000"),
+        ("select 1 & 2 from pg_type", "42883"),
+        (
+            "select information_schema._pg_expandarray(1) from pg_type",
+            "42883",
+        ),
+        (
+            "select information_schema._pg_expandarray(indkey) from pg_index",
+            "0A000",
+        ),
+        (
+            "select case when true then 1 else false end from pg_type",
+            "42804",
+        ),
+        ("select case when 1 then 1 end from pg_type", "42804"),
+        (
+            "select row_number() over(partition by oid order by oid),row_number() over(partition by oid order by oid) from pg_type",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(
+            step(&mut core, &mut user, sql).err().unwrap().code,
+            state,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn discovery_jdbc_derived_table_boundaries() {
+    // All UNION branches inherit the same depth from the derived table.
+    for later in [false, true] {
+        for depth in [15, 16] {
+            let nested = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+            let branches = if later {
+                format!("select 1 as x union all select {nested}")
+            } else {
+                format!("select {nested} as x union all select 1")
+            };
+            let sql = format!("select * from ({branches}) v");
+            let result = sql::Query::prepare(&sql, None);
+            if depth == 15 {
+                assert!(result.is_ok(), "{sql}");
+            } else {
+                assert_eq!(result.err().unwrap().code, "54000", "{sql}");
+            }
+        }
+    }
+
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (sql, expected) in [
+        (
+            "select * from (select oid from pg_type where oid in (23,20) order by oid desc limit 1) v",
+            vec!["23"],
+        ),
+        // Attribute 7 is in the second position, not attribute 2.
+        (
+            "select (v.k).x,(v.k).n from (select information_schema._pg_expandarray('3 7'::int2vector) as k) v where (v.k).n=2",
+            vec!["7", "2"],
+        ),
+        // Without filtering the second input before visiting pg_proc the
+        // Cartesian product exhausts the catalog snapshot budget.
+        (
+            "select t.proname,p.proname from pg_proc v, pg_proc t, pg_proc p where v.oid=1242 and t.oid=1242 and p.oid=1242",
+            vec!["boolin", "boolin"],
+        ),
+    ] {
+        assert_eq!(
+            one(step(&mut core, &mut user, sql).unwrap()),
+            expected,
+            "{sql}"
+        );
+    }
+}

@@ -102,7 +102,7 @@ pub(super) struct Slot {
 enum Input {
     Table(Source),
     Series(Value, Value),
-    Derived(Box<Select>),
+    Derived(Vec<Select>),
 }
 struct Join {
     input: Input,
@@ -116,6 +116,7 @@ struct Value {
 }
 enum Node {
     Column(usize),
+    Output(usize),
     Session(usize),
     Literal(Scalar),
     Parameter(usize),
@@ -132,6 +133,8 @@ pub(crate) struct Select {
     order: Vec<Value>,
     projection: Vec<Value>,
     distinct: bool,
+    limit: usize,
+    descending: Vec<bool>,
     pub params: Vec<Type>,
 }
 
@@ -199,6 +202,9 @@ impl<'a> Parser<'a> {
         let mut params = vec![];
         let mut query = self.bind_select(outer, depth, &mut params)?;
 
+        if query.projection.iter().any(|v| v.field.ty == Type::Record) {
+            return Err(error("0A000", "select a field of the expanded record"));
+        }
         query.params = params
             .into_iter()
             .map(|t| t.unwrap_or(Type::Text))
@@ -228,7 +234,7 @@ impl<'a> Parser<'a> {
         for (index, &word) in self.words.iter().enumerate().skip(start) {
             match word {
                 "(" => nesting += 1,
-                ")" | "from" | "where" | "group" | "order" if nesting == 0 => {
+                ")" | "from" | "where" | "group" | "order" | "union" if nesting == 0 => {
                     end = index;
                     break;
                 }
@@ -251,8 +257,9 @@ impl<'a> Parser<'a> {
                 if joins.len() >= 16 {
                     return Err(error("54000", "too many catalog joins"));
                 }
-                let left = !joins.is_empty() && self.take("left");
-                if !joins.is_empty() {
+                let comma = !joins.is_empty() && self.take(",");
+                let left = !comma && !joins.is_empty() && self.take("left");
+                if !joins.is_empty() && !comma {
                     if left {
                         self.take("outer");
                     } else {
@@ -280,9 +287,41 @@ impl<'a> Parser<'a> {
                 } else if self.take("(") {
                     self.require("select")?;
                     let sub = self.bind_select(&[], depth + 1, params)?;
-                    self.require(")")?;
                     let fields = sub.fields();
-                    (Input::Derived(Box::new(sub)), fields, "")
+                    let mut branches = vec![sub];
+                    while self.take("union") {
+                        self.require("all")?;
+                        self.require("select")?;
+                        let next = self.bind_select(&[], depth + 1, params)?;
+                        if next.projection.len() != fields.len() {
+                            return Err(error(
+                                "42601",
+                                "UNION branches must have the same number of columns",
+                            ));
+                        }
+                        if next
+                            .projection
+                            .iter()
+                            .zip(&fields)
+                            .any(|(v, f)| v.field.ty != f.ty)
+                        {
+                            return Err(error("42804", "incompatible UNION columns"));
+                        }
+                        branches.push(next);
+                    }
+                    // Unparenthesized ORDER BY and LIMIT apply to the entire set.
+                    if branches.len() > 1
+                        && branches
+                            .iter()
+                            .any(|q| !q.order.is_empty() || q.limit != usize::MAX)
+                    {
+                        return Err(error(
+                            "0A000",
+                            "ordering or limiting a UNION is unsupported",
+                        ));
+                    }
+                    self.require(")")?;
+                    (Input::Derived(branches), fields, "")
                 } else {
                     let (source, n) = Source::from(&self.words[self.at..])
                         .ok_or_else(|| error("0A000", "unsupported catalog source"))?;
@@ -315,7 +354,7 @@ impl<'a> Parser<'a> {
                     field,
                     level: depth,
                 }));
-                let on = if joins.is_empty() {
+                let on = if joins.is_empty() || comma {
                     None
                 } else if self.take("using") {
                     self.require("(")?;
@@ -350,22 +389,55 @@ impl<'a> Parser<'a> {
                     left,
                     on,
                 });
-                if !matches!(self.peek(), "join" | "inner" | "left") {
+                if !matches!(self.peek(), "," | "join" | "inner" | "left") {
                     break;
                 }
             }
         }
         let after = self.at;
         self.at = start;
-        let projection = self.list(|p| {
-            let mut v = p.catalog_expr(&slots, depth, params, 0)?;
-            if p.take("as") {
-                v.field.name = p.catalog_name()?.into_owned();
+        let projection = if self.take("*") {
+            // USING would need a merged key. Catalog inventory rows can also
+            // have a different layout from PostgreSQL's complete descriptor.
+            if !matches!(
+                joins.as_slice(),
+                [Join {
+                    input: Input::Derived(_),
+                    ..
+                }]
+            ) {
+                return Err(error(
+                    "0A000",
+                    "catalog star requires a single derived table",
+                ));
             }
-            Ok(v)
-        })?;
+            slots
+                .iter()
+                .enumerate()
+                .skip(outer.len())
+                .map(|(i, slot)| Value {
+                    field: slot.field.clone(),
+                    kind: Node::Column(i),
+                })
+                .collect()
+        } else {
+            self.list(|p| {
+                let mut v = p.catalog_expr(&slots, depth, params, 0)?;
+                if p.take("as") {
+                    v.field.name = p.catalog_name()?.into_owned();
+                }
+                Ok(v)
+            })?
+        };
         if self.at != end {
             return Err(self.syntax());
+        }
+        let windows = projection
+            .iter()
+            .filter(|v| matches!(&v.kind, Node::Call(op,_) if op=="row_number"))
+            .count();
+        if windows > 1 || (windows == 1 && projection.iter().any(|v| matches!(&v.kind, Node::Call(op,_) if matches!(op.as_str(),"unnest"|"generate_subscripts"|"ordinal"|"expand")))) {
+            return Err(error("0A000","multiple windows or window with set-returning function"));
         }
         if projection.len() > MAX_OUTPUT {
             return Err(error("54000", "too many projected fields"));
@@ -395,7 +467,72 @@ impl<'a> Parser<'a> {
         } else {
             vec![]
         };
-        let order = self.catalog_by("order", &slots, depth, params)?;
+        let mut descending = vec![];
+        let order = if self.take("order") {
+            self.require("by")?;
+            self.list(|p| {
+                // A standalone sort name resolves against output labels first.
+                let start = p.at;
+                let output = |i: usize, v: &Value| Value {
+                    field: v.field.clone(),
+                    kind: match v.kind {
+                        Node::Column(j) => Node::Column(j),
+                        _ => Node::Output(i),
+                    },
+                };
+                let mut key = None;
+                if matches!(
+                    p.words.get(start + 1).copied(),
+                    None | Some("," | ")" | "desc" | "asc" | "limit" | "union")
+                ) && (p.peek().starts_with('"') || identifier(p.peek()))
+                {
+                    let name = p.catalog_name()?;
+                    let mut found = projection
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.field.name == name);
+                    if let Some((i, v)) = found.next() {
+                        if found.next().is_some() {
+                            return Err(error("42702", "ambiguous ORDER BY column"));
+                        }
+                        key = Some(output(i, v));
+                    } else {
+                        p.at = start;
+                    }
+                }
+                let key = if let Some(k) = key {
+                    k
+                } else {
+                    let expr = p.catalog_expr(&slots, depth, params, 0)?;
+                    // Cast literals can fold into constants. Only bare constants
+                    // (including parenthesized ordinals) select output positions.
+                    if let Node::Literal(literal) = &expr.kind
+                        && expr.field.name == "?column?"
+                    {
+                        let Scalar::Integer(n) = literal else {
+                            return Err(error("42601", "non-integer constant in ORDER BY"));
+                        };
+                        let invalid = || error("42P10", "ORDER BY position outside select list");
+                        let i = usize::try_from(*n)
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .ok_or_else(invalid)?;
+                        output(i, projection.get(i).ok_or_else(invalid)?)
+                    } else {
+                        expr
+                    }
+                };
+                descending.push(!p.take("asc") && p.take("desc"));
+                Ok(key)
+            })?
+        } else {
+            vec![]
+        };
+        let limit = if self.take("limit") {
+            usize::try_from(self.number()?).map_err(|_| error("2201W", "negative LIMIT"))?
+        } else {
+            usize::MAX
+        };
         if let Some(predicate) = &filter
             && predicate.field.ty != Type::Bool
             && !matches!(predicate.kind, Node::Literal(Scalar::Null))
@@ -431,6 +568,8 @@ impl<'a> Parser<'a> {
         }
         Ok(Select {
             distinct: distinct.is_some(),
+            limit,
+            descending,
             joins,
             filter,
             group,

@@ -316,7 +316,11 @@ impl Select {
                 on.validate_constants(ctx)?;
             }
             match &join.input {
-                Input::Derived(q) => q.validate_constants(ctx)?,
+                Input::Derived(branches) => {
+                    for q in branches {
+                        q.validate_constants(ctx)?;
+                    }
+                }
                 Input::Series(first, last) => {
                     first.validate_constants(ctx)?;
                     last.validate_constants(ctx)?;
@@ -328,6 +332,7 @@ impl Select {
     }
     fn rows(&self, ctx: &Context, outer: &[Scalar]) -> ResultOf<Vec<Row>> {
         let mut inputs = vec![];
+        let mut base = outer.len();
         for join in &self.joins {
             let (fixed, dynamic) = match &join.input {
                 Input::Table(source) => {
@@ -342,7 +347,13 @@ impl Select {
                     }
                     (source.inventory(), (ctx.scan)(scan)?)
                 }
-                Input::Derived(q) => (&[][..], q.rows(ctx, &[])?),
+                Input::Derived(branches) => {
+                    let mut rows = vec![];
+                    for q in branches {
+                        rows.extend(q.rows(ctx, &[])?);
+                    }
+                    (&[][..], rows)
+                }
                 Input::Series(first, last) => {
                     let mut series = vec![];
                     if let (Integer(first), Integer(last)) =
@@ -359,7 +370,13 @@ impl Select {
             for row in &dynamic {
                 ctx.retain(row)?;
             }
+            let mut predicates = vec![];
+            if let Some(filter) = &self.filter {
+                filter.push_filters(base..base + join.width, &mut predicates);
+            }
+            base += join.width;
             inputs.push(Rows {
+                predicates,
                 join,
                 fixed,
                 dynamic,
@@ -394,11 +411,46 @@ impl Select {
                 &mut result,
             )?;
         }
-        result.sort_by(|a, b| compare_keys(&a.0, &b.0));
+        // Window keys precede the final sort keys until numbering is complete.
+        for (index, value) in self.projection.iter().enumerate() {
+            if matches!(&value.kind, Node::Call(op,_) if op=="row_number") {
+                result.sort_by(|a, b| compare_keys(&a.0[..2], &b.0[..2]));
+                let mut last = None;
+                let mut n = 0;
+                for (keys, row) in &mut result {
+                    let partition = keys.remove(0);
+                    keys.remove(0);
+                    if last.as_ref() != Some(&partition) {
+                        n = 0;
+                        last = Some(partition);
+                    }
+                    n += 1;
+                    row[index] = Integer(n);
+                    for (key, order) in keys.iter_mut().zip(&self.order) {
+                        if matches!(order.kind,Node::Output(i) if i==index) {
+                            *key = Integer(n);
+                        }
+                    }
+                }
+            }
+        }
+        result.sort_by(|a, b| {
+            for ((x, y), desc) in a.0.iter().zip(&b.0).zip(&self.descending) {
+                let cmp = (x == &Null, x).cmp(&(y == &Null, y));
+                if !cmp.is_eq() {
+                    return if *desc { cmp.reverse() } else { cmp };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
         if self.distinct {
             result.dedup_by(|a, b| a.0[0] == b.0[0]);
         }
-        Ok(result.into_iter().map(|(_, r)| r).collect())
+        Ok(result
+            .into_iter()
+            .take(self.limit)
+            .map(|(_, r)| r)
+            .collect())
     }
 
     fn project(
@@ -408,16 +460,32 @@ impl Select {
         group: &[Row],
         out: &mut Vec<(Row, Row)>,
     ) -> ResultOf<()> {
-        let order = keys(&self.order, ctx, row)?;
         let mut columns = vec![];
+        let mut window = vec![];
         let mut width = None;
         for v in &self.projection {
             let expanded = if let Node::Call(op, args) = &v.kind
-                && matches!(op.as_str(), "unnest" | "generate_subscripts")
+                && op == "row_number"
+            {
+                window = keys(args, ctx, row)?;
+                (false, vec![Null])
+            } else if let Node::Call(op, args) = &v.kind
+                && matches!(
+                    op.as_str(),
+                    "unnest" | "generate_subscripts" | "ordinal" | "expand"
+                )
             {
                 let ty = args[0].field.ty;
                 let mut items = elements(&args[0].eval(ctx, row, group)?, ty)?;
-                if op == "generate_subscripts" {
+                if op == "expand" {
+                    for (n, item) in items.iter_mut().enumerate() {
+                        *item = Text(format!("({},{})", item.text(), n + 1));
+                    }
+                } else if op == "ordinal" {
+                    for (n, item) in items.iter_mut().enumerate() {
+                        *item = Integer(n as i64 + 1);
+                    }
+                } else if op == "generate_subscripts" {
                     let start = i64::from(!matches!(ty, Type::Int2Vector | Type::OidVector));
                     if args[1].eval(ctx, row, group)? != Integer(1) {
                         items.clear()
@@ -438,9 +506,19 @@ impl Select {
                 .iter()
                 .map(|(many, vs)| vs.get(if *many { n } else { 0 }).cloned().unwrap_or(Null))
                 .collect::<Row>();
+            let mut order = window.clone();
+            order.extend(
+                self.order
+                    .iter()
+                    .map(|v| match v.kind {
+                        Node::Output(i) => Ok(projected[i].clone()),
+                        _ => v.eval(ctx, row, group),
+                    })
+                    .collect::<ResultOf<Row>>()?,
+            );
             ctx.retain(&projected)?;
             ctx.retain(&order)?;
-            out.push((order.clone(), projected));
+            out.push((order, projected));
         }
         Ok(())
     }
@@ -468,6 +546,7 @@ impl Value {
     fn eval(&self, ctx: &Context, row: &[Scalar], group: &[Row]) -> ResultOf<Scalar> {
         ctx.charge(1)?;
         match &self.kind {
+            Node::Output(_) => Err(error("42803", "invalid output reference")),
             Node::Literal(v) => Ok(v.clone()),
             Node::Session(i) => (ctx.scan)(Metadata::scan(Source::Session))?
                 .into_iter()
@@ -533,8 +612,17 @@ impl Value {
             }
             Node::Call(op, args) => {
                 if op == "case" {
-                    let condition = args[0].eval(ctx, row, group)?;
-                    return args[if condition == Bool(true) { 1 } else { 2 }].eval(ctx, row, group);
+                    let (test, branches) = if args.len().is_multiple_of(2) {
+                        (args[0].eval(ctx, row, group)?, &args[1..])
+                    } else {
+                        (Bool(true), args.as_slice())
+                    };
+                    for pair in branches.as_chunks::<2>().0 {
+                        if test != Null && pair[0].eval(ctx, row, group)? == test {
+                            return pair[1].eval(ctx, row, group);
+                        }
+                    }
+                    return branches.last().unwrap().eval(ctx, row, group);
                 }
                 // Skip correlated subqueries once the preceding predicate
                 // has decided the result, preserving SQL three-valued logic.
@@ -555,6 +643,13 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
     let invalid = || error("42883", "invalid catalog expression");
     Ok(match op {
         "array" => pack(v, ty),
+        "nullif" => {
+            if v[0] == v[1] {
+                Null
+            } else {
+                v[0].clone()
+            }
+        }
         "json_build_object" => {
             if !v.len().is_multiple_of(2) {
                 return Err(error("22023", "expected key/value pairs"));
@@ -627,6 +722,15 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
             }
         }
         _ if v.contains(&Null) => Null,
+        "record_x" | "record_n" => {
+            let record = v[0].text();
+            let (item, n) = record
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.split_once(','))
+                .ok_or_else(invalid)?;
+            cast(Text(if op == "record_x" { item } else { n }.into()), ty)?
+        }
         "pg_has_role" | "has_database_privilege" => privilege(ctx, op, v)?,
         "in" | "notin" => Bool(op == "notin"),
         "pg_get_expr" => {
@@ -721,6 +825,24 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
             .cast(Type::Int4, chrono_tz::UTC)?
         }
         "||" => Text(v[0].text() + &v[1].text()),
+        "~" | "!~" => {
+            let pattern = v[1].text();
+            let prefix = pattern
+                .strip_prefix('^')
+                .filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .ok_or_else(|| error("0A000", "expected literal prefix pattern"))?;
+            Bool(v[0].text().starts_with(prefix) == (op == "~"))
+        }
+        "&" => {
+            let [Integer(a), Integer(b)] = v else {
+                return Err(invalid());
+            };
+            Integer(a & b)
+        }
+        "btrim" => {
+            let chars = v[1].text();
+            Text(v[0].text().trim_matches(|ch| chars.contains(ch)).to_owned())
+        }
         "like" | "notlike" => Bool(
             like(
                 &v[0].text(),
@@ -832,12 +954,42 @@ fn privilege(ctx: &Context, op: &str, values: &[Scalar]) -> ResultOf<Scalar> {
 }
 // Stream bootstrap rows through the joins. Only a group or the final
 // projection can retain them, and is charged against the snapshot budget.
+impl Value {
+    // Apply safe single-source conjuncts before visiting later joins. This
+    // keeps an attribute scan for one table independent of unrelated joins.
+    fn push_filters<'a>(&'a self, slots: std::ops::Range<usize>, out: &mut Vec<&'a Value>) {
+        if let Node::Call(op, args) = &self.kind {
+            if op == "and" {
+                for arg in args {
+                    arg.push_filters(slots.clone(), out);
+                }
+            } else if matches!(op.as_str(), "=" | "like" | "in")
+                && matches!(args[0].kind,Node::Column(i) if slots.contains(&i))
+                && args[1..]
+                    .iter()
+                    .all(|v| matches!(v.kind, Node::Literal(_) | Node::Parameter(_)))
+            {
+                out.push(self);
+            }
+        }
+    }
+}
+
 struct Rows<'a> {
+    predicates: Vec<&'a Value>,
     join: &'a Join,
     fixed: &'static [Row],
     dynamic: Vec<Row>,
 }
 impl Rows<'_> {
+    fn matches(&self, ctx: &Context, row: &Row) -> ResultOf<bool> {
+        for predicate in &self.predicates {
+            if predicate.eval(ctx, row, &[])? != Bool(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     // Immutable tables are sorted by leading OID, which can repeat. Following
     // these links must not spend the expression budget on a Cartesian product.
     fn candidates(&self, left: &[Scalar]) -> &[Row] {
@@ -881,7 +1033,9 @@ fn visit(
         row.extend_from_slice(&right[..source.join.width]);
         if passes(&source.join.on, ctx, row)? {
             matched = true;
-            visit(rest, ctx, row, emit)?;
+            if source.matches(ctx, row)? {
+                visit(rest, ctx, row, emit)?;
+            }
         }
         row.truncate(base);
     }

@@ -301,6 +301,8 @@ impl Source {
                                     _ => 0,
                                 }),
                                 Null,
+                                Integer(0),
+                                Integer(-1),
                             ]
                         })
                         .collect()

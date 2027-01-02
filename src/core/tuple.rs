@@ -61,6 +61,7 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             | Type::Int4Array
             | Type::TextArray
             | Type::VarcharArray
+            | Type::Record
             | Type::OidArray => return Err(error("0A000", "catalog type cannot be stored")),
         });
         out.push_str(&field.name);
@@ -365,6 +366,7 @@ pub(super) fn decode(
             | Type::Int4Array
             | Type::TextArray
             | Type::VarcharArray
+            | Type::Record
             | Type::OidArray => return Err(invalid),
             Type::Bool => Scalar::Bool(match data[0] {
                 0 => false,
