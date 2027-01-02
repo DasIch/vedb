@@ -38,7 +38,7 @@ connection fail with `08003`. Recreating a database starts with an empty
 catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
-of up to 63 bytes starting with a letter. Requests allow 256 tokens and
+of up to 63 bytes starting with a letter. Requests allow 1024 tokens and
 expressions allow 32 levels of nesting. Applications that need stronger isolation or
 [PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
 
@@ -291,7 +291,7 @@ SELECT $tag$a;b$tag$;
 ```
 
 Send several statements in one simple Query message to run them in an
-implicit transaction. The 256-token limit covers the entire message.
+implicit transaction. The 1024-token limit covers the entire message.
 VEDB checks syntax before executing any statement. At execution time,
 the first error stops the batch and rolls back the implicit transaction,
 including table definitions and writes. Empty statements are skipped.

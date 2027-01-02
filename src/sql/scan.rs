@@ -72,7 +72,7 @@ pub(crate) fn tokens(sql: &str) -> Result<Vec<Span>, Diagnostic> {
             offset = start + comment(rest).ok_or_else(|| error("unterminated comment"))?;
             continue;
         }
-        if spans.len() == 256 {
+        if spans.len() == 1024 {
             return Err(diagnostic(
                 sql,
                 &(start..start),
@@ -135,4 +135,10 @@ pub(super) fn text(token: &str) -> String {
         let n = tag(token).unwrap().len();
         token[n..token.len() - n].to_owned()
     }
+}
+
+#[test]
+fn bound_driver_statement_tokens() {
+    assert_eq!(tokens(&"x ".repeat(1024)).unwrap().len(), 1024);
+    assert_eq!(tokens(&"x ".repeat(1025)).unwrap_err().code, "54000");
 }
