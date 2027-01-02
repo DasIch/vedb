@@ -16,7 +16,7 @@ on the release build. Pending rows block [#337](https://github.com/DasIch/vedb/i
 
 | Method | Transport and prerequisites | Comparison |
 | --- | --- | --- |
-| scram-sha-256 with channel binding | TCP, verified TLS server certificate, SCRAM verifier and libpq with channel binding | `test_scram[require]` and `test_scram[prefer]` |
+| scram-sha-256 with channel binding | TCP, verified TLS server certificate, SCRAM verifier and libpq with channel binding | `test_scram[require]` and `test_scram[prefer]`, rejection in `test_binding_mismatch` |
 | scram-sha-256 without binding | TCP, verified TLS server certificate and SCRAM verifier | `test_scram[disable]` |
 | reject | TCP without TLS to a listener requiring TLS | `test_server_rejection[plaintext]`, `[binding-without-tls]` and `[plaintext-retry]` |
 | password | Verified TLS and a server configured to request a password | Pending server method selection |
@@ -35,8 +35,15 @@ through `pg_stat_activity`, return the granted row and reject an insert with
 `42501`. The server rejection tests check `28P01` for the wrong password and
 unknown role, then exercise a failed TLS login with a plaintext retry
 (`28P01`, `28000` in order). Requiring binding without TLS reaches the
-listener's TLS rejection. A mismatched binding over established TLS remains
-untested.
+listener's TLS rejection.
+
+`test_binding_mismatch` connects stock libpq to each disposable server
+over two verified loopback TLS connections with different certificates.
+Both connections must complete TLS and libpq must select SCRAM-SHA-256-PLUS.
+The fixture forwards the startup and authentication messages unchanged.
+Both servers must reject the binding with `28000` for the reader and an
+absent role, whether the client requires or prefers binding. This is
+distinct from a bad password on a matching channel (`28P01`).
 
 `test_certificate` checks the server hostname and trust root.
 `test_require_auth` checks that libpq refuses SCRAM when restricted to

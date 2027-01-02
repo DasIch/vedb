@@ -104,9 +104,12 @@ pub(super) async fn negotiate(
                     return Ok(None);
                 }
                 let role = if let Some(auth) = auth {
-                    let Ok(mut role) = auth.authenticate(&mut conn, startup.user).await else {
-                        reject(&mut conn, b"SFATAL\0C28P01\0Mauthentication failed\0\0").await?;
-                        return Ok(None);
+                    let mut role = match auth.authenticate(&mut conn, startup.user).await {
+                        Ok(role) => role,
+                        Err(failure) => {
+                            reject(&mut conn, login_error(failure)).await?;
+                            return Ok(None);
+                        }
                     };
                     if startup.replication && role.publication.is_none() {
                         reject(
@@ -182,4 +185,32 @@ fn application_name_is_optional_utf8() {
         "probe"
     );
     assert!(startup_parameters(b"application_name\0\xff\0\0").is_err());
+}
+
+fn login_error(failure: auth::LoginFailure) -> &'static [u8] {
+    match failure {
+        auth::LoginFailure::ChannelBinding => {
+            b"SFATAL\0C28000\0MSCRAM channel binding check failed\0\0"
+        }
+        auth::LoginFailure::Credentials => b"SFATAL\0C28P01\0Mauthentication failed\0\0",
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use pgwire::error::PgWireError;
+
+    #[test]
+    fn only_a_binding_mismatch_changes_the_login_sqlstate() {
+        let scram =
+            |detail: &str| login_error(PgWireError::InvalidScramMessage(detail.into()).into());
+        assert_eq!(
+            scram("Channel binding mismatch"),
+            b"SFATAL\0C28000\0MSCRAM channel binding check failed\0\0"
+        );
+        let generic = b"SFATAL\0C28P01\0Mauthentication failed\0\0";
+        assert_eq!(scram("Nonce mismatch"), generic);
+        assert_eq!(login_error(io::Error::other("private").into()), generic);
+    }
 }

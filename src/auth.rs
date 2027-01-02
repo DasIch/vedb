@@ -3,6 +3,7 @@
 use crate::{Connection, payload, send};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pgwire::api::auth::sasl::scram::{ScramSecret, ScramServerAuth};
+use pgwire::error::PgWireError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -29,6 +30,30 @@ pub struct Identity {
     pub admin: bool,
     pub publication: Option<Arc<vedb::Publication>>,
     pub streaming: bool,
+}
+
+pub enum LoginFailure {
+    ChannelBinding,
+    Credentials,
+}
+
+impl From<io::Error> for LoginFailure {
+    fn from(_: io::Error) -> Self {
+        Self::Credentials
+    }
+}
+
+impl From<PgWireError> for LoginFailure {
+    fn from(error: PgWireError) -> Self {
+        // pgwire 0.44 reports the binding failure as an unstructured detail.
+        // Never expose arbitrary provider messages or registry lookup results.
+        match error {
+            PgWireError::InvalidScramMessage(detail) if detail == "Channel binding mismatch" => {
+                Self::ChannelBinding
+            }
+            _ => Self::Credentials,
+        }
+    }
 }
 
 pub struct Auth {
@@ -256,7 +281,11 @@ impl Auth {
         self.snapshot().await.ok()?.get(name).map(|login| login.id)
     }
 
-    pub async fn authenticate(&self, conn: &mut Connection, user: &str) -> io::Result<Identity> {
+    pub async fn authenticate(
+        &self,
+        conn: &mut Connection,
+        user: &str,
+    ) -> Result<Identity, LoginFailure> {
         let login = self
             .snapshot()
             .await
@@ -269,7 +298,7 @@ impl Auth {
         .await?;
         conn.flush().await?;
         if conn.read_u8().await? != b'p' {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         let initial = payload(conn, 8192).await?;
         let (rest, header) = if let Some(rest) = initial.strip_prefix(b"SCRAM-SHA-256-PLUS\0") {
@@ -286,7 +315,7 @@ impl Auth {
         if u32::from_be_bytes(len.try_into().unwrap()) as usize != first.len()
             || !first.starts_with(header)
         {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         // A missing user still gets a challenge. No placeholder can grant
         // access because success requires the original lookup and a recheck.
@@ -322,17 +351,15 @@ impl Auth {
         .await?;
         conn.flush().await?;
         if conn.read_u8().await? != b'p' {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         let proof = payload(conn, 8192).await?;
-        let verifier = waiting
-            .on_client_final_message(&proof)
-            .map_err(|_| invalid())?;
+        let verifier = waiting.on_client_final_message(&proof)?;
         let login = login?;
         // A rotation during a handshake must invalidate the old challenge.
         let snapshot = self.snapshot().await?;
         if snapshot.get(user) != Some(&login) {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         send(
             conn,
