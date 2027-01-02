@@ -94,13 +94,17 @@ fn invalid_configuration_stops_startup() {
 
 #[cfg(unix)]
 #[path = "fixtures/sql_auth.rs"]
+#[expect(
+    dead_code,
+    reason = "startup bounds the psql process instead of calling fixtures::sql"
+)]
 mod fixtures;
 
 #[cfg(unix)]
 #[test]
 fn configured_sql_method_controls_the_tls_login() {
-    struct Server(std::process::Child);
-    impl Drop for Server {
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
@@ -113,7 +117,7 @@ fn configured_sql_method_controls_the_tls_login() {
         fixtures::certificate(root);
         fixtures::registry(root, "valid", 0);
         let log = root.join("startup.log");
-        let mut server = Server(
+        let mut server = Guard(
             server_command()
                 .current_dir(root)
                 .env("VEDB_PORT", "0")
@@ -141,17 +145,34 @@ fn configured_sql_method_controls_the_tls_login() {
             std::thread::sleep(Duration::from_millis(20));
         };
         let mut client = fixtures::client(root, port, "valid");
-        client.env_remove("PGSERVICE").env("PGREQUIREAUTH", method);
+        client
+            .env_remove("PGHOSTADDR")
+            .env_remove("PGSERVICE")
+            .env("PGREQUIREAUTH", method);
         if method == "password" {
             client.env("PGCHANNELBINDING", "disable");
         }
-        let result = fixtures::sql(&mut client, "SELECT 1");
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = root.join("psql.out");
+        let stderr = root.join("psql.err");
+        let mut probe = Guard(
+            client
+                .args(["-c", "SELECT 1"])
+                .stdin(Stdio::null())
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap(),
         );
-        assert_eq!(result.stdout, b"1\n");
+        while probe.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "psql timed out with {method}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            probe.0.wait().unwrap().success(),
+            "{}",
+            std::fs::read_to_string(stderr).unwrap()
+        );
+        assert_eq!(std::fs::read(stdout).unwrap(), b"1\n");
         assert!(
             Command::new("kill")
                 .args(["-INT", &server.0.id().to_string()])
