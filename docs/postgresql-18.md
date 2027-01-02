@@ -55,7 +55,8 @@ declared primary and unique keys. The two information schema views
 `table_constraints` and `key_column_usage` apply the caller's table grants.
 A SELECT grant permits column discovery. Only owners, administrators and
 roles with INSERT see table constraints through that view.
-[ADR 022](adr/022-access-control.md) also limits catalog visibility.
+This checkout also hides ungranted tables in pg_class. This remains a
+compatibility gap under [ADR 022](adr/022-access-control.md).
 
 `pg_sequence`, `pg_sequences` and `pg_depend` describe sequence parameters
 and identity ownership. `pg_inherits` and `pg_partitioned_table` expose

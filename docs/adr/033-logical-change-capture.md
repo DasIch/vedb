@@ -31,7 +31,7 @@ Pure physical decoding avoids extra logging but makes row reconstruction depend 
 
 ## Review gate
 
-Use unmodified Debezium; interleave transactions including large values, key changes, savepoint rollback and DDL with a lagging slot. Promote and resume after cleanup of old heap versions. Compare logical events against PG18, reject incomplete histories, and measure WAL bytes, commit p99, decoder spill and retention under stalled consumption.
+For the separate change capture regression check, use unmodified Debezium and interleave transactions including large values, key changes, savepoint rollback and DDL with a lagging slot. Promote and resume after cleanup of old heap versions. Compare logical events against PG18, reject incomplete histories, and measure WAL bytes, commit p99, decoder spill and retention under stalled consumption.
 
 ## References
 

@@ -14,10 +14,11 @@ Preserve PostgreSQL defaults and the semantics of each requested isolation level
 
 ## Scope and evidence
 
-SQLAlchemy is the only external application framework required for the
+SQLAlchemy is the sole mandatory external ecosystem suite for the
 current compatibility milestone. Run the stock test tree with the same
 driver and configuration on both databases. Existing connector and driver
-checks remain regression tests. PostgreSQL's own tools and tests retain
+checks remain regression tests. Debezium checks in this record and ADR 033
+verify change capture separately from milestone certification. PostgreSQL's own tools and tests retain
 their separate requirements.
 
 Support migration in both directions with stock PostgreSQL 18 pg_dump,
