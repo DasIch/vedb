@@ -22,8 +22,8 @@ must match no table. A single connection observes a rolled-back rename
 and a committed rename. New connections repeat discovery as administrator
 and as a login with SELECT only on public.visible.
 
-[ADR 022](../../docs/adr/022-access-control.md) hides ungranted tables
-from VEDB catalog scans. PostgreSQL still lists them. The comparison
+VEDB currently hides ungranted tables from catalog scans. PostgreSQL still
+lists them. This is a known gap under [ADR 022](../../docs/adr/022-access-control.md). The comparison
 removes precisely the east and west rows from the restricted PostgreSQL
 result and requires the public grant to remain visible.
 

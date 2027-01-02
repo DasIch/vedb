@@ -287,7 +287,7 @@ def exercise(root, postgres, connections):
         if visible:
             assert compare(pg_reader, readers, catalog) is None
         else:
-            # ADR 022 hides user relations without object privileges.
+            # Known ADR 022 gap. VEDB still hides ungranted tables.
             for reader in readers:
                 result = reader.exec_(catalog)
                 assert result.status == pq.ExecStatus.TUPLES_OK and result.ntuples == 0
