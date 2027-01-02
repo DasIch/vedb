@@ -130,7 +130,7 @@ mod tests {
             };
             assert_eq!(
                 access.table.end,
-                sql.find(" TO ").or_else(|| sql.find(" FROM ")).unwrap()
+                sql.to_ascii_lowercase().find("item").unwrap() + "item".len()
             );
             let lower = sql.to_ascii_lowercase();
             assert_eq!(
