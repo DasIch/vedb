@@ -1,4 +1,8 @@
-# Local single-leader comparison
+# Single-leader comparison
+
+For independent failure domains, use the [pre-provisioned driver](#pre-provisioned-members).
+
+## Local comparison
 
 Run the same libpq workload on three loopback VEDB voters, PostgreSQL 18
 under asynchronous Patroni and PostgreSQL 18 under strict quorum Patroni.
@@ -148,3 +152,94 @@ Async mode can lose acknowledged writes even though this run lost none.
 In the separate AWS Emulator cell the applied index advanced from 127 to
 206 and ten writes were acknowledged during the pause. The verified
 archive position reached 321 after resume. All 38 receipts survived.
+
+## Pre-provisioned members
+
+Run one cell per fresh, disposable three-member deployment. The driver
+creates `accounts` and `receipts` and leaves them for inspection. Use a
+dedicated test login and database with no application data. Reserve a
+fourth host for the client. Keep other faults, builds and storage
+benchmarks off these machines. Match CPU, memory, volumes, network
+distance, build profiles and client placement across runs. Save this
+inventory, server revisions, placement evidence, deployment settings,
+controller logs, JSON output and exit status with every sample.
+
+Use the same VEDB index activation and Patroni settings as the local
+comparison. Confirm three separate failure domains and inspect the
+Patroni DCS settings before each run. SQL checks both streaming
+followers' sync states, fsync and synchronous_commit. It cannot certify
+strict mode or independent placement.
+
+On the client, install the [test packages](../../tests/requirements.txt).
+Set `PGSERVICEFILE` to a private libpq service file. For prefix `trial`,
+define `trial-1`, `trial-2` and `trial-3` for direct SQL connections
+to individual members. For VEDB also define `trial-1-repl`,
+`trial-2-repl` and `trial-3-repl` for their replica listeners. Use
+one fixed host per service, no load balancers or role filters. Specify
+the database, login, TLS verification and trusted CA in each section.
+Keep passwords in a private passfile. Example section for one member
+
+```ini
+[trial-1]
+host=voter1.test.example
+port=5432
+dbname=postgres
+user=bench
+sslmode=verify-full
+sslrootcert=/etc/bench/ca.pem
+```
+
+From the repository root, run a baseline cell with
+
+```sh
+python -m deploy.comparison.placed vedb --disposable trial \
+  --writers 2 --readers 1 --seconds 120
+```
+
+Repeat for `async` and `quorum`. Sweep 1, 2, 4 and 8 writers with 0
+and 1 replica readers. Extend the sweep until throughput plateaus or
+falls while commit latency increases. Repeat each point at least three
+times, report the range and check per-second counts for sustained load.
+For each mode run separate fault cells at the same chosen writer and
+reader counts. Use the same duration, leaving enough time for promotion
+and renewed writes. For example, on a fresh deployment
+
+```sh
+python -m deploy.comparison.placed quorum --disposable trial \
+  --writers 2 --readers 1 --seconds 120 --fault leader \
+  --controller /opt/bench/control
+```
+
+### Fault controller
+
+Supply a trusted executable specific to the test deployment. The driver
+invokes it directly with `PREFIX MODE FAULT ACTION MEMBER...`. Map the
+prefix and member numbers to the exact disposable hosts in the service
+file. Reject unknown deployments and modes. Confirm the intended roles
+before disrupting any member. Return zero only after verifying the
+action, within 15 seconds. Write diagnostics to stderr. Keep an
+independent watchdog for paused targets in case the client dies.
+
+| Fault | Action and target | Required behavior |
+|---|---|---|
+| slow | pause / resume, last follower | Suspend and restore the VEDB voter or PostgreSQL WAL receiver. Keep the DCS available. |
+| quorum | pause / resume, both followers | Apply the same action to both. |
+| leader | fence, original primary | Stop and fence the primary, including its Patroni supervisor. Keep it down through the audit. |
+| archive | pause / resume, leader ID | Suspend and restore the dedicated AWS Emulator serving that VEDB deployment. Leave the voter running. |
+| archive | frontier, leader ID | Print the verified contiguous archive position as a decimal integer using the deployment's archive-position command. |
+
+Pause and resume must be idempotent. The client requests resume after
+five seconds and also attempts it if pause fails or times out. Fencing
+is permanent for that cell. Rebuild the deployment before reuse.
+Discovery after fencing uses only the survivors. The driver reconnects
+and audits on the new primary. It rejects a promoted reader, missing
+write recovery within the window, missing replica traffic when requested
+and lost acknowledged receipts outside async mode. For archive cells,
+require advancing applied indexes and acknowledgments during the stall
+and verify archive catch-up afterward. Compare with quorum cells using
+the same fault timing. Inspect controller timestamps for in-flight
+replies and delays between the controller and the database.
+
+The local results above do not establish independently placed saturation
+or outage bounds. Those measurements require the deployment and its
+fault controller.
