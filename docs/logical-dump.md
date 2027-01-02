@@ -8,10 +8,30 @@ on the same machine. From the repository root, run
 .venv/bin/python -m pytest -v tests/diff_dump.py tests/logical_dump.py
 ```
 
-The visibility suite includes the seven controls in `diff_dump.py`. Six
+The visibility suite includes the eleven controls in `diff_dump.py`. Six
 restore PostgreSQL dumps into fresh PostgreSQL databases. One loads an
 independent SQL file with stock psql on both servers and compares binary
-values, NULLs, duplicates and result metadata.
+values, NULLs, duplicates and result metadata. Two compare startup settings,
+empty search paths, schema visibility and transaction outcomes on both
+servers through simple and extended libpq queries. Two more generate
+112 statements per protocol with seed 336. They compare quoted values,
+SESSION and DEFAULT, schema selection, and SQLSTATE and cursor position
+for malformed commands.
+
+The PostgreSQL 18.7 tools can apply their session defaults on VEDB. For
+example, zero disables each timeout and UTF8 preserves the wire encoding.
+The server rejects unsupported settings such as a nonzero statement
+timeout or a different client encoding. The qualified `set_config` call
+for `search_path` accepts an empty path or one simple lowercase schema
+name with `is_local = false`. An empty path hides unqualified public
+tables. Commit, rollback and savepoints govern the changes.
+
+Setting `row_security` to off leaves table privileges in force. VEDB
+does not support row policies or user function definitions. These controls
+also leave migration blockers visible. Minimal restores reach
+`ALTER TABLE ... OWNER TO` and minimal exports reach the `pg_settings`
+query for `restrict_nonsystem_relation_kind`. The richer cases still
+require role creation and citext provisioning.
 
 Run `logical_dump.py` explicitly for [ADR 001](adr/001-compatibility-boundary.md)
 release evidence. All 16 cases must pass on the same revision. Keep the

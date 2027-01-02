@@ -16,6 +16,7 @@ pub struct Session {
     pub(crate) publication: Option<Arc<Publication>>,
     pub(super) transaction: Transaction,
     pub(super) temp: Box<temp::Storage>,
+    pub(super) parameters: sql::settings::Values,
     pub(super) search_path: Option<Arc<str>>,
     pub(super) values: sequence::Values,
     pub(super) zone: chrono_tz::Tz,
@@ -40,6 +41,7 @@ pub(super) enum State {
 
 #[derive(Clone, Default)]
 pub(super) struct TransactionSettings {
+    pub(super) parameters: Option<sql::settings::Values>,
     pub(super) pending_path: Option<Arc<str>>,
     pub(super) pending_zone: Option<chrono_tz::Tz>,
     pub(super) local_zone: Option<chrono_tz::Tz>,
@@ -93,6 +95,9 @@ impl Session {
     pub(super) fn finish_transaction(&mut self, commit: bool) {
         let changes = std::mem::take(&mut self.transaction.settings);
         if commit {
+            if let Some(values) = changes.parameters {
+                self.parameters = values;
+            }
             if let Some(ms) = changes.pending_timeout {
                 self.timeout = ms;
             }
@@ -124,6 +129,7 @@ impl Session {
         self.configured_path()
             .split(',')
             .filter_map(move |schema| match schema {
+                "" => None,
                 "$user" => self
                     .login
                     .as_deref()

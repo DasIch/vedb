@@ -42,6 +42,7 @@ impl Heap {
                 statement,
                 Bound::Local(_)
                     | Bound::Metadata(..)
+                    | Bound::SearchPath(sql::SearchPath::SetConfig(_))
                     | Bound::Scalar(..)
                     | Bound::Single(..)
                     | Bound::Point(..)
@@ -130,6 +131,10 @@ impl Heap {
                 if matches!(value, sql::Value::Text(_)) {
                     result.text = Some(String::new());
                 }
+            }
+            Bound::SearchPath(sql::SearchPath::SetConfig(path)) => {
+                column = Some("set_config".into());
+                result.text = Some(path.clone());
             }
             Bound::ShowTimeout => {
                 column = Some("lock_timeout".into());
@@ -245,9 +250,27 @@ impl Heap {
                 result.tag = "LOCK TABLE".into();
                 return success(session, result, None);
             }
+            Bound::SetParameter(setting) => {
+                result.tag = if setting.reset { "RESET" } else { "SET" }.into();
+                let mut change = success(session, result, None);
+                let next = &mut change.session;
+                setting.apply(if matches!(session, State::Idle) {
+                    &mut next.parameters
+                } else {
+                    next.transaction
+                        .settings
+                        .parameters
+                        .get_or_insert(current.parameters)
+                });
+                return change;
+            }
             Bound::SearchPath(path) => {
-                result.tag = if path.is_some() { "SET" } else { "RESET" }.into();
-                let path = path.unwrap_or_else(|| sql::DEFAULT_SEARCH_PATH.into());
+                let (tag, path) = match path {
+                    sql::SearchPath::Set(path) => ("SET", path),
+                    sql::SearchPath::Reset => ("RESET", sql::DEFAULT_SEARCH_PATH.into()),
+                    sql::SearchPath::SetConfig(path) => ("SELECT 1", path),
+                };
+                result.tag = tag.into();
                 let mut change = success(session, result, None);
                 change.session.temp.heap = Arc::downgrade(&core.heap);
                 if matches!(session, State::Idle) {

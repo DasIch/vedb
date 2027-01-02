@@ -6,7 +6,8 @@ pub(super) enum Bound {
     Probe(sql::Mode, Vec<update::Home>),
     Reserve(Relation, i64, i64),
     Lock,
-    SearchPath(Option<String>),
+    SearchPath(sql::SearchPath),
+    SetParameter(sql::settings::Change),
     Timeout(u32, bool),
     Zone(Option<chrono_tz::Tz>, bool),
     ResetTimeout,
@@ -154,6 +155,17 @@ impl Heap {
             Statement::Empty => Bound::Empty,
             _ if matches!(session.transaction.state, State::Failed(_)) => {
                 return Err(error("25P02", "current transaction is aborted"));
+            }
+            Statement::SetParameter(change) => Bound::SetParameter(change),
+            Statement::ShowParameter(key) => {
+                let (name, value) = key.show(
+                    session
+                        .transaction
+                        .settings
+                        .parameters
+                        .unwrap_or(session.parameters),
+                );
+                Bound::Setting(name, value)
             }
             Statement::SearchPath(path) => Bound::SearchPath(path),
             Statement::Schema(_)

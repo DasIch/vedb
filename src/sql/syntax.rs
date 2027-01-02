@@ -46,6 +46,12 @@ pub(crate) enum Isolation {
     RepeatableRead,
 }
 
+pub(crate) enum SearchPath {
+    Set(String),
+    Reset,
+    SetConfig(String),
+}
+
 pub(crate) enum Statement {
     Unlogged(Span, Vec<Field>, Option<Constraint>),
     Temporary(Span, Vec<Field>, Option<Constraint>, OnCommit),
@@ -56,7 +62,9 @@ pub(crate) enum Statement {
     View(View, typed::Select),
     Database(Span, bool),
     Schema(Span),
-    SearchPath(Option<String>),
+    SearchPath(SearchPath),
+    ShowParameter(super::settings::Key),
+    SetParameter(super::settings::Change),
     Access(Access),
     Lock(Span, Mode, bool),
     Blockers(u32),

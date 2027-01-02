@@ -2,6 +2,7 @@ use std::ops::Range;
 pub(crate) mod locking;
 pub use crate::execution::Action;
 mod parameters;
+pub(crate) mod settings;
 pub use crate::execution::{Kind, Query, ResultSet};
 pub use locking::Mode;
 pub(crate) use parameters::{Parameters, Phase};
@@ -18,7 +19,7 @@ pub(crate) const DEFAULT_SEARCH_PATH: &str = "$user,public";
 
 mod syntax;
 pub(crate) use syntax::{
-    Alter, CollationEdit, Constraint, Isolation, OnCommit, Savepoint, Statement, Syntax,
+    Alter, CollationEdit, Constraint, Isolation, OnCommit, Savepoint, SearchPath, Statement, Syntax,
 };
 
 pub(crate) fn int4(sql: &str, span: Span) -> Result<i32, Diagnostic> {
@@ -169,6 +170,14 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
     let at = |i: usize| spans[i].clone();
     let name = |s: &str| s.len() <= 63 && s.is_ascii() && s.as_bytes()[0].is_ascii_alphabetic();
     let unsupported = |r: &Span| diagnostic(sql, r, "0A000", "unsupported SQL statement");
+    let missing_value = || {
+        diagnostic(
+            sql,
+            &(boundary..boundary),
+            "42601",
+            "unexpected end of statement",
+        )
+    };
     let savepoint = || {
         let i = tokens.len() - 1;
         let token = tokens[i];
@@ -198,6 +207,10 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
             Statement::Blockers(pid.parse().map_err(|_| unsupported(&span))?)
         }
         ["create", "schema", s] if typed::identifier(s) => Statement::Schema(at(2)),
+        ["set", "search_path", "=" | "to", "''"]
+        | ["set", "session", "search_path", "=" | "to", "''"] => {
+            Statement::SearchPath(SearchPath::Set(String::new()))
+        }
         ["set", "search_path", "=" | "to", path @ ..]
         | ["set", "session", "search_path", "=" | "to", path @ ..] => {
             if path.len() % 2 == 0
@@ -211,13 +224,39 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
             {
                 return Err(diagnostic(sql, &span, "42601", "invalid search path"));
             }
-            Statement::SearchPath(Some(if path == ["default"] {
+            Statement::SearchPath(SearchPath::Set(if path == ["default"] {
                 DEFAULT_SEARCH_PATH.into()
             } else {
                 path.concat()
             }))
         }
-        ["reset", "search_path"] => Statement::SearchPath(None),
+        ["reset", "search_path"] => Statement::SearchPath(SearchPath::Reset),
+        // Keep the text argument distinct from SQL tokens. In particular,
+        // an empty path must never resolve an unqualified public relation.
+        [
+            "select",
+            "pg_catalog",
+            ".",
+            "set_config",
+            "(",
+            "'search_path'",
+            ",",
+            value,
+            ",",
+            tail @ ..,
+        ] if scan::is_text(value) => {
+            match tail {
+                ["false", ")"] => (),
+                [] | ["false"] => return Err(missing_value()),
+                [")"] => return Err(diagnostic(sql, &at(9), "42601", "missing argument")),
+                _ => return Err(unsupported(&span)),
+            }
+            let path = scan::text(&sql[at(7)]);
+            if !path.is_empty() && !typed::identifier(&path) {
+                return Err(unsupported(&span));
+            }
+            Statement::SearchPath(SearchPath::SetConfig(path))
+        }
         ["show", "transaction", "isolation", "level"] | ["show", "transaction_isolation"] => {
             Statement::ShowIsolation
         }
@@ -263,11 +302,41 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
         ["show", "vedb_heap"] => Statement::HeapStats,
         ["show", "vedb_last_commit"] => Statement::LastCommit,
         [] => Statement::Empty,
-        ["show", "standard_conforming_strings"] => {
-            Statement::Setting("standard_conforming_strings", "on")
+        ["show", key] if let Some(key) = settings::Key::find(key) => Statement::ShowParameter(key),
+        ["reset", key] if let Some(key) = settings::Key::find(key) => {
+            Statement::SetParameter(key.reset())
+        }
+        ["set", key, "=" | "to", tail @ ..] | ["set", "session", key, "=" | "to", tail @ ..]
+            if let Some(key) = settings::Key::find(key) =>
+        {
+            let value = match tail {
+                [] => return Err(missing_value()),
+                [")"] => {
+                    return Err(diagnostic(
+                        sql,
+                        &at(tokens.len() - 1),
+                        "42601",
+                        "missing setting value",
+                    ));
+                }
+                [value] => *value,
+                ["+" | "-", ..] | [_, ",", ..] => return Err(unsupported(&span)),
+                _ => {
+                    return Err(diagnostic(
+                        sql,
+                        &at(tokens.len() - tail.len() + 1),
+                        "42601",
+                        "unexpected token after setting",
+                    ));
+                }
+            };
+            let original = &sql[at(tokens.len() - 1)];
+            Statement::SetParameter(
+                key.change(value, original)
+                    .ok_or_else(|| unsupported(&span))?,
+            )
         }
         ["show", "wal_level"] => Statement::Setting("wal_level", "replica"),
-        ["show", "client_encoding"] => Statement::Setting("client_encoding", "UTF8"),
         ["show", "server_encoding"] => Statement::Setting("server_encoding", "UTF8"),
         ["show", "vedb_applied_index"] => Statement::AppliedIndex,
         ["begin", "transaction" | "work", modes @ ..]

@@ -461,3 +461,236 @@ fn expired_snapshot_discards_uncommitted_search_path() {
         [7]
     );
 }
+
+#[test]
+fn dump_settings_only_accept_enforced_values() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (name, value, unsupported) in [
+        ("statement_timeout", "0", "1"),
+        ("idle_in_transaction_session_timeout", "0", "1"),
+        ("transaction_timeout", "0", "1"),
+        ("client_encoding", "UTF8", "LATIN1"),
+        ("standard_conforming_strings", "on", "off"),
+    ] {
+        for (command, tag) in [
+            (format!("SET {name} = {value}"), "SET"),
+            (format!("SET SESSION {name} TO '{value}'"), "SET"),
+            (format!("SET {name} TO DEFAULT"), "SET"),
+            (format!("RESET {name}"), "RESET"),
+        ] {
+            assert_eq!(step(&mut core, &mut session, &command).unwrap().tag, tag);
+        }
+        let show = step(&mut core, &mut session, &format!("SHOW {name}")).unwrap();
+        assert_eq!(show.text.as_deref(), Some(value));
+        for sql in [
+            format!("SET {name} = {unsupported}"),
+            format!("SET {name} TO '{unsupported}'"),
+        ] {
+            assert_eq!(
+                step(&mut core, &mut session, &sql).err().unwrap().code,
+                "0A000"
+            );
+        }
+    }
+}
+
+#[test]
+fn set_config_respects_empty_path_and_transaction_outcome() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for sql in [
+        "SET default_table_access_method = 'HEAP'",
+        "SET default_table_access_method = 'default'",
+        "SET statement_timeout = 'default'",
+    ] {
+        assert_eq!(step(&mut core, &mut s, sql).err().unwrap().code, "0A000");
+    }
+    step(&mut core, &mut s, "SET default_table_access_method = HEAP").unwrap();
+    step(&mut core, &mut s, "SET SESSION search_path = ''").unwrap();
+    assert_eq!(s.path(&core.heap.lock().unwrap()).next(), None);
+    step(&mut core, &mut s, "RESET search_path").unwrap();
+    let clear = "SELECT pg_catalog.set_config('search_path', '', false)";
+    for sql in [
+        "create schema t",
+        "create table t(v int)",
+        "begin isolation level repeatable read",
+    ] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+    let result = step(&mut core, &mut s, clear).unwrap();
+    assert!(s.transaction.snapshot.is_some());
+    assert_eq!(result.tag, "SELECT 1");
+    assert_eq!(result.text.as_deref(), Some(""));
+    assert_eq!(
+        step(&mut core, &mut s, "select * from t")
+            .err()
+            .unwrap()
+            .code,
+        "42P01"
+    );
+    step(&mut core, &mut s, "rollback").unwrap();
+    step(&mut core, &mut s, "select * from t").unwrap();
+    for sql in ["begin", clear, "commit", "select * from public.t"] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+    assert_eq!(
+        step(&mut core, &mut s, "create table u(v int)")
+            .err()
+            .unwrap()
+            .code,
+        "3F000"
+    );
+    step(
+        &mut core,
+        &mut s,
+        "select pg_catalog.set_config('search_path','public',false)",
+    )
+    .unwrap();
+    step(&mut core, &mut s, "select * from t").unwrap();
+    for sql in [
+        "select pg_catalog.set_config('search_path',public,false)",
+        "select pg_catalog.set_config('search_path','public',true)",
+        "select pg_catalog.set_config('other','public',false)",
+    ] {
+        assert!(sql::parse(sql).is_err());
+    }
+    for path in ["a b", "a''b", "public,", "MixedCase", "\"MixedCase\""] {
+        let sql = format!("select pg_catalog.set_config('search_path','{path}',false)");
+        assert_eq!(step(&mut core, &mut s, &sql).err().unwrap().code, "0A000");
+    }
+}
+
+#[test]
+fn dump_parameters_commit_and_restore_session_values() {
+    let mut core = Core::default();
+    let mut s = Session::default();
+    for (name, value, default, expected) in [
+        ("DateStyle", "ISO", "ISO, MDY", "ISO, MDY"),
+        ("IntervalStyle", "postgres", "postgres", "postgres"),
+        ("xmloption", "content", "content", "content"),
+        ("default_tablespace", "''", "", ""),
+        ("default_table_access_method", "heap", "heap", "heap"),
+        ("check_function_bodies", "false", "on", "off"),
+        ("row_security", "off", "on", "off"),
+        ("synchronize_seqscans", "off", "on", "off"),
+        ("client_min_messages", "warning", "notice", "warning"),
+        ("extra_float_digits", "3", "1", "3"),
+    ] {
+        let show = format!("SHOW {name}");
+        let set = format!("SET {name} TO {value}");
+        let reset = format!("RESET {name}");
+        let check = |core: &mut Core, s: &mut Session, expected| {
+            let out = step(core, s, &show).unwrap();
+            assert_eq!(out.fields[0].name, name);
+            assert_eq!(out.text.as_deref(), Some(expected));
+        };
+        check(&mut core, &mut s, default);
+        for cmd in ["begin", &set, "savepoint s", &reset, "rollback to s"] {
+            step(&mut core, &mut s, cmd).unwrap();
+        }
+        check(&mut core, &mut s, expected);
+        step(&mut core, &mut s, "commit").unwrap();
+        check(&mut core, &mut s, expected);
+        check(&mut core, &mut Session::default(), default);
+        for cmd in ["begin", &reset, "rollback"] {
+            step(&mut core, &mut s, cmd).unwrap();
+        }
+        check(&mut core, &mut s, expected);
+        step(&mut core, &mut s, &reset).unwrap();
+        check(&mut core, &mut s, default);
+        step(&mut core, &mut s, &set).unwrap();
+        check(&mut core, &mut s, expected);
+        step(&mut core, &mut s, &format!("SET {name} = DEFAULT")).unwrap();
+        check(&mut core, &mut s, default);
+        assert_eq!(
+            step(&mut core, &mut s, &format!("SET {name} TO 'unavailable'"))
+                .err()
+                .unwrap()
+                .code,
+            "0A000"
+        );
+    }
+    for sql in [
+        "SET row_security TO true",
+        "SET check_function_bodies TO 'FALSE'",
+        "SET DateStyle TO 'ISO'",
+        "SET standard_conforming_strings TO TRUE",
+    ] {
+        step(&mut core, &mut s, sql).unwrap();
+    }
+}
+
+#[test]
+fn dump_settings_preserve_table_privileges() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(&mut core, &mut owner, "create table t(v int)").unwrap();
+    step(&mut core, &mut reader, "SET row_security = off").unwrap();
+    step(&mut core, &mut reader, "SET search_path = ''").unwrap();
+    for sql in ["select * from public.t", "insert into public.t values(1)"] {
+        assert_eq!(
+            step(&mut core, &mut reader, sql).err().unwrap().code,
+            "42501"
+        );
+    }
+    access_step(&mut core, &mut owner, "grant select on t to reader", 2);
+    step(&mut core, &mut reader, "select * from public.t").unwrap();
+}
+
+#[test]
+fn dump_parameters_reject_bad_tokens_at_their_character_positions() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for sql in [
+        "SET SESSION \"client_encoding\" = $$UTF8$$",
+        "SET default_table_access_method = $tag$heap$tag$",
+        "SET row_security TO 'off'",
+        "SET SESSION row_security TO DEFAULT",
+        "SELECT pg_catalog.set_config('search_path',$π$public$π$,false)",
+    ] {
+        step(&mut core, &mut session, sql).unwrap();
+    }
+    assert_eq!(
+        step(&mut core, &mut session, "SHOW \"row_security\"")
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("on")
+    );
+    for (before, token) in [
+        ("SET /* π */ statement_timeout = ", ""),
+        ("SET SESSION row_security TO ", ";"),
+        ("SET statement_timeout = ", ")"),
+        ("SET row_security = on ", "junk"),
+        ("SET SESSION client_encoding = 'UTF8' ", "junk"),
+        ("SELECT pg_catalog.set_config('search_path', '', ", ""),
+        ("SELECT pg_catalog.set_config('search_path', '', ", ")"),
+        ("SELECT pg_catalog.set_config('search_path', '', false", ";"),
+    ] {
+        let error = sql::parse(&format!("{before}{token}")).err().unwrap();
+        assert_eq!(
+            (error.code, error.position),
+            ("42601", before.chars().count() + 1)
+        );
+    }
+    for sql in [
+        "SET extra_float_digits TO -1",
+        "SET DateStyle TO ISO, DMY",
+        "SET SESSION row_security TO 'not-a-bool'",
+        "SET SESSION client_encoding TO 'LATIN1'",
+        "SET SESSION statement_timeout TO 7",
+    ] {
+        assert_eq!(sql::parse(sql).err().unwrap().code, "0A000", "{sql}");
+    }
+    for sql in [
+        "SET row_security TO $1",
+        "SET default_table_access_method = $tag$HEAP$tag$",
+        "SET client_encoding TO 'UTF8''junk'",
+        "SELECT pg_catalog.set_config('search_path',$1,false)",
+        "SELECT pg_catalog.set_config('search_path','public',true)",
+    ] {
+        assert!(sql::parse(sql).is_err(), "{sql}");
+    }
+}

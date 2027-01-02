@@ -102,11 +102,13 @@ impl Query {
             Statement::Begin(_) => (Kind::Begin, None),
             Statement::Commit | Statement::Rollback => (Kind::End, None),
             Statement::Lock(..) => (Kind::Lock, None),
-            Statement::SearchPath(_)
+            Statement::SetParameter(_)
+            | Statement::SearchPath(_)
             | Statement::Zone(..)
             | Statement::ResetTimeout
             | Statement::Timeout(..) => (Kind::Setting, None),
-            Statement::ShowIsolation
+            Statement::ShowParameter(_)
+            | Statement::ShowIsolation
             | Statement::ShowZone
             | Statement::ShowTimeout
             | Statement::Metadata(..)
