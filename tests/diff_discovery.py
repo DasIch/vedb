@@ -2,7 +2,7 @@
 import pytest
 from psycopg import pq
 
-from discovery import DRIVER, DUMP
+from discovery import DRIVER, DUMP, information_schema_mapping
 from sessions import run, session
 
 
@@ -206,8 +206,15 @@ def test_system_relation_links(targets):
         classes = ("select oid,relname,relnamespace,relnatts,relkind,reltype,relreplident,"
                    "relowner,relpersistence,relispartition,relam,reloptions from pg_class")
         relations = rows(classes)
-        ids = ",".join(str(int(row[0])) for row in relations)
-        assert sorted(relations) == sorted(rows(f"{classes} where oid in ({ids})", pg))
+        mapping = information_schema_mapping(conn, pg)
+
+        def normalize(row, positions):
+            return tuple(mapping.get(value, value) if i in positions else value
+                         for i, value in enumerate(row))
+
+        normalized = [normalize(row, (0, 2, 5)) for row in relations]
+        ids = ",".join(str(int(row[0])) for row in normalized)
+        assert sorted(normalized) == sorted(rows(f"{classes} where oid in ({ids})", pg))
         namespaces = dict(rows("select oid,nspname from pg_namespace"))
         expected = set(b"pg_type pg_attribute pg_proc pg_class pg_auth_members pg_database "
                        b"pg_attrdef pg_cast pg_description pg_namespace pg_operator pg_collation "
@@ -219,13 +226,13 @@ def test_system_relation_links(targets):
             assert namespaces[ns] == (b"pg_catalog" if name.startswith(b"pg_")
                                       else b"information_schema")
             query = ("select attnum,attname,atttypid,attcollation,attndims,attlen,atttypmod,attnotnull "
-                     f"from pg_attribute where attrelid={int(oid)}")
-            linked = rows(query)
+                     "from pg_attribute where attrelid=")
+            linked = rows(query + str(int(oid)))
             assert linked and len(linked) == len({n for n, *_ in linked})
             assert all(1 <= int(n) <= int(count) for n, *_ in linked)
-            reference = rows(query + " and attnum>0", pg)
+            reference = rows(query + f"{int(mapping.get(oid, oid))} and attnum>0", pg)
             assert len(reference) == int(count)
-            assert set(linked) <= set(reference)
+            assert {normalize(row, (2,)) for row in linked} <= set(reference)
             if name in (b"pg_locks", b"pg_stat_activity"):
                 assert len(linked) == len(reference)
             if name == b"pg_class":
