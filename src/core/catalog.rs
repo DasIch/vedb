@@ -1416,16 +1416,13 @@ fn lock_catalog_budget_counts_names_and_hidden_versions() {
 #[test]
 fn discovery_default_oid_exhaustion_is_a_catalog_error() {
     use sql::{Field, Type, typed::Source};
-    let fields = [
-        Field {
-            name: "v".into(),
+    // Exercise the final two positions in the last representable OID block.
+    let fields = (0..64)
+        .map(|i| Field {
+            name: format!("v{i}"),
             ty: Type::Int4,
-        },
-        Field {
-            name: "n".into(),
-            ty: Type::Int4,
-        },
-    ];
+        })
+        .collect::<Vec<_>>();
     let mut relation = Discovery {
         oid: 16384 + 3 * ((u32::MAX as i64 - 16384) / 64),
         namespace: 2200,
@@ -1439,7 +1436,7 @@ fn discovery_default_oid_exhaustion_is_a_catalog_error() {
         full: false,
         constraint: None,
         identity: None,
-        defaults: vec![0],
+        defaults: vec![7, 0],
     };
     let session = Session::default();
     let mut rows = vec![];
@@ -1449,7 +1446,9 @@ fn discovery_default_oid_exhaustion_is_a_catalog_error() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(rows[0][3].text(), "0");
+    assert_eq!(rows[0][0], sql::Scalar::Integer(i64::from(u32::MAX) - 1));
+    assert_eq!(rows[1][0], sql::Scalar::Integer(i64::from(u32::MAX)));
+    assert_eq!(rows[1][3].text(), "0");
     relation.oid += 3;
     let err = relation
         .project(Source::AttrDef, &session, &mut |_, _| panic!("wrapped OID"))

@@ -6,7 +6,7 @@ import sys
 from psycopg import pq
 
 from comparison import observe
-from discovery import DRIVER
+from discovery import DRIVER, information_schema_mapping
 from sessions import run, session
 
 
@@ -104,6 +104,7 @@ def probe_driver_queries(shared_targets, extended):
         assert len(routines) >= 421
         for oid, spelling in routines:
             assert reference[oid] == spelling, oid
+        mapping = information_schema_mapping(db, pg)
         for sql in [JDBC, ENUMS]:
             ref = fetch(pg, sql, extended)
             actual = fetch(db, sql, extended)
@@ -113,7 +114,10 @@ def probe_driver_queries(shared_targets, extended):
             by_oid = {row[index]: row for row in ref[4]}
             assert {b"23", b"1007", b"25", b"1114", b"1184"} <= {row[index] for row in actual[4]}
             for row in actual[4]:
-                assert row == by_oid[row[index]]
+                normalized = list(row)
+                for pos in ([0, 2, 3] if sql == ENUMS else [4]):
+                    normalized[pos] = mapping.get(row[pos], row[pos])
+                assert normalized == by_oid[normalized[index]]
         for conn in [pg, db]:
             result = conn.prepare(b"", b"select $1::regtype, $2::regproc")
             assert result.status == pq.ExecStatus.COMMAND_OK, result.error_message

@@ -1207,3 +1207,23 @@ fn format_type(ctx: &Context, id: Scalar, modifier: &Scalar) -> ResultOf<Scalar>
     };
     Ok(Text(display + suffix))
 }
+
+#[test]
+fn discovery_to_regclass_propagates_catalog_budget_failures() {
+    let ctx = Context {
+        scan: &|_| Err(exhausted()),
+        visible: &|_, _| false,
+        params: vec![],
+        path: vec![],
+        remaining: Cell::new(1024),
+    };
+    let err = evaluate(
+        "to_regclass",
+        &[Text("sample".into())],
+        &[],
+        Type::Regclass,
+        &ctx,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "54000");
+}

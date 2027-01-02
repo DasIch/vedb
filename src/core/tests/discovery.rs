@@ -2794,3 +2794,58 @@ fn discovery_type_display_obeys_namespace_precedence_without_renaming_integers()
     run("set search_path=public,hidden");
     assert_eq!(one(run("select to_regclass('sample')")), ["sample"]);
 }
+
+#[test]
+fn discovery_namespace_join_and_nested_constant_validation() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (name, schema) in [
+        ("columns", "information_schema"),
+        ("pg_class", "pg_catalog"),
+    ] {
+        let sql = format!(
+            "select n.nspname from pg_class c left join pg_namespace n on n.oid operator(pg_catalog.=) c.relnamespace where c.relname='{name}'"
+        );
+        assert_eq!(one(step(&mut core, &mut session, &sql).unwrap()), [schema]);
+    }
+    for sql in [
+        "select array_agg('absent'::regclass::oid) from pg_description",
+        "select array_agg(objoid order by 'absent'::regclass) from pg_description",
+        "select pg_table_is_visible(1259) or exists(select 'absent'::regclass from pg_description)",
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, sql).err().unwrap().code,
+            "42P01",
+            "{sql}"
+        );
+    }
+    step(
+        &mut core,
+        &mut session,
+        "set search_path=information_schema,public",
+    )
+    .unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut session,
+            "select to_regtype('public.columns'),to_regtype('columns')"
+        )
+        .unwrap()),
+        ["NULL", "columns"]
+    );
+    assert_eq!(
+        sql::Query::prepare("select pg_table_is_visible($1)", None)
+            .unwrap()
+            .0
+            .catalog_types(),
+        Some(vec![26])
+    );
+    assert_eq!(
+        sql::Query::prepare("select pg_table_is_visible(false)", None)
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
+}
