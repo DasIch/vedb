@@ -24,6 +24,7 @@ pub enum Type {
     Name = 19,
     Oid = 26,
     Xid = 28,
+    Xid8 = 5069,
     Inet = 869,
     Varchar = 1043,
     YesOrNo = 13726,
@@ -47,7 +48,7 @@ impl Type {
             Self::Name => 64,
             Self::Int2 => 2,
             Self::Int4 | Self::Oid | Self::Xid => 4,
-            Self::Int8 | Self::Timestamp | Self::Timestamptz | Self::PgLsn => 8,
+            Self::Int8 | Self::Timestamp | Self::Timestamptz | Self::PgLsn | Self::Xid8 => 8,
             _ => -1,
         }
     }
@@ -96,6 +97,7 @@ impl Type {
             Self::Name => "name",
             Self::Oid => "oid",
             Self::Xid => "xid",
+            Self::Xid8 => "xid8",
             Self::PgLsn => "pg_lsn",
             Self::Inet => "inet",
             Self::YesOrNo => "yes_or_no",

@@ -363,9 +363,21 @@ async fn transaction(conn: &mut Connection, slot: &SlotReply, p: &Publication) -
     begin.extend(time.to_be_bytes());
     begin.extend((3 + (at % (u32::MAX as u64 - 2)) as u32).to_be_bytes());
     data(conn, at, time, &begin).await?;
+    // A Relation message causes a schema refresh in stock consumers.
+    // Keep at most one descriptor, scoped to this transaction so a new
+    // stream always gets metadata. Compare the entire frame to retain DDL.
+    let mut relation = Vec::new();
     for batch in &slot.batches {
         for frame in p.pgoutput(batch).map_err(io::Error::other)? {
-            data(conn, at, time, &frame).await?;
+            if frame.first() == Some(&b'R') {
+                if frame == relation {
+                    continue;
+                }
+                data(conn, at, time, &frame).await?;
+                relation = frame;
+            } else {
+                data(conn, at, time, &frame).await?;
+            }
         }
     }
     let mut commit = vec![b'C', 0];

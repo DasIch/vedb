@@ -55,21 +55,13 @@ def probe(conn, relation, schema, key, name):
                 value = row[column]
                 expected = None if value is None else position(value).to_bytes(8, "big")
                 actual = binary.get_value(0, i)
-                if column == "restart_lsn" and expected is not None:
-                    assert len(actual) == 8 and actual >= expected
-                else:
-                    assert actual == expected
+                assert actual == expected
     for value, count in (("absent", 0), (name, 1)):
         simple = execute(conn, (sql + f"'{value}'").encode())
         fields(simple, schema, pq.ExecStatus.TUPLES_OK)
         assert simple.ntuples == count
         if count:
             actual = {column: simple.get_value(0, i) for i, (column, _) in enumerate(schema)}
-            # With no pinned inputs VEDB reports the next applied index.
-            # Even a catalog read can advance this between statements.
-            if row.get("restart_lsn") is not None:
-                assert position(actual["restart_lsn"]) >= position(row["restart_lsn"])
-                row["restart_lsn"] = actual["restart_lsn"]
             assert row == actual, (row, actual)
     return row
 
@@ -123,10 +115,7 @@ def discover(conn, cluster, slot, *, active=False, expired=False, saved=None):
         assert row["wal_status"] == b"reserved" and row["invalidation_reason"] is None
     confirmed = position(row["confirmed_flush_lsn"])
     restart = position(row["restart_lsn"])
-    if cluster:
-        assert restart > confirmed, row
-    else:
-        assert restart <= confirmed, row
+    assert restart <= confirmed, row
     if saved is not None:
         assert confirmed == saved, (confirmed, saved)
     return confirmed

@@ -6,6 +6,8 @@ use std::sync::Arc;
 /// any lock grants or row selections from an earlier execution.
 #[derive(Clone, Default)]
 pub(crate) struct ExecutionContext {
+    pub(crate) applied: u64,
+    pub(crate) start: Option<chrono::DateTime<chrono_tz::Tz>>,
     pub(crate) slot_info: Option<crate::core::SlotInfo>,
     pub(crate) unique_keys: Arc<[(usize, i64)]>,
     pub(crate) probe: bool,
@@ -16,6 +18,9 @@ pub(crate) struct ExecutionContext {
 }
 
 impl Query {
+    pub fn set_transaction_start(&mut self, start: Option<chrono::DateTime<chrono_tz::Tz>>) {
+        self.context.start = start;
+    }
     pub(crate) fn probe(&self) -> Self {
         let mut query = self.clone();
         query.context.probe = true;

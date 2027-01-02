@@ -313,7 +313,7 @@ impl Graph {
         );
     }
 
-    pub fn active(&mut self, owner: Owner, scope: Scope, sql: &str) {
+    pub fn active(&mut self, owner: Owner, scope: Scope, sql: &str) -> Option<Instant> {
         if let Some(session) = self.sessions.get_mut(&owner) {
             session.scope = scope;
             let start = (self.clock)();
@@ -323,7 +323,9 @@ impl Graph {
             session.state = "active";
             session.query.clear();
             session.query.push_str(&sql[..sql.floor_char_boundary(256)]);
+            return session.xact_start;
         }
+        None
     }
 
     pub fn idle(&mut self, owner: Owner, state: &Session) {

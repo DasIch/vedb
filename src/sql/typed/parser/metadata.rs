@@ -85,6 +85,11 @@ impl Source {
                 ("current_catalog", Name),
                 ("pg_is_in_recovery", Bool),
                 ("current_schema", Name),
+                ("current_timestamp", Timestamptz),
+                ("pg_current_wal_lsn", PgLsn),
+                ("pg_current_xact_id", Xid8),
+                ("pg_last_wal_receive_lsn", PgLsn),
+                ("vedb_confirmed_flush_lsn", PgLsn),
             ],
             Self::Publication => &[
                 ("oid", Oid),
@@ -330,6 +335,21 @@ pub(crate) struct Metadata {
 }
 
 impl Metadata {
+    pub fn reads_session(&self, name: &str) -> bool {
+        self.source == Source::Session
+            && self
+                .projection
+                .iter()
+                .any(|&i| Source::Session.fields()[i].0 == name)
+    }
+
+    fn session_field(i: usize) -> Self {
+        Self {
+            projection: vec![i],
+            ..Self::scan(Source::Session)
+        }
+    }
+
     pub fn scan(source: Source) -> Self {
         Self {
             source,
@@ -456,11 +476,18 @@ impl Parser<'_> {
                     return Err(p.syntax());
                 };
                 p.at += 1;
-                if qualified && matches!(name, "current_user" | "current_catalog") {
+                if qualified
+                    && matches!(
+                        name,
+                        "current_user" | "current_catalog" | "current_timestamp"
+                    )
+                {
                     return Err(p.syntax());
                 }
-                if !matches!(name, "current_user" | "current_catalog")
-                    && (name != "current_schema" || qualified || p.peek() == "(")
+                if !matches!(
+                    name,
+                    "current_user" | "current_catalog" | "current_timestamp"
+                ) && (name != "current_schema" || qualified || p.peek() == "(")
                 {
                     p.require("(")?;
                     p.require(")")?;

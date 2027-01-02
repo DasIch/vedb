@@ -574,6 +574,9 @@ impl Heap {
         session: &Session,
         request: &sql::Query,
         plan: &sql::typed::Metadata,
+        index: u64,
+        allocate: &std::cell::Cell<bool>,
+        budget: usize,
     ) -> Result<Vec<sql::Row>, Diagnostic> {
         use sql::{
             Scalar::{Bool, Integer, Lsn, Null, Text},
@@ -610,6 +613,7 @@ impl Heap {
         }
         if plan.select.is_some() || plan.resolves_type() {
             return plan.execute_catalog(
+                budget,
                 &request.text_values,
                 session
                     .path(self)
@@ -623,7 +627,7 @@ impl Heap {
                         }
                     })
                     .collect(),
-                |scan| self.metadata(session, request, &scan),
+                |scan| self.metadata(session, request, &scan, index, allocate, budget),
             );
         }
         let publication = session
@@ -685,6 +689,41 @@ impl Heap {
                         value.as_ref().map_or(Null, |v| Text(v.to_string()))
                     };
                     let database = identifier(&session.database_name);
+                    let confirmed = if plan.reads_session("vedb_confirmed_flush_lsn") {
+                        match request
+                            .context
+                            .slot_info
+                            .filter(|_| publication.is_some() && !session.replica)
+                        {
+                            Some(SlotInfo::Available { ack, .. }) => Lsn(ack),
+                            Some(SlotInfo::Expired) => {
+                                return Err(fail("55000", slots::EXPIRED));
+                            }
+                            None => return Err(fail("55000", "logical slot unavailable")),
+                        }
+                    } else {
+                        Null
+                    };
+                    let mut xid = Null;
+                    if plan.reads_session("pg_current_xact_id") {
+                        if session.replica || matches!(session.transaction.state, State::Idle) {
+                            return Err(fail(
+                                "0A000",
+                                "transaction ID requires an explicit transaction on the primary",
+                            ));
+                        }
+                        let writer = session.transaction.state.writer().unwrap_or_else(|| {
+                            allocate.set(true);
+                            index
+                        });
+                        xid = Integer(
+                            i64::try_from(writer)
+                                .map_err(|_| fail("22003", "transaction ID out of range"))?,
+                        );
+                    }
+                    if plan.reads_session("pg_current_wal_lsn") && session.replica {
+                        return Err(fail("55000", "recovery is in progress"));
+                    }
                     emit(
                         "",
                         vec![
@@ -703,6 +742,17 @@ impl Heap {
                                 .path(self)
                                 .find(|name| self.schema_visible(session, name))
                                 .map_or(Null, |s| Text(s.into())),
+                            request.context.start.map_or(Null, |v| {
+                                sql::Scalar::Timestamptz(v.with_timezone(&request.zone))
+                            }),
+                            Lsn(request.context.applied),
+                            xid,
+                            if session.replica {
+                                Lsn(request.context.applied)
+                            } else {
+                                Null
+                            },
+                            confirmed,
                         ],
                     )?;
                 }
@@ -783,7 +833,9 @@ impl Heap {
                     ) {
                         let (restart, ack, status, reason) = match info {
                             SlotInfo::Available { ack, restart } => {
-                                (Lsn(restart), Lsn(ack), "reserved", Null)
+                                // An acknowledged commit remains a valid inclusive
+                                // resume point even when its inputs have been pruned.
+                                (Lsn(restart.min(ack)), Lsn(ack), "reserved", Null)
                             }
                             SlotInfo::Expired => (Null, Null, "lost", Text("wal_removed".into())),
                         };

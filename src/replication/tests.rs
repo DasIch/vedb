@@ -95,9 +95,14 @@ async fn roundtrip() {
     let snapshot = control_row(&db, &mut reader, "SELECT * FROM vedb_slot_snapshot()").await;
     assert!(snapshot[6..].starts_with(b"0/"));
     db.execute_in(&mut reader, "commit").await.unwrap();
-    db.execute_in(&mut admin, "insert into items values(7,'hello')")
-        .await
-        .unwrap();
+    for sql in [
+        "begin",
+        "insert into items values(7,'hello')",
+        "insert into items values(8,'hello')",
+        "commit",
+    ] {
+        db.execute_in(&mut admin, sql).await.unwrap();
+    }
     let (socket, mut client) = tokio::io::duplex(8192);
     let pool = tokio::sync::Semaphore::new(4 << 20);
     let server = serve(
@@ -130,7 +135,7 @@ async fn roundtrip() {
         command(&mut client,&format!(r#"START_REPLICATION SLOT "{name}" LOGICAL 0/0 ("proto_version" '1', "publication_names" 'pub')"#)).await;
         assert_eq!(frame(&mut client, b'W').await, [0; 3]);
         let mut position = 0;
-        for tag in b"BRIC" {
+        for tag in b"BRIIC" {
             let data = frame(&mut client, b'd').await;
             assert_eq!(data[0], b'w');
             assert_eq!(data[25], *tag);

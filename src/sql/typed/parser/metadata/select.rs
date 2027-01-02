@@ -63,6 +63,9 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "pg_get_constraintdef"
                 | "pg_get_indexdef"
                 | "pg_get_serial_sequence"
+                | "pg_current_xact_id"
+                | "pg_current_wal_lsn"
+                | "pg_last_wal_receive_lsn"
                 | "pg_table_is_visible"
         )
     });
@@ -136,6 +139,21 @@ pub(crate) struct Select {
     limit: usize,
     descending: Vec<bool>,
     pub params: Vec<Type>,
+}
+
+impl Select {
+    // Enumerating all catalog columns needs room for both the window
+    // ordering and the parent projection over the derived table.
+    pub(crate) fn windowed_attributes(&self) -> bool {
+        self.joins.iter().any(|join| match &join.input {
+            Input::Table(Source::Attribute) => self
+                .projection
+                .iter()
+                .any(|v| matches!(&v.kind,Node::Call(op,_) if op=="row_number")),
+            Input::Derived(branches) => branches.iter().any(Self::windowed_attributes),
+            _ => false,
+        })
+    }
 }
 
 impl Value {

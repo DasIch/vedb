@@ -5,7 +5,7 @@ use super::*;
 const LIMIT: usize = 1024 * 1024;
 const SLOTS: usize = 8;
 const INVALID: &str = "invalid logical slot state";
-const EXPIRED: &str = "logical slot expired, take a new snapshot";
+pub(super) const EXPIRED: &str = "logical slot expired, take a new snapshot";
 const HEADER: usize = 8 * 3 + 2;
 pub(super) const GROWTH: u64 = (HEADER + logical::LIMIT) as u64;
 

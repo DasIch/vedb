@@ -1,9 +1,9 @@
 # Compare logical replication with PostgreSQL 18
 
-**Connector compatibility remains open.** The unmodified PostgreSQL
-connector in Debezium 3.3.2.Final runs against PostgreSQL 18.7. On VEDB
-the connector passes the role, type and table checks, then stops
-when reading the current log position for the initial snapshot. The
+The unmodified Debezium 3.3.2.Final PostgreSQL connector snapshots and
+streams a preconfigured two-table publication on PostgreSQL 18 and VEDB.
+Use the [tested settings and snapshot restrictions](#connector-settings-and-result).
+The
 [libpq comparison](../tests/debezium/frames.py) exercises the replication
 protocol separately. Follow [Stream a publication](server.md#stream-a-publication)
 for the supported VEDB commands.
@@ -31,9 +31,8 @@ python3 tests/debezium/compare.py --only pg
 python3 tests/debezium/compare.py --only vedb
 ```
 
-Omit `--only` to run both connector cases in order. The VEDB case exits
-nonzero on an unsupported query. The test uses the embedded engine as a
-consumer, with the stock PostgreSQL connector and pgJDBC 42.7.7. There
+Omit `--only` to run both connector cases in order. The test uses
+the embedded engine as a consumer, with the stock PostgreSQL connector and pgJDBC 42.7.7. There
 is no Kafka broker.
 
 ## Connector settings and result
@@ -49,15 +48,32 @@ and disables TLS on its private loopback endpoint. The VEDB case sets
 `database.sslmode=verify-full`, trusts the generated certificate through
 `database.sslrootcert`, and uses the slot name returned by the primary.
 
-PostgreSQL delivered the two snapshot rows while a writer held updates
+Use `snapshot.select.statement.overrides` with the unquoted
+`SELECT * FROM public.cdc_a` and `SELECT * FROM public.cdc_b` statements
+in the properties file. The default quoted projection is unsupported.
+On VEDB set `database.initial.statements=SELECT vedb_confirmed_flush_lsn()`.
+This returns the replication login's confirmed position and fails with
+SQLSTATE `55000` if its slot has expired or is unavailable. Otherwise the
+connector can retry discovery of an expired slot with NULL positions.
+
+Hold commits to published tables until the last snapshot record.
+With an existing slot the connector reads its starting LSN separately
+from the table scans. Allowing commits during the copy can expose changes
+in both a scan and the stream. For a pinned snapshot use the explicit
+[libpq handoff](server.md#stream-a-publication).
+
+Both servers delivered the two snapshot rows while a writer held updates
 open. After commit the harness checked one three-change transaction,
 including full old images. It rejected unpublished changes, savepoint
 rollbacks and aborted writes. It checked the default and new value after
 adding an integer column. A second consumer used a copy of the saved
 offsets and stopped after receiving the first of 96 inserts carrying
 3,000 bytes each. A fresh process reused the original offsets after
-vacuum, replayed all 96 rows and consumed 32 updates. Idle timeout and a checkpoint invalidated the slot. The next
-connection reported the invalidation and delivered no records.
+vacuum on PostgreSQL or leadership transfer and heap recycling on VEDB.
+It replayed all 96 rows and consumed 32 updates. PostgreSQL invalidated
+the slot after idle timeout and a checkpoint. VEDB invalidated it after
+unpublished writes exceeded the retention limit. The next connection
+reported the invalidation and delivered no records.
 
 ## Login checks
 
@@ -65,9 +81,15 @@ The PostgreSQL 18.7 statement log captured the [role check](../tests/debezium/lo
 from `PostgresConnector.checkLoginReplicationRoles` without any bind parameters.
 On both servers the stock connector passed this check and the subsequent
 [type lookup](../tests/debezium/next.sql). The [stock JDBC comparison](../tests/jdbc/README.md)
-checks table, column, primary key and index discovery. On VEDB the
-connector now reaches `PostgresConnection.currentXLogLocation` and gets
-a syntax error at position 9. Snapshot and streaming remain open under #96.
+checks table, column, primary key and index discovery.
+
+With logical capture active, `SHOW wal_level` returns `logical`.
+On the primary, `pg_current_wal_lsn()` reports the applied log index.
+The connector reads `pg_current_xact_id()` in an explicit transaction.
+This allocates a durable writer on first use and returns its identity as
+`xid8`. The ID is independent of the wire transaction ID derived from the
+commit position. `CURRENT_TIMESTAMP` uses the SQL listener's transaction
+start time.
 
 The [role comparison](../tests/debezium/roles.py) uses PostgreSQL 18
 `pg_config` and libpq. It checks simple and prepared results, including
@@ -106,11 +128,11 @@ Read the position and compare it in the client until VEDB supports
   `catalog_xmin`, `safe_wal_size`, `two_phase_at` and `inactive_since`
   are NULL. The PostgreSQL standby synchronization and failover flags
   are false. Promotion preserves the slot through replicated state.
-* Compare LSNs within one history. The PostgreSQL control retains WAL
-  starting at or before the confirmed position. VEDB reports the first
-  decoder input still needed, or the next log index if none is pinned.
-  In this workload that index follows the confirmed commit. An open
-  writer can retain earlier inputs. After retention expiry VEDB returns
+* Compare LSNs within one history. Both servers report a restart LSN
+  at or before the confirmed position. VEDB reports the inclusive
+  acknowledged position unless an older decoder input remains pinned.
+  This lets Debezium validate its saved offset after consumed inputs
+  have been pruned. An open writer can retain earlier inputs. After retention expiry VEDB returns
   NULL for both positions and reports `wal_removed`. The control expires
   by `idle_timeout` and retains both positions.
 
@@ -128,8 +150,8 @@ transfers leadership while the consumer is offline. The test checks heap
 recycling and the confirmed position before resuming from `0/0`. It
 drives enough unpublished writes to exceed the 1 MiB retention limit,
 checks the expired slot's status and verifies that dropping it removes
-the catalog entry. A successful wire comparison leaves connector
-discovery and the connector's own snapshot handoff unverified on VEDB.
+the catalog entry. The connector comparison checks the consumer's own
+snapshot handoff separately.
 
 The wire run matched two snapshot rows and 35 committed transactions
 containing 132 changes. These comprise a three-change transaction, a

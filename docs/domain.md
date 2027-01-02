@@ -34,7 +34,7 @@ classDiagram
     Transaction --> TransactionSettings : scopes
     Savepoint --> TransactionSettings : preserves
     Transaction --> Snapshot : reads through
-    Transaction --> "0..1" Writer : writes as
+    Transaction --> "0..1" Writer : acquires for writes or explicit ID requests
     Database --> Catalog : scopes
     Catalog --> Relation : binds names to
     Catalog --> ColumnDefault : supplies missing trailing values from
@@ -92,7 +92,7 @@ classDiagram
     ReplicationLogin --> "1" Publication : may stream
     ReplicationLogin --> "1" LogicalSlot : may acknowledge
     LogicalSlot --> LogicalInput : retains for replay
-    LogicalSlot --> LogicalLSN : acknowledges and restarts at
+    LogicalSlot --> LogicalLSN : acknowledges and bounds the reported restart at
     LogicalLSN --> LogEntry : identifies
     Snapshot --> LogicalLSN : fixes the stream handoff at
     Checkpoint --> LogicalSlot : preserves
@@ -131,7 +131,7 @@ classDiagram
 | Transaction | Unit of SQL work that commits or rolls back together. An explicit transaction can remain open in a failed state. |
 | Savepoint | Named boundary in an open transaction. Rolling back to it discards later changes and restores the locks and transactional settings held there. |
 | Undo marker | Redo command that starts a group of provisional versions for one writer. A rollback marker also invalidates the groups from its target onward. |
-| Writer | Identity assigned to group an open transaction's provisional writes and undo markers. |
+| Writer | Identity assigned to group an open transaction's provisional writes and undo markers. An explicit request for a transaction ID can allocate the writer before the first write. |
 | Predicate marker | In the [SERIALIZABLE prototype](testing.md#serializable-prototype), a retained read footprint covering a key range, a whole relation or all relations. It covers absent keys and survives changes to physical homes. |
 | Snapshot | A local view that bounds which versions a reader can see. Read Committed refreshes the view per statement. Repeatable Read can retain it across statements. |
 
@@ -180,7 +180,7 @@ See [catalog bindings](../src/core/catalog.rs) and [update history](../src/core/
 | Publication | A named set of permanent public tables in postgres, identified by table name and catalog OID. Its pgoutput stream includes the complete old row for each update or delete. |
 | Login role | A cluster-wide identity in the external SQL login registry. A session sees the role names, IDs and capabilities from its authentication snapshot. |
 | Replication login | A login role bound to one publication and one logical slot. Streaming also requires SELECT on every published table. |
-| Logical slot | Replicated consumer state with an inclusive acknowledged LSN and the earliest input needed for replay. A slot retains older open writer inputs until resolution or explicit invalidation. |
+| Logical slot | Replicated consumer state with an inclusive acknowledged LSN and the earliest input needed for replay. A slot retains older open writer inputs until resolution or explicit invalidation. The reported restart LSN is the earlier of the acknowledged LSN and the first input still needed for replay. |
 | Provisional change | Redo associated with a writer. Other transactions cannot see the change while the writer is open. |
 | Outcome | Redo that commits or aborts a writer's provisional changes together. |
 | Log entry | One indexed position in the Raft log. An entry can carry redo or serve as a barrier for a primary read. |

@@ -228,6 +228,7 @@ impl Parser<'_> {
             "varchar" => Type::Varchar,
             "name" => Type::Name,
             "oid" => Type::Oid,
+            "xid8" => Type::Xid8,
             "regtype" => Type::Regtype,
             "regclass" => Type::Regclass,
             "regproc" => Type::Regproc,
@@ -584,7 +585,11 @@ impl Parser<'_> {
                         .iter()
                         .enumerate()
                         .find(|(_, (n, _))| {
-                            *n == first && !matches!(*n, "current_user" | "current_catalog")
+                            *n == first
+                                && !matches!(
+                                    *n,
+                                    "current_user" | "current_catalog" | "current_timestamp"
+                                )
                         })
             {
                 return Ok(value(name, ty, Node::Session(i)));
