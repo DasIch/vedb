@@ -3,6 +3,7 @@
 use crate::{Connection, payload, send};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pgwire::api::auth::sasl::scram::{ScramSecret, ScramServerAuth};
+use pgwire::error::PgWireError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -29,6 +30,30 @@ pub struct Identity {
     pub admin: bool,
     pub publication: Option<Arc<vedb::Publication>>,
     pub streaming: bool,
+}
+
+pub enum LoginFailure {
+    ChannelBinding,
+    Credentials,
+}
+
+impl From<io::Error> for LoginFailure {
+    fn from(_: io::Error) -> Self {
+        Self::Credentials
+    }
+}
+
+impl From<PgWireError> for LoginFailure {
+    fn from(error: PgWireError) -> Self {
+        // pgwire 0.44 reports the binding failure as an unstructured detail.
+        // Never expose arbitrary provider messages or registry lookup results.
+        match error {
+            PgWireError::InvalidScramMessage(detail) if detail == "Channel binding mismatch" => {
+                Self::ChannelBinding
+            }
+            _ => Self::Credentials,
+        }
+    }
 }
 
 pub struct Auth {
@@ -256,7 +281,11 @@ impl Auth {
         self.snapshot().await.ok()?.get(name).map(|login| login.id)
     }
 
-    pub async fn authenticate(&self, conn: &mut Connection, user: &str) -> io::Result<Identity> {
+    pub async fn authenticate(
+        &self,
+        conn: &mut Connection,
+        user: &str,
+    ) -> Result<Identity, LoginFailure> {
         let login = self
             .snapshot()
             .await
@@ -269,7 +298,7 @@ impl Auth {
         .await?;
         conn.flush().await?;
         if conn.read_u8().await? != b'p' {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         let initial = payload(conn, 8192).await?;
         let (rest, header) = if let Some(rest) = initial.strip_prefix(b"SCRAM-SHA-256-PLUS\0") {
@@ -286,7 +315,7 @@ impl Auth {
         if u32::from_be_bytes(len.try_into().unwrap()) as usize != first.len()
             || !first.starts_with(header)
         {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         // A missing user still gets a challenge. No placeholder can grant
         // access because success requires the original lookup and a recheck.
@@ -322,17 +351,15 @@ impl Auth {
         .await?;
         conn.flush().await?;
         if conn.read_u8().await? != b'p' {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         let proof = payload(conn, 8192).await?;
-        let verifier = waiting
-            .on_client_final_message(&proof)
-            .map_err(|_| invalid())?;
+        let verifier = waiting.on_client_final_message(&proof)?;
         let login = login?;
         // A rotation during a handshake must invalidate the old challenge.
         let snapshot = self.snapshot().await?;
         if snapshot.get(user) != Some(&login) {
-            return Err(invalid());
+            return Err(LoginFailure::Credentials);
         }
         send(
             conn,
@@ -482,6 +509,106 @@ pub(crate) mod tests {
         assert!(auth.resolve("app").await.is_none());
         fs::remove_file(path).unwrap();
         assert!(auth.resolve("manager").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_scram_frames_stop_before_the_next_challenge() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture(root.path());
+        for (first_tag, header, challenges) in
+            [(b'Q', b"n,,", 1), (b'p', b"y,,", 1), (b'p', b"n,,", 2)]
+        {
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(client));
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(server));
+            let first = [&header[..], b"n=app,r=abcdefgh"].concat();
+            let body = [
+                &b"SCRAM-SHA-256\0"[..],
+                &(first.len() as u32).to_be_bytes(),
+                &first,
+            ]
+            .concat();
+            send(&mut client, first_tag, &body).await.unwrap();
+            send(&mut client, b'Q', b"").await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(matches!(
+                auth.authenticate(&mut server, "app").await,
+                Err(LoginFailure::Credentials)
+            ));
+            drop(server);
+            for code in 10u32..10 + challenges {
+                assert_eq!(client.read_u8().await.unwrap(), b'R');
+                assert!(
+                    payload(&mut client, 8192)
+                        .await
+                        .unwrap()
+                        .starts_with(&code.to_be_bytes())
+                );
+            }
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_during_scram_invalidates_the_pending_login() {
+        check_pending_login(false).await;
+        check_pending_login(true).await;
+    }
+
+    async fn check_pending_login(rotate: bool) {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture(root.path());
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cmd = fixtures::client(root.path(), socket.local_addr().unwrap().port(), "valid");
+        cmd.args(["-c", "SELECT 1"]);
+        let child =
+            tokio::task::spawn_blocking(move || bounded_probe(&mut cmd, Duration::from_secs(8)));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            assert_eq!(stream.read_u32().await.unwrap(), 8);
+            assert_eq!(stream.read_u32().await.unwrap(), 80877103);
+            stream.write_all(b"S").await.unwrap();
+            let tls = auth.tls.accept(stream).await.unwrap();
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(tls));
+            payload(&mut client, 8192).await.unwrap();
+            let (inner, outer) = tokio::io::duplex(8192);
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(inner));
+            let mut pending: Connection = tokio::io::BufWriter::new(Box::new(outer));
+            // Pause the in-memory exchange after the challenge, before the
+            // stock client responds. No scheduling assumptions or sleeps.
+            let exchange = async {
+                for code in [10u32, 11] {
+                    assert_eq!(pending.read_u8().await.unwrap(), b'R');
+                    let body = payload(&mut pending, 8192).await.unwrap();
+                    assert!(body.starts_with(&code.to_be_bytes()));
+                    if rotate && code == 11 {
+                        fixtures::registry(root.path(), "rotated", 0);
+                    }
+                    send(&mut client, b'R', &body).await.unwrap();
+                    client.flush().await.unwrap();
+                    assert_eq!(client.read_u8().await.unwrap(), b'p');
+                    send(
+                        &mut pending,
+                        b'p',
+                        &payload(&mut client, 8192).await.unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    pending.flush().await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(auth.authenticate(&mut server, "app"), exchange);
+            if rotate {
+                assert!(matches!(result, Err(LoginFailure::Credentials)));
+            } else {
+                assert!(result.is_ok());
+            }
+        })
+        .await
+        .unwrap();
+        // The probe stops at proof verification, before session startup.
+        child.await.unwrap().unwrap();
     }
 
     #[tokio::test]

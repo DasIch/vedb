@@ -1,4 +1,5 @@
 """PostgreSQL 18 SQL authentication matrix. See docs/client-authentication.md."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -200,3 +202,57 @@ def test_certificate(endpoints, fault):
             other = Path(endpoint["sslrootcert"]).with_name("other.crt")
             error = reject(endpoint, sslrootcert=str(other))
             assert b"certificate verify failed" in error, error
+
+
+@pytest.mark.parametrize("binding", ["require", "prefer"])
+@pytest.mark.parametrize("user", ["reader", "absent"])
+def test_binding_mismatch(endpoints, binding, user):
+    # Use two verified loopback TLS sessions. Only the leaf certificate
+    # differs. Exchange exactly the startup, SASL and error frames.
+    root = Path(endpoints[0]["sslrootcert"]).parent
+    frontend = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    frontend.load_cert_chain(root / "other.crt", root / "other.key")
+    backend = ssl.create_default_context(cafile=str(root / "server.crt"))
+    host = "127.0.0.1"
+
+    def read(stream, size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = stream.recv(size - len(data))
+            assert chunk, "unexpected EOF during authentication"
+            data.extend(chunk)
+        return bytes(data)
+
+    def frame(src, dst, tag):
+        assert read(src, len(tag)) == tag
+        length = read(src, 4)
+        size = int.from_bytes(length, "big")
+        assert 4 <= size <= 8192
+        data = read(src, size - 4)
+        dst.sendall(tag + length + data)
+        return data
+
+    for endpoint in endpoints:
+        with socket.create_server((host, 0)) as listener, ThreadPoolExecutor(1) as pool:
+            listener.settimeout(5)
+            result = pool.submit(reject, endpoint, user=user, channel_binding=binding,
+                                 port=listener.getsockname()[1],
+                                 sslrootcert=str(root / "other.crt"))
+            raw, _ = listener.accept()
+            with raw, socket.create_connection((host, endpoint["port"]), timeout=5) as db:
+                raw.settimeout(5)
+                request = read(raw, 8)
+                assert request == b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+                db.sendall(request)
+                assert read(db, 1) == b"S"
+                raw.sendall(b"S")
+                with frontend.wrap_socket(raw, server_side=True) as client, \
+                        backend.wrap_socket(db, server_hostname=host) as server:
+                    frame(client, server, b"")
+                    frame(server, client, b"R")
+                    assert frame(client, server, b"p").startswith(b"SCRAM-SHA-256-PLUS\0")
+                    frame(server, client, b"R")
+                    frame(client, server, b"p")
+                    frame(server, client, b"E")
+                    error = result.result(timeout=5)
+                    assert re.findall(rb":  ([0-9A-Z]{5})$", error, re.MULTILINE) == [b"28000"], error
