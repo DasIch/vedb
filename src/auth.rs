@@ -512,6 +512,106 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_scram_frames_stop_before_the_next_challenge() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture(root.path());
+        for (first_tag, header, challenges) in
+            [(b'Q', b"n,,", 1), (b'p', b"y,,", 1), (b'p', b"n,,", 2)]
+        {
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(client));
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(server));
+            let first = [&header[..], b"n=app,r=abcdefgh"].concat();
+            let body = [
+                &b"SCRAM-SHA-256\0"[..],
+                &(first.len() as u32).to_be_bytes(),
+                &first,
+            ]
+            .concat();
+            send(&mut client, first_tag, &body).await.unwrap();
+            send(&mut client, b'Q', b"").await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(matches!(
+                auth.authenticate(&mut server, "app").await,
+                Err(LoginFailure::Credentials)
+            ));
+            drop(server);
+            for code in 10u32..10 + challenges {
+                assert_eq!(client.read_u8().await.unwrap(), b'R');
+                assert!(
+                    payload(&mut client, 8192)
+                        .await
+                        .unwrap()
+                        .starts_with(&code.to_be_bytes())
+                );
+            }
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_during_scram_invalidates_the_pending_login() {
+        check_pending_login(false).await;
+        check_pending_login(true).await;
+    }
+
+    async fn check_pending_login(rotate: bool) {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture(root.path());
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cmd = fixtures::client(root.path(), socket.local_addr().unwrap().port(), "valid");
+        cmd.args(["-c", "SELECT 1"]);
+        let child =
+            tokio::task::spawn_blocking(move || bounded_probe(&mut cmd, Duration::from_secs(8)));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            assert_eq!(stream.read_u32().await.unwrap(), 8);
+            assert_eq!(stream.read_u32().await.unwrap(), 80877103);
+            stream.write_all(b"S").await.unwrap();
+            let tls = auth.tls.accept(stream).await.unwrap();
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(tls));
+            payload(&mut client, 8192).await.unwrap();
+            let (inner, outer) = tokio::io::duplex(8192);
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(inner));
+            let mut pending: Connection = tokio::io::BufWriter::new(Box::new(outer));
+            // Pause the in-memory exchange after the challenge, before the
+            // stock client responds. No scheduling assumptions or sleeps.
+            let exchange = async {
+                for code in [10u32, 11] {
+                    assert_eq!(pending.read_u8().await.unwrap(), b'R');
+                    let body = payload(&mut pending, 8192).await.unwrap();
+                    assert!(body.starts_with(&code.to_be_bytes()));
+                    if rotate && code == 11 {
+                        fixtures::registry(root.path(), "rotated", 0);
+                    }
+                    send(&mut client, b'R', &body).await.unwrap();
+                    client.flush().await.unwrap();
+                    assert_eq!(client.read_u8().await.unwrap(), b'p');
+                    send(
+                        &mut pending,
+                        b'p',
+                        &payload(&mut client, 8192).await.unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    pending.flush().await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(auth.authenticate(&mut server, "app"), exchange);
+            if rotate {
+                assert!(matches!(result, Err(LoginFailure::Credentials)));
+            } else {
+                assert!(result.is_ok());
+            }
+        })
+        .await
+        .unwrap();
+        // The probe stops at proof verification, before session startup.
+        child.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn standalone_handshake() {
         use crate::{Server, listener::listen};
         use fixtures::{client, sql};
