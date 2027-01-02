@@ -47,8 +47,17 @@ pub(crate) struct Access {
 }
 
 pub(super) fn parse(sql: &str, tokens: &[&str], spans: &[Span]) -> Option<Statement> {
+    // Keep the entire relation span for lock admission and name resolution.
+    let relation = |parts: &[&str], start: usize| match parts {
+        [name] if typed::identifier(name) => Some(spans[start].clone()),
+        [schema, ".", name] if typed::identifier(schema) && typed::identifier(name) => {
+            let qualified = &spans[start..];
+            Some(qualified[0].start..qualified[2].end)
+        }
+        _ => None,
+    };
     let (table, operation) = match tokens {
-        ["alter", "table", _, "owner", "to", _] => (2, Operation::Owner),
+        ["alter", "table", parts @ .., "owner", "to", _] => (relation(parts, 2)?, Operation::Owner),
         [verb @ ("grant" | "revoke"), tail @ ..] => {
             let on = tail.iter().position(|t| *t == "on")?;
             let rights = match &tail[..on] {
@@ -61,7 +70,7 @@ pub(super) fn parse(sql: &str, tokens: &[&str], spans: &[Span]) -> Option<Statem
                 _ => return None,
             };
             let rest = &tail[on + 1..];
-            let [_, prep, _] = rest.strip_prefix(&["table"]).unwrap_or(rest) else {
+            let [parts @ .., prep, _] = rest.strip_prefix(&["table"]).unwrap_or(rest) else {
                 return None;
             };
             let op = match (*verb, *prep) {
@@ -69,17 +78,10 @@ pub(super) fn parse(sql: &str, tokens: &[&str], spans: &[Span]) -> Option<Statem
                 ("revoke", "from") => Operation::Revoke(rights),
                 _ => return None,
             };
-            (tokens.len() - 3, op)
+            (relation(parts, tokens.len() - parts.len() - 2)?, op)
         }
         _ => return None,
     };
-    let table = spans[table].clone();
-    if sql[table.clone()].len() > 63
-        || !sql.as_bytes()[table.start].is_ascii_alphabetic()
-        || !sql[table.clone()].is_ascii()
-    {
-        return None;
-    }
     let raw = &sql[spans.last()?.clone()];
     // Never redirect a special role specification to a login of that name.
     let spelling = *tokens.last()?;
@@ -116,6 +118,33 @@ pub(super) fn parse(sql: &str, tokens: &[&str], spans: &[Span]) -> Option<Statem
 mod tests {
     use super::*;
     #[test]
+    fn qualified_access_uses_the_same_relation_for_locking_and_binding() {
+        for sql in [
+            "ALTER TABLE Stock.item OWNER TO app",
+            "GRANT SELECT ON TABLE stock /* . */ . Item TO app",
+            "GRANT INSERT ON stock.item TO app",
+            "REVOKE INSERT ON stock.item FROM app",
+        ] {
+            let Statement::Access(access) = parse_with_types(sql, &[]).unwrap().statement else {
+                panic!("expected access statement");
+            };
+            assert_eq!(
+                access.table.end,
+                sql.to_ascii_lowercase().find("item").unwrap() + "item".len()
+            );
+            let lower = sql.to_ascii_lowercase();
+            assert_eq!(
+                relation_parts(&lower[access.table]),
+                (Some("stock"), "item")
+            );
+            let (query, _, _) = Query::prepare(sql, None).unwrap();
+            assert!(
+                matches!(query.lock_action(false), Some(Action::Acquire(name, _, _)) if name == "stock.item")
+            );
+        }
+    }
+
+    #[test]
     fn supported_role_spellings_and_statement_shapes() {
         for (sql, name) in [
             ("grant insert, select on t to Reader", "reader"),
@@ -135,6 +164,11 @@ mod tests {
             "grant all on 5 to app",
             "grant all on t to app with grant option",
             "alter table t owner",
+            "alter table 5.t owner to app",
+            "alter table s.7 owner to app",
+            "grant select on s . 8 to app",
+            "grant select on a.b.c to app",
+            "grant select on table to app",
             "alter table t owner to public",
             "grant all on t to current_user",
         ] {
