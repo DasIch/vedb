@@ -617,7 +617,7 @@ impl Value {
                     } else {
                         (Bool(true), args.as_slice())
                     };
-                    for pair in branches.chunks_exact(2) {
+                    for pair in branches.as_chunks::<2>().0 {
                         if test != Null && pair[0].eval(ctx, row, group)? == test {
                             return pair[1].eval(ctx, row, group);
                         }
