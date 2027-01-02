@@ -3373,3 +3373,40 @@ fn discovery_sequence_types_and_helper_signatures() {
         );
     }
 }
+
+#[test]
+fn discovery_ordinary_constraint_oid_slots_and_dependencies() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table keyed(k int primary key)");
+    run("create table other(note text,k smallint unique)");
+    for (name, id, index, table, column) in [
+        ("keyed_pkey", "16387", "16386", "16384", "1"),
+        ("keyed_k_not_null", "16388", "0", "16384", "1"),
+        ("other_k_key", "16405", "16404", "16387", "2"),
+    ] {
+        assert_eq!(
+            one(run(&format!(
+                "select oid,conindid,conrelid from pg_constraint where conname='{name}'"
+            ))),
+            [id, index, table]
+        );
+        assert_eq!(
+            one(run(&format!(
+                "select refclassid,refobjid,refobjsubid from pg_depend where classid=2606 and objid={id} and deptype='a'"
+            ))),
+            ["1259", table, column]
+        );
+        if index != "0" {
+            assert_eq!(
+                one(run(&format!(
+                    "select refclassid,refobjid,refobjsubid from pg_depend where classid=1259 and objid={index} and deptype='i'"
+                ))),
+                ["2606", id, "0"]
+            );
+        }
+    }
+}
