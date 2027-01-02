@@ -4,18 +4,23 @@ import pytest
 from comparison import observe
 from logical_dump import execute, isolate, round_trip, tool
 from servers import servers
+from ssi_watchdog import supervised
 from sessions import session
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["plain", "custom"])
 @pytest.mark.parametrize("contents", ["schema", "data", "full"])
-def test_postgres_round_trip(tmp_path, monkeypatch, archive, contents):
+def test_postgres_round_trip(tmp_path, request, monkeypatch, archive, contents):
+    if supervised(request):
+        return
     isolate(monkeypatch)
     round_trip(tmp_path, "postgres", archive, contents)
 
 
-def test_psql_restore_input(tmp_path, monkeypatch):
+def test_psql_restore_input(tmp_path, request, monkeypatch):
     """Check stock psql file loading independently of dump startup and role DDL."""
+    if supervised(request):
+        return
     isolate(monkeypatch)
     path = tmp_path / "input.sql"
     path.write_text(r"""

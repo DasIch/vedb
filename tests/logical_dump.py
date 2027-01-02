@@ -7,6 +7,7 @@ from psycopg import pq
 
 from comparison import observe
 from servers import servers
+from ssi_watchdog import supervised
 from sessions import session
 
 
@@ -118,7 +119,7 @@ def transfer(tmp_path, source, destination, archive, contents):
 def round_trip(tmp_path, direction, archive, contents):
     assert direction in ("postgres", "to-vedb", "from-vedb")
     for name in ("pg_dump", "pg_restore" if archive else "psql"):
-        version = subprocess.check_output([name, "--version"], text=True)
+        version = subprocess.check_output([name, "--version"], text=True, timeout=5)
         assert "(PostgreSQL) 18." in version, version
 
     with servers() as (reference, vedb), servers() as (fresh, _):
@@ -142,15 +143,19 @@ def round_trip(tmp_path, direction, archive, contents):
 @pytest.mark.parametrize("direction", ["to-vedb", "from-vedb"])
 @pytest.mark.parametrize("archive", [False, True], ids=["plain", "custom"])
 @pytest.mark.parametrize("contents", ["schema", "data", "full"])
-def test_migration(tmp_path, monkeypatch, direction, archive, contents):
+def test_migration(tmp_path, request, monkeypatch, direction, archive, contents):
+    if supervised(request):
+        return
     isolate(monkeypatch)
     round_trip(tmp_path, direction, archive, contents)
 
 
 @pytest.mark.parametrize("direction", ["to-vedb", "from-vedb"])
 @pytest.mark.parametrize("archive", [False, True], ids=["plain", "custom"])
-def test_minimal_dump(tmp_path, monkeypatch, direction, archive):
+def test_minimal_dump(tmp_path, request, monkeypatch, direction, archive):
     """Expose tool failures even when the richer fixture cannot be provisioned."""
+    if supervised(request):
+        return
     isolate(monkeypatch)
     with servers() as (pg, vedb):
         source, destination = (pg, vedb) if direction == "to-vedb" else (vedb, pg)
