@@ -32,7 +32,7 @@ binding can use SCRAM-SHA-256 inside TLS. VEDB accepts PostgreSQL SSLRequest.
 Leave `VEDB_SQL_AUTH` unset or set it to `scram-sha-256` for the default.
 Set it to `password` only for clients that need PostgreSQL password
 authentication inside TLS. The setting applies to both SQL ports, including
-replication sessions. Set it consistently across voters. Either explicit
+replication sessions. Set it consistently across voters. Each explicit
 setting requires the three files above. Other values stop startup.
 
 In password mode the server receives the reusable password inside TLS
@@ -41,6 +41,21 @@ and checks it against the same SCRAM verifier. Configure clients with
 SCRAM channel binding is unavailable in this mode. Clients requiring
 binding or SCRAM refuse the connection. VEDB never retries a failed method
 with a different method.
+
+For client certificates, set `VEDB_SQL_AUTH=cert` and point
+`VEDB_SQL_CLIENT_CA` at a PEM bundle of trusted client issuers. Supply
+both settings together. Use a dedicated CA that controls issuance for
+**every** login, including administrators and replication users. Restart
+each voter after changing trust roots. VEDB checks the client chain at
+TLS negotiation and requires exactly one subject common name matching
+the requested registry login, including case. The registry still requires
+a SCRAM verifier for each login. Certificate mode never requests a password.
+
+Configure libpq with `sslmode=verify-full`, the server issuer in
+`sslrootcert`, the client chain in `sslcert`, its private key in
+`sslkey` and `sslcertmode=require`. SCRAM channel binding is unavailable.
+There is no custom name map or certificate revocation list. Use short-lived
+certificates and remove a compromised login from the registry.
 
 ### Create the login registry
 

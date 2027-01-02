@@ -21,10 +21,12 @@ import pytest
 @contextmanager
 def login(endpoint, **options):
     params = dict(endpoint, **options)
+    if "sslcert" in params and params["user"] != endpoint["user"]:
+        params.update(credential(Path(params["sslcert"]).parent, params["user"]))
     conn = pq.PGconn.connect(make_conninfo(**params).encode())
     try:
         assert conn.status == pq.ConnStatus.OK, conn.error_message
-        assert conn.ssl_in_use and conn.used_password
+        assert conn.ssl_in_use and bool(conn.used_password) == ("sslcert" not in params)
         yield conn
     finally:
         conn.finish()
@@ -85,6 +87,29 @@ def isolated_environment():
         yield
 
 
+def client_certificates(root):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, capture_output=True, check=True, timeout=15)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=SQL clients", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-keyout", "ca.key", "-out", "ca.crt")
+    (root / "extensions").write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n")
+    for name in ("postgres", "reader", "absent", "duplicate", "untrusted"):
+        subject = {"duplicate": "/CN=reader/CN=postgres", "untrusted": "/CN=reader"}.get(
+            name, f"/CN={name}")
+        ca = "other" if name == "untrusted" else "ca"
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", subject,
+                "-keyout", f"{name}.key", "-out", "client.csr")
+        openssl("x509", "-req", "-in", "client.csr", "-days", "1", "-extfile", "extensions",
+                "-CA", f"{ca}.crt", "-CAkey", f"{ca}.key", "-CAcreateserial", "-out", f"{name}.crt")
+        (root / f"{name}.key").chmod(0o600)
+
+
+def credential(root, name):
+    return dict(sslcert=str(root / f"{name}.crt"), sslkey=str(root / f"{name}.key"))
+
+
 @pytest.fixture(scope="module")
 def endpoints(isolated_environment, request):
     method = getattr(request, "param", "scram-sha-256")
@@ -110,6 +135,9 @@ def endpoints(isolated_environment, request):
             port = sock.getsockname()[1]
         args = (f"-k {root} -h 127.0.0.1 -p {port} -c ssl=on "
                 f"-c ssl_cert_file={root}/server.crt -c ssl_key_file={root}/server.key")
+        if method == "cert":
+            client_certificates(root)
+            args += f" -c ssl_ca_file={root}/ca.crt"
         subprocess.run(["pg_ctl", "-D", data, "-l", root / "log", "-o", args,
                         "-t", "15", "-w", "start"], check=True, timeout=20)
         try:
@@ -133,6 +161,8 @@ def endpoints(isolated_environment, request):
             env = {k: v for k, v in os.environ.items() if not k.startswith("VEDB_")}
             env.update(VEDB_PORT="0", VEDB_DATA_DIR="vedb", VEDB_SQL_CERT="server.crt",
                        VEDB_SQL_KEY="server.key", VEDB_SQL_AUTH=method, VEDB_SQL_ROLES="roles")
+            if method == "cert":
+                env["VEDB_SQL_CLIENT_CA"] = "ca.crt"
             with subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.PIPE) as db:
                 try:
                     assert select.select([db.stdout], [], [], 10)[0], "VEDB did not start"
@@ -142,6 +172,9 @@ def endpoints(isolated_environment, request):
                                   user="reader", password="reader-pass", gssencmode="disable",
                                   connect_timeout=3, require_auth=method,
                                   channel_binding="require" if method == "scram-sha-256" else "prefer")
+                    if method == "cert":
+                        common.update(credential(root, "reader"), require_auth="none",
+                                      sslcertmode="require")
                     pair = [dict(common, port=p) for p in (port, vedb)]
                     for endpoint in pair:
                         with login(endpoint, user="postgres", password="owner-pass") as owner:
@@ -157,7 +190,7 @@ def endpoints(isolated_environment, request):
 
 
 @pytest.mark.parametrize(("endpoints", "binding"), [
-    ("scram-sha-256", "require"), ("scram-sha-256", "prefer"),
+    ("cert", "prefer"), ("scram-sha-256", "require"), ("scram-sha-256", "prefer"),
     ("scram-sha-256", "disable"), ("password", "prefer"), ("password", "disable"),
 ], indirect=["endpoints"])
 def test_login(endpoints, binding):
@@ -187,6 +220,27 @@ def test_server_rejection(endpoints, options, states):
     for endpoint in endpoints:
         error = reject(endpoint, **options)
         assert re.findall(rb":  ([0-9A-Z]{5})$", error, re.MULTILINE) == states, error
+
+
+@pytest.mark.parametrize("endpoints", ["cert"], indirect=True)
+def test_client_cert_rejection(endpoints):
+    for endpoint in endpoints:
+        root = Path(endpoint["sslcert"]).parent
+        for options in [dict(user="postgres"), dict(sslcertmode="disable"),
+                        dict(sslmode="disable", sslcertmode="disable")]:
+            error = reject(endpoint, **options)
+            assert re.findall(rb":  ([0-9A-Z]{5})$", error, re.MULTILINE) == [b"28000"], error
+        error = reject(endpoint, user="absent", **credential(root, "absent"))
+        assert b"28000" in error, error
+        error = reject(endpoint, **credential(root, "untrusted"))
+        assert b"SSL" in error, error
+        error = reject(endpoint, channel_binding="require")
+        assert b"channel binding required" in error, error
+        error = reject(endpoint, require_auth="scram-sha-256")
+        assert b'authentication method requirement "scram-sha-256" failed' in error, error
+    # Reject ambiguous identities even if a provider picks the first CN.
+    error = reject(endpoints[1], **credential(root, "duplicate"))
+    assert b"28000" in error, error
 
 
 @pytest.mark.parametrize("endpoints", ["password"], indirect=True)

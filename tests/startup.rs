@@ -15,6 +15,22 @@ fn server_command() -> Command {
 fn invalid_configuration_stops_startup() {
     for (settings, expected) in [
         (vec![], "SQL authentication requires"),
+        (
+            vec![("VEDB_SQL_AUTH", "cert"), ("VEDB_SQL_CLIENT_CA", "ca.crt")],
+            "SQL authentication requires",
+        ),
+        (
+            vec![
+                ("VEDB_SQL_AUTH", "password"),
+                ("VEDB_SQL_CLIENT_CA", "ca.crt"),
+            ],
+            "invalid VEDB_SQL_AUTH",
+        ),
+        (vec![("VEDB_SQL_AUTH", "cert")], "invalid VEDB_SQL_AUTH"),
+        (
+            vec![("VEDB_SQL_CLIENT_CA", "ca.crt")],
+            "invalid VEDB_SQL_AUTH",
+        ),
         (vec![("VEDB_SQL_AUTH", "trust")], "invalid VEDB_SQL_AUTH"),
         (
             vec![("VEDB_SQL_AUTH", "password")],

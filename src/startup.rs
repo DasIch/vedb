@@ -62,6 +62,7 @@ pub(super) async fn negotiate(
     let peer = socket.peer_addr()?;
     let mut conn: Connection = BufWriter::new(Box::new(socket));
     let mut secure = false;
+    let mut client_cert = None;
     for _ in 0..3 {
         let body = payload(&mut conn, 10000).await?;
         let mut bytes = body.as_slice();
@@ -79,6 +80,12 @@ pub(super) async fn negotiate(
                 conn.write_all(b"S").await?;
                 conn.flush().await?;
                 let tls = auth.unwrap().tls.accept(conn.into_inner()).await?;
+                client_cert = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .cloned();
                 conn = BufWriter::new(Box::new(tls));
                 secure = true;
             }
@@ -104,7 +111,10 @@ pub(super) async fn negotiate(
                     return Ok(None);
                 }
                 let role = if let Some(auth) = auth {
-                    let mut role = match auth.authenticate(&mut conn, startup.user).await {
+                    let mut role = match auth
+                        .authenticate(&mut conn, startup.user, client_cert.as_ref())
+                        .await
+                    {
                         Ok(role) => role,
                         Err(failure) => {
                             reject(&mut conn, login_error(failure)).await?;
@@ -192,6 +202,9 @@ fn login_error(failure: auth::LoginFailure) -> &'static [u8] {
         auth::LoginFailure::ChannelBinding => {
             b"SFATAL\0C28000\0MSCRAM channel binding check failed\0\0"
         }
+        auth::LoginFailure::Certificate => {
+            b"SFATAL\0C28000\0Mcertificate authentication failed\0\0"
+        }
         auth::LoginFailure::Credentials => b"SFATAL\0C28P01\0Mauthentication failed\0\0",
     }
 }
@@ -202,12 +215,16 @@ mod login_tests {
     use pgwire::error::PgWireError;
 
     #[test]
-    fn only_a_binding_mismatch_changes_the_login_sqlstate() {
+    fn login_errors_distinguish_binding_and_certificate_failures() {
         let scram =
             |detail: &str| login_error(PgWireError::InvalidScramMessage(detail.into()).into());
         assert_eq!(
             scram("Channel binding mismatch"),
             b"SFATAL\0C28000\0MSCRAM channel binding check failed\0\0"
+        );
+        assert_eq!(
+            login_error(auth::LoginFailure::Certificate),
+            b"SFATAL\0C28000\0Mcertificate authentication failed\0\0"
         );
         let generic = b"SFATAL\0C28P01\0Mauthentication failed\0\0";
         assert_eq!(scram("Nonce mismatch"), generic);
