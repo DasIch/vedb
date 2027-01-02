@@ -1,10 +1,14 @@
 """PostgreSQL controls for the logical migration release checks."""
+import os
 import random
+import subprocess
 
 import pytest
 from psycopg import pq
+from psycopg.conninfo import make_conninfo
 
 from comparison import observe
+from diff_auth import endpoints, isolated_environment, login
 from logical_dump import execute, isolate, round_trip, tool
 from servers import servers
 from ssi_watchdog import supervised
@@ -135,3 +139,45 @@ def test_generated_dump_parameters(request, monkeypatch, extended):
             if state:
                 assert expected[1] is not None, (seed, sql)
             assert replay(db, sql) == expected, (seed, sql)
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["plain", "custom"])
+def test_authenticated_restore(tmp_path, endpoints, archive):
+    """Restore PostgreSQL table ownership, ACLs and rows with provisioned logins."""
+    pg, vedb = endpoints
+    owner = dict(user="postgres", password="owner-pass")
+    table = "public.custom_item" if archive else "public.plain_item"
+    owned = table + "_owned"
+    with login(pg, **owner) as conn:
+        execute(conn, f"CREATE TABLE {table} (id bigint, payload bytea)")
+        execute(conn, rf"INSERT INTO {table} VALUES (1,'\x00ff27'),(2,NULL),(2,NULL),(3,'\x')")
+        execute(conn, f"GRANT SELECT ON TABLE {table} TO reader")
+        execute(conn, f"CREATE TABLE {owned} (id bigint)")
+        execute(conn, f"ALTER TABLE {owned} OWNER TO reader")
+
+    def client(name, endpoint, *args):
+        options = dict(endpoint, **owner)
+        env = dict(os.environ, PGPASSWORD=options.pop("password"))
+        subprocess.run([name, "--no-password", "--dbname", make_conninfo(**options), *args],
+                       env=env, check=True, timeout=60)
+
+    path = tmp_path / "dump"
+    client("pg_dump", pg, "--table", table, "--table", owned, "--inserts", "--file", path,
+           "--format", "custom" if archive else "plain")
+    if archive:
+        client("pg_restore", vedb, "--exit-on-error", path)
+    else:
+        client("psql", vedb, "-X", "-v", "ON_ERROR_STOP=1", "--file", path)
+
+    def verify(endpoint):
+        with login(endpoint) as reader:
+            rows = observe(execute(reader, f"SELECT * FROM {table} ORDER BY id"))
+            for sql in [f"INSERT INTO {table} VALUES (4,NULL)", f"DROP TABLE {table}"]:
+                assert observe(reader.exec_(sql.encode()))[2] == b"42501"
+            execute(reader, f"DROP TABLE {owned}")
+            return rows
+
+    expected = verify(pg)
+    assert expected[-1] == [[b"1", b"\\x00ff27"], [b"2", None],
+                            [b"2", None], [b"3", b"\\x"]]
+    assert verify(vedb) == expected

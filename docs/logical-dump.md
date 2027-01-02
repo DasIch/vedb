@@ -8,7 +8,7 @@ on the same machine. From the repository root, run
 .venv/bin/python -m pytest -v tests/diff_dump.py tests/logical_dump.py
 ```
 
-The visibility suite includes the eleven controls in `diff_dump.py`. Six
+The visibility suite includes the thirteen controls in `diff_dump.py`. Six
 restore PostgreSQL dumps into fresh PostgreSQL databases. One loads an
 independent SQL file with stock psql on both servers and compares binary
 values, NULLs, duplicates and result metadata. Two compare startup settings,
@@ -17,6 +17,15 @@ servers through simple and extended libpq queries. Two more generate
 112 statements per protocol with seed 336. They compare quoted values,
 SESSION and DEFAULT, schema selection, and SQLSTATE and cursor position
 for malformed commands.
+
+Two authenticated restores use preconfigured SCRAM logins, verified TLS
+and stock pg_dump with `--inserts`. Plain SQL goes through psql and the
+custom archive through pg_restore. Both preserve schema-qualified
+`ALTER TABLE ... OWNER TO` and `GRANT SELECT ON TABLE` commands. The
+reader can drop the transferred table and read the other table, including
+duplicate rows, NULLs and binary data. Attempts to insert into or drop
+the read-only table must return SQLSTATE 42501. These controls isolate
+ownership and grants from role creation and COPY support.
 
 The PostgreSQL 18.7 tools can apply their session defaults on VEDB. For
 example, zero disables each timeout and UTF8 preserves the wire encoding.
@@ -28,10 +37,11 @@ tables. Commit, rollback and savepoints govern the changes.
 
 Setting `row_security` to off leaves table privileges in force. VEDB
 does not support row policies or user function definitions. These controls
-also leave migration blockers visible. Minimal restores reach
-`ALTER TABLE ... OWNER TO` and minimal exports reach the `pg_settings`
-query for `restrict_nonsystem_relation_kind`. The richer cases still
-require role creation and citext provisioning.
+also leave migration blockers visible. Minimal restores use the
+development listener and fail because ownership changes require SQL
+authentication. Minimal exports reach the `pg_settings` query for
+`restrict_nonsystem_relation_kind`. The richer cases still require role
+creation and citext provisioning.
 
 Run `logical_dump.py` explicitly for [ADR 001](adr/001-compatibility-boundary.md)
 release evidence. All 16 cases must pass on the same revision. Keep the
