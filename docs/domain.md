@@ -47,6 +47,10 @@ classDiagram
     Transaction --> RowLock : holds
     RowLock --> Home : protects
     Relation --> "0..1" UniqueConstraint : declares
+    Catalog --> LogicalIndex : exposes
+    LogicalIndex --> UniqueConstraint : represents
+    IdentitySequence --> Relation : supplies one column of
+    Catalog --> IdentitySequence : exposes ownership of
     UniqueConstraint --> SecondaryIndex : checks integer candidates through
     UniqueConstraint --> CollatedIndex : checks text candidates through
     CollatedIndex --> Home : locates
@@ -149,6 +153,8 @@ and [snapshot pins](../src/core/snapshot.rs).
 | Secondary index | A bounded, non-unique lookup on the first integer field of a relation. It retains candidate homes across key changes. Readers recheck each visible row version. |
 | Collation | Versioned comparison rules that define text equality and ordering. The catalog selects the active version for a collated field. |
 | Collated index | A bounded lookup from text comparison keys to visible homes. It can serve ranges and enforce uniqueness when its validated version matches the active collation. |
+| Logical index | The catalog representation of a declared primary or unique key. Its identity follows the table across renames and remains independent of the internal lookup structure. |
+| Identity sequence | A sequence owned by an identity column. Its catalog dependency identifies the owning relation and column number. |
 | Unique constraint | A rule that allows at most one live row per non-NULL value on the first integer field or a single collated text field. A primary key also forbids NULL. |
 | Row lock | A transaction grant on one stable home. KEY SHARE allows concurrent readers and non-key updates. An update to the constrained key or a deletion requires an exclusive grant. |
 | Key lock | An exclusive grant on one constrained integer value or on all keys of a collated index. It protects old and replacement keys while a writer can still commit. |

@@ -137,22 +137,46 @@ impl Source {
             (Some(Class), "pg_class", 1259, 11, 83, "r"),
             (Some(Members), "pg_auth_members", 1261, 11, 2843, "r"),
             (Some(Databases), "pg_database", 1262, 11, 1248, "r"),
+            (Some(Sequence), "pg_sequence", 2224, 11, 10105, "r"),
+            (Some(Methods), "pg_am", 2601, 11, 10015, "r"),
             (Some(AttrDef), "pg_attrdef", 2604, 11, 10001, "r"),
             (Some(Casts), "pg_cast", 2605, 11, 10043, "r"),
+            (Some(Constraints), "pg_constraint", 2606, 11, 10003, "r"),
+            (Some(Dependencies), "pg_depend", 2608, 11, 10051, "r"),
             (Some(Description), "pg_description", 2609, 11, 10041, "r"),
+            (Some(Indexes), "pg_index", 2610, 11, 10007, "r"),
+            (Some(Inherits), "pg_inherits", 2611, 11, 10005, "r"),
             (Some(Namespace), "pg_namespace", 2615, 11, 10047, "r"),
+            (Some(Opclasses), "pg_opclass", 2616, 11, 10013, "r"),
             (Some(Operators), "pg_operator", 2617, 11, 10009, "r"),
+            (None, "pg_class_oid_index", 2662, 11, 0, "i"),
+            (
+                Some(Partitioned),
+                "pg_partitioned_table",
+                3350,
+                11,
+                10099,
+                "r",
+            ),
             (Some(Collations), "pg_collation", 3456, 11, 10095, "r"),
             (Some(Enums), "pg_enum", 3501, 11, 10045, "r"),
             (Some(Ranges), "pg_range", 3541, 11, 10101, "r"),
             (Some(Publication), "pg_publication", 6104, 11, 10107, "r"),
             (Some(Roles), "pg_roles", 12000, 11, 12002, "v"),
-            // Monitoring views have a separate executor. Discover all their
-            // PostgreSQL fields without routing reads through catalog scans.
+            (Some(Sequences), "pg_sequences", 12048, 11, 12050, "v"),
             (None, "pg_locks", 12073, 11, 12075, "v"),
             (None, "pg_stat_activity", 12226, 11, 12228, "v"),
             (Some(Slots), "pg_replication_slots", 12261, 11, 12263, "v"),
             (Some(Columns), "columns", 13787, 13699, 13789, "v"),
+            (Some(KeyUsage), "key_column_usage", 13820, 13699, 13822, "v"),
+            (
+                Some(TableConstraints),
+                "table_constraints",
+                13902,
+                13699,
+                13904,
+                "v",
+            ),
             (Some(Tables), "tables", 13916, 13699, 13918, "v"),
         ]
         .into_iter()
@@ -195,6 +219,60 @@ impl Source {
             }};
         }
         match self {
+            Self::Methods => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    vec![
+                        vec![
+                            Integer(2),
+                            Text("heap".into()),
+                            Registered(3, "heap_tableam_handler".into()),
+                            Text("t".into()),
+                        ],
+                        vec![
+                            Integer(403),
+                            Text("btree".into()),
+                            Registered(330, "bthandler".into()),
+                            Text("i".into()),
+                        ],
+                    ]
+                })
+            }
+            Self::Opclasses => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    [
+                        (1979, Type::Int2),
+                        (1978, Type::Int4),
+                        (3124, Type::Int8),
+                        (1981, Type::Oid),
+                        (3126, Type::Text),
+                    ]
+                    .into_iter()
+                    .map(|(id, ty)| {
+                        vec![
+                            Integer(id),
+                            Integer(403),
+                            Text(format!("{}_ops", ty.name())),
+                            Integer(11),
+                            Integer(10),
+                            Integer(match ty {
+                                Type::Oid => 1989,
+                                Type::Text => 1994,
+                                _ => 1976,
+                            }),
+                            Integer(ty as i64),
+                            Bool(true),
+                            Integer(0),
+                        ]
+                    })
+                    .collect()
+                })
+            }
+            Self::Indexes => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| vec![Metadata::index_row(2662, 1259, 1, 1981, true)])
+            }
             Self::Class => {
                 static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
                 ROWS.get_or_init(|| {
@@ -217,6 +295,12 @@ impl Source {
                                 Text("p".into()),
                                 Integer(natts as i64),
                                 Bool(false),
+                                Integer(match kind {
+                                    "r" => 2,
+                                    "i" => 403,
+                                    _ => 0,
+                                }),
+                                Null,
                             ]
                         })
                         .collect()
@@ -418,7 +502,9 @@ impl Metadata {
     pub(crate) fn inventory_only(&self) -> bool {
         matches!(
             self.source,
-            Source::Routines
+            Source::Methods
+                | Source::Opclasses
+                | Source::Routines
                 | Source::Operators
                 | Source::Casts
                 | Source::Collations

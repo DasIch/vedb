@@ -334,6 +334,23 @@ def exercise(root, postgres, connections):
     discovery(False)
     assert compare(pg_reader, readers, scan, prepared=True) == b"42501"
 
+    # Key metadata follows the same grant and revoke boundary on both listeners.
+    assert compare(pg_owner, [owner], b"CREATE TABLE protected(k int UNIQUE)") is None
+    for sql in (None, b"GRANT SELECT ON protected TO reader", b"REVOKE SELECT ON protected FROM reader"):
+        if sql:
+            assert compare(pg_owner, [owner], sql) is None
+        catch_up()
+        for query in (
+            b"SELECT column_name FROM information_schema.key_column_usage WHERE table_name='protected'",
+            b"SELECT constraint_name FROM information_schema.table_constraints WHERE table_name='protected'",
+        ):
+            assert compare(pg_reader, readers, query) is None
+        if sql and sql.startswith(b"GRANT"):
+            assert compare(pg_reader, readers, b"SELECT conkey FROM pg_constraint WHERE conname='protected_k_key'") is None
+        else:
+            assert compare(pg_reader, readers, b"SELECT * FROM protected") == b"42501"
+    assert compare(pg_owner, [owner], b"DROP TABLE protected") is None
+
     rng = random.Random(71)
     for _ in range(16):
         privilege = rng.choice([b"SELECT", b"INSERT", b"ALL", b"SELECT, INSERT"])

@@ -204,7 +204,7 @@ def test_system_relation_links(targets):
                     for i in range(result.ntuples)]
 
         classes = ("select oid,relname,relnamespace,relnatts,relkind,reltype,relreplident,"
-                   "relowner,relpersistence,relispartition from pg_class")
+                   "relowner,relpersistence,relispartition,relam,reloptions from pg_class")
         relations = rows(classes)
         mapping = information_schema_mapping(conn, pg)
 
@@ -218,6 +218,8 @@ def test_system_relation_links(targets):
         namespaces = dict(rows("select oid,nspname from pg_namespace"))
         expected = set(b"pg_type pg_attribute pg_proc pg_class pg_auth_members pg_database "
                        b"pg_attrdef pg_cast pg_description pg_namespace pg_operator pg_collation "
+                       b"pg_index pg_constraint pg_opclass pg_am pg_inherits pg_partitioned_table "
+                       b"pg_sequence pg_sequences pg_depend key_column_usage table_constraints pg_class_oid_index "
                        b"pg_enum pg_range pg_publication pg_roles pg_locks pg_stat_activity pg_replication_slots columns tables".split())
         assert {name for _, name, *_ in relations} == expected
         for oid, name, ns, count, *_ in relations:

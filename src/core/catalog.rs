@@ -1,6 +1,7 @@
 //! The first heap page is never reused. Its allocation number, scoped to a
 //! database, survives renames. A scan pins this identity, never a spelling.
 use super::*;
+mod keys;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Relation(pub(super) DatabaseId, pub(super) usize);
@@ -122,6 +123,8 @@ struct Version {
 #[derive(Default)]
 pub(super) struct Catalog {
     layouts: BTreeMap<Relation, Vec<Layout>>,
+    // Replay the CREATE spelling so a table rename preserves generated names.
+    created: BTreeMap<Relation, String>,
     names: BTreeMap<(DatabaseId, String), Vec<Version>>,
     // Physical names of original V1 pages are immutable, even when their
     // SQL name is dropped and reused. New allocations use #<root> instead.
@@ -384,6 +387,11 @@ impl Heap {
         if validate_only {
             return Ok(());
         }
+        if change.before.is_empty() {
+            self.catalog
+                .created
+                .insert(relation, change.after.rsplit('.').next().unwrap().into());
+        }
         if change.before.is_empty() && change.descriptor.starts_with("!@") {
             self.sequences
                 .insert(relation, sequence::Allocator::new(&change.descriptor)?);
@@ -605,42 +613,17 @@ impl Heap {
                 &request.text_values,
                 session
                     .path(self)
-                    .filter(|s| self.schema_visible(session, s))
+                    .filter_map(|s| {
+                        if matches!(s, "pg_temp" | "pg_temp_1")
+                            && session.temp.tables().next().is_some()
+                        {
+                            Some("pg_temp_1")
+                        } else {
+                            self.schema_visible(session, s).then_some(s)
+                        }
+                    })
                     .collect(),
                 |scan| self.metadata(session, request, &scan),
-                |name, oid| {
-                    let path = session.path(self).collect::<Vec<_>>();
-                    let temp = (!path.contains(&"pg_temp")).then_some("pg_temp");
-                    let catalog = (!path.contains(&"pg_catalog")).then_some("pg_catalog");
-                    for schema in temp.into_iter().chain(catalog).chain(path) {
-                        let namespace = match schema {
-                            "pg_temp" | "pg_temp_1" => {
-                                if let Ok(table) = session.temp.source(name) {
-                                    return temporary_oid(table.generation).ok() == Some(oid);
-                                }
-                                continue;
-                            }
-                            "pg_catalog" => 11,
-                            "information_schema" => 13699,
-                            _ => {
-                                if let Some((_, binding)) =
-                                    self.resolve_parts(session, Some(schema), name)
-                                {
-                                    return oid == 16384 + 3 * binding.relation.1 as i64;
-                                }
-                                continue;
-                            }
-                        };
-                        if let Some(row) = Source::Class
-                            .inventory()
-                            .iter()
-                            .find(|row| row[1].text() == name && row[2] == Integer(namespace))
-                        {
-                            return row[0] == Integer(oid);
-                        }
-                    }
-                    false
-                },
             );
         }
         let publication = session
@@ -870,14 +853,26 @@ impl Heap {
         }
         if matches!(
             plan.source,
-            Source::Class | Source::Tables | Source::Columns | Source::Attribute
+            Source::Class
+                | Source::Tables
+                | Source::Columns
+                | Source::Attribute
+                | Source::Indexes
+                | Source::Constraints
+                | Source::Dependencies
+                | Source::Sequence
+                | Source::Sequences
+                | Source::Inherits
+                | Source::Partitioned
+                | Source::TableConstraints
+                | Source::KeyUsage
         ) {
             for (name, table) in session.temp.tables() {
                 let owner = session
                     .role
                     .map_or(Ok(10), |role| u32::try_from(role.0.get()))
                     .map_err(|_| fail("54000", "role OID range exhausted"))?;
-                Discovery {
+                let table = Discovery {
                     oid: temporary_oid(table.generation)?,
                     namespace: 16383,
                     schema: "pg_temp_1",
@@ -891,8 +886,16 @@ impl Heap {
                     constraint: table.constraint,
                     identity: None,
                     defaults: vec![],
+                };
+                keys::Keys {
+                    table: &table,
+                    original: name,
+                    parent: None,
+                    sequence: None,
+                    can_read_sequence: false,
                 }
                 .project(plan.source, session, &mut emit)?;
+                table.project(plan.source, session, &mut emit)?;
             }
         }
         for ((db, name), versions) in &self.catalog.names {
@@ -924,7 +927,16 @@ impl Heap {
                 continue;
             }
             let sequence = binding.descriptor.starts_with("!@0/");
-            if sequence && !matches!(plan.source, Source::Class | Source::Attribute) {
+            if sequence
+                && !matches!(
+                    plan.source,
+                    Source::Class
+                        | Source::Attribute
+                        | Source::Sequence
+                        | Source::Sequences
+                        | Source::Dependencies
+                )
+            {
                 continue;
             }
             let (schema, table_name) = name.split_once('.').unwrap_or(("public", name.as_str()));
@@ -945,9 +957,18 @@ impl Heap {
                 | Source::Tables
                 | Source::Columns
                 | Source::Attribute
-                | Source::AttrDef => {
+                | Source::AttrDef
+                | Source::Indexes
+                | Source::Constraints
+                | Source::Dependencies
+                | Source::Sequence
+                | Source::Sequences
+                | Source::Inherits
+                | Source::Partitioned
+                | Source::TableConstraints
+                | Source::KeyUsage => {
                     let descriptor = &binding.descriptor;
-                    let fields = if sequence {
+                    let fields = if sequence && plan.source == Source::Attribute {
                         [
                             ("last_value", sql::Type::Int8),
                             ("log_cnt", sql::Type::Int8),
@@ -980,7 +1001,7 @@ impl Heap {
                     } else {
                         None
                     };
-                    Discovery {
+                    let table = Discovery {
                         oid,
                         namespace,
                         schema,
@@ -1008,8 +1029,34 @@ impl Heap {
                         },
                         identity,
                         defaults: binding.defaults().unwrap_or_default(),
+                    };
+                    let original = |rel| {
+                        self.catalog
+                            .created
+                            .get(&rel)
+                            .map_or(table_name, String::as_str)
+                    };
+                    let parent = if child {
+                        let root = partition::parent_root(descriptor)
+                            .ok_or_else(|| storage_error("invalid partition parent"))?;
+                        Some((oid_for(root)?, original(Relation(*db, root))))
+                    } else {
+                        None
+                    };
+                    if !matches!(plan.source, Source::TableConstraints)
+                        || session.can_inspect(binding.owner)
+                        || self.permits(session, binding, Usage::Insert)
+                    {
+                        keys::Keys {
+                            table: &table,
+                            original: original(binding.relation),
+                            parent,
+                            sequence: self.sequences.get(&binding.relation),
+                            can_read_sequence: session.can_inspect(binding.owner),
+                        }
+                        .project(plan.source, session, &mut emit)?;
                     }
-                    .project(plan.source, session, &mut emit)?;
+                    table.project(plan.source, session, &mut emit)?;
                 }
                 Source::Types => {
                     let display = if self
@@ -1037,7 +1084,9 @@ impl Heap {
                         emit(schema, row)?;
                     }
                 }
-                Source::Description
+                Source::Methods
+                | Source::Opclasses
+                | Source::Description
                 | Source::Routines
                 | Source::Operators
                 | Source::Casts
@@ -1137,6 +1186,8 @@ impl Discovery<'_> {
                             self.fields.len() as i64
                         }),
                         Bool(self.child),
+                        Integer(if self.kind == "r" { 2 } else { 0 }),
+                        Null,
                     ],
                 );
             }
@@ -1158,7 +1209,8 @@ impl Discovery<'_> {
                     ],
                 );
             }
-            _ => {}
+            Source::AttrDef | Source::Attribute | Source::Columns => {}
+            _ => return Ok(()),
         }
         let primary = if self.constraint == Some(sql::Constraint::Primary) {
             secondary::column(self.fields)

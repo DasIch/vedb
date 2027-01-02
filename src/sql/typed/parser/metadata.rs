@@ -2,6 +2,7 @@
 //! be evaluated per row because every admitted relation has one namespace.
 use super::*;
 mod builtin;
+mod keys;
 mod select;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +27,17 @@ pub(crate) enum Source {
     Attribute,
     AttrDef,
     Description,
+    Indexes,
+    Constraints,
+    Dependencies,
+    Sequence,
+    Sequences,
+    Inherits,
+    Partitioned,
+    Methods,
+    Opclasses,
+    TableConstraints,
+    KeyUsage,
 }
 
 impl Source {
@@ -39,6 +51,17 @@ impl Source {
     fn fields(self) -> &'static [(&'static str, Type)] {
         use Type::*;
         match self {
+            Self::Indexes
+            | Self::Constraints
+            | Self::Dependencies
+            | Self::Sequence
+            | Self::Sequences
+            | Self::Inherits
+            | Self::Partitioned
+            | Self::Methods
+            | Self::Opclasses
+            | Self::TableConstraints
+            | Self::KeyUsage => self.key_fields(),
             Self::Class => &[
                 ("oid", Oid),
                 ("relname", Name),
@@ -50,6 +73,8 @@ impl Source {
                 ("relpersistence", Char),
                 ("relnatts", Int2),
                 ("relispartition", Bool),
+                ("relam", Oid),
+                ("reloptions", TextArray),
             ],
             Self::Session => &[
                 ("version", Text),
@@ -183,6 +208,8 @@ impl Source {
             return Some((
                 match *name {
                     "tables" => Self::Tables,
+                    "key_column_usage" => Self::KeyUsage,
+                    "table_constraints" => Self::TableConstraints,
                     "columns" => Self::Columns,
                     _ => return None,
                 },
@@ -197,6 +224,15 @@ impl Source {
         Some((
             match *words.get(offset)? {
                 "pg_class" => Self::Class,
+                "pg_opclass" => Self::Opclasses,
+                "pg_am" => Self::Methods,
+                "pg_partitioned_table" => Self::Partitioned,
+                "pg_inherits" => Self::Inherits,
+                "pg_sequences" => Self::Sequences,
+                "pg_sequence" => Self::Sequence,
+                "pg_depend" => Self::Dependencies,
+                "pg_constraint" => Self::Constraints,
+                "pg_index" => Self::Indexes,
                 "pg_publication" => Self::Publication,
                 "pg_replication_slots" => Self::Slots,
                 "pg_roles" => Self::Roles,

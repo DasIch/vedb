@@ -526,3 +526,25 @@ fn discovery_catalog_can_precede_temporary_schema() {
         [1259]
     );
 }
+
+#[test]
+fn discovery_generated_index_respects_explicit_temp_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut session = Session::default();
+    let mut query = |sql: &str| db.execute_in(&mut session, sql).unwrap().collect_rows();
+    query("create table staging(v int primary key)");
+    let lookup = "select to_regclass('staging_pkey')::oid";
+    let public = query(lookup);
+    query("create temp table staging(v int primary key)");
+    let temporary = query(lookup);
+    assert_ne!(temporary, public);
+    assert_eq!(
+        temporary,
+        query("select to_regclass('pg_temp.staging_pkey')::oid")
+    );
+    query("set search_path=public,pg_temp");
+    assert_eq!(query(lookup), public);
+    query("set search_path=pg_temp,public");
+    assert_eq!(query(lookup), temporary);
+}

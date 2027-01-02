@@ -13,7 +13,23 @@ pub(super) fn applies(words: &[&str]) -> bool {
         && (words.iter().any(|w| {
             matches!(
                 *w,
-                "pg_proc" | "pg_enum" | "pg_range" | "pg_operator" | "pg_cast" | "pg_collation"
+                "pg_index"
+                    | "pg_constraint"
+                    | "pg_depend"
+                    | "pg_sequence"
+                    | "pg_sequences"
+                    | "pg_inherits"
+                    | "pg_partitioned_table"
+                    | "pg_am"
+                    | "pg_opclass"
+                    | "table_constraints"
+                    | "key_column_usage"
+                    | "pg_proc"
+                    | "pg_enum"
+                    | "pg_range"
+                    | "pg_operator"
+                    | "pg_cast"
+                    | "pg_collation"
             )
         }) || (words.contains(&"pg_type") && !words.contains(&"to_regtype")))
     {
@@ -44,6 +60,9 @@ pub(super) fn applies(words: &[&str]) -> bool {
                 | "regclass"
                 | "to_regclass"
                 | "pg_get_expr"
+                | "pg_get_constraintdef"
+                | "pg_get_indexdef"
+                | "pg_get_serial_sequence"
                 | "pg_table_is_visible"
         )
     });

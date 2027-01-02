@@ -475,6 +475,9 @@ impl Parser<'_> {
                 "format_type" => &[Type::Oid, Type::Int4],
                 "to_regtype" | "to_regclass" => &[Type::Text],
                 "pg_table_is_visible" => &[Type::Oid],
+                "pg_get_constraintdef" => &[Type::Oid, Type::Bool],
+                "pg_get_indexdef" => &[Type::Oid, Type::Int4, Type::Bool],
+                "pg_get_serial_sequence" => &[Type::Text, Type::Text],
                 "pg_get_expr" => &[Type::PgNodeTree, Type::Oid, Type::Bool],
                 "array_upper" | "array_lower" if args.len() == 2 => {
                     if element(args[0].field.ty).is_err() {
@@ -548,6 +551,9 @@ impl Parser<'_> {
                 ("format_type", [_, _]) => Type::Text,
                 ("to_regtype", [_]) => Type::Regtype,
                 ("to_regclass", [_]) => Type::Regclass,
+                ("pg_get_constraintdef", [_] | [_, _])
+                | ("pg_get_indexdef", [_] | [_, _, _])
+                | ("pg_get_serial_sequence", [_, _]) => Type::Text,
                 ("pg_get_expr", [_, _] | [_, _, _]) => Type::Text,
                 ("array_upper" | "array_lower", [_, _]) => Type::Int4,
                 ("unnest", [v]) => element(v.field.ty)?,

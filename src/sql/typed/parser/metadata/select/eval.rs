@@ -1,10 +1,10 @@
+mod keys;
 use super::*;
 use Scalar::{Bool, Integer, Null, Text};
 use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
 struct Context<'a> {
     scan: &'a dyn Fn(Metadata) -> ResultOf<Vec<Row>>,
-    visible: &'a dyn Fn(&str, i64) -> bool,
     params: Row,
     path: Vec<&'a str>,
     remaining: Cell<usize>,
@@ -192,13 +192,11 @@ impl Metadata {
         params: &[Option<Arc<str>>],
         path: Vec<&str>,
         scan: impl Fn(Metadata) -> ResultOf<Vec<Row>>,
-        visible: impl Fn(&str, i64) -> bool,
     ) -> ResultOf<Vec<Row>> {
         let mut ctx = Context {
             params: vec![],
             path,
             scan: &scan,
-            visible: &visible,
             remaining: Cell::new(96 * 1024),
         };
         if let Some(select) = &self.select {
@@ -645,6 +643,9 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
                 }
             }
         }
+        "pg_get_constraintdef" => keys::constraint(ctx, oid(&v[0]))?,
+        "pg_get_indexdef" => keys::index(ctx, oid(&v[0]), v.get(1))?,
+        "pg_get_serial_sequence" => keys::serial(ctx, &v[0], &v[1])?,
         "to_regclass" => match regclass(v[0].clone(), ctx) {
             Err(e) if matches!(e.code, "42P01" | "3F000") => Null,
             x => x?,
@@ -734,10 +735,8 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
             scan.filters.push(Filter::Values(0, vec![oid(&v[0])]));
             let dynamic = (ctx.scan)(scan)?;
             for r in Source::Class.inventory().iter().chain(&dynamic) {
-                if r[0] == oid(&v[0])
-                    && let Integer(oid) = r[0]
-                {
-                    result = Bool((ctx.visible)(&r[1].text(), oid));
+                if r[0] == oid(&v[0]) {
+                    result = Bool(relation_visible(ctx, r)?);
                     break;
                 }
             }
@@ -906,6 +905,33 @@ fn shadowed(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
         .any(|r| r[1] == *name && !r.last().unwrap().text().contains('.')))
 }
 
+// Rank every matching class in the same ACL-filtered namespace order.
+// Heap bindings alone omit generated indexes and identity sequences.
+fn relation_visible(ctx: &Context, row: &Row) -> ResultOf<bool> {
+    let mut scan = Metadata::scan(Source::Class);
+    scan.filters.push(Filter::Values(1, vec![row[1].clone()]));
+    let candidates = (ctx.scan)(scan)?;
+    let namespaces = (ctx.scan)(Metadata::scan(Source::Namespace))?;
+    let temp = (!ctx.path.contains(&"pg_temp_1")).then_some("pg_temp_1");
+    let catalog = (!ctx.path.contains(&"pg_catalog")).then_some("pg_catalog");
+    for schema in temp
+        .into_iter()
+        .chain(catalog)
+        .chain(ctx.path.iter().copied())
+    {
+        if let Some(ns) = namespaces.iter().find(|ns| ns[1].text() == schema)
+            && let Some(candidate) = Source::Class
+                .inventory()
+                .iter()
+                .chain(&candidates)
+                .find(|r| r[1] == row[1] && r[2] == ns[0])
+        {
+            return Ok(candidate[0] == row[0]);
+        }
+    }
+    Ok(false)
+}
+
 fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
     let raw = oid(&value).text();
     let (text, _) =
@@ -934,8 +960,7 @@ fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
             continue;
         };
         let namespace = ns[1].text();
-        let bare = row[1].text();
-        let visible = (ctx.visible)(&bare, id);
+        let visible = relation_visible(ctx, row)?;
         if number.is_none()
             && !schema.map_or(visible, |s| {
                 s == namespace || (s == "pg_temp" && namespace == "pg_temp_1")
@@ -943,6 +968,8 @@ fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
         {
             continue;
         }
+        let bare = keys::identifier(&row[1]);
+        let namespace = keys::identifier(&ns[1]);
         return Ok(Scalar::Registered(
             id as u32,
             if visible {
@@ -1212,7 +1239,6 @@ fn format_type(ctx: &Context, id: Scalar, modifier: &Scalar) -> ResultOf<Scalar>
 fn discovery_to_regclass_propagates_catalog_budget_failures() {
     let ctx = Context {
         scan: &|_| Err(exhausted()),
-        visible: &|_, _| false,
         params: vec![],
         path: vec![],
         remaining: Cell::new(1024),

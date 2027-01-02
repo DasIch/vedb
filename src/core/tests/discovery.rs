@@ -2520,6 +2520,10 @@ fn discovery_references_real_catalog_positions_and_types() {
     let types = Source::Types.inventory();
     let classes = Source::Class.inventory();
     for class in classes {
+        if class[3].text() == "i" {
+            assert_eq!(class[4], Integer(0));
+            continue;
+        }
         assert!(
             types
                 .iter()
@@ -2796,6 +2800,447 @@ fn discovery_type_display_obeys_namespace_precedence_without_renaming_integers()
 }
 
 #[test]
+fn key_catalog_restore_and_permissions() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(
+        &mut core,
+        &mut owner,
+        "create table keyed(k int generated always as identity primary key)",
+    )
+    .unwrap();
+    let query = "select conname,oid,conindid,pg_get_constraintdef(oid),pg_get_indexdef(conindid) from pg_constraint where contype='p'";
+    let empty = |mut set: Output| assert_eq!(set.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    empty(step(&mut core, &mut reader, query).unwrap());
+    access_step(&mut core, &mut owner, "grant select on keyed to reader", 2);
+    let before = one(step(&mut core, &mut reader, query).unwrap());
+    assert_eq!(before[0], "keyed_pkey");
+    assert_eq!(before[3], "PRIMARY KEY (k)");
+    empty(
+        step(
+            &mut core,
+            &mut reader,
+            "select constraint_name from information_schema.table_constraints",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select column_name from information_schema.key_column_usage"
+        )
+        .unwrap()),
+        ["k"]
+    );
+    step(&mut core, &mut owner, "alter table keyed rename to moved").unwrap();
+    let serial = "select pg_get_serial_sequence('moved','k')";
+    assert_eq!(
+        one(step(&mut core, &mut owner, serial).unwrap()),
+        ["public.keyed_k_seq"]
+    );
+    let checkpoint = core.checkpoint(u64::MAX).unwrap();
+    core = Core::restore(core.applied, &checkpoint).unwrap();
+    let after = one(step(&mut core, &mut reader, query).unwrap());
+    assert_eq!(before[..4], after[..4]);
+    assert_eq!(
+        after[4],
+        "CREATE UNIQUE INDEX keyed_pkey ON public.moved USING btree (k)"
+    );
+    assert_eq!(
+        one(step(&mut core, &mut owner, serial).unwrap()),
+        ["public.keyed_k_seq"]
+    );
+    access_step(
+        &mut core,
+        &mut owner,
+        "revoke select on moved from reader",
+        2,
+    );
+    empty(step(&mut core, &mut reader, query).unwrap());
+}
+
+#[test]
+fn discovery_logical_keys_and_dependencies() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table parent(k bigint primary key) partition by range(k)");
+    run("create table leaf partition of parent for values from (0) to (4)");
+    run("create table other(note text,k smallint unique)");
+    run("create table folded(k text collate vedb_ascii unique)");
+    run("create table plain(k int)");
+    run("create sequence ticket as smallint increment -3 start -2 cache 4");
+    run("create table autoid(id integer generated always as identity)");
+    for (sql, expected) in [
+        (
+            "select partstrat,partattrs,partclass,partcollation,partexprs from pg_partitioned_table",
+            vec!["r", "1", "3124", "0", "NULL"],
+        ),
+        (
+            "select a.relname from pg_inherits i join pg_class a on a.oid=i.inhparent join pg_class b on b.oid=i.inhrelid where b.relname='leaf_pkey'",
+            vec!["parent_pkey"],
+        ),
+        (
+            "select conname,conkey,pg_get_constraintdef(oid) from pg_constraint where conname='other_k_key'",
+            vec!["other_k_key", "{2}", "UNIQUE (k)"],
+        ),
+        (
+            "select constraint_type,is_deferrable,initially_deferred,enforced,nulls_distinct from information_schema.table_constraints where table_name='other'",
+            vec!["UNIQUE", "NO", "NO", "YES", "YES"],
+        ),
+        (
+            "select constraint_type,nulls_distinct from information_schema.table_constraints where table_name='autoid'",
+            vec!["CHECK", "NULL"],
+        ),
+        (
+            "select constraint_name,column_name,ordinal_position,position_in_unique_constraint from information_schema.key_column_usage where table_name='leaf'",
+            vec!["leaf_pkey", "k", "1", "NULL"],
+        ),
+        (
+            "select pg_get_indexdef(indexrelid,1,true),pg_get_indexdef(indexrelid,2,false),indkey,indclass,indoption from pg_index where indrelid='other'::regclass",
+            vec!["k", "", "2", "1979", "0"],
+        ),
+        (
+            "select amname,opcname,opcdefault from pg_index i join pg_class c on c.oid=i.indexrelid join pg_am a on a.oid=c.relam join pg_opclass o on o.oid=i.indclass[0] where c.relname='folded_k_key'",
+            vec!["btree", "text_ops", "t"],
+        ),
+        (
+            "select pg_get_serial_sequence('plain','k'),pg_get_constraintdef(0),pg_get_indexdef(0)",
+            vec!["NULL", "NULL", "NULL"],
+        ),
+        (
+            "select data_type,start_value,min_value,max_value,increment_by,cache_size,last_value from pg_sequences where sequencename='ticket'",
+            vec!["smallint", "-2", "-32768", "-1", "-3", "4", "NULL"],
+        ),
+        (
+            "select seqtypid,seqstart,seqincrement,seqmax,seqmin,seqcache,seqcycle from pg_sequence where seqrelid='ticket'::regclass",
+            vec!["21", "-2", "-3", "-1", "-32768", "4", "f"],
+        ),
+        (
+            "select pg_get_indexdef(2662)",
+            vec!["CREATE UNIQUE INDEX pg_class_oid_index ON pg_catalog.pg_class USING btree (oid)"],
+        ),
+    ] {
+        assert_eq!(one(run(sql)), expected, "{sql}");
+    }
+    assert_eq!(
+        grouped(run("select inhrelid from pg_inherits"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        grouped(run("select deptype from pg_depend where deptype='P'"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        grouped(run("select deptype from pg_depend where deptype='S'"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        grouped(run(
+            "select indkey from pg_index where indrelid='plain'::regclass"
+        ))
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn discovery_generated_names_follow_grants_and_search_path() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(
+        &mut core,
+        &mut owner,
+        "create table t$x(k$y int generated always as identity primary key)",
+    )
+    .unwrap();
+    let names = "select to_regclass('t$x_pkey'),to_regclass('t$x_k$y_seq')";
+    assert_eq!(
+        one(step(&mut core, &mut reader, names).unwrap()),
+        ["NULL", "NULL"]
+    );
+    access_step(&mut core, &mut owner, "grant select on t$x to reader", 2);
+    step(&mut core, &mut owner, "alter table t$x rename to changed").unwrap();
+    assert_eq!(
+        one(step(&mut core, &mut reader, names).unwrap()),
+        [r#""t$x_pkey""#, r#""t$x_k$y_seq""#]
+    );
+    for (sql, expected) in [
+        (
+            "select pg_get_indexdef('t$x_pkey'::regclass)",
+            r#"CREATE UNIQUE INDEX "t$x_pkey" ON public.changed USING btree ("k$y")"#,
+        ),
+        (
+            "select pg_get_serial_sequence('changed','k$y')",
+            r#"public."t$x_k$y_seq""#,
+        ),
+        (
+            "select attname from pg_attribute where attrelid='t$x_pkey'::regclass and attnum=1",
+            "k$y",
+        ),
+        (
+            "select attname from pg_attribute where attrelid='t$x_k$y_seq'::regclass and attnum=3",
+            "is_called",
+        ),
+    ] {
+        assert_eq!(one(step(&mut core, &mut reader, sql).unwrap()), [expected]);
+    }
+    access_step(
+        &mut core,
+        &mut owner,
+        "revoke select on changed from reader",
+        2,
+    );
+    assert_eq!(
+        one(step(&mut core, &mut reader, names).unwrap()),
+        ["NULL", "NULL"]
+    );
+}
+
+#[test]
+fn discovery_generated_oid_slots_and_dependency_positions() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    user.set_login("tester", "postgres", None);
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table t(a text,b int generated always as identity primary key)");
+    for (sql, expected) in [
+        (
+            "select oid,relkind,relam,relnatts,reloptions from pg_class where relname='t_pkey'",
+            vec!["16386", "i", "403", "1", "NULL"],
+        ),
+        (
+            "select oid,relkind,relam,relnatts from pg_class where relname='t_b_seq'",
+            vec!["16389", "S", "0", "3"],
+        ),
+        (
+            "select oid,conrelid,conindid,conparentid,conkey from pg_constraint where conname='t_pkey'",
+            vec!["16387", "16384", "16386", "0", "{2}"],
+        ),
+        (
+            "select oid,conrelid,conindid,conparentid,conkey from pg_constraint where conname='t_b_not_null'",
+            vec!["16390", "16384", "0", "0", "{2}"],
+        ),
+        (
+            "select classid,objsubid,refclassid,refobjid,refobjsubid,deptype from pg_depend where objid=16389 and refclassid=1259",
+            vec!["1259", "0", "1259", "16384", "2", "i"],
+        ),
+        (
+            "select indkey,indclass,indoption,indnkeyatts,indnullsnotdistinct,indisprimary,indisunique,indpred from pg_index where indexrelid=16386",
+            vec!["2", "1978", "0", "1", "f", "t", "t", "NULL"],
+        ),
+        (
+            "select pg_get_indexdef(16386,0,true),pg_get_indexdef(16386,1,true),pg_get_indexdef(16386,2,true)",
+            vec![
+                "CREATE UNIQUE INDEX t_pkey ON public.t USING btree (b)",
+                "b",
+                "",
+            ],
+        ),
+        ("select sequenceowner from pg_sequences", vec!["tester"]),
+        ("select pg_table_is_visible(2662)", vec!["t"]),
+        (
+            "select start_value,min_value,max_value,increment_by,last_value from pg_sequences",
+            vec!["1", "1", "2147483647", "1", "NULL"],
+        ),
+    ] {
+        assert_eq!(one(run(sql)), expected, "{sql}");
+    }
+    run("create table other(a int primary key,b bigint generated always as identity)");
+    for (name, key) in [
+        ("other_a_not_null", "{1}"),
+        ("other_b_not_null", "{2}"),
+        ("other_pkey", "{1}"),
+    ] {
+        assert_eq!(
+            one(run(&format!(
+                "select conkey from pg_constraint where conname='{name}'"
+            ))),
+            [key]
+        );
+    }
+}
+
+#[test]
+fn discovery_key_parent_and_signature_controls() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(
+        &mut core,
+        &mut owner,
+        "create table p(k int primary key) partition by range(k)",
+    )
+    .unwrap();
+    step(
+        &mut core,
+        &mut owner,
+        "create table child partition of p for values from (0) to (3)",
+    )
+    .unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut owner,
+            "select conparentid from pg_constraint where conrelid='child'::regclass and contype='n'"
+        )
+        .unwrap()),
+        ["0"]
+    );
+    assert_eq!(one(step(&mut core,&mut owner,"select c.conparentid=p.oid from pg_constraint c join pg_constraint p on p.oid=c.conparentid where c.conname='child_pkey'").unwrap()),["t"]);
+    let bad = step(&mut core, &mut owner, "select pg_get_constraintdef(true)")
+        .err()
+        .unwrap();
+    assert_eq!(bad.code, "42883");
+    step(&mut core, &mut owner, "create table writable(k int unique)").unwrap();
+    access_step(
+        &mut core,
+        &mut owner,
+        "grant insert on writable to reader",
+        2,
+    );
+    assert_eq!(one(step(&mut core,&mut reader,"select constraint_name from information_schema.table_constraints where table_name='writable'").unwrap()),["writable_k_key"]);
+}
+
+#[test]
+fn discovery_generated_index_and_ordinary_table_share_visibility_order() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create schema east");
+    run("create table east.t(k int primary key)");
+    run("create table public.t_pkey(x int)");
+    for (path, kind) in [("east,public", "i"), ("public,east", "r")] {
+        run(&format!("set search_path={path}"));
+        assert_eq!(
+            one(run(
+                "select relkind from pg_class where relname='t_pkey' and pg_table_is_visible(oid)"
+            )),
+            [kind]
+        );
+        assert_eq!(
+            one(run(
+                "select relkind from pg_class where oid='t_pkey'::regclass"
+            )),
+            [kind]
+        );
+    }
+}
+
+#[test]
+fn discovery_visibility_respects_the_first_user_oid_and_catalog_precedence() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    // The first user object must compete with a later generated index.
+    run("create table public.t_pkey(x int)");
+    assert_eq!(
+        one(run("select oid from pg_class where relname='t_pkey'")),
+        ["16384"]
+    );
+    run("create schema east");
+    run("create table east.t(k int primary key)");
+    run("set search_path=east,public");
+    assert_eq!(one(run("select pg_table_is_visible(16384)")), ["f"]);
+    assert_eq!(
+        one(run(
+            "select relkind from pg_class where oid='t_pkey'::regclass"
+        )),
+        ["i"]
+    );
+    run("set search_path=public");
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(16384),pg_table_is_visible('east.t_pkey'::regclass)"
+        )),
+        ["t", "f"]
+    );
+    // Implicit pg_catalog still precedes a sequence with the same spelling.
+    run("create sequence pg_class");
+    let visible =
+        "select relkind from pg_class where relname='pg_class' and pg_table_is_visible(oid)";
+    assert_eq!(one(run(visible)), ["r"]);
+    run("set search_path=public,pg_catalog");
+    assert_eq!(one(run(visible)), ["S"]);
+    run("set search_path=pg_catalog,public");
+    assert_eq!(one(run(visible)), ["r"]);
+}
+
+#[test]
+fn discovery_sequence_owner_and_progress_follow_privileges() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    owner.set_login("writer", "postgres", None);
+    reader.set_login("reader", "postgres", None);
+    step(
+        &mut core,
+        &mut owner,
+        "create table ticket(id bigint generated always as identity (cache 4))",
+    )
+    .unwrap();
+    let next = "select nextval('ticket_id_seq')";
+    let mut result = step(&mut core, &mut owner, next).unwrap();
+    if result.tag.is_empty() {
+        result = step(&mut core, &mut owner, next).unwrap();
+    }
+    assert_eq!(result.collect_rows(), [1]);
+    let query = "select sequenceowner,data_type,last_value from pg_sequences";
+    assert_eq!(
+        one(step(&mut core, &mut owner, query).unwrap()),
+        ["writer", "bigint", "4"]
+    );
+    access_step(&mut core, &mut owner, "grant select on ticket to reader", 2);
+    assert_eq!(
+        one(step(&mut core, &mut reader, query).unwrap()),
+        ["NULL", "bigint", "NULL"]
+    );
+    reader.set_roles(Arc::new([LoginRole {
+        id: RoleId::new(1).unwrap(),
+        name: "writer".into(),
+        admin: false,
+        replication: false,
+    }]));
+    assert_eq!(
+        one(step(&mut core, &mut reader, query).unwrap()),
+        ["writer", "bigint", "NULL"]
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select pg_get_constraintdef(oid) from pg_constraint where contype='n'"
+        )
+        .unwrap()),
+        ["NOT NULL id"]
+    );
+    assert_eq!(
+        step(
+            &mut core,
+            &mut reader,
+            "select pg_get_serial_sequence('ticket','missing')"
+        )
+        .err()
+        .unwrap()
+        .code,
+        "42703"
+    );
+}
+
+#[test]
 fn discovery_namespace_join_and_nested_constant_validation() {
     let mut core = Core::default();
     let mut session = Session::default();
@@ -2848,4 +3293,120 @@ fn discovery_namespace_join_and_nested_constant_validation() {
             .code,
         "42883"
     );
+}
+
+#[test]
+fn discovery_partition_dependency_targets() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table parent(k bigint primary key) partition by range(k)");
+    run("create table leaf partition of parent for values from (0) to (4)");
+    let parent = one(run(
+        "select oid,conrelid,conindid from pg_constraint where conname='parent_pkey'",
+    ));
+    let leaf = one(run(
+        "select oid,conrelid,conindid,conparentid from pg_constraint where conname='leaf_pkey'",
+    ));
+    assert_eq!(leaf[3], parent[0]);
+    assert_eq!(
+        one(run(
+            "select constraint_type from information_schema.table_constraints where constraint_name='parent_pkey'"
+        )),
+        ["PRIMARY KEY"]
+    );
+    let mut edge = |class, obj: &str, sub, target, kind: &str, reference: &str, column| {
+        let sql = format!(
+            "select refobjid,refobjsubid from pg_depend where classid={class} and objid={obj} and objsubid={sub} and refclassid={target} and deptype='{kind}'"
+        );
+        assert_eq!(
+            one(run(&sql)),
+            [reference.to_owned(), format!("{column}")],
+            "{sql}"
+        );
+    };
+    edge(1259, &leaf[1], 0, 1259, "a", &parent[1], 0);
+    edge(1259, &parent[1], 1, 1259, "i", &parent[1], 0);
+    edge(1259, &leaf[2], 0, 2606, "i", &leaf[0], 0);
+    edge(2606, &leaf[0], 0, 1259, "a", &leaf[1], 1);
+    for (class, i) in [(1259, 2), (2606, 0)] {
+        edge(class, &leaf[i], 0, class, "P", &parent[i], 0);
+        edge(class, &leaf[i], 0, 1259, "S", &leaf[1], 0);
+    }
+}
+
+#[test]
+fn discovery_sequence_types_and_helper_signatures() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    step(&mut core, &mut user, "create sequence numbered as integer").unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut user,
+            "select data_type,min_value,max_value from pg_sequences where sequencename='numbered'"
+        )
+        .unwrap()),
+        ["integer", "1", "2147483647"]
+    );
+    for (sql, types) in [
+        ("select pg_get_indexdef($1,$2,$3)", vec![26, 23, 16]),
+        ("select pg_get_serial_sequence($1,$2)", vec![25, 25]),
+    ] {
+        assert_eq!(
+            sql::Query::prepare(sql, None).unwrap().0.catalog_types(),
+            Some(types)
+        );
+    }
+    for sql in [
+        "select pg_get_indexdef(true)",
+        "select pg_get_indexdef(0,false,true)",
+        "select pg_get_indexdef(0,0,1)",
+        "select pg_get_serial_sequence(true,'id')",
+        "select pg_get_serial_sequence('t',false)",
+    ] {
+        assert_eq!(
+            sql::Query::prepare(sql, None).err().unwrap().code,
+            "42883",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn discovery_ordinary_constraint_oid_slots_and_dependencies() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table keyed(k int primary key)");
+    run("create table other(note text,k smallint unique)");
+    for (name, id, index, table, column) in [
+        ("keyed_pkey", "16387", "16386", "16384", "1"),
+        ("keyed_k_not_null", "16388", "0", "16384", "1"),
+        ("other_k_key", "16405", "16404", "16387", "2"),
+    ] {
+        assert_eq!(
+            one(run(&format!(
+                "select oid,conindid,conrelid from pg_constraint where conname='{name}'"
+            ))),
+            [id, index, table]
+        );
+        assert_eq!(
+            one(run(&format!(
+                "select refclassid,refobjid,refobjsubid from pg_depend where classid=2606 and objid={id} and deptype='a'"
+            ))),
+            ["1259", table, column]
+        );
+        if index != "0" {
+            assert_eq!(
+                one(run(&format!(
+                    "select refclassid,refobjid,refobjsubid from pg_depend where classid=1259 and objid={index} and deptype='i'"
+                ))),
+                ["2606", id, "0"]
+            );
+        }
+    }
 }

@@ -29,6 +29,10 @@ fn child(text: &str) -> Option<(usize, Interval, &str)> {
     (low < high).then_some((root.parse().ok()?, low..=high.checked_sub(1)?, base))
 }
 
+pub(super) fn parent_root(text: &str) -> Option<usize> {
+    child(text).map(|(root, _, _)| root)
+}
+
 pub(super) fn fields(text: &str) -> Result<Vec<sql::Field>, InvalidRedo> {
     let invalid = "invalid partition descriptor";
     let base = text

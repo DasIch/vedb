@@ -327,3 +327,59 @@ fn partition_parent_counts_descriptor_prefix_against_budget() {
         }
     }
 }
+
+#[test]
+fn parent_root_distinguishes_child_descriptors_from_other_relations() {
+    assert_eq!(crate::core::partition::parent_root("k"), None);
+    assert_eq!(crate::core::partition::parent_root("!R!Pk"), None);
+    assert_eq!(crate::core::partition::parent_root("!B0,-7,4;!Pk"), Some(0));
+    assert_eq!(
+        crate::core::partition::parent_root("!B19,-7,4;!Pk"),
+        Some(19)
+    );
+}
+
+#[test]
+fn discovery_links_each_partition_and_index_to_its_own_parent() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut session = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    // Reserve root zero for an ordinary table and use identical bounds in both trees.
+    run("create table plain(k int primary key)");
+    for (parent, child) in [("alpha", "a"), ("beta", "b")] {
+        run(&format!(
+            "create table {parent}(k int primary key) partition by range(k)"
+        ));
+        run(&format!(
+            "create table {child} partition of {parent} for values from (-7) to (4)"
+        ));
+    }
+    let links = grouped(run("select c.relname,p.relname from pg_inherits i
+        join pg_class c on c.oid=i.inhrelid join pg_class p on p.oid=i.inhparent
+        order by c.relname"))
+    .unwrap();
+    assert_eq!(
+        links
+            .iter()
+            .map(|r| [r[0].text(), r[1].text()])
+            .collect::<Vec<_>>(),
+        [
+            ["a", "alpha"],
+            ["a_pkey", "alpha_pkey"],
+            ["b", "beta"],
+            ["b_pkey", "beta_pkey"]
+        ]
+    );
+    let constraints = grouped(run("select c.conname,p.conname from pg_constraint c
+        join pg_constraint p on p.oid=c.conparentid order by c.conname"))
+    .unwrap();
+    assert_eq!(
+        constraints
+            .iter()
+            .map(|r| [r[0].text(), r[1].text()])
+            .collect::<Vec<_>>(),
+        [["a_pkey", "alpha_pkey"], ["b_pkey", "beta_pkey"]]
+    );
+}
