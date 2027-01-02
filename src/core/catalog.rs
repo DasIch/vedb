@@ -609,16 +609,17 @@ impl Heap {
                     .collect(),
                 |scan| self.metadata(session, request, &scan),
                 |name, oid| {
-                    if session.temp.resolves(self, session, name) {
-                        return session
-                            .temp
-                            .source(name)
-                            .is_ok_and(|t| temporary_oid(t.generation).ok() == Some(oid));
-                    }
                     let path = session.path(self).collect::<Vec<_>>();
-                    let implicit = (!path.contains(&"pg_catalog")).then_some("pg_catalog");
-                    for schema in implicit.into_iter().chain(path) {
+                    let temp = (!path.contains(&"pg_temp")).then_some("pg_temp");
+                    let catalog = (!path.contains(&"pg_catalog")).then_some("pg_catalog");
+                    for schema in temp.into_iter().chain(catalog).chain(path) {
                         let namespace = match schema {
+                            "pg_temp" | "pg_temp_1" => {
+                                if let Ok(table) = session.temp.source(name) {
+                                    return temporary_oid(table.generation).ok() == Some(oid);
+                                }
+                                continue;
+                            }
                             "pg_catalog" => 11,
                             "information_schema" => 13699,
                             _ => {

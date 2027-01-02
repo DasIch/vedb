@@ -215,6 +215,7 @@ impl Metadata {
                     }
                 })
                 .collect::<ResultOf<Row>>()?;
+            select.validate_constants(&ctx)?;
             return select.rows(&ctx, &[]);
         }
         // The direct prepared driver lookup shares the scalar resolver, including
@@ -273,7 +274,60 @@ fn push_key(predicate: &Value, base: usize, ctx: &Context, scan: &mut Metadata) 
     }
 }
 
+// Constant regclass inputs are resolved before filtering or short-circuiting.
+impl Value {
+    fn validate_constants(&self, ctx: &Context) -> ResultOf<()> {
+        match &self.kind {
+            Node::Cast(inner)
+                if self.field.ty == Type::Regclass
+                    && matches!(inner.kind, Node::Literal(Text(_))) =>
+            {
+                self.eval(ctx, &[], &[])?;
+            }
+            Node::Cast(inner) => inner.validate_constants(ctx)?,
+            Node::Call(_, args) => {
+                for arg in args {
+                    arg.validate_constants(ctx)?;
+                }
+            }
+            Node::Aggregate(_, arg, order) => {
+                arg.validate_constants(ctx)?;
+                for key in order {
+                    key.validate_constants(ctx)?;
+                }
+            }
+            Node::Subquery(_, query) => query.validate_constants(ctx)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
 impl Select {
+    fn validate_constants(&self, ctx: &Context) -> ResultOf<()> {
+        for value in self
+            .projection
+            .iter()
+            .chain(&self.filter)
+            .chain(&self.group)
+            .chain(&self.order)
+        {
+            value.validate_constants(ctx)?;
+        }
+        for join in &self.joins {
+            if let Some(on) = &join.on {
+                on.validate_constants(ctx)?;
+            }
+            match &join.input {
+                Input::Derived(q) => q.validate_constants(ctx)?,
+                Input::Series(first, last) => {
+                    first.validate_constants(ctx)?;
+                    last.validate_constants(ctx)?;
+                }
+                Input::Table(_) => {}
+            }
+        }
+        Ok(())
+    }
     fn rows(&self, ctx: &Context, outer: &[Scalar]) -> ResultOf<Vec<Row>> {
         let mut inputs = vec![];
         for join in &self.joins {
@@ -577,7 +631,20 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         _ if v.contains(&Null) => Null,
         "pg_has_role" | "has_database_privilege" => privilege(ctx, op, v)?,
         "in" | "notin" => Bool(op == "notin"),
-        "pg_get_expr" => v[0].clone(),
+        "pg_get_expr" => {
+            let id = oid(&v[1]);
+            if id == Integer(0) || Source::Class.inventory().iter().any(|r| r[0] == id) {
+                v[0].clone()
+            } else {
+                let mut scan = Metadata::scan(Source::Class);
+                scan.filters.push(Filter::Values(0, vec![id]));
+                if (ctx.scan)(scan)?.is_empty() {
+                    Null
+                } else {
+                    v[0].clone()
+                }
+            }
+        }
         "to_regclass" => match regclass(v[0].clone(), ctx) {
             Err(e) if matches!(e.code, "42P01" | "3F000") => Null,
             x => x?,
@@ -586,7 +653,11 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         "pg_type_is_visible" => {
             let id = oid(&v[0]);
             if let Some(r) = Source::Types.inventory().iter().find(|r| r[0] == id) {
-                Bool(!shadowed(ctx, &r[1])?)
+                if r[5] == Integer(13699) {
+                    Bool(info_visible(ctx, &r[1])?)
+                } else {
+                    Bool(!shadowed(ctx, &r[1])?)
+                }
             } else {
                 type_display(ctx, &id)?.map_or(Null, |s| Bool(!s.contains('.')))
             }
@@ -890,6 +961,21 @@ fn to_regtype(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
     }
 }
 
+fn info_visible(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
+    let Some(index) = ctx.path.iter().position(|s| *s == "information_schema") else {
+        return Ok(false);
+    };
+    if index == 0 {
+        return Ok(true);
+    }
+    let schemas = (ctx.scan)(Metadata::scan(Source::Namespace))?;
+    let composites = (ctx.scan)(Metadata::lookup_type(name.clone()))?;
+    Ok(!schemas.iter().any(|ns| {
+        ctx.path[..index].contains(&ns[1].text().as_str())
+            && composites.iter().any(|row| row[5] == ns[0])
+    }))
+}
+
 fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
     if let Some(row) = Source::Types.inventory().iter().find(|r| r[0] == *id) {
         let display = row.last().unwrap();
@@ -897,6 +983,9 @@ fn type_display(ctx: &Context, id: &Scalar) -> ResultOf<Option<String>> {
             && let Some(element) = type_display(ctx, &row[13])?
         {
             return Ok(Some(format!("{element}[]")));
+        }
+        if row[5] == Integer(13699) && info_visible(ctx, &row[1])? {
+            return Ok(Some(row[1].text()));
         }
         if row[1] == *display && shadowed(ctx, &row[1])? {
             return Ok(Some(format!("pg_catalog.{}", display.text())));
@@ -1022,6 +1111,18 @@ fn alias(value: Scalar, ty: Type, ctx: Option<&Context>) -> ResultOf<Scalar> {
         } else {
             Metadata::builtin_type(&text)
         };
+        if let Some(ctx) = ctx
+            && (text.starts_with("information_schema.")
+                || (!text.contains('.') && ctx.path.contains(&"information_schema")))
+            && let Some(r) = Metadata::builtin_type(&format!(
+                "information_schema.{}",
+                text.rsplit('.').next().unwrap()
+            ))
+            && (text.contains('.') || info_visible(ctx, &r[1])?)
+        {
+            let Integer(n) = r[0] else { unreachable!() };
+            return Ok(Registered(n as u32, type_display(ctx, &r[0])?.unwrap()));
+        }
         if let Some(r) = builtin {
             if let Some(ctx) = ctx
                 && shadowed(ctx, &r[1])?

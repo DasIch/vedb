@@ -196,9 +196,9 @@ def test_relation_details(targets, extended):
 
 
 def test_system_relation_links(targets):
-    with session(targets[1]) as conn:
-        def rows(sql):
-            result = conn.exec_(sql.encode())
+    with session(targets[1]) as conn, session(targets[0]) as pg:
+        def rows(sql, client=conn):
+            result = client.exec_(sql.encode())
             assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
             return [tuple(result.get_value(i, j) for j in range(result.nfields))
                     for i in range(result.ntuples)]
@@ -214,7 +214,46 @@ def test_system_relation_links(targets):
                                       else b"information_schema")
             linked = rows("select attnum,attname,atttypid from pg_attribute "
                           f"where attrelid={int(oid)}")
-            assert linked and len(linked) == len({n for n, *_ in linked}) == int(count)
+            assert linked and len(linked) == len({n for n, *_ in linked})
+            assert all(1 <= int(n) <= int(count) for n, *_ in linked)
+            reference = rows("select attnum,attname from pg_attribute "
+                             f"where attrelid={int(oid)} and attnum>0", pg)
+            assert len(reference) == int(count)
+            assert {(n, column) for n, column, _ in linked} <= set(reference)
             if name == b"pg_class":
+                assert count == b"34"
                 assert (b"1", b"oid", b"26") in linked
                 assert (b"18", b"relkind", b"18") in linked
+
+
+def test_catalog_visibility_and_defaults(targets, extended):
+    from comparison import observe
+
+    def execute(target):
+        with session(target) as conn:
+            def snapshot(sql):
+                result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
+                assert result.ntuples, (sql, result.error_message)
+                return observe(result)
+
+            visibility = ("select pg_type_is_visible('information_schema.columns'::regtype),"
+                          "to_regtype('columns')")
+            yield snapshot(visibility)
+            assert run(conn, "set search_path=information_schema,public") == b"SET"
+            yield snapshot(visibility)
+            yield snapshot("select attname,attcollation from pg_attribute "
+                           "where attrelid='information_schema.columns'::regclass "
+                           "and attname in ('is_nullable','is_identity') order by attname")
+            yield snapshot("select relnatts from pg_class where oid=1259")
+            assert run(conn, "set search_path=public") == b"SET"
+            assert run(conn, "create table defaults(v int)") == b"CREATE TABLE"
+            assert run(conn, "alter table defaults add column n int default 7") == b"ALTER TABLE"
+            yield snapshot("select pg_get_expr(adbin,999999),pg_get_expr(adbin,0) from pg_attrdef "
+                           "where adrelid='defaults'::regclass")
+            assert run(conn, "select pg_table_is_visible(1259) or 'unknown_relation'::regclass=1",
+                       extended) == b"42P01"
+            assert run(conn, "create temp table pg_class(k int)") == b"CREATE TABLE"
+            assert run(conn, "set search_path=pg_catalog,pg_temp,public") == b"SET"
+            yield snapshot("select to_regclass('pg_class')::oid,pg_table_is_visible(1259)")
+
+    assert list(execute(targets[0])) == list(execute(targets[1]))

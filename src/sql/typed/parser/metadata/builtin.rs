@@ -4,6 +4,8 @@ use super::*;
 use Scalar::{Bool, Integer, Null, Registered, Text};
 use std::sync::OnceLock;
 
+type Attributes = std::collections::BTreeMap<(i64, &'static str), (i64, bool)>;
+
 impl Source {
     pub(super) fn inventory_fields(self) -> &'static [(&'static str, Type)] {
         use Type::*;
@@ -142,6 +144,22 @@ impl Source {
         .into_iter()
     }
 
+    fn attributes() -> &'static Attributes {
+        static FIELDS: OnceLock<Attributes> = OnceLock::new();
+        FIELDS.get_or_init(|| {
+            include_str!("builtin/attributes.tsv")
+                .lines()
+                .map(|line| {
+                    let mut parts = line.split('\t');
+                    let id = parts.next().unwrap().parse::<i64>().unwrap();
+                    let name = parts.next().unwrap();
+                    let number = parts.next().unwrap().parse::<i64>().unwrap();
+                    ((id, name), (number, parts.next() == Some("t")))
+                })
+                .collect()
+        })
+    }
+
     pub(crate) fn inventory(self) -> &'static [Row] {
         macro_rules! table {
             ($file:literal) => {{
@@ -154,7 +172,13 @@ impl Source {
                 static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
                 ROWS.get_or_init(|| {
                     Self::relations()
-                        .map(|(src, name, id, ns, ty, kind)| {
+                        .map(|(_, name, id, ns, ty, kind)| {
+                            // relnatts counts the full PG layout even when only
+                            // a subset of columns can be projected by VEDB.
+                            let natts = Self::attributes()
+                                .keys()
+                                .filter(|(oid, _)| *oid == id)
+                                .count();
                             vec![
                                 Integer(id),
                                 Text(name.into()),
@@ -164,7 +188,7 @@ impl Source {
                                 Text(if kind == "v" { "n" } else { "d" }.into()),
                                 Integer(10),
                                 Text("p".into()),
-                                Integer(src.fields().len() as i64),
+                                Integer(natts as i64),
                                 Bool(false),
                             ]
                         })
@@ -174,17 +198,7 @@ impl Source {
             Self::Attribute => {
                 static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
                 ROWS.get_or_init(|| {
-                    let attributes = include_str!("builtin/attributes.tsv")
-                        .lines()
-                        .map(|line| {
-                            let mut parts = line.split('\t');
-                            let id = parts.next().unwrap().parse::<i64>().unwrap();
-                            let name = parts.next().unwrap();
-                            let number = parts.next().unwrap().parse::<i64>().unwrap();
-                            ((id, name), (number, parts.next() == Some("t")))
-                        })
-                        .collect::<std::collections::BTreeMap<_, _>>();
-                    let attributes = &attributes;
+                    let attributes = Self::attributes();
                     Self::relations()
                         .flat_map(|(src, _, id, ..)| {
                             src.fields().iter().map(move |&(name, ty)| {
@@ -200,16 +214,13 @@ impl Source {
                                     Text(String::new()),
                                     Text(String::new()),
                                     Bool(false),
-                                    Integer(
-                                        if matches!(ty, Type::Text | Type::YesOrNo | Type::Varchar)
-                                        {
-                                            100
-                                        } else if ty == Type::Name {
-                                            950
-                                        } else {
-                                            0
-                                        },
-                                    ),
+                                    Integer(if matches!(ty, Type::Text | Type::Varchar) {
+                                        100
+                                    } else if matches!(ty, Type::Name | Type::YesOrNo) {
+                                        950
+                                    } else {
+                                        0
+                                    }),
                                     Integer(ty.size().into()),
                                     Integer(0),
                                 ]

@@ -2614,13 +2614,13 @@ fn discovery_catalog_namespace_and_expression_boundaries() {
     );
     assert_eq!(
         one(run(
-            "select pg_table_is_visible(1259) and 'unknown_relation'::regclass=1"
+            "select pg_table_is_visible(1259) and ('unknown_'||'relation')::regclass=1"
         )),
         ["f"]
     );
     assert_eq!(
         one(run(
-            "select pg_table_is_visible(16384) or 'unknown_relation'::regclass=1"
+            "select pg_table_is_visible(16384) or ('unknown_'||'relation')::regclass=1"
         )),
         ["t"]
     );
@@ -2644,4 +2644,55 @@ fn discovery_catalog_namespace_and_expression_boundaries() {
         "13726"
     );
     assert!(sql::typed::Metadata::builtin_type("yes_or_no").is_none());
+}
+
+#[test]
+fn discovery_information_schema_visibility_and_constant_casts() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let visibility =
+        "select pg_type_is_visible('information_schema.columns'::regtype),to_regtype('columns')";
+    assert_eq!(
+        one(step(&mut core, &mut user, visibility).unwrap()),
+        ["f", "NULL"]
+    );
+    step(
+        &mut core,
+        &mut user,
+        "set search_path = information_schema,public",
+    )
+    .unwrap();
+    assert_eq!(
+        one(step(&mut core, &mut user, visibility).unwrap()),
+        ["t", "columns"]
+    );
+    step(&mut core, &mut user, "set search_path=public").unwrap();
+    for sql in [
+        "select pg_table_is_visible(1259) or 'unknown_relation'::regclass=1",
+        "select pg_table_is_visible(999999) and 'unknown_relation'::regclass=1",
+    ] {
+        assert_eq!(step(&mut core, &mut user, sql).err().unwrap().code, "42P01");
+    }
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        one(run("select relnatts from pg_class where oid=1259")),
+        ["34"]
+    );
+    for name in ["is_nullable", "is_identity"] {
+        assert_eq!(
+            one(run(&format!(
+                "select attcollation from pg_attribute where attrelid=13787 and attname='{name}'"
+            ))),
+            ["950"]
+        );
+    }
+    run("create table d(v int)");
+    run("alter table d add column n int default 7");
+    assert_eq!(
+        one(run(
+            "select pg_get_expr(adbin,999999),pg_get_expr(adbin,0),pg_get_expr(adbin,adrelid) from pg_attrdef"
+        )),
+        ["NULL", "7", "7"]
+    );
 }

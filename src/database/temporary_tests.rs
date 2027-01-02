@@ -491,3 +491,26 @@ fn discovery_catalog_reports_identity_modes_and_unlogged_persistence() {
         assert_eq!(db.execute(&columns).unwrap().collect_rows(), [1]);
     }
 }
+
+#[test]
+fn discovery_catalog_can_precede_temporary_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("create temp table pg_class(k int)").unwrap();
+    db.execute("set search_path=pg_catalog,pg_temp,public")
+        .unwrap();
+    assert_eq!(
+        db.execute("select to_regclass('pg_class')::oid")
+            .unwrap()
+            .collect_rows(),
+        [1259]
+    );
+    assert_eq!(
+        db.execute(
+            "select oid from pg_catalog.pg_class where oid=1259 and pg_table_is_visible(oid)"
+        )
+        .unwrap()
+        .collect_rows(),
+        [1259]
+    );
+}
