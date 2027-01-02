@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn dense_input_stops_at_the_message_token_limit() {
         let error = batch(&";".repeat(1024 * 1024 - 5)).err().unwrap();
-        assert_eq!((error.code, error.position), ("54000", 257));
+        assert_eq!((error.code, error.position), ("54000", 1025));
     }
 
     #[test]
@@ -111,6 +111,6 @@ mod tests {
                 sql.trim_end_matches([';', '/', '*']).chars().count() + 1
             );
         }
-        assert_eq!(batch(&";".repeat(257)).err().unwrap().code, "54000");
+        assert_eq!(batch(&";".repeat(1025)).err().unwrap().code, "54000");
     }
 }
