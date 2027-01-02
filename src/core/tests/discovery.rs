@@ -3007,3 +3007,110 @@ fn discovery_generated_names_follow_grants_and_search_path() {
         ["NULL", "NULL"]
     );
 }
+
+#[test]
+fn discovery_generated_oid_slots_and_dependency_positions() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    user.set_login("tester", "postgres", None);
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table t(a text,b int generated always as identity primary key)");
+    for (sql, expected) in [
+        (
+            "select oid,relkind,relam,relnatts,reloptions from pg_class where relname='t_pkey'",
+            vec!["16386", "i", "403", "1", "NULL"],
+        ),
+        (
+            "select oid,relkind,relam,relnatts from pg_class where relname='t_b_seq'",
+            vec!["16389", "S", "0", "3"],
+        ),
+        (
+            "select oid,conrelid,conindid,conparentid,conkey from pg_constraint where conname='t_pkey'",
+            vec!["16387", "16384", "16386", "0", "{2}"],
+        ),
+        (
+            "select oid,conrelid,conindid,conparentid,conkey from pg_constraint where conname='t_b_not_null'",
+            vec!["16390", "16384", "0", "0", "{2}"],
+        ),
+        (
+            "select classid,objsubid,refclassid,refobjid,refobjsubid,deptype from pg_depend where objid=16389 and refclassid=1259",
+            vec!["1259", "0", "1259", "16384", "2", "i"],
+        ),
+        (
+            "select indkey,indclass,indoption,indnkeyatts,indnullsnotdistinct,indisprimary,indisunique,indpred from pg_index where indexrelid=16386",
+            vec!["2", "1978", "0", "1", "f", "t", "t", "NULL"],
+        ),
+        (
+            "select pg_get_indexdef(16386,0,true),pg_get_indexdef(16386,1,true),pg_get_indexdef(16386,2,true)",
+            vec![
+                "CREATE UNIQUE INDEX t_pkey ON public.t USING btree (b)",
+                "b",
+                "",
+            ],
+        ),
+        ("select sequenceowner from pg_sequences", vec!["tester"]),
+        ("select pg_table_is_visible(2662)", vec!["t"]),
+        (
+            "select start_value,min_value,max_value,increment_by,last_value from pg_sequences",
+            vec!["1", "1", "2147483647", "1", "NULL"],
+        ),
+    ] {
+        assert_eq!(one(run(sql)), expected, "{sql}");
+    }
+    run("create table other(a int primary key,b bigint generated always as identity)");
+    for (name, key) in [
+        ("other_a_not_null", "{1}"),
+        ("other_b_not_null", "{2}"),
+        ("other_pkey", "{1}"),
+    ] {
+        assert_eq!(
+            one(run(&format!(
+                "select conkey from pg_constraint where conname='{name}'"
+            ))),
+            [key]
+        );
+    }
+}
+
+#[test]
+fn discovery_key_parent_and_signature_controls() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(
+        &mut core,
+        &mut owner,
+        "create table p(k int primary key) partition by range(k)",
+    )
+    .unwrap();
+    step(
+        &mut core,
+        &mut owner,
+        "create table child partition of p for values from (0) to (3)",
+    )
+    .unwrap();
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut owner,
+            "select conparentid from pg_constraint where conrelid='child'::regclass and contype='n'"
+        )
+        .unwrap()),
+        ["0"]
+    );
+    assert_eq!(one(step(&mut core,&mut owner,"select c.conparentid=p.oid from pg_constraint c join pg_constraint p on p.oid=c.conparentid where c.conname='child_pkey'").unwrap()),["t"]);
+    let bad = step(&mut core, &mut owner, "select pg_get_constraintdef(true)")
+        .err()
+        .unwrap();
+    assert_eq!(bad.code, "42883");
+    step(&mut core, &mut owner, "create table writable(k int unique)").unwrap();
+    access_step(
+        &mut core,
+        &mut owner,
+        "grant insert on writable to reader",
+        2,
+    );
+    assert_eq!(one(step(&mut core,&mut reader,"select constraint_name from information_schema.table_constraints where table_name='writable'").unwrap()),["writable_k_key"]);
+}

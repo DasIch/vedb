@@ -427,3 +427,39 @@ impl Keys<'_> {
         }
     }
 }
+
+#[test]
+fn generated_identity_limits_and_name_truncation() {
+    // OIDs reserve two following positions for constraint identities.
+    for (oid, slot, id) in [
+        (16384, 0, 16386),
+        (16384, 1, 16389),
+        (16385, 0, 16392),
+        (16387, 0, 16404),
+        (715841535, 0, 4294967292),
+        (715841534, 1, 4294967289),
+    ] {
+        assert_eq!(generated(oid, slot).unwrap(), id);
+    }
+    for (oid, slot) in [(715841536, 0), (715841535, 1)] {
+        assert_eq!(generated(oid, slot).unwrap_err().code, "54000");
+    }
+    for (table, col, suffix, left, right) in [
+        (58, 0, "pkey", 58, 0),
+        (63, 0, "pkey", 58, 0),
+        (63, 3, "seq", 55, 3),
+        (3, 63, "key", 3, 55),
+        (50, 50, "not_null", 27, 26),
+        (29, 29, "key", 29, 29),
+    ] {
+        let table = "t".repeat(table);
+        let column = "c".repeat(col);
+        let name = generated_name(&table, (col != 0).then_some(&column), suffix);
+        let mut expected = "t".repeat(left);
+        if right != 0 {
+            expected.push('_');
+            expected.push_str(&"c".repeat(right));
+        }
+        assert_eq!(name, format!("{expected}_{suffix}"));
+    }
+}
