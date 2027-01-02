@@ -212,6 +212,30 @@ mod tests {
     use super::*;
     use hegel::{TestCase, generators as gs};
 
+    #[test]
+    fn discovery_describes_domains_and_ordinary_columns_separately() {
+        for (ty, oid, size, modifier) in [
+            (Type::YesOrNo, 1043u32, -1i16, 7i32),
+            (Type::Varchar, 1043, -1, -1),
+            (Type::Regclass, 2205, 4, -1),
+            (Type::Char, 18, 1, -1),
+            (Type::Bool, 16, 1, -1),
+        ] {
+            let (tag, body) = description(
+                &[Field {
+                    name: "v".into(),
+                    ty,
+                }],
+                &[true],
+            );
+            assert_eq!(tag, b'T');
+            assert_eq!(&body[10..14], &oid.to_be_bytes());
+            assert_eq!(&body[14..16], &size.to_be_bytes());
+            assert_eq!(&body[16..20], &modifier.to_be_bytes());
+            assert_eq!(&body[20..], &1i16.to_be_bytes());
+        }
+    }
+
     fn message(step: Step) -> Message {
         match step {
             Step::Send(message) => message,

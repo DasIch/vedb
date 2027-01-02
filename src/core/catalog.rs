@@ -1411,3 +1411,48 @@ fn lock_catalog_budget_counts_names_and_hidden_versions() {
     add(1);
     assert_eq!(lookup().unwrap_err().code, "54000");
 }
+
+#[test]
+fn discovery_default_oid_exhaustion_is_a_catalog_error() {
+    use sql::{Field, Type, typed::Source};
+    let fields = [
+        Field {
+            name: "v".into(),
+            ty: Type::Int4,
+        },
+        Field {
+            name: "n".into(),
+            ty: Type::Int4,
+        },
+    ];
+    let mut relation = Discovery {
+        oid: 16384 + 3 * ((u32::MAX as i64 - 16384) / 64),
+        namespace: 2200,
+        schema: "public",
+        name: "t",
+        owner: 10,
+        fields: &fields,
+        kind: "r",
+        persistence: "p",
+        child: false,
+        full: false,
+        constraint: None,
+        identity: None,
+        defaults: vec![0],
+    };
+    let session = Session::default();
+    let mut rows = vec![];
+    relation
+        .project(Source::AttrDef, &session, &mut |_, row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows[0][3].text(), "0");
+    relation.oid += 3;
+    let err = relation
+        .project(Source::AttrDef, &session, &mut |_, _| panic!("wrapped OID"))
+        .unwrap_err();
+    assert_eq!(err.code, "54000");
+    assert_eq!(temporary_oid(usize::MAX).unwrap_err().code, "54000");
+}

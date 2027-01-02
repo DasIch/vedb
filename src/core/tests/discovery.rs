@@ -2577,3 +2577,71 @@ fn discovery_references_real_catalog_positions_and_types() {
         ["'-7'::integer"]
     );
 }
+
+#[test]
+fn discovery_catalog_namespace_and_expression_boundaries() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        one(run(
+            "select attnotnull from pg_attribute where attrelid=1259 and attname='oid'"
+        )),
+        ["t"]
+    );
+    assert_eq!(
+        one(run(
+            "select to_regclass('pg_class')::oid,1259::regclass,pg_table_is_visible(1259)"
+        )),
+        ["1259", "pg_class", "t"]
+    );
+    run("create table public.pg_class(k int)");
+    assert_eq!(one(run("select to_regclass('pg_class')::oid")), ["1259"]);
+    run("set search_path = public, pg_catalog");
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(1259),to_regclass('pg_catalog.pg_class')"
+        )),
+        ["f", "pg_catalog.pg_class"]
+    );
+    assert_eq!(one(run("select to_regclass('pg_class')::oid")), ["16384"]);
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(16384),pg_table_is_visible(9999999)"
+        )),
+        ["t", "NULL"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(1259) and 'unknown_relation'::regclass=1"
+        )),
+        ["f"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(16384) or 'unknown_relation'::regclass=1"
+        )),
+        ["t"]
+    );
+    assert_eq!(one(run("select format_type('23',null)")), ["integer"]);
+    assert_eq!(
+        sql::Query::prepare("select format_type(true,1)", None)
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
+    assert_eq!(
+        sql::Query::prepare("select format_type($1,$2)", None)
+            .unwrap()
+            .0
+            .catalog_types(),
+        Some(vec![26, 23])
+    );
+    assert_eq!(
+        sql::typed::Metadata::builtin_type("information_schema.yes_or_no").unwrap()[0].text(),
+        "13726"
+    );
+    assert!(sql::typed::Metadata::builtin_type("yes_or_no").is_none());
+}

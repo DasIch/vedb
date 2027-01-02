@@ -536,3 +536,29 @@ mod numeric;
 mod types;
 pub use types::{Field, Row, Scalar, Type};
 pub(crate) mod typed;
+
+#[test]
+fn discovery_preserves_scalar_and_catalog_syntax() {
+    assert!(matches!(
+        parse("select 1 + 2").unwrap().statement,
+        Statement::Scalar(_)
+    ));
+    assert!(matches!(
+        parse("select to_regclass('pg_class')").unwrap().statement,
+        Statement::Metadata(_)
+    ));
+    assert_eq!(
+        Query::prepare_typed("select pg_get_expr($1,$2)", &[194, 26])
+            .unwrap()
+            .0
+            .catalog_types(),
+        Some(vec![194, 26])
+    );
+    assert_eq!(
+        Query::prepare_typed("select pg_get_expr($1,$2)", &[25, 26])
+            .err()
+            .unwrap()
+            .code,
+        "42883"
+    );
+}
