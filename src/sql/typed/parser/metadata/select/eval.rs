@@ -1,3 +1,4 @@
+mod keys;
 use super::*;
 use Scalar::{Bool, Integer, Null, Text};
 use std::{cell::Cell, collections::BTreeMap, sync::Arc};
@@ -645,6 +646,9 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
                 }
             }
         }
+        "pg_get_constraintdef" => keys::constraint(ctx, oid(&v[0]))?,
+        "pg_get_indexdef" => keys::index(ctx, oid(&v[0]), v.get(1))?,
+        "pg_get_serial_sequence" => keys::serial(ctx, &v[0], &v[1])?,
         "to_regclass" => match regclass(v[0].clone(), ctx) {
             Err(e) if matches!(e.code, "42P01" | "3F000") => Null,
             x => x?,

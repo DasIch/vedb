@@ -2794,3 +2794,65 @@ fn discovery_type_display_obeys_namespace_precedence_without_renaming_integers()
     run("set search_path=public,hidden");
     assert_eq!(one(run("select to_regclass('sample')")), ["sample"]);
 }
+
+#[test]
+fn key_catalog_restore_and_permissions() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(
+        &mut core,
+        &mut owner,
+        "create table keyed(k int generated always as identity primary key)",
+    )
+    .unwrap();
+    let query = "select conname,oid,conindid,pg_get_constraintdef(oid),pg_get_indexdef(conindid) from pg_constraint where contype='p'";
+    let empty = |mut set: Output| assert_eq!(set.pull_rows(&mut [vec![]]).unwrap(), Some(0));
+    empty(step(&mut core, &mut reader, query).unwrap());
+    access_step(&mut core, &mut owner, "grant select on keyed to reader", 2);
+    let before = one(step(&mut core, &mut reader, query).unwrap());
+    assert_eq!(before[0], "keyed_pkey");
+    assert_eq!(before[3], "PRIMARY KEY (k)");
+    empty(
+        step(
+            &mut core,
+            &mut reader,
+            "select constraint_name from information_schema.table_constraints",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select column_name from information_schema.key_column_usage"
+        )
+        .unwrap()),
+        ["k"]
+    );
+    step(&mut core, &mut owner, "alter table keyed rename to moved").unwrap();
+    let serial = "select pg_get_serial_sequence('moved','k')";
+    assert_eq!(
+        one(step(&mut core, &mut owner, serial).unwrap()),
+        ["public.keyed_k_seq"]
+    );
+    let checkpoint = core.checkpoint(u64::MAX).unwrap();
+    core = Core::restore(core.applied, &checkpoint).unwrap();
+    let after = one(step(&mut core, &mut reader, query).unwrap());
+    assert_eq!(before[..4], after[..4]);
+    assert_eq!(
+        after[4],
+        "CREATE UNIQUE INDEX keyed_pkey ON public.moved USING btree (k)"
+    );
+    assert_eq!(
+        one(step(&mut core, &mut owner, serial).unwrap()),
+        ["public.keyed_k_seq"]
+    );
+    access_step(
+        &mut core,
+        &mut owner,
+        "revoke select on moved from reader",
+        2,
+    );
+    empty(step(&mut core, &mut reader, query).unwrap());
+}

@@ -100,3 +100,35 @@ fn disconnected_primary_cannot_serve_a_cached_value() {
     let successor = sim.elect();
     assert_eq!(sim.sql(successor, &mut Session::default(), next), [4]);
 }
+
+#[test]
+fn logical_key_and_identity_links_survive_promotion() {
+    let mut sim = Sim::new();
+    let leader = sim.elect();
+    let mut session = Session::default();
+    sim.sql(
+        leader,
+        &mut session,
+        "create table keytest(id int generated always as identity primary key)",
+    );
+    sim.sql(
+        leader,
+        &mut session,
+        "alter table keytest rename to renamed",
+    );
+    sim.tick();
+    let links = [
+        "select oid from pg_class where relname='renamed'",
+        "select c.oid from pg_constraint c join pg_index i on i.indexrelid=c.conindid join pg_class a on a.oid=i.indrelid where a.relname='renamed'",
+        "select i.indexrelid from pg_index i join pg_class c on c.oid=i.indexrelid where c.relname='keytest_pkey'",
+        "select d.objid from pg_depend d join pg_class a on d.refobjid=a.oid join pg_sequence s on s.seqrelid=d.objid where a.relname='renamed' and d.deptype='i'",
+    ];
+    let before = links.map(|sql| sim.sql(leader, &mut session, sql));
+    assert!(before.iter().all(|rows| rows.len() == 1));
+    sim.crash(leader);
+    let promoted = sim.elect();
+    assert_eq!(
+        before,
+        links.map(|sql| sim.sql(promoted, &mut Session::default(), sql))
+    );
+}
