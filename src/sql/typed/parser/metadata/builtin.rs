@@ -150,7 +150,14 @@ impl Source {
             (Some(Opclasses), "pg_opclass", 2616, 11, 10013, "r"),
             (Some(Operators), "pg_operator", 2617, 11, 10009, "r"),
             (None, "pg_class_oid_index", 2662, 11, 0, "i"),
-            (Some(Partitioned), "pg_partitioned_table", 3350, 11, 10099, "r"),
+            (
+                Some(Partitioned),
+                "pg_partitioned_table",
+                3350,
+                11,
+                10099,
+                "r",
+            ),
             (Some(Collations), "pg_collation", 3456, 11, 10095, "r"),
             (Some(Enums), "pg_enum", 3501, 11, 10045, "r"),
             (Some(Ranges), "pg_range", 3541, 11, 10101, "r"),
@@ -162,7 +169,14 @@ impl Source {
             (Some(Slots), "pg_replication_slots", 12261, 11, 12263, "v"),
             (Some(Columns), "columns", 13787, 13699, 13789, "v"),
             (Some(KeyUsage), "key_column_usage", 13820, 13699, 13822, "v"),
-            (Some(TableConstraints), "table_constraints", 13902, 13699, 13904, "v"),
+            (
+                Some(TableConstraints),
+                "table_constraints",
+                13902,
+                13699,
+                13904,
+                "v",
+            ),
             (Some(Tables), "tables", 13916, 13699, 13918, "v"),
         ]
         .into_iter()
@@ -281,7 +295,11 @@ impl Source {
                                 Text("p".into()),
                                 Integer(natts as i64),
                                 Bool(false),
-                                Integer(match kind {"r"=>2,"i"=>403,_=>0}),
+                                Integer(match kind {
+                                    "r" => 2,
+                                    "i" => 403,
+                                    _ => 0,
+                                }),
                                 Null,
                             ]
                         })

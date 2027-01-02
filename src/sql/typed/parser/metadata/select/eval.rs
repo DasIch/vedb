@@ -914,12 +914,20 @@ fn shadowed(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
 // names in the same ACL-filtered catalog snapshot in search-path order.
 fn relation_visible(ctx: &Context, row: &Row, id: i64) -> ResultOf<bool> {
     let name = row[1].text();
-    if id < 16384 || !matches!(row[3].text().as_str(), "i" | "I" | "S") {
+    if id < 16384 {
         return Ok((ctx.visible)(&name, id));
     }
     let mut scan = Metadata::scan(Source::Class);
-    scan.filters.push(Filter::Values(1, vec![Text(name)]));
+    scan.filters.push(Filter::Values(1, vec![row[1].clone()]));
     let candidates = (ctx.scan)(scan)?;
+    // Every contender for a generated name must use the same ranking,
+    // including an ordinary table later in the search path.
+    if !candidates
+        .iter()
+        .any(|r| matches!(r[3].text().as_str(), "i" | "I" | "S"))
+    {
+        return Ok((ctx.visible)(&name, id));
+    }
     let namespaces = (ctx.scan)(Metadata::scan(Source::Namespace))?;
     let implicit = (!ctx.path.contains(&"pg_temp_1")).then_some("pg_temp_1");
     for schema in implicit.into_iter().chain(ctx.path.iter().copied()) {

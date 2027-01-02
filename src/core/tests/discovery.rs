@@ -3114,3 +3114,28 @@ fn discovery_key_parent_and_signature_controls() {
     );
     assert_eq!(one(step(&mut core,&mut reader,"select constraint_name from information_schema.table_constraints where table_name='writable'").unwrap()),["writable_k_key"]);
 }
+
+#[test]
+fn discovery_generated_index_and_ordinary_table_share_visibility_order() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    run("create schema east");
+    run("create table east.t(k int primary key)");
+    run("create table public.t_pkey(x int)");
+    for (path, kind) in [("east,public", "i"), ("public,east", "r")] {
+        run(&format!("set search_path={path}"));
+        assert_eq!(
+            one(run(
+                "select relkind from pg_class where relname='t_pkey' and pg_table_is_visible(oid)"
+            )),
+            [kind]
+        );
+        assert_eq!(
+            one(run(
+                "select relkind from pg_class where oid='t_pkey'::regclass"
+            )),
+            [kind]
+        );
+    }
+}

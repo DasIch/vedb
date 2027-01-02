@@ -128,8 +128,13 @@ def generated_objects(target, extended):
         for name in ("t$x_pkey", "t$x_k$y_seq", "quoted_between_key"):
             yield query("select attname,attnum,attnotnull,atttypid from pg_attribute "
                         f"where attrelid='{name}'::regclass and attnum>0 order by attnum")
+        assert run(conn, "create table east.t(k int primary key)") == b"CREATE TABLE"
+        assert run(conn, "create table public.t_pkey(x int)") == b"CREATE TABLE"
         for path in ("public,east", "east,public"):
             assert run(conn, f"set search_path = {path}") == b"SET"
+            yield query("select relkind,pg_table_is_visible(oid) from pg_class "
+                        "where relname='t_pkey' order by relkind")
+            yield query("select relkind from pg_class where oid='t_pkey'::regclass")
             yield query("select n.nspname,pg_table_is_visible(c.oid) from pg_class c "
                         "join pg_namespace n on c.relnamespace=n.oid "
                         "where c.relname='quoted_between_key' order by n.nspname")
