@@ -203,13 +203,17 @@ def test_system_relation_links(targets):
             return [tuple(result.get_value(i, j) for j in range(result.nfields))
                     for i in range(result.ntuples)]
 
-        relations = rows("select oid,relname,relnamespace,relnatts from pg_class")
+        classes = ("select oid,relname,relnamespace,relnatts,relkind,reltype,relreplident,"
+                   "relowner,relpersistence,relispartition from pg_class")
+        relations = rows(classes)
+        ids = ",".join(str(int(row[0])) for row in relations)
+        assert sorted(relations) == sorted(rows(f"{classes} where oid in ({ids})", pg))
         namespaces = dict(rows("select oid,nspname from pg_namespace"))
         expected = set(b"pg_type pg_attribute pg_proc pg_class pg_auth_members pg_database "
                        b"pg_attrdef pg_cast pg_description pg_namespace pg_operator pg_collation "
                        b"pg_enum pg_range pg_publication pg_roles pg_locks pg_stat_activity pg_replication_slots columns tables".split())
-        assert {name for _, name, _, _ in relations} == expected
-        for oid, name, ns, count in relations:
+        assert {name for _, name, *_ in relations} == expected
+        for oid, name, ns, count, *_ in relations:
             assert namespaces[ns] == (b"pg_catalog" if name.startswith(b"pg_")
                                       else b"information_schema")
             query = ("select attnum,attname,atttypid,attcollation,attndims,attlen,atttypmod,attnotnull "

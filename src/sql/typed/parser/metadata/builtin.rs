@@ -212,7 +212,7 @@ impl Source {
                                 Integer(ns),
                                 Text(kind.into()),
                                 Integer(ty),
-                                Text(if kind == "v" { "n" } else { "d" }.into()),
+                                Text("n".into()),
                                 Integer(10),
                                 Text("p".into()),
                                 Integer(natts as i64),
