@@ -68,6 +68,7 @@ pub(super) struct Keys<'a> {
     pub original: &'a str,
     pub parent: Option<(i64, &'a str)>,
     pub sequence: Option<&'a sequence::Allocator>,
+    pub can_read_sequence: bool,
 }
 
 impl Keys<'_> {
@@ -364,7 +365,13 @@ impl Keys<'_> {
                     .iter()
                     .find(|r| r.id.0.get() == u64::from(t.owner))
                     .map(|r| r.name.as_str())
-                    .or(session.login.as_deref());
+                    .or_else(|| {
+                        if session.role_oid().is_none() || session.role_oid() == Some(t.owner) {
+                            session.login.as_deref()
+                        } else {
+                            None
+                        }
+                    });
                 let display = match ty {
                     Type::Int2 => "smallint",
                     Type::Int4 => "integer",
@@ -381,7 +388,9 @@ impl Keys<'_> {
                     Integer(def.step),
                     Bool(false),
                     Integer(def.cache),
-                    seq.last.map_or(Null, Integer),
+                    seq.last
+                        .filter(|_| self.can_read_sequence)
+                        .map_or(Null, Integer),
                 ])
             }
             _ => Ok(()),

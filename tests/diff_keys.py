@@ -20,7 +20,7 @@ def objects(target, extended):
         def query(sql, conn=peer):
             result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
             assert result.status == pq.ExecStatus.TUPLES_OK, (sql, result.error_message)
-            fields = tuple((result.fname(i), result.ftype(i)) for i in range(result.nfields))
+            fields = tuple((result.fname(i), result.ftype(i), result.fmod(i)) for i in range(result.nfields))
             rows = [tuple(result.get_value(j, i) for i in range(result.nfields))
                     for j in range(result.ntuples)]
             return fields, sorted(rows)

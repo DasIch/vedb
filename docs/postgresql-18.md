@@ -42,6 +42,30 @@ of up to 63 bytes starting with a letter. Requests allow 256 tokens and
 expressions allow 32 levels of nesting. Applications that need stronger isolation or
 [PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
 
+## Key discovery
+
+Use `pg_constraint`, `pg_index`, `pg_class`, `pg_am` and `pg_opclass` for
+declared primary and unique keys. The two information schema views
+`table_constraints` and `key_column_usage` apply the caller's table grants.
+A SELECT grant permits column discovery. Only owners, administrators and
+roles with INSERT see table constraints through that view.
+[ADR 022](adr/022-access-control.md) also limits catalog visibility.
+
+`pg_sequence`, `pg_sequences` and `pg_depend` describe sequence parameters
+and identity ownership. `pg_inherits` and `pg_partitioned_table` expose
+range partition links. The [PG18 probes](../tests/diff_keys.py) compare
+key definitions, vector bounds, dependency kinds and generated names.
+VEDB derives logical identifiers and names from the original CREATE records.
+Recovery and downgrade use the existing storage format.
+
+Unsupported DDL includes explicit CREATE INDEX, multi-column keys, foreign
+keys and expression indexes. For supported objects the catalog describes
+one key position. The metadata does not reproduce physical storage
+dependencies, the complete system index inventory, or the version-specific
+comparison rules of `vedb_ascii`. Generated names do not reserve SQL names,
+so an explicit table name can collide with an index name. Use OID links
+to distinguish these objects.
+
 ## Typed rows
 
 VEDB stores nullable `smallint`,

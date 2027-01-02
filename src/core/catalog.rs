@@ -917,6 +917,7 @@ impl Heap {
                     original: name,
                     parent: None,
                     sequence: None,
+                    can_read_sequence: false,
                 }
                 .project(plan.source, session, &mut emit)?;
                 table.project(plan.source, session, &mut emit)?;
@@ -1072,6 +1073,7 @@ impl Heap {
                             original: original(binding.relation),
                             parent,
                             sequence: self.sequences.get(&binding.relation),
+                            can_read_sequence: session.can_inspect(binding.owner),
                         }
                         .project(plan.source, session, &mut emit)?;
                     }

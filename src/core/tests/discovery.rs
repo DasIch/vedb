@@ -2856,3 +2856,96 @@ fn key_catalog_restore_and_permissions() {
     );
     empty(step(&mut core, &mut reader, query).unwrap());
 }
+
+#[test]
+fn discovery_logical_keys_and_dependencies() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table parent(k bigint primary key) partition by range(k)");
+    run("create table leaf partition of parent for values from (0) to (4)");
+    run("create table other(note text,k smallint unique)");
+    run("create table folded(k text collate vedb_ascii unique)");
+    run("create table plain(k int)");
+    run("create sequence ticket as smallint increment -3 start -2 cache 4");
+    run("create table autoid(id integer generated always as identity)");
+    for (sql, expected) in [
+        (
+            "select partstrat,partattrs,partclass,partcollation,partexprs from pg_partitioned_table",
+            vec!["r", "1", "3124", "0", "NULL"],
+        ),
+        (
+            "select a.relname from pg_inherits i join pg_class a on a.oid=i.inhparent join pg_class b on b.oid=i.inhrelid where b.relname='leaf_pkey'",
+            vec!["parent_pkey"],
+        ),
+        (
+            "select conname,conkey,pg_get_constraintdef(oid) from pg_constraint where conname='other_k_key'",
+            vec!["other_k_key", "{2}", "UNIQUE (k)"],
+        ),
+        (
+            "select constraint_type,is_deferrable,initially_deferred,enforced,nulls_distinct from information_schema.table_constraints where table_name='other'",
+            vec!["UNIQUE", "NO", "NO", "YES", "YES"],
+        ),
+        (
+            "select constraint_type,nulls_distinct from information_schema.table_constraints where table_name='autoid'",
+            vec!["CHECK", "NULL"],
+        ),
+        (
+            "select constraint_name,column_name,ordinal_position,position_in_unique_constraint from information_schema.key_column_usage where table_name='leaf'",
+            vec!["leaf_pkey", "k", "1", "NULL"],
+        ),
+        (
+            "select pg_get_indexdef(indexrelid,1,true),pg_get_indexdef(indexrelid,2,false),indkey,indclass,indoption from pg_index where indrelid='other'::regclass",
+            vec!["k", "", "2", "1979", "0"],
+        ),
+        (
+            "select amname,opcname,opcdefault from pg_index i join pg_class c on c.oid=i.indexrelid join pg_am a on a.oid=c.relam join pg_opclass o on o.oid=i.indclass[0] where c.relname='folded_k_key'",
+            vec!["btree", "text_ops", "t"],
+        ),
+        (
+            "select pg_get_serial_sequence('plain','k'),pg_get_constraintdef(0),pg_get_indexdef(0)",
+            vec!["NULL", "NULL", "NULL"],
+        ),
+        (
+            "select data_type,start_value,min_value,max_value,increment_by,cache_size,last_value from pg_sequences where sequencename='ticket'",
+            vec!["smallint", "-2", "-32768", "-1", "-3", "4", "NULL"],
+        ),
+        (
+            "select seqtypid,seqstart,seqincrement,seqmax,seqmin,seqcache,seqcycle from pg_sequence where seqrelid='ticket'::regclass",
+            vec!["21", "-2", "-3", "-1", "-32768", "4", "f"],
+        ),
+        (
+            "select pg_get_indexdef(2662)",
+            vec!["CREATE UNIQUE INDEX pg_class_oid_index ON pg_catalog.pg_class USING btree (oid)"],
+        ),
+    ] {
+        assert_eq!(one(run(sql)), expected, "{sql}");
+    }
+    assert_eq!(
+        grouped(run("select inhrelid from pg_inherits"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        grouped(run("select deptype from pg_depend where deptype='P'"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        grouped(run("select deptype from pg_depend where deptype='S'"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        grouped(run(
+            "select indkey from pg_index where indrelid='plain'::regclass"
+        ))
+        .unwrap()
+        .is_empty()
+    );
+}
