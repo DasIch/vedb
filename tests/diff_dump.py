@@ -8,7 +8,7 @@ from psycopg import pq
 from psycopg.conninfo import make_conninfo
 
 from comparison import observe
-from diff_auth import endpoints, isolated_environment, login
+from diff_auth import endpoints, isolated_environment, login, query
 from logical_dump import execute, isolate, round_trip, tool
 from servers import servers
 from ssi_watchdog import supervised
@@ -149,11 +149,11 @@ def test_authenticated_restore(tmp_path, endpoints, archive):
     table = "public.custom_item" if archive else "public.plain_item"
     owned = table + "_owned"
     with login(pg, **owner) as conn:
-        execute(conn, f"CREATE TABLE {table} (id bigint, payload bytea)")
-        execute(conn, rf"INSERT INTO {table} VALUES (1,'\x00ff27'),(2,NULL),(2,NULL),(3,'\x')")
-        execute(conn, f"GRANT SELECT ON TABLE {table} TO reader")
-        execute(conn, f"CREATE TABLE {owned} (id bigint)")
-        execute(conn, f"ALTER TABLE {owned} OWNER TO reader")
+        checked(conn, f"CREATE TABLE {table} (id bigint, payload bytea)")
+        checked(conn, rf"INSERT INTO {table} VALUES (1,'\x00ff27'),(2,NULL),(2,NULL),(3,'\x')")
+        checked(conn, f"GRANT SELECT ON TABLE {table} TO reader")
+        checked(conn, f"CREATE TABLE {owned} (id bigint)")
+        checked(conn, f"ALTER TABLE {owned} OWNER TO reader")
 
     def client(name, endpoint, *args):
         options = dict(endpoint, **owner)
@@ -171,13 +171,54 @@ def test_authenticated_restore(tmp_path, endpoints, archive):
 
     def verify(endpoint):
         with login(endpoint) as reader:
-            rows = observe(execute(reader, f"SELECT * FROM {table} ORDER BY id"))
+            rows = observe(checked(reader, f"SELECT * FROM {table} ORDER BY id"))
             for sql in [f"INSERT INTO {table} VALUES (4,NULL)", f"DROP TABLE {table}"]:
-                assert observe(reader.exec_(sql.encode()))[2] == b"42501"
-            execute(reader, f"DROP TABLE {owned}")
+                assert observe(query(reader, sql.encode()))[2] == b"42501"
+            checked(reader, f"DROP TABLE {owned}")
             return rows
 
     expected = verify(pg)
     assert expected[-1] == [[b"1", b"\\x00ff27"], [b"2", None],
                             [b"2", None], [b"3", b"\\x"]]
     assert verify(vedb) == expected
+
+
+def checked(conn, sql):
+    result = query(conn, sql.encode())
+    assert result.status in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK), (
+        sql, result.error_message)
+    return result
+
+
+def test_qualified_grants(endpoints):
+    seed = 336
+    rng = random.Random(seed)
+    pg, vedb = endpoints
+    owner = dict(user="postgres", password="owner-pass")
+    with login(pg, **owner) as ref, login(vedb, **owner) as db, \
+            login(pg) as pg_reader, login(vedb) as reader:
+        for conn in (ref, db):
+            checked(conn, "CREATE SCHEMA shadow")
+            checked(conn, "SET search_path = shadow")
+        for i in range(3):
+            name = f"item{rng.randrange(100000)}"
+            for conn in (ref, db):
+                for schema in ("public", "shadow"):
+                    checked(conn, f"CREATE TABLE {schema}.{name} (id int)")
+                    checked(conn, f"INSERT INTO {schema}.{name} VALUES ({i})")
+            for verb, prep, state in [("GRANT SELECT ON TABLE", "TO", None),
+                                      ("REVOKE SELECT ON", "FROM", b"42501"),
+                                      ("ALTER TABLE", "OWNER TO", None)]:
+                dot = rng.choice([" /* π . */ . ", ". /* 名 */ ", "."])
+                target = f"Public{dot}{name.upper()}"
+                sql = f'{verb} {target} {prep} "reader"'
+                malformed = f"{verb} {target} /*"
+                for conn in (ref, db):
+                    error = query(conn, malformed.encode())
+                    assert observe(error)[2] == b"42601", (seed, malformed, error.error_message)
+                    assert int(error.error_field(pq.DiagnosticField.STATEMENT_POSITION)) == len(malformed) - 1
+                assert observe(checked(ref, sql)) == observe(checked(db, sql)), (seed, sql)
+                scan = f"SELECT * FROM public.{name}".encode()
+                expected = observe(query(pg_reader, scan))
+                assert expected[2] == state, (seed, sql)
+                assert observe(query(reader, scan)) == expected, (seed, sql)

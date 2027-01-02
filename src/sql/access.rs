@@ -51,7 +51,8 @@ pub(super) fn parse(sql: &str, tokens: &[&str], spans: &[Span]) -> Option<Statem
     let relation = |parts: &[&str], start: usize| match parts {
         [name] if typed::identifier(name) => Some(spans[start].clone()),
         [schema, ".", name] if typed::identifier(schema) && typed::identifier(name) => {
-            Some(spans[start].start..spans[start + 2].end)
+            let qualified = &spans[start..];
+            Some(qualified[0].start..qualified[2].end)
         }
         _ => None,
     };
@@ -121,11 +122,16 @@ mod tests {
         for sql in [
             "ALTER TABLE Stock.item OWNER TO app",
             "GRANT SELECT ON TABLE stock /* . */ . Item TO app",
+            "GRANT INSERT ON stock.item TO app",
             "REVOKE INSERT ON stock.item FROM app",
         ] {
             let Statement::Access(access) = parse_with_types(sql, &[]).unwrap().statement else {
                 panic!("expected access statement");
             };
+            assert_eq!(
+                access.table.end,
+                sql.find(" TO ").or_else(|| sql.find(" FROM ")).unwrap()
+            );
             let lower = sql.to_ascii_lowercase();
             assert_eq!(
                 relation_parts(&lower[access.table]),

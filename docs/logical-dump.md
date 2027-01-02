@@ -8,7 +8,7 @@ on the same machine. From the repository root, run
 .venv/bin/python -m pytest -v tests/diff_dump.py tests/logical_dump.py
 ```
 
-The visibility suite includes the thirteen controls in `diff_dump.py`. Six
+The visibility suite includes the fourteen controls in `diff_dump.py`. Six
 restore PostgreSQL dumps into fresh PostgreSQL databases. One loads an
 independent SQL file with stock psql on both servers and compares binary
 values, NULLs, duplicates and result metadata. Two compare startup settings,
@@ -26,6 +26,11 @@ reader can drop the transferred table and read the other table, including
 duplicate rows, NULLs and binary data. Attempts to insert into or drop
 the read-only table must return SQLSTATE 42501. These controls isolate
 ownership and grants from role creation and COPY support.
+
+With seed 336, a separate comparison generates qualified GRANT, REVOKE
+and ownership changes while the search path resolves the same table
+name in a different schema. It checks reader access after each change
+and compares SQLSTATE and cursor position for unterminated comments.
 
 The PostgreSQL 18.7 tools can apply their session defaults on VEDB. For
 example, zero disables each timeout and UTF8 preserves the wire encoding.
