@@ -16,10 +16,10 @@ on the release build. Pending rows block [#337](https://github.com/DasIch/vedb/i
 
 | Method | Transport and prerequisites | Comparison |
 | --- | --- | --- |
-| scram-sha-256 with channel binding | TCP, verified TLS server certificate, SCRAM verifier and libpq with channel binding | `test_scram[require]` and `test_scram[prefer]`, rejection in `test_binding_mismatch` |
-| scram-sha-256 without binding | TCP, verified TLS server certificate and SCRAM verifier | `test_scram[disable]` |
-| reject | TCP without TLS to a listener requiring TLS | `test_server_rejection[plaintext]`, `[binding-without-tls]` and `[plaintext-retry]` |
-| password | Verified TLS and a server configured to request a password | Pending server method selection |
+| scram-sha-256 with channel binding | TCP, verified TLS server certificate, SCRAM verifier and libpq with channel binding | `test_login[scram-sha-256-require]` and `test_login[scram-sha-256-prefer]`, rejection in `test_binding_mismatch` |
+| scram-sha-256 without binding | TCP, verified TLS server certificate and SCRAM verifier | `test_login[scram-sha-256-disable]` |
+| reject | TCP without TLS to a listener requiring TLS | `test_server_rejection` cases `plaintext`, `binding-without-tls` and `plaintext-retry` for both methods |
+| password | Verified TLS and a server configured to request a password | `test_login[password-prefer]`, `test_login[password-disable]` and `test_no_password_fallback[password]` |
 | cert | TLS, trusted client CA, client certificate and role mapping | Pending client certificate verification and mapping |
 | gss | TCP with Kerberos credentials, service keytab and principal map | Pending GSSAPI support and test realm |
 | sspi | TCP, Windows SSPI and mapped account | Pending Windows provider and runner |
@@ -30,12 +30,16 @@ on the release build. Pending rows block [#337](https://github.com/DasIch/vedb/i
 | peer | Unix socket, kernel credentials and user mapping | Pending SQL socket transport and mapping |
 | ident | TCP and a trusted ident service on the client host | Pending method selection and trusted fixture |
 
-For each SCRAM binding setting, the server must report the reader's identity
+For each successful login, the server must report the reader's identity
 through `pg_stat_activity`, return the granted row and reject an insert with
 `42501`. The server rejection tests check `28P01` for the wrong password and
 unknown role, then exercise a failed TLS login with a plaintext retry
 (`28P01`, `28000` in order). Requiring binding without TLS reaches the
-listener's TLS rejection.
+listener's TLS rejection. The fixture runs each rejection against both
+`scram-sha-256` and `password`, with the method appended to its case ID.
+With [password mode](server.md#choose-the-sql-authentication-method),
+`test_no_password_fallback` also verifies that clients requiring SCRAM
+or channel binding refuse the connection.
 
 `test_binding_mismatch` connects stock libpq to each disposable server
 over two verified loopback TLS connections with different certificates.

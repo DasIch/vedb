@@ -86,7 +86,8 @@ def isolated_environment():
 
 
 @pytest.fixture(scope="module")
-def endpoints(isolated_environment):
+def endpoints(isolated_environment, request):
+    method = getattr(request, "param", "scram-sha-256")
     binary = Path("target/debug/vedb").resolve()
     with tempfile.TemporaryDirectory(dir="/tmp") as work:
         root = Path(work)
@@ -103,7 +104,7 @@ def endpoints(isolated_environment):
                        stdout=subprocess.DEVNULL)
         (data / "pg_hba.conf").write_text(
             "local postgres postgres trust\n"
-            "hostssl all all 127.0.0.1/32 scram-sha-256\n"
+            f"hostssl all all 127.0.0.1/32 {method}\n"
             "hostnossl all all 127.0.0.1/32 reject\n")
         with socket.create_server(("127.0.0.1", 0)) as sock:
             port = sock.getsockname()[1]
@@ -131,7 +132,7 @@ def endpoints(isolated_environment):
                 admin.finish()
             env = {k: v for k, v in os.environ.items() if not k.startswith("VEDB_")}
             env.update(VEDB_PORT="0", VEDB_DATA_DIR="vedb", VEDB_SQL_CERT="server.crt",
-                       VEDB_SQL_KEY="server.key", VEDB_SQL_ROLES="roles")
+                       VEDB_SQL_KEY="server.key", VEDB_SQL_AUTH=method, VEDB_SQL_ROLES="roles")
             with subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.PIPE) as db:
                 try:
                     assert select.select([db.stdout], [], [], 10)[0], "VEDB did not start"
@@ -139,8 +140,8 @@ def endpoints(isolated_environment):
                     common = dict(host="127.0.0.1", hostaddr="127.0.0.1", dbname="postgres",
                                   sslmode="verify-full", sslrootcert=str(root / "server.crt"),
                                   user="reader", password="reader-pass", gssencmode="disable",
-                                  connect_timeout=3, channel_binding="require",
-                                  require_auth="scram-sha-256")
+                                  connect_timeout=3, require_auth=method,
+                                  channel_binding="require" if method == "scram-sha-256" else "prefer")
                     pair = [dict(common, port=p) for p in (port, vedb)]
                     for endpoint in pair:
                         with login(endpoint, user="postgres", password="owner-pass") as owner:
@@ -155,8 +156,11 @@ def endpoints(isolated_environment):
                            check=True, timeout=20)
 
 
-@pytest.mark.parametrize("binding", ["require", "prefer", "disable"])
-def test_scram(endpoints, binding):
+@pytest.mark.parametrize(("endpoints", "binding"), [
+    ("scram-sha-256", "require"), ("scram-sha-256", "prefer"),
+    ("scram-sha-256", "disable"), ("password", "prefer"), ("password", "disable"),
+], indirect=["endpoints"])
+def test_login(endpoints, binding):
     for endpoint in endpoints:
         with login(endpoint, channel_binding=binding) as client:
             identity = query(client,
@@ -168,11 +172,12 @@ def test_scram(endpoints, binding):
             assert denied.error_field(pq.DiagnosticField.SQLSTATE) == b"42501"
 
 
+@pytest.mark.parametrize("endpoints", ["scram-sha-256", "password"], indirect=True)
 @pytest.mark.parametrize(("options", "states"), [
     pytest.param(dict(password="owner-pass"), [b"28P01"], id="wrong-password"),
     pytest.param(dict(user="absent"), [b"28P01"], id="unknown-role"),
     pytest.param(dict(sslmode="disable", channel_binding="disable"), [b"28000"], id="plaintext"),
-    pytest.param(dict(sslmode="disable"), [b"28000"], id="binding-without-tls"),
+    pytest.param(dict(sslmode="disable", channel_binding="require"), [b"28000"], id="binding-without-tls"),
     # Stock libpq retries over plaintext when sslmode=prefer. Neither attempt
     # may succeed, and the second must be rejected before password exchange.
     pytest.param(dict(sslmode="prefer", password="wrong", channel_binding="disable"),
@@ -184,6 +189,15 @@ def test_server_rejection(endpoints, options, states):
         assert re.findall(rb":  ([0-9A-Z]{5})$", error, re.MULTILINE) == states, error
 
 
+@pytest.mark.parametrize("endpoints", ["password"], indirect=True)
+def test_no_password_fallback(endpoints):
+    for endpoint in endpoints:
+        error = reject(endpoint, require_auth="scram-sha-256")
+        assert b'authentication method requirement "scram-sha-256" failed' in error, error
+        error = reject(endpoint, channel_binding="require")
+        assert b"channel binding required" in error, error
+
+
 @pytest.mark.parametrize("method", ["password", "md5", "none", "gss", "sspi", "oauth"])
 def test_require_auth(endpoints, method):
     for endpoint in endpoints:
@@ -191,6 +205,7 @@ def test_require_auth(endpoints, method):
         assert f'authentication method requirement "{method}" failed'.encode() in error, error
 
 
+@pytest.mark.parametrize("endpoints", ["scram-sha-256", "password"], indirect=True)
 @pytest.mark.parametrize("fault", ["wrong-host", "untrusted-root"])
 def test_certificate(endpoints, fault):
     for endpoint in endpoints:

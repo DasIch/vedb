@@ -13,7 +13,7 @@ Set environment variables before starting each server.
 
 By default anyone on the local host can connect without authentication.
 To accept remote connections, configure all three settings below on every
-voter before opening access. Both SQL ports then require TLS and SCRAM.
+voter before opening access. Both SQL ports then require TLS and default to SCRAM.
 Only the primary listener accepts [logical replication](#stream-a-publication) for explicitly provisioned logins. Verify table ownership and grants before enabling authentication on existing data.
 
 | Setting | Contents |
@@ -26,6 +26,21 @@ Use a certificate that covers the address clients use. Connect with
 `sslmode=verify-full`, the issuing CA in `sslrootcert` and
 `channel_binding=require` for SCRAM-SHA-256-PLUS. Clients without channel
 binding can use SCRAM-SHA-256 inside TLS. VEDB accepts PostgreSQL SSLRequest.
+
+### Choose the SQL authentication method
+
+Leave `VEDB_SQL_AUTH` unset or set it to `scram-sha-256` for the default.
+Set it to `password` only for clients that need PostgreSQL password
+authentication inside TLS. The setting applies to both SQL ports, including
+replication sessions. Set it consistently across voters. Either explicit
+setting requires the three files above. Other values stop startup.
+
+In password mode the server receives the reusable password inside TLS
+and checks it against the same SCRAM verifier. Configure clients with
+`sslmode=verify-full`, a trusted `sslrootcert` and `require_auth=password`.
+SCRAM channel binding is unavailable in this mode. Clients requiring
+binding or SCRAM refuse the connection. VEDB never retries a failed method
+with a different method.
 
 ### Create the login registry
 

@@ -1,4 +1,4 @@
-//! SQL TLS and SCRAM use a cluster-scoped external login registry. Keep
+//! SQL TLS and password methods use a cluster-scoped external login registry. Keep
 //! credential material out of user SQL, the journal and the Raft transport.
 use crate::{Connection, payload, send};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Semaphore,
@@ -23,6 +24,7 @@ use tokio_rustls::{
     },
 };
 use vedb::RoleId;
+use zeroize::Zeroizing;
 
 pub struct Identity {
     pub roles: Arc<[vedb::LoginRole]>,
@@ -59,6 +61,7 @@ impl From<PgWireError> for LoginFailure {
 pub struct Auth {
     pub tls: TlsAcceptor,
     scram: ScramServerAuth,
+    password: bool,
     registry: PathBuf,
     cluster: u64,
     reads: Arc<Semaphore>,
@@ -211,9 +214,16 @@ impl Auth {
 
     pub fn load(data: &Path) -> io::Result<Option<Arc<Self>>> {
         let marker = data.join("sql-auth-required");
+        let method = std::env::var_os("VEDB_SQL_AUTH");
+        let password = match method.as_deref() {
+            None => false,
+            Some(name) if name == "scram-sha-256" => false,
+            Some(name) if name == "password" => true,
+            _ => return Err(io::Error::other("invalid VEDB_SQL_AUTH")),
+        };
         let vars = ["VEDB_SQL_CERT", "VEDB_SQL_KEY", "VEDB_SQL_ROLES"].map(std::env::var_os);
         let [Some(cert), Some(key), Some(roles)] = vars else {
-            if vars.iter().all(Option::is_none) && !marker.try_exists()? {
+            if method.is_none() && vars.iter().all(Option::is_none) && !marker.try_exists()? {
                 return Ok(None);
             }
             return Err(io::Error::other(
@@ -222,7 +232,15 @@ impl Auth {
         };
         let cluster =
             crate::setting("VEDB_CLUSTER_ID", std::env::var_os("VEDB_CLUSTER_ID"))?.unwrap_or(0);
-        Self::from_files(data, cluster, cert.into(), key.into(), roles.into()).map(Some)
+        Self::from_files(
+            data,
+            cluster,
+            cert.into(),
+            key.into(),
+            roles.into(),
+            password,
+        )
+        .map(Some)
     }
 
     fn from_files(
@@ -231,6 +249,7 @@ impl Auth {
         cert: PathBuf,
         key: PathBuf,
         registry_path: PathBuf,
+        password: bool,
     ) -> io::Result<Arc<Self>> {
         let marker = data.join("sql-auth-required");
         registry(&registry_path, cluster)?;
@@ -260,6 +279,7 @@ impl Auth {
         Ok(Arc::new(Self {
             tls: TlsAcceptor::from(Arc::new(config)),
             scram,
+            password,
             registry: registry_path,
             cluster,
             reads: Arc::new(Semaphore::new(8)),
@@ -290,6 +310,98 @@ impl Auth {
             .snapshot()
             .await
             .and_then(|mut users| users.remove(user).ok_or_else(invalid));
+        let verifier = if self.password {
+            self.check_password(conn, login.as_ref().ok()).await?;
+            None
+        } else {
+            Some(self.check_scram(conn, login.as_ref().ok()).await?)
+        };
+        let login = login?;
+        // A rotation during a handshake must invalidate the old challenge.
+        let snapshot = self.snapshot().await?;
+        if snapshot.get(user) != Some(&login) {
+            return Err(LoginFailure::Credentials);
+        }
+        if let Some(verifier) = verifier {
+            send(
+                conn,
+                b'R',
+                &[&12u32.to_be_bytes()[..], verifier.as_bytes()].concat(),
+            )
+            .await?;
+        }
+        Ok(Identity {
+            roles: snapshot
+                .into_iter()
+                .map(|(name, entry)| vedb::LoginRole {
+                    id: entry.id,
+                    name,
+                    admin: entry.admin,
+                    replication: entry.publication.is_some(),
+                })
+                .collect(),
+            role: login.id,
+            admin: login.admin,
+            publication: login.publication,
+            streaming: false,
+        })
+    }
+    // Startup requires TLS before dispatching either authentication method.
+    async fn check_password(
+        &self,
+        conn: &mut Connection,
+        login: Option<&Login>,
+    ) -> Result<(), LoginFailure> {
+        send(conn, b'R', &3u32.to_be_bytes()).await?;
+        conn.flush().await?;
+        if conn.read_u8().await? != b'p' {
+            return Err(LoginFailure::Credentials);
+        }
+        let bytes = Zeroizing::new(payload(conn, 8192).await?);
+        // Charge even unknown roles for a derivation and bound concurrent CPU
+        // work independently of the connection lifetime.
+        let permit = self.reads.clone().acquire_owned().await.unwrap();
+        let (salt, iterations) = login
+            .map(|role| (role.salt.clone(), role.iterations))
+            .unwrap_or_else(|| (vec![0; 16], 4096));
+        let derived = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let password = std::ffi::CStr::from_bytes_with_nul(&bytes)
+                .ok()?
+                .to_str()
+                .ok()?;
+            if password.is_empty() {
+                return None;
+            }
+            let salted =
+                pgwire::api::auth::sasl::scram::gen_salted_password(password, &salt, iterations)
+                    .ok()?;
+            Some(ScramSecret::verifier_from_salted_password(
+                salt, salted, iterations,
+            ))
+        })
+        .await
+        .map_err(|_| invalid())?;
+        if let (
+            Some(role),
+            Some(ScramSecret::Verifier {
+                stored_key,
+                server_key,
+                ..
+            }),
+        ) = (login, derived)
+            && bool::from(role.stored_key.ct_eq(&stored_key) & role.server_key.ct_eq(&server_key))
+        {
+            return Ok(());
+        }
+        Err(LoginFailure::Credentials)
+    }
+
+    async fn check_scram(
+        &self,
+        conn: &mut Connection,
+        login: Option<&Login>,
+    ) -> Result<String, LoginFailure> {
         send(
             conn,
             b'R',
@@ -319,7 +431,7 @@ impl Auth {
         }
         // A missing user still gets a challenge. No placeholder can grant
         // access because success requires the original lookup and a recheck.
-        let secret = if let Ok(login) = &login {
+        let secret = if let Some(login) = login {
             ScramSecret::Verifier {
                 salt: login.salt.clone(),
                 iterations: login.iterations,
@@ -355,33 +467,7 @@ impl Auth {
         }
         let proof = payload(conn, 8192).await?;
         let verifier = waiting.on_client_final_message(&proof)?;
-        let login = login?;
-        // A rotation during a handshake must invalidate the old challenge.
-        let snapshot = self.snapshot().await?;
-        if snapshot.get(user) != Some(&login) {
-            return Err(LoginFailure::Credentials);
-        }
-        send(
-            conn,
-            b'R',
-            &[&12u32.to_be_bytes()[..], verifier.as_bytes()].concat(),
-        )
-        .await?;
-        Ok(Identity {
-            roles: snapshot
-                .into_iter()
-                .map(|(name, entry)| vedb::LoginRole {
-                    id: entry.id,
-                    name,
-                    admin: entry.admin,
-                    replication: entry.publication.is_some(),
-                })
-                .collect(),
-            role: login.id,
-            admin: login.admin,
-            publication: login.publication,
-            streaming: false,
-        })
+        Ok(verifier)
     }
 }
 
@@ -401,6 +487,7 @@ pub(crate) mod tests {
             root.join("server.crt"),
             root.join("server.key"),
             root.join("roles"),
+            false,
         )
         .unwrap()
     }
@@ -455,6 +542,7 @@ pub(crate) mod tests {
             root.join("server.crt"),
             root.join("server.key"),
             path,
+            false,
         )
         .unwrap();
         assert_eq!(auth.system_id(), 42);
@@ -509,6 +597,60 @@ pub(crate) mod tests {
         assert!(auth.resolve("app").await.is_none());
         fs::remove_file(path).unwrap();
         assert!(auth.resolve("manager").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn password_requires_exact_frame_and_current_verifier() {
+        let root = tempfile::tempdir().unwrap();
+        let mut auth = fixture(root.path());
+        Arc::get_mut(&mut auth).unwrap().password = true;
+        for (tag, body, user, success) in [
+            (b'p', &b"valid\0"[..], "app", true),
+            (b'p', b"valid\0", "absent", false),
+            (b'Q', b"valid\0", "app", false),
+            (b'p', b"valid", "app", false),
+            (b'p', b"valid\0other\0", "app", false),
+            (b'p', b"\xff\0", "app", false),
+            (b'p', b"invalid\0", "app", false),
+            (b'p', b"\0", "app", false),
+        ] {
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(client));
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(server));
+            send(&mut client, tag, body).await.unwrap();
+            client.shutdown().await.unwrap();
+            let result = auth.authenticate(&mut server, user).await;
+            drop(server);
+            assert_eq!(client.read_u8().await.unwrap(), b'R');
+            assert_eq!(
+                payload(&mut client, 8192).await.unwrap(),
+                3u32.to_be_bytes()
+            );
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(result.is_ok(), success);
+        }
+    }
+
+    #[tokio::test]
+    async fn password_requires_both_verifier_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture(root.path());
+        for (change_stored, change_server) in [(false, false), (true, false), (false, true)] {
+            let mut role = auth.snapshot().await.unwrap().remove("app").unwrap();
+            if change_stored {
+                role.stored_key[0] ^= 1;
+            }
+            if change_server {
+                role.server_key[0] ^= 1;
+            }
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(client));
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(server));
+            send(&mut client, b'p', b"valid\0").await.unwrap();
+            client.shutdown().await.unwrap();
+            let result = auth.check_password(&mut server, Some(&role)).await;
+            assert_eq!(result.is_ok(), !change_stored && !change_server);
+        }
     }
 
     #[tokio::test]
