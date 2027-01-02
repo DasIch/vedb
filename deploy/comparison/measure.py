@@ -198,6 +198,8 @@ def run(args, primary, replica, inject):
         report.update(details)
         report["acks_during_injection"] = sum(
             1 for t, ticket, _ in events if ticket and fault_time <= t < details["fault_end"])
+        report["acks_after_injection"] = sum(
+            1 for t, ticket, _ in events if ticket and details["fault_end"] <= t <= args.seconds)
     with connect(primary) as conn:
         report.update(verify(conn, args.writers, acknowledged, attempted, postgres))
     return report
