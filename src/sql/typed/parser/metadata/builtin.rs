@@ -4,7 +4,16 @@ use super::*;
 use Scalar::{Bool, Integer, Null, Registered, Text};
 use std::sync::OnceLock;
 
-type Attributes = std::collections::BTreeMap<(i64, &'static str), (i64, bool)>;
+struct AttributeLayout {
+    number: i64,
+    required: bool,
+    ty: i64,
+    collation: i64,
+    dimensions: i64,
+    length: i64,
+    modifier: i64,
+}
+type Attributes = std::collections::BTreeMap<(i64, &'static str), AttributeLayout>;
 
 impl Source {
     pub(super) fn inventory_fields(self) -> &'static [(&'static str, Type)] {
@@ -118,28 +127,33 @@ impl Source {
     }
 
     // PostgreSQL 18 bootstrap identities. Keep sorted by relation OID for joins.
-    fn relations() -> impl Iterator<Item = (Self, &'static str, i64, i64, i64, &'static str)> {
+    fn relations() -> impl Iterator<Item = (Option<Self>, &'static str, i64, i64, i64, &'static str)>
+    {
         use Source::*;
         [
-            (Types, "pg_type", 1247, 11, 71, "r"),
-            (Attribute, "pg_attribute", 1249, 11, 75, "r"),
-            (Routines, "pg_proc", 1255, 11, 81, "r"),
-            (Class, "pg_class", 1259, 11, 83, "r"),
-            (Members, "pg_auth_members", 1261, 11, 2843, "r"),
-            (Databases, "pg_database", 1262, 11, 1248, "r"),
-            (AttrDef, "pg_attrdef", 2604, 11, 10001, "r"),
-            (Casts, "pg_cast", 2605, 11, 10043, "r"),
-            (Description, "pg_description", 2609, 11, 10041, "r"),
-            (Namespace, "pg_namespace", 2615, 11, 10047, "r"),
-            (Operators, "pg_operator", 2617, 11, 10009, "r"),
-            (Collations, "pg_collation", 3456, 11, 10095, "r"),
-            (Enums, "pg_enum", 3501, 11, 10045, "r"),
-            (Ranges, "pg_range", 3541, 11, 10101, "r"),
-            (Publication, "pg_publication", 6104, 11, 10107, "r"),
-            (Roles, "pg_roles", 12000, 11, 12002, "v"),
-            (Slots, "pg_replication_slots", 12261, 11, 12263, "v"),
-            (Columns, "columns", 13787, 13699, 13789, "v"),
-            (Tables, "tables", 13916, 13699, 13918, "v"),
+            (Some(Types), "pg_type", 1247, 11, 71, "r"),
+            (Some(Attribute), "pg_attribute", 1249, 11, 75, "r"),
+            (Some(Routines), "pg_proc", 1255, 11, 81, "r"),
+            (Some(Class), "pg_class", 1259, 11, 83, "r"),
+            (Some(Members), "pg_auth_members", 1261, 11, 2843, "r"),
+            (Some(Databases), "pg_database", 1262, 11, 1248, "r"),
+            (Some(AttrDef), "pg_attrdef", 2604, 11, 10001, "r"),
+            (Some(Casts), "pg_cast", 2605, 11, 10043, "r"),
+            (Some(Description), "pg_description", 2609, 11, 10041, "r"),
+            (Some(Namespace), "pg_namespace", 2615, 11, 10047, "r"),
+            (Some(Operators), "pg_operator", 2617, 11, 10009, "r"),
+            (Some(Collations), "pg_collation", 3456, 11, 10095, "r"),
+            (Some(Enums), "pg_enum", 3501, 11, 10045, "r"),
+            (Some(Ranges), "pg_range", 3541, 11, 10101, "r"),
+            (Some(Publication), "pg_publication", 6104, 11, 10107, "r"),
+            (Some(Roles), "pg_roles", 12000, 11, 12002, "v"),
+            // Monitoring views have a separate executor. Discover all their
+            // PostgreSQL fields without routing reads through catalog scans.
+            (None, "pg_locks", 12073, 11, 12075, "v"),
+            (None, "pg_stat_activity", 12226, 11, 12228, "v"),
+            (Some(Slots), "pg_replication_slots", 12261, 11, 12263, "v"),
+            (Some(Columns), "columns", 13787, 13699, 13789, "v"),
+            (Some(Tables), "tables", 13916, 13699, 13918, "v"),
         ]
         .into_iter()
     }
@@ -154,7 +168,20 @@ impl Source {
                     let id = parts.next().unwrap().parse::<i64>().unwrap();
                     let name = parts.next().unwrap();
                     let number = parts.next().unwrap().parse::<i64>().unwrap();
-                    ((id, name), (number, parts.next() == Some("t")))
+                    let required = parts.next() == Some("t");
+                    let mut next = || parts.next().unwrap().parse::<i64>().unwrap();
+                    (
+                        (id, name),
+                        AttributeLayout {
+                            number,
+                            required,
+                            ty: next(),
+                            collation: next(),
+                            dimensions: next(),
+                            length: next(),
+                            modifier: next(),
+                        },
+                    )
                 })
                 .collect()
         })
@@ -201,29 +228,29 @@ impl Source {
                     let attributes = Self::attributes();
                     Self::relations()
                         .flat_map(|(src, _, id, ..)| {
-                            src.fields().iter().map(move |&(name, ty)| {
-                                let (number, required) = attributes[&(id, name)];
-                                vec![
+                            attributes.iter().filter_map(move |(&(relation, name), a)| {
+                                if relation != id
+                                    || src.is_some_and(|source| {
+                                        !source.fields().iter().any(|&(column, _)| column == name)
+                                    })
+                                {
+                                    return None;
+                                }
+                                Some(vec![
                                     Integer(id),
                                     Text(name.into()),
-                                    Integer(ty as i64),
-                                    Integer(number),
-                                    Integer(-1),
-                                    Bool(required),
+                                    Integer(a.ty),
+                                    Integer(a.number),
+                                    Integer(a.modifier),
+                                    Bool(a.required),
                                     Bool(false),
                                     Text(String::new()),
                                     Text(String::new()),
                                     Bool(false),
-                                    Integer(if matches!(ty, Type::Text | Type::Varchar) {
-                                        100
-                                    } else if matches!(ty, Type::Name | Type::YesOrNo) {
-                                        950
-                                    } else {
-                                        0
-                                    }),
-                                    Integer(ty.size().into()),
-                                    Integer(0),
-                                ]
+                                    Integer(a.collation),
+                                    Integer(a.length),
+                                    Integer(a.dimensions),
+                                ])
                             })
                         })
                         .collect()

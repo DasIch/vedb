@@ -911,6 +911,9 @@ fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
     let (text, _) =
         alias_name(&raw, Type::Regclass).map_err(|_| error("42P01", "unknown relation"))?;
     let number = text.parse::<u32>().ok();
+    if number == Some(0) || text == "-" {
+        return Ok(Scalar::Registered(0, "-".into()));
+    }
     let (schema, name) = text
         .split_once('.')
         .map_or((None, text.as_str()), |(s, n)| (Some(s), n));

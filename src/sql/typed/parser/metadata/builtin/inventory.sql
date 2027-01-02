@@ -4,12 +4,12 @@
 BEGIN;
 CREATE TEMP VIEW relations AS SELECT * FROM pg_class WHERE oid IN
 (1247,1249,1255,1259,1261,1262,2604,2605,2609,2615,2617,3456,3501,3541,6104,
- 12000,12261,13787,13916);
-\copy (SELECT attrelid,attname,attnum,attnotnull FROM pg_attribute WHERE attrelid IN (SELECT oid FROM relations) AND attnum>0 ORDER BY attrelid,attnum) TO attributes.tsv
+ 12000,12073,12226,12261,13787,13916);
+\copy (SELECT attrelid,attname,attnum,attnotnull,atttypid,attcollation,attndims,attlen,atttypmod FROM pg_attribute WHERE attrelid IN (SELECT oid FROM relations) AND attnum>0 ORDER BY attrelid,attnum) TO attributes.tsv
 CREATE TEMP VIEW inventory AS
 SELECT * FROM pg_type WHERE oid IN
 (16,17,18,19,20,21,22,23,24,25,26,28,30,114,700,869,1043,1114,1184,1700,2205,2206,
- 2249,2275,2276,2277,2281,2283,2776,3220,5077,5078,194,13726) OR oid IN (SELECT reltype FROM relations);
+ 2249,2275,2276,2277,2281,2283,2776,3220,5077,5078,194,13713,13716,13718,13721,13726) OR oid IN (SELECT reltype FROM relations);
 CREATE TEMP VIEW types AS
 SELECT * FROM inventory UNION ALL
 SELECT * FROM pg_type WHERE oid IN (SELECT typarray FROM inventory);

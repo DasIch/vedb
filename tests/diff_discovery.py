@@ -207,23 +207,25 @@ def test_system_relation_links(targets):
         namespaces = dict(rows("select oid,nspname from pg_namespace"))
         expected = set(b"pg_type pg_attribute pg_proc pg_class pg_auth_members pg_database "
                        b"pg_attrdef pg_cast pg_description pg_namespace pg_operator pg_collation "
-                       b"pg_enum pg_range pg_publication pg_roles pg_replication_slots columns tables".split())
+                       b"pg_enum pg_range pg_publication pg_roles pg_locks pg_stat_activity pg_replication_slots columns tables".split())
         assert {name for _, name, _, _ in relations} == expected
         for oid, name, ns, count in relations:
             assert namespaces[ns] == (b"pg_catalog" if name.startswith(b"pg_")
                                       else b"information_schema")
-            linked = rows("select attnum,attname,atttypid from pg_attribute "
-                          f"where attrelid={int(oid)}")
+            query = ("select attnum,attname,atttypid,attcollation,attndims,attlen,atttypmod,attnotnull "
+                     f"from pg_attribute where attrelid={int(oid)}")
+            linked = rows(query)
             assert linked and len(linked) == len({n for n, *_ in linked})
             assert all(1 <= int(n) <= int(count) for n, *_ in linked)
-            reference = rows("select attnum,attname from pg_attribute "
-                             f"where attrelid={int(oid)} and attnum>0", pg)
+            reference = rows(query + " and attnum>0", pg)
             assert len(reference) == int(count)
-            assert {(n, column) for n, column, _ in linked} <= set(reference)
+            assert set(linked) <= set(reference)
+            if name in (b"pg_locks", b"pg_stat_activity"):
+                assert len(linked) == len(reference)
             if name == b"pg_class":
                 assert count == b"34"
-                assert (b"1", b"oid", b"26") in linked
-                assert (b"18", b"relkind", b"18") in linked
+                assert (b"1", b"oid", b"26") in [r[:3] for r in linked]
+                assert (b"18", b"relkind", b"18") in [r[:3] for r in linked]
 
 
 def test_catalog_visibility_and_defaults(targets, extended):
@@ -236,6 +238,9 @@ def test_catalog_visibility_and_defaults(targets, extended):
                 assert result.ntuples, (sql, result.error_message)
                 return observe(result)
 
+            yield snapshot("select 0::regclass,to_regclass('-'),to_regclass('-')::oid")
+            yield snapshot("select to_regclass('pg_catalog.pg_locks'),"
+                           "to_regclass('pg_catalog.pg_stat_activity')")
             visibility = ("select pg_type_is_visible('information_schema.columns'::regtype),"
                           "to_regtype('columns')")
             yield snapshot(visibility)

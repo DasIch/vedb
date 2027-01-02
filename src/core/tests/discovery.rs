@@ -2696,3 +2696,43 @@ fn discovery_information_schema_visibility_and_constant_casts() {
         ["NULL", "7", "7"]
     );
 }
+
+#[test]
+fn discovery_monitoring_views_and_attribute_layouts() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        one(run(
+            "select 0::regclass,to_regclass('-'),to_regclass('-')::oid"
+        )),
+        ["-", "-", "0"]
+    );
+    for name in ["pg_stat_activity", "pg_locks"] {
+        assert_eq!(
+            one(run(&format!("select to_regclass('pg_catalog.{name}')"))),
+            [name]
+        );
+        assert_eq!(
+            one(run(&format!(
+                "select atttypid from pg_attribute where attrelid='pg_catalog.{name}'::regclass and attname='pid'"
+            ))),
+            ["23"]
+        );
+    }
+    for (id, name, expected) in [
+        (13787, "column_default", ["13716", "950", "0"]),
+        (13787, "ordinal_position", ["13713", "0", "0"]),
+        (13787, "table_name", ["13718", "950", "0"]),
+        (2604, "adbin", ["194", "950", "0"]),
+        (1255, "proargtypes", ["30", "0", "1"]),
+    ] {
+        assert_eq!(
+            one(run(&format!(
+                "select atttypid,attcollation,attndims from pg_attribute where attrelid={id} and attname='{name}'"
+            ))),
+            expected
+        );
+    }
+}
