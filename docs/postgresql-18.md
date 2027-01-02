@@ -577,8 +577,9 @@ The [reflection comparison](../tests/reflection/README.md) checks schema
 and table discovery, cross-schema OIDs, ordinary and identity columns,
 primary keys and single-column unique constraints with their indexes.
 Catalog joins can follow leading OID equalities inside conjunctions while
-checking the entire join predicate. Extended queries accept regclass
-parameters in text or four-byte binary form. The full upstream module
+checking the entire join predicate. In extended catalog queries, cast
+the parameter explicitly as `$1::regclass` to supply a text relation name
+or a four-byte binary OID. The full upstream module
 also covers unsupported DDL and extensions and reports those separately.
 
 ## Discover a table
