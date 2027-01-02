@@ -8,7 +8,7 @@ on the same machine. From the repository root, run
 .venv/bin/python -m pytest -v tests/diff_dump.py tests/logical_dump.py
 ```
 
-The visibility suite includes the fourteen controls in `diff_dump.py`. Six
+The visibility suite includes the sixteen controls in `diff_dump.py`. Six
 restore PostgreSQL dumps into fresh PostgreSQL databases. One loads an
 independent SQL file with stock psql on both servers and compares binary
 values, NULLs, duplicates and result metadata. Two compare startup settings,
@@ -18,8 +18,14 @@ servers through simple and extended libpq queries. Two more generate
 SESSION and DEFAULT, schema selection, and SQLSTATE and cursor position
 for malformed commands.
 
-Two authenticated restores use preconfigured SCRAM logins, verified TLS
-and stock pg_dump with `--inserts`. Plain SQL goes through psql and the
+All dump transfers use authenticated servers, verified TLS and SCRAM
+with required channel binding. Two schema-only controls use the same
+transfer path as the release checks. Both restore a populated PostgreSQL
+table into VEDB and compare the empty result and field metadata against
+the source before insertion. The reader must get SQLSTATE 42501 on both
+servers.
+
+Two additional restores use stock pg_dump with `--inserts`. Plain SQL goes through psql and the
 custom archive through pg_restore. Both preserve schema-qualified
 `ALTER TABLE ... OWNER TO` and `GRANT SELECT ON TABLE` commands. The
 reader can drop the transferred table and read the other table, including
@@ -42,9 +48,9 @@ tables. Commit, rollback and savepoints govern the changes.
 
 Setting `row_security` to off leaves table privileges in force. VEDB
 does not support row policies or user function definitions. These controls
-also leave migration blockers visible. Minimal restores use the
-development listener and fail because ownership changes require SQL
-authentication. Minimal exports reach the `pg_settings` query for
+also leave migration blockers visible. Minimal restores now apply ownership
+changes and reach `COPY public.sample (id) FROM stdin`, which VEDB rejects
+in both formats. Minimal exports reach the `pg_settings` query for
 `restrict_nonsystem_relation_kind`. The richer cases still require role
 creation and citext provisioning.
 

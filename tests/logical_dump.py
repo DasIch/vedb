@@ -4,12 +4,14 @@ import subprocess
 
 import pytest
 from psycopg import pq
+from psycopg.conninfo import make_conninfo
 
 from comparison import observe
-from servers import servers
+from diff_auth import authenticated_servers, login
 from ssi_watchdog import supervised
-from sessions import session
 
+
+OWNER = dict(user="postgres", password="owner-pass")
 
 SCHEMA = (
     "CREATE EXTENSION citext",
@@ -71,7 +73,7 @@ def execute(conn, sql):
 
 
 def provision(target, statements):
-    with session(target) as conn:
+    with login(target, **OWNER) as conn:
         for role in ("proprietor", "viewer"):
             execute(conn, f"CREATE ROLE {role}")
         for sql in statements:
@@ -79,7 +81,7 @@ def provision(target, statements):
 
 
 def inspect_database(target):
-    with session(target) as conn:
+    with login(target, **OWNER) as conn:
         observations = {}
         for sql in PROBES:
             observations[sql] = observe(execute(conn, sql))
@@ -92,9 +94,10 @@ def inspect_database(target):
 
 
 def tool(name, target, *args):
-    dsn = f"{target} user=postgres dbname=postgres sslmode=disable connect_timeout=5"
-    subprocess.run([name, "--no-password", "--dbname", dsn, *args],
-                   check=True, timeout=60)
+    options = dict(target, **OWNER)
+    env = dict(os.environ, PGPASSWORD=options.pop("password"))
+    subprocess.run([name, "--no-password", "--dbname", make_conninfo(**options), *args],
+                   env=env, check=True, timeout=60)
 
 
 def isolate(monkeypatch):
@@ -122,7 +125,7 @@ def round_trip(tmp_path, direction, archive, contents):
         version = subprocess.check_output([name, "--version"], text=True, timeout=5)
         assert "(PostgreSQL) 18." in version, version
 
-    with servers() as (reference, vedb), servers() as (fresh, _):
+    with authenticated_servers() as (reference, vedb), authenticated_servers() as (fresh, _):
         source = vedb if direction == "from-vedb" else reference
         destination = vedb if direction == "to-vedb" else fresh
         provision(reference, SCHEMA + DATA)
@@ -131,7 +134,7 @@ def round_trip(tmp_path, direction, archive, contents):
         provision(destination, SCHEMA if contents == "data" else ())
         transfer(tmp_path, source, destination, archive, contents)
         if contents == "schema":
-            with session(reference) as conn:
+            with login(reference, **OWNER) as conn:
                 execute(conn, "TRUNCATE inventory.item, audit.event")
                 execute(conn, "ALTER SEQUENCE inventory.ticket RESTART")
         expected = inspect_database(reference)
@@ -157,12 +160,14 @@ def test_minimal_dump(tmp_path, request, monkeypatch, direction, archive):
     if supervised(request):
         return
     isolate(monkeypatch)
-    with servers() as (pg, vedb):
+    with authenticated_servers() as (pg, vedb):
         source, destination = (pg, vedb) if direction == "to-vedb" else (vedb, pg)
-        with session(source) as conn:
+        with login(source, **OWNER) as conn:
             execute(conn, "CREATE TABLE sample (id int)")
             execute(conn, "INSERT INTO sample VALUES (42)")
+            expected = observe(execute(conn, "SELECT id FROM sample"))
+            assert expected[-1] == [[b"42"]]
         transfer(tmp_path, source, destination, archive, "full")
-        with session(destination) as conn:
+        with login(destination, **OWNER) as conn:
             result = execute(conn, "SELECT id FROM sample")
-            assert observe(result)[-1] == [[b"42"]]
+            assert observe(result) == expected
