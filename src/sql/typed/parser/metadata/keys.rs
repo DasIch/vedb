@@ -179,7 +179,7 @@ impl Metadata {
             Bool(true),
             Bool(false),
             Text(ordinal.to_string()),
-            Text(if class == 3126 { "100" } else { "0" }.into()),
+            Text(if class == 3126 { "16382" } else { "0" }.into()),
             Text(class.to_string()),
             Text("0".into()),
             Null,

@@ -955,7 +955,11 @@ impl Heap {
             if sequence
                 && !matches!(
                     plan.source,
-                    Source::Class | Source::Attribute | Source::Sequence | Source::Sequences | Source::Dependencies
+                    Source::Class
+                        | Source::Attribute
+                        | Source::Sequence
+                        | Source::Sequences
+                        | Source::Dependencies
                 )
             {
                 continue;

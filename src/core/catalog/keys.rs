@@ -51,6 +51,24 @@ fn generated_name(table: &str, column: Option<&str>, suffix: &str) -> String {
     }
 }
 
+fn attribute(oid: i64, ordinal: i64, name: &str, ty: Type, required: bool) -> Row {
+    vec![
+        Integer(oid),
+        Text(name.into()),
+        Integer(ty as i64),
+        Integer(ordinal),
+        Integer(-1),
+        Bool(required),
+        Bool(false),
+        Text(String::new()),
+        Text(String::new()),
+        Bool(false),
+        Integer(if ty == Type::Text { 16382 } else { 0 }),
+        Integer(ty.size().into()),
+        Integer(0),
+    ]
+}
+
 fn dependency(class: i64, id: i64, target: i64, object: i64, column: i64, kind: &str) -> Row {
     vec![
         Integer(class),
@@ -140,6 +158,13 @@ impl Keys<'_> {
                 Source::Class => {
                     send(self.class(index, name.clone(), if t.kind == "p" { "I" } else { "i" }))?
                 }
+                Source::Attribute => send(attribute(
+                    index,
+                    1,
+                    &t.fields[i].name,
+                    t.fields[i].ty,
+                    false,
+                ))?,
                 Source::Indexes => send(Metadata::index_row(
                     index,
                     t.oid,
@@ -330,6 +355,11 @@ impl Keys<'_> {
         let (id, name, i) = if let Some((i, _)) = def.identity {
             let id = generated(t.oid, 1)?;
             let name = generated_name(self.original, Some(&t.fields[i].name), "seq");
+            if source == Source::Attribute {
+                send(attribute(id, 1, "last_value", Type::Int8, true))?;
+                send(attribute(id, 2, "log_cnt", Type::Int8, true))?;
+                return send(attribute(id, 3, "is_called", Type::Bool, true));
+            }
             if source == Source::Class {
                 return send(self.class(id, name, "S"));
             }

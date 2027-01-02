@@ -741,7 +741,7 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
                 if r[0] == oid(&v[0])
                     && let Integer(oid) = r[0]
                 {
-                    result = Bool((ctx.visible)(&r[1].text(), oid));
+                    result = Bool(relation_visible(ctx, r, oid)?);
                     break;
                 }
             }
@@ -910,6 +910,27 @@ fn shadowed(ctx: &Context, name: &Scalar) -> ResultOf<bool> {
         .any(|r| r[1] == *name && !r.last().unwrap().text().contains('.')))
 }
 
+// Generated relations are not heap bindings. Compare them against visible
+// names in the same ACL-filtered catalog snapshot in search-path order.
+fn relation_visible(ctx: &Context, row: &Row, id: i64) -> ResultOf<bool> {
+    let name = row[1].text();
+    if id < 16384 || !matches!(row[3].text().as_str(), "i" | "I" | "S") {
+        return Ok((ctx.visible)(&name, id));
+    }
+    let mut scan = Metadata::scan(Source::Class);
+    scan.filters.push(Filter::Values(1, vec![Text(name)]));
+    let candidates = (ctx.scan)(scan)?;
+    let namespaces = (ctx.scan)(Metadata::scan(Source::Namespace))?;
+    for schema in std::iter::once("pg_temp_1").chain(ctx.path.iter().copied()) {
+        if let Some(ns) = namespaces.iter().find(|ns| ns[1].text() == schema)
+            && let Some(candidate) = candidates.iter().find(|r| r[2] == ns[0])
+        {
+            return Ok(candidate[0] == Integer(id));
+        }
+    }
+    Ok(false)
+}
+
 fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
     let raw = oid(&value).text();
     let (text, _) =
@@ -938,8 +959,7 @@ fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
             continue;
         };
         let namespace = ns[1].text();
-        let bare = row[1].text();
-        let visible = (ctx.visible)(&bare, id);
+        let visible = relation_visible(ctx, row, id)?;
         if number.is_none()
             && !schema.map_or(visible, |s| {
                 s == namespace || (s == "pg_temp" && namespace == "pg_temp_1")
@@ -947,6 +967,8 @@ fn regclass(value: Scalar, ctx: &Context) -> ResultOf<Scalar> {
         {
             continue;
         }
+        let bare = keys::identifier(&row[1]);
+        let namespace = keys::identifier(&ns[1]);
         return Ok(Scalar::Registered(
             id as u32,
             if visible {

@@ -2520,6 +2520,10 @@ fn discovery_references_real_catalog_positions_and_types() {
     let types = Source::Types.inventory();
     let classes = Source::Class.inventory();
     for class in classes {
+        if class[3].text() == "i" {
+            assert_eq!(class[4], Integer(0));
+            continue;
+        }
         assert!(
             types
                 .iter()
@@ -2947,5 +2951,59 @@ fn discovery_logical_keys_and_dependencies() {
         ))
         .unwrap()
         .is_empty()
+    );
+}
+
+#[test]
+fn discovery_generated_names_follow_grants_and_search_path() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    step(
+        &mut core,
+        &mut owner,
+        "create table t$x(k$y int generated always as identity primary key)",
+    )
+    .unwrap();
+    let names = "select to_regclass('t$x_pkey'),to_regclass('t$x_k$y_seq')";
+    assert_eq!(
+        one(step(&mut core, &mut reader, names).unwrap()),
+        ["NULL", "NULL"]
+    );
+    access_step(&mut core, &mut owner, "grant select on t$x to reader", 2);
+    step(&mut core, &mut owner, "alter table t$x rename to changed").unwrap();
+    assert_eq!(
+        one(step(&mut core, &mut reader, names).unwrap()),
+        [r#""t$x_pkey""#, r#""t$x_k$y_seq""#]
+    );
+    for (sql, expected) in [
+        (
+            "select pg_get_indexdef('t$x_pkey'::regclass)",
+            r#"CREATE UNIQUE INDEX "t$x_pkey" ON public.changed USING btree ("k$y")"#,
+        ),
+        (
+            "select pg_get_serial_sequence('changed','k$y')",
+            r#"public."t$x_k$y_seq""#,
+        ),
+        (
+            "select attname from pg_attribute where attrelid='t$x_pkey'::regclass and attnum=1",
+            "k$y",
+        ),
+        (
+            "select attname from pg_attribute where attrelid='t$x_k$y_seq'::regclass and attnum=3",
+            "is_called",
+        ),
+    ] {
+        assert_eq!(one(step(&mut core, &mut reader, sql).unwrap()), [expected]);
+    }
+    access_step(
+        &mut core,
+        &mut owner,
+        "revoke select on changed from reader",
+        2,
+    );
+    assert_eq!(
+        one(step(&mut core, &mut reader, names).unwrap()),
+        ["NULL", "NULL"]
     );
 }

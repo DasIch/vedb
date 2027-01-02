@@ -104,3 +104,38 @@ def objects(target, extended):
 def test_key_catalog(targets, extended):
     expected = list(objects(targets[0], extended))
     assert list(objects(targets[1], extended)) == expected
+
+
+def generated_objects(target, extended):
+    with session(target) as conn:
+        def query(sql):
+            result = conn.exec_params(sql.encode(), []) if extended else conn.exec_(sql.encode())
+            assert result.status == pq.ExecStatus.TUPLES_OK, (sql, result.error_message)
+            assert result.ntuples, sql
+            return [tuple(result.get_value(j, i) for i in range(result.nfields))
+                    for j in range(result.ntuples)]
+
+        for sql in ("create table t$x(k$y int generated always as identity primary key)",
+                    "create table quoted(label text, between int unique)",
+                    "create schema east",
+                    "create table east.quoted(between int unique)"):
+            assert run(conn, sql, extended).startswith(b"CREATE"), sql
+        yield query("select pg_get_serial_sequence('t$x','k$y'), to_regclass('t$x_pkey')")
+        yield query("select pg_get_constraintdef(oid) from pg_constraint "
+                    "where conrelid='t$x'::regclass order by contype")
+        for name in ("t$x_pkey", "quoted_between_key"):
+            yield query(f"select pg_get_indexdef('{name}'::regclass)")
+        for name in ("t$x_pkey", "t$x_k$y_seq", "quoted_between_key"):
+            yield query("select attname,attnum,attnotnull,atttypid from pg_attribute "
+                        f"where attrelid='{name}'::regclass and attnum>0 order by attnum")
+        for path in ("public,east", "east,public"):
+            assert run(conn, f"set search_path = {path}") == b"SET"
+            yield query("select n.nspname,pg_table_is_visible(c.oid) from pg_class c "
+                        "join pg_namespace n on c.relnamespace=n.oid "
+                        "where c.relname='quoted_between_key' order by n.nspname")
+        assert run(conn, "alter table east.quoted rename to changed") == b"ALTER TABLE"
+        yield query("select pg_get_indexdef('quoted_between_key'::regclass)")
+
+
+def test_generated_objects(targets, extended):
+    assert list(generated_objects(targets[0], extended)) == list(generated_objects(targets[1], extended))

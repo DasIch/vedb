@@ -2,6 +2,21 @@
 //! bootstrap objects in lookups as for ordinary joined scans.
 use super::*;
 
+// Supported names are lower-case ASCII. PostgreSQL also quotes dollar
+// signs and keywords outside the unreserved category in deparsed SQL.
+pub(super) fn identifier(value: &Scalar) -> String {
+    let name = value.text();
+    if name.contains('$')
+        || include_str!("../../builtin/quoted_keywords.tsv")
+            .lines()
+            .any(|k| k == name)
+    {
+        format!(r#""{name}""#)
+    } else {
+        name
+    }
+}
+
 fn lookup(ctx: &Context, source: Source, conditions: &[(usize, Scalar)]) -> ResultOf<Option<Row>> {
     ctx.charge(32)?;
     if let Some(row) = source
@@ -21,7 +36,7 @@ fn lookup(ctx: &Context, source: Source, conditions: &[(usize, Scalar)]) -> Resu
 fn attribute(ctx: &Context, table: &Scalar, ordinal: Scalar) -> ResultOf<Scalar> {
     Ok(
         lookup(ctx, Source::Attribute, &[(0, table.clone()), (3, ordinal)])?
-            .map_or(Null, |r| r[1].clone()),
+            .map_or(Null, |r| Text(identifier(&r[1]))),
     )
 }
 
@@ -41,7 +56,11 @@ pub(super) fn constraint(ctx: &Context, id: Scalar) -> ResultOf<Scalar> {
 fn qualified(ctx: &Context, relation: &Row) -> ResultOf<String> {
     let schema = lookup(ctx, Source::Namespace, &[(0, relation[2].clone())])?
         .ok_or_else(|| error("3F000", "unknown schema"))?;
-    Ok(format!("{}.{}", schema[1].text(), relation[1].text()))
+    Ok(format!(
+        "{}.{}",
+        identifier(&schema[1]),
+        identifier(&relation[1])
+    ))
 }
 
 pub(super) fn index(ctx: &Context, id: Scalar, position: Option<&Scalar>) -> ResultOf<Scalar> {
@@ -64,7 +83,7 @@ pub(super) fn index(ctx: &Context, id: Scalar, position: Option<&Scalar>) -> Res
     let only = if table[3].text() == "p" { "ONLY " } else { "" };
     Ok(Text(format!(
         "CREATE UNIQUE INDEX {} ON {only}{} USING btree ({})",
-        index[1].text(),
+        identifier(&index[1]),
         qualified(ctx, &table)?,
         col.text()
     )))
