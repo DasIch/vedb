@@ -133,6 +133,11 @@ def generated_objects(target, extended):
             yield query("select n.nspname,pg_table_is_visible(c.oid) from pg_class c "
                         "join pg_namespace n on c.relnamespace=n.oid "
                         "where c.relname='quoted_between_key' order by n.nspname")
+        assert run(conn, "create temp table quoted(between int unique)") == b"CREATE TABLE"
+        for path in ("pg_temp,east,public", "east,public,pg_temp"):
+            assert run(conn, f"set search_path = {path}") == b"SET"
+            yield sorted(query("select relpersistence,pg_table_is_visible(oid) from pg_class "
+                               "where relname='quoted_between_key'"))
         assert run(conn, "alter table east.quoted rename to changed") == b"ALTER TABLE"
         yield query("select pg_get_indexdef('quoted_between_key'::regclass)")
 

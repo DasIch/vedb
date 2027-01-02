@@ -921,7 +921,8 @@ fn relation_visible(ctx: &Context, row: &Row, id: i64) -> ResultOf<bool> {
     scan.filters.push(Filter::Values(1, vec![Text(name)]));
     let candidates = (ctx.scan)(scan)?;
     let namespaces = (ctx.scan)(Metadata::scan(Source::Namespace))?;
-    for schema in std::iter::once("pg_temp_1").chain(ctx.path.iter().copied()) {
+    let implicit = (!ctx.path.contains(&"pg_temp_1")).then_some("pg_temp_1");
+    for schema in implicit.into_iter().chain(ctx.path.iter().copied()) {
         if let Some(ns) = namespaces.iter().find(|ns| ns[1].text() == schema)
             && let Some(candidate) = candidates.iter().find(|r| r[2] == ns[0])
         {

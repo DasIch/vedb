@@ -613,7 +613,15 @@ impl Heap {
                 &request.text_values,
                 session
                     .path(self)
-                    .filter(|s| self.schema_visible(session, s))
+                    .filter_map(|s| {
+                        if matches!(s, "pg_temp" | "pg_temp_1")
+                            && session.temp.tables().next().is_some()
+                        {
+                            Some("pg_temp_1")
+                        } else {
+                            self.schema_visible(session, s).then_some(s)
+                        }
+                    })
                     .collect(),
                 |scan| self.metadata(session, request, &scan),
                 |name, oid| {
