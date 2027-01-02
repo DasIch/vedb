@@ -170,6 +170,14 @@ Patroni DCS settings before each run. SQL checks both streaming
 followers' sync states, fsync and synchronous_commit. It cannot certify
 strict mode or independent placement.
 
+For PostgreSQL 18, give the dedicated login `USAGE` and `CREATE` on
+the target schema in the fresh disposable database. Put that schema
+first in the login's search path. The login also needs `pg_read_all_stats`
+or equivalent visibility into both WAL senders' `state` and `sync_state`
+in `pg_stat_replication`. Hidden values can cause a misleading
+`replication mode mismatch` even when both followers are streaming.
+Check those columns as the benchmark login before running the cell.
+
 On the client, install the [test packages](../../tests/requirements.txt).
 Set `PGSERVICEFILE` to a private libpq service file. For prefix `trial`,
 define `trial-1`, `trial-2` and `trial-3` for direct SQL connections
