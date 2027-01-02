@@ -632,6 +632,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn password_requires_both_verifier_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture(root.path());
+        for (change_stored, change_server) in [(false, false), (true, false), (false, true)] {
+            let mut role = auth.snapshot().await.unwrap().remove("app").unwrap();
+            if change_stored {
+                role.stored_key[0] ^= 1;
+            }
+            if change_server {
+                role.server_key[0] ^= 1;
+            }
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client: Connection = tokio::io::BufWriter::new(Box::new(client));
+            let mut server: Connection = tokio::io::BufWriter::new(Box::new(server));
+            send(&mut client, b'p', b"valid\0").await.unwrap();
+            client.shutdown().await.unwrap();
+            let result = auth.check_password(&mut server, Some(&role)).await;
+            assert_eq!(result.is_ok(), !change_stored && !change_server);
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_scram_frames_stop_before_the_next_challenge() {
         let root = tempfile::tempdir().unwrap();
         let auth = fixture(root.path());
