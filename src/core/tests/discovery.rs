@@ -3139,3 +3139,97 @@ fn discovery_generated_index_and_ordinary_table_share_visibility_order() {
         );
     }
 }
+
+#[test]
+fn discovery_visibility_respects_the_first_user_oid_and_catalog_precedence() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    let mut run = |sql: &str| step(&mut core, &mut session, sql).unwrap();
+    // The first user object must compete with a later generated index.
+    run("create table public.t_pkey(x int)");
+    assert_eq!(
+        one(run("select oid from pg_class where relname='t_pkey'")),
+        ["16384"]
+    );
+    run("create schema east");
+    run("create table east.t(k int primary key)");
+    run("set search_path=east,public");
+    assert_eq!(one(run("select pg_table_is_visible(16384)")), ["f"]);
+    assert_eq!(
+        one(run(
+            "select relkind from pg_class where oid='t_pkey'::regclass"
+        )),
+        ["i"]
+    );
+    run("set search_path=public");
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(16384),pg_table_is_visible('east.t_pkey'::regclass)"
+        )),
+        ["t", "f"]
+    );
+    // Implicit pg_catalog still precedes a sequence with the same spelling.
+    run("create sequence pg_class");
+    assert_eq!(one(run("select pg_table_is_visible(1259)")), ["t"]);
+}
+
+#[test]
+fn discovery_sequence_owner_and_progress_follow_privileges() {
+    let mut core = Core::default();
+    let mut owner = actor(1);
+    let mut reader = actor(2);
+    owner.set_login("writer", "postgres", None);
+    reader.set_login("reader", "postgres", None);
+    step(
+        &mut core,
+        &mut owner,
+        "create table ticket(id bigint generated always as identity (cache 4))",
+    )
+    .unwrap();
+    let next = "select nextval('ticket_id_seq')";
+    let mut result = step(&mut core, &mut owner, next).unwrap();
+    if result.tag.is_empty() {
+        result = step(&mut core, &mut owner, next).unwrap();
+    }
+    assert_eq!(result.collect_rows(), [1]);
+    let query = "select sequenceowner,data_type,last_value from pg_sequences";
+    assert_eq!(
+        one(step(&mut core, &mut owner, query).unwrap()),
+        ["writer", "bigint", "4"]
+    );
+    access_step(&mut core, &mut owner, "grant select on ticket to reader", 2);
+    assert_eq!(
+        one(step(&mut core, &mut reader, query).unwrap()),
+        ["NULL", "bigint", "NULL"]
+    );
+    reader.set_roles(Arc::new([LoginRole {
+        id: RoleId::new(1).unwrap(),
+        name: "writer".into(),
+        admin: false,
+        replication: false,
+    }]));
+    assert_eq!(
+        one(step(&mut core, &mut reader, query).unwrap()),
+        ["writer", "bigint", "NULL"]
+    );
+    assert_eq!(
+        one(step(
+            &mut core,
+            &mut reader,
+            "select pg_get_constraintdef(oid) from pg_constraint where contype='n'"
+        )
+        .unwrap()),
+        ["NOT NULL id"]
+    );
+    assert_eq!(
+        step(
+            &mut core,
+            &mut reader,
+            "select pg_get_serial_sequence('ticket','missing')"
+        )
+        .err()
+        .unwrap()
+        .code,
+        "42703"
+    );
+}
