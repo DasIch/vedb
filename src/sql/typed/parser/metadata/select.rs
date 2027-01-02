@@ -471,16 +471,37 @@ impl<'a> Parser<'a> {
         let group = if self.take("group") {
             self.require("by")?;
             self.list(|p| {
-                let name = p.peek();
-                let target = if matches!(
-                    p.words.get(p.at + 1).copied(),
-                    None | Some("," | ")" | "order" | "limit" | "union")
-                ) && !slots.iter().any(|s| s.field.name == name)
-                    && let Some(v) = projection.iter().find(|v| v.field.name == name)
+                let start = p.at;
+                let output_name = if (p.peek().starts_with('"') || identifier(p.peek()))
+                    && matches!(
+                        p.words.get(p.at + 1).copied(),
+                        None | Some("," | ")" | "order" | "limit" | "union")
+                    ) {
+                    Some(p.catalog_name()?)
+                } else {
+                    None
+                };
+                let target = if let Some(name) = output_name
+                    && !slots.iter().any(|s| s.field.name == name)
+                    && let mut matches = projection.iter().filter(|v| v.field.name == name)
+                    && let Some(v) = matches.next()
                 {
-                    p.at += 1;
+                    for other in matches {
+                        let same = match (&v.kind, &other.kind) {
+                            (Node::Column(a), Node::Column(b)) => a == b,
+                            (Node::Literal(a), Node::Literal(b)) => {
+                                a == b && v.field.ty == other.field.ty
+                            }
+                            (Node::CountAll, Node::CountAll) => true,
+                            _ => false,
+                        };
+                        if !same {
+                            return Err(error("42702", "ambiguous GROUP BY column"));
+                        }
+                    }
                     v
                 } else {
+                    p.at = start;
                     let expr = p.catalog_expr(&slots, depth, params, 0)?;
                     let Node::Literal(literal) = &expr.kind else {
                         return Ok(expr);
