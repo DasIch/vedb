@@ -3611,3 +3611,51 @@ fn discovery_jdbc_catalog_expression_boundaries() {
         );
     }
 }
+
+#[test]
+fn discovery_jdbc_derived_table_boundaries() {
+    // All UNION branches inherit the same depth from the derived table.
+    for later in [false, true] {
+        for depth in [15, 16] {
+            let nested = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+            let branches = if later {
+                format!("select 1 as x union all select {nested}")
+            } else {
+                format!("select {nested} as x union all select 1")
+            };
+            let sql = format!("select * from ({branches}) v");
+            let result = sql::Query::prepare(&sql, None);
+            if depth == 15 {
+                assert!(result.is_ok(), "{sql}");
+            } else {
+                assert_eq!(result.err().unwrap().code, "54000", "{sql}");
+            }
+        }
+    }
+
+    let mut core = Core::default();
+    let mut user = Session::default();
+    for (sql, expected) in [
+        (
+            "select * from (select oid from pg_type where oid in (23,20) order by oid desc limit 1) v",
+            vec!["23"],
+        ),
+        // Attribute 7 is in the second position, not attribute 2.
+        (
+            "select (v.k).x,(v.k).n from (select information_schema._pg_expandarray('3 7'::int2vector) as k) v where (v.k).n=2",
+            vec!["7", "2"],
+        ),
+        // Without filtering the second input before visiting pg_proc the
+        // Cartesian product exhausts the catalog snapshot budget.
+        (
+            "select t.proname,p.proname from pg_proc v, pg_proc t, pg_proc p where v.oid=1242 and t.oid=1242 and p.oid=1242",
+            vec!["boolin", "boolin"],
+        ),
+    ] {
+        assert_eq!(
+            one(step(&mut core, &mut user, sql).unwrap()),
+            expected,
+            "{sql}"
+        );
+    }
+}
