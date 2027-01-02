@@ -155,8 +155,8 @@ fn rejected_extensions_leave_the_catalog_unchanged() {
     step(&mut core, &mut session, "CREATE TABLE t(v int)").unwrap();
     let before = core.heap.lock().unwrap().tables.clone();
     for sql in [
-        "CREATE EXTENSION hstore",
-        "CREATE EXTENSION IF NOT EXISTS hstore",
+        "CREATE EXTENSION third_party_fixture",
+        "CREATE EXTENSION IF NOT EXISTS third_party_fixture",
     ] {
         step(&mut core, &mut session, "BEGIN").unwrap();
         let decision = core.decide(&session, sql, core.applied + 1);

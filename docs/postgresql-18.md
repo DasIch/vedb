@@ -22,6 +22,10 @@ may fail before they run your first query.
 | Extended protocol | Prepared reads, inserts, table definitions, transaction commands and one integer parameter | [Bindings and portals](../tests/diff_extended.py) |
 | Replicas | Read-only sessions that may see older data | [Elections](../tests/election.py) |
 
+Commit durability is fixed. `SHOW synchronous_commit` returns `on`.
+SET accepts `on` and DEFAULT, and RESET restores the same policy.
+VEDB rejects `off` with SQLSTATE `0A000`.
+
 Start with `dbname=postgres`. A missing or empty name defaults to the login
 name. Unknown names fail with `3D000` on either listener.
 
@@ -39,8 +43,13 @@ catalog. Dropping it does not reclaim disk space.
 
 Simple queries accept batches of statements. Table and column names are unquoted ASCII identifiers
 of up to 63 bytes starting with a letter. Requests allow 1024 tokens and
-expressions allow 32 levels of nesting. Applications that need stronger isolation or
-[PostgreSQL extensions](adr/003-extension-boundary.md) cannot use this subset.
+expressions allow 32 levels of nesting. Applications that need stronger isolation cannot use this subset.
+
+[ADR 003](adr/003-extension-boundary.md) targets all 60 first-party
+extensions shipped in PostgreSQL 18.7. This checkout exposes the columns of
+`pg_extension` but has no installed extensions, including plpgsql.
+CREATE EXTENSION still fails with `0A000`. Third-party extensions remain
+outside the compatibility target.
 
 ## Key discovery
 
@@ -580,7 +589,7 @@ Catalog joins can follow leading OID equalities inside conjunctions while
 checking the entire join predicate. In extended catalog queries, cast
 the parameter explicitly as `$1::regclass` to supply a text relation name
 or a four-byte binary OID. The full upstream module
-also covers unsupported DDL and extensions and reports those separately.
+also covers unsupported DDL and extensions. Failures block the compatibility check.
 
 ## Discover a table
 

@@ -92,6 +92,8 @@
 10051	pg_depend	10050	,	2608	11	10	-1	f	c	C	f	t	0	2290:record_in	2291:record_out	2402:record_recv	2403:record_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_depend
 10052	_pg_database	0	,	0	11	10	-1	f	b	A	f	t	1248	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_database[]
 10058	_pg_auth_members	0	,	0	11	10	-1	f	b	A	f	t	2843	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_auth_members[]
+10073	_pg_extension	0	,	0	11	10	-1	f	b	A	f	t	10074	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_extension[]
+10074	pg_extension	10073	,	3079	11	10	-1	f	c	C	f	t	0	2290:record_in	2291:record_out	2402:record_recv	2403:record_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_extension
 10094	_pg_collation	0	,	0	11	10	-1	f	b	A	f	t	10095	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_collation[]
 10095	pg_collation	10094	,	3456	11	10	-1	f	c	C	f	t	0	2290:record_in	2291:record_out	2402:record_recv	2403:record_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_collation
 10098	_pg_partitioned_table	0	,	0	11	10	-1	f	b	A	f	t	10099	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	pg_partitioned_table[]

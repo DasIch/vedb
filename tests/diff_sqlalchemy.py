@@ -1,0 +1,84 @@
+"""Run the stock SQLAlchemy suite with the same PostgreSQL dialect on both databases."""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+
+import psycopg
+import pytest
+import sqlalchemy as sa
+
+from diff_reflection import REPORT, setup, source
+from servers import servers
+
+
+def run(root, target, db, password):
+    path = REPORT / f"{db}-suite.json"
+    path.unlink(missing_ok=True)
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).with_name("reflection").resolve()),
+               SUITE_RESULT=str(path))
+    port = int(psycopg.conninfo.conninfo_to_dict(target)["port"])
+    url = sa.URL.create("postgresql+psycopg", "postgres", password, "127.0.0.1", port, "postgres")
+    env["PGPORT"] = str(port)
+    cmd = [sys.executable, "-m", "pytest", "--dburi", url.render_as_string(hide_password=False),
+           "-p", "suite_results", "--tb=short", "-q", "test"]
+    with path.with_suffix(".log").open("w") as log:
+        try:
+            code = subprocess.run(cmd, cwd=root, env=env, stdout=log,
+                                  stderr=subprocess.STDOUT, timeout=3600).returncode
+        except subprocess.TimeoutExpired:
+            log.write("SQLAlchemy suite timed out after 3600 seconds\n")
+            code = 124
+    return code, json.loads(path.read_text()) if path.exists() else {}
+
+
+def test_sqlalchemy(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith(("PG", "VEDB_", "PYTEST_")):
+            monkeypatch.delenv(key)
+    REPORT.mkdir(parents=True, exist_ok=True)
+    outcomes = {}
+    for db in ("pg", "vedb"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = source(tmp)
+            password = secrets.token_hex(16)
+            with servers(tcp_password=password) as targets:
+                target = targets[db == "vedb"]
+                setup(target, db, "suite")
+                outcomes[db] = run(root, target, db, password)
+    summary = {db: dict(exit_code=code, counts=Counter(cases.values()))
+               for db, (code, cases) in outcomes.items()}
+    (REPORT / "suite-summary.json").write_text(json.dumps(summary, indent=2))
+    check(outcomes)
+
+
+def check(outcomes):
+    failures = {db: code for db, (code, cases) in outcomes.items() if code or not cases}
+    assert not failures, f"{failures}, see {REPORT}/*-suite.log"
+    for _, results in outcomes.values():
+        assert set(results.values()) <= {"passed", "skipped", "xfailed"}
+    ref, actual = outcomes["pg"][1], outcomes["vedb"][1]
+    assert "passed" in ref.values()
+    assert ref.keys() == actual.keys()
+    missing = [node for node, status in ref.items() if actual[node] not in ("passed", status)]
+    assert not missing, missing
+
+
+def test_gate_rejects_incomplete_runs():
+    reference = {"one": "passed", "two": "passed"}
+    check({"pg": (0, reference), "vedb": (0, reference)})
+    for db in ("pg", "vedb"):
+        invalid = [(1, reference), (124, {}), (0, {}), (0, {"one": "passed"})]
+        states = ["failed", "unexecuted"]
+        if db == "vedb":
+            states.extend(["skipped", "xfailed"])
+        invalid.extend((0, dict(reference, two=state)) for state in states)
+        for bad in invalid:
+            pair = dict.fromkeys(("pg", "vedb"), (0, reference))
+            pair[db] = bad
+            with pytest.raises(AssertionError):
+                check(pair)

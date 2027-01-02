@@ -1140,6 +1140,7 @@ impl Heap {
                 | Source::Operators
                 | Source::Casts
                 | Source::Collations
+                | Source::Extensions
                 | Source::Enums
                 | Source::Ranges
                 | Source::Namespace

@@ -25,6 +25,7 @@ pub(super) fn applies(words: &[&str]) -> bool {
                     | "table_constraints"
                     | "key_column_usage"
                     | "pg_proc"
+                    | "pg_extension"
                     | "pg_enum"
                     | "pg_range"
                     | "pg_operator"
@@ -126,6 +127,7 @@ enum Node {
     Cast(Box<Value>),
     Call(String, Vec<Value>),
     Subquery(String, Box<Select>),
+    CountAll,
     Aggregate(String, Box<Value>, Vec<Value>),
 }
 
@@ -184,7 +186,7 @@ impl Value {
     }
     fn aggregate(&self) -> bool {
         match &self.kind {
-            Node::Aggregate(..) => true,
+            Node::CountAll | Node::Aggregate(..) => true,
             Node::Cast(a) => a.aggregate(),
             Node::Call(_, args) => args.iter().any(Self::aggregate),
             _ => false,

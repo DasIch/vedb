@@ -259,6 +259,14 @@
 2617	oprrest	14	t	24	0	0	4	-1
 2617	oprjoin	15	t	24	0	0	4	-1
 2662	oid	1	f	26	0	0	4	-1
+3079	oid	1	t	26	0	0	4	-1
+3079	extname	2	t	19	950	0	64	-1
+3079	extowner	3	t	26	0	0	4	-1
+3079	extnamespace	4	t	26	0	0	4	-1
+3079	extrelocatable	5	t	16	0	0	1	-1
+3079	extversion	6	t	25	950	0	-1	-1
+3079	extconfig	7	f	1028	0	1	-1	-1
+3079	extcondition	8	f	1009	950	1	-1	-1
 3350	partrelid	1	t	26	0	0	4	-1
 3350	partstrat	2	t	18	0	0	1	-1
 3350	partnatts	3	t	21	0	0	2	-1

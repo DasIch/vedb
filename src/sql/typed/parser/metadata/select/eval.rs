@@ -596,6 +596,7 @@ impl Value {
                     _ => Ok(rows.pop().map_or(Null, |mut r| r.remove(0))),
                 }
             }
+            Node::CountAll => Ok(Integer(group.len() as i64)),
             Node::Aggregate(op, arg, order) => {
                 let mut pairs = vec![];
                 for row in group {

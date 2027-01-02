@@ -240,6 +240,10 @@ impl Heap {
                     Some(Command::Reserve(id, first, last).encode()),
                 );
             }
+            Bound::SynchronousCommit { reset } => {
+                result.tag = if reset { "RESET" } else { "SET" }.into();
+                return success(session, result, None);
+            }
             Bound::Empty => return success(session, result, None),
             Bound::Lock => {
                 result.tag = "LOCK TABLE".into();

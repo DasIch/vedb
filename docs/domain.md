@@ -36,6 +36,8 @@ classDiagram
     Transaction --> Snapshot : reads through
     Transaction --> "0..1" Writer : acquires for writes or explicit ID requests
     Database --> Catalog : scopes
+    Catalog --> "0..*" ExtensionInstallation : records in its database
+    ExtensionInstallation --> FirstPartyExtension : selects a version of
     Catalog --> Relation : binds names to
     Catalog --> ColumnDefault : supplies missing trailing values from
     TableRewrite --> Relation : replaces visible rows in
@@ -144,6 +146,8 @@ and [snapshot pins](../src/core/snapshot.rs).
 | --- | --- |
 | Column default | A constant stored in a catalog version for an added column. It supplies the value for older rows and for inserts that omit the column or specify DEFAULT. |
 | Table rewrite | A physical replacement of a relation's visible rows under a new column layout. One writer publishes the replacement versions and catalog change together, preserving homes and integer keys. |
+| FirstPartyExtension | Extension shipped with PostgreSQL, including optional builds. [ADR 003](adr/003-extension-boundary.md) defines the compatibility target. |
+| ExtensionInstallation | Database-local record of an installed extension, its version, owner, namespace and member dependencies. VEDB currently exposes an empty installation catalog. |
 | Catalog | Metadata that maps SQL names to relations and records their descriptors and ownership. |
 | Range partition | A named child relation covering a lower-inclusive, upper-exclusive interval of its parent’s first integer column. A visible row version belongs to the interval containing its key. Its home stays in the parent heap across key changes. |
 | Relation | Stable identity of a stored object such as a table. Its database ID and first heap page survive a rename. |

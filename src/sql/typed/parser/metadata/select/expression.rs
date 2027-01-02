@@ -625,6 +625,10 @@ impl Parser<'_> {
         let identifier = self.catalog_name()?;
         let first = identifier.as_ref();
         if self.take("(") {
+            if first == "count" && self.take("*") {
+                self.require(")")?;
+                return Ok(value(first, Type::Int8, Node::CountAll));
+            }
             let mut args = vec![];
             let mut order = vec![];
             if !self.take(")") {

@@ -4,7 +4,7 @@
 BEGIN;
 CREATE TEMP VIEW relations AS SELECT * FROM pg_class WHERE oid IN
 (1247,1249,1255,1259,1261,1262,2604,2605,2609,2615,2617,3456,3501,3541,6104,
- 2224,2601,2606,2608,2610,2611,2616,2662,3350,12000,12048,12073,12226,12261,13787,13820,13902,13916);
+ 2224,2601,2606,2608,2610,2611,2616,2662,3079,3350,12000,12048,12073,12226,12261,13787,13820,13902,13916);
 \copy (SELECT attrelid,attname,attnum,attnotnull,atttypid,attcollation,attndims,attlen,atttypmod FROM pg_attribute WHERE attrelid IN (SELECT oid FROM relations) AND attnum>0 ORDER BY attrelid,attnum) TO attributes.tsv
 \copy (SELECT word FROM pg_get_keywords() WHERE catcode <> 'U' ORDER BY word COLLATE "C") TO quoted_keywords.tsv
 CREATE TEMP VIEW inventory AS

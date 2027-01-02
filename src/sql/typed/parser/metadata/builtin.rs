@@ -107,6 +107,16 @@ impl Source {
                 ("collicurules", Text),
                 ("collversion", Text),
             ],
+            Self::Extensions => &[
+                ("oid", Oid),
+                ("extname", Name),
+                ("extowner", Oid),
+                ("extnamespace", Oid),
+                ("extrelocatable", Bool),
+                ("extversion", Text),
+                ("extconfig", OidArray),
+                ("extcondition", TextArray),
+            ],
             Self::Enums => &[
                 ("oid", Oid),
                 ("enumtypid", Oid),
@@ -150,6 +160,7 @@ impl Source {
             (Some(Opclasses), "pg_opclass", 2616, 11, 10013, "r"),
             (Some(Operators), "pg_operator", 2617, 11, 10009, "r"),
             (None, "pg_class_oid_index", 2662, 11, 0, "i"),
+            (Some(Extensions), "pg_extension", 3079, 11, 10074, "r"),
             (
                 Some(Partitioned),
                 "pg_partitioned_table",
@@ -510,6 +521,7 @@ impl Metadata {
                 | Source::Operators
                 | Source::Casts
                 | Source::Collations
+                | Source::Extensions
                 | Source::Enums
                 | Source::Ranges
         )

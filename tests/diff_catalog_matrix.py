@@ -209,8 +209,10 @@ def measure(targets):
 def test_matrix(targets):
     # Bound even blocking libpq calls. The parent owns both disposable servers.
     subprocess.run([sys.executable, __file__, *targets], check=True, timeout=90)
-    gate((ROOT / "baseline.tsv").read_text().splitlines(),
-         (REPORT / "matrix.tsv").read_text().splitlines())
+    actual = (REPORT / "matrix.tsv").read_text().splitlines()
+    gate((ROOT / "baseline.tsv").read_text().splitlines(), actual)
+    gaps = [line for line in actual if not line.startswith(("pass\t", "excluded "))]
+    assert not gaps, f"{len(gaps)} failing groups, see {REPORT}/matrix.tsv"
 
 
 @pytest.mark.parametrize("fields,rows", [

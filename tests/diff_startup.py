@@ -185,7 +185,23 @@ def default_path_locks_public_relation(targets, extended):
             assert run(ddl, "ALTER TABLE public.locked ADD j int DEFAULT 7", extended) == b"55P03"
             assert run(reader, "ROLLBACK", extended) == b"ROLLBACK"
 
+
+def commit_policy(targets, extended):
+    with session(targets[0]) as ref, session(targets[1]) as db:
+        for sql in (b"SHOW synchronous_commit", b"SET synchronous_commit = on",
+                    b"BEGIN", b"SET LOCAL synchronous_commit TO 'ON'",
+                    b"SHOW synchronous_commit", b"ROLLBACK",
+                    b"SET SESSION synchronous_commit = DEFAULT",
+                    b"RESET synchronous_commit", b"SHOW synchronous_commit"):
+            expected = replay(ref, sql, [], extended)
+            assert expected[2] is None
+            assert replay(db, sql, [], extended) == expected
+        assert replay(db, b"SET synchronous_commit = off", [], extended)[2] == b"0A000"
+        assert replay(db, b"SHOW synchronous_commit", [], extended) == expected
+
+
 SCENARIOS = {case.__name__: case for case in (
+    commit_policy,
     engine_initialization, schema_and_shadowing, isolation_reports_snapshot_semantics,
     generated_session_projections, default_path_locks_public_relation,
 )}

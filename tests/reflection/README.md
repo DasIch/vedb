@@ -14,7 +14,7 @@ downloads the SQLAlchemy 2.0.59 source distribution from PyPI. The runner
 checks its SHA-256 on every run. To run offline, put that same archive at
 `target/reflection/sqlalchemy-2.0.59.tar.gz`. The client is psycopg 3.3.11.
 
-The required and full runs each create new PostgreSQL and VEDB data
+The focused and full reflection runs each create new PostgreSQL and VEDB data
 directories, a private PostgreSQL socket and an ephemeral VEDB port.
 Both create test_schema and test_schema_2. The harness runs
 `python -m pytest --dburi "$URL" test/dialect/postgresql/test_reflection.py`
@@ -43,14 +43,14 @@ On fa33158, get_schema_names failed with 42601 on its single parameter.
 The 0A000 parameter limit separately blocked get_table_oid, get_table_names,
 has_table and get_columns. The current gate requires all five operations.
 
-## Full-module diagnostics
+## Full-module gate
 
 PostgreSQL 18.7 passed 140 tests with btree_gist. VEDB passed 41 on the
-initial run. The remaining 99 outcomes are diagnostic. Unsupported DDL
+initial run. All 99 remaining failures block CI. Unsupported DDL
 blocked 97 cases including class fixtures for arrays, domains, intervals
-and multiple constraints. Two extension checks failed reading pg_extension.
-Extend those DDL and catalog providers before requiring their upstream
-cases. Some tests exercise client-side parsing only.
+and multiple constraints. Two extension checks initially failed reading pg_extension. They now skip
+because btree_gist is absent. Both skips still block CI.
+The full run requires every collected VEDB case to pass. Some tests exercise client-side parsing only.
 
 The setup JSON records extension installation separately. The PostgreSQL
 test harness normally installs citext and hstore at startup and warns
