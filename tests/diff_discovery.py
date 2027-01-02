@@ -113,3 +113,105 @@ def test_relation_discovery(targets, driver):
     pg, vedb = targets
     expected = list(schedule(pg, driver))
     assert list(schedule(vedb, driver)) == expected
+
+
+def relation_details(target, extended):
+    from comparison import observe
+
+    with session(target) as writer, session(target) as peer:
+        for sql in (
+            "create schema east",
+            "create table east.sample(id int primary key,note text)",
+            "create table public.sample(id int)",
+            "alter table east.sample add column score int default 7",
+            "create unlogged table scratch(v int)",
+            "create table parts(v int) partition by range(v)",
+            "create table first_part partition of parts for values from (0) to (10)",
+            "create table generated(id int generated always as identity)",
+        ):
+            result = writer.exec_(sql.encode())
+            assert result.status == pq.ExecStatus.COMMAND_OK, (sql, result.error_message)
+        assert run(peer, "create temp table local_only(v int)") == b"CREATE TABLE"
+        assert run(peer, "set search_path = east,public") == b"SET"
+        for sql in (
+            """select to_regclass('sample'),to_regclass('public.sample'),
+               to_regclass('"east"."sample"'),to_regclass('absent')""",
+            """select c.relname,c.relkind,c.relpersistence,c.relnatts,c.relispartition,
+               pg_table_is_visible(c.oid) from pg_class c
+               where c.relname in ('sample','parts','first_part','scratch','local_only')
+               and c.relkind in ('p','r') order by c.relname,c.oid""",
+            """select a.attnum,a.attname,a.atttypid,a.atttypmod,a.attnotnull,
+               a.atthasdef,a.attidentity,a.attgenerated,a.attisdropped,a.attcollation,
+               pg_get_expr(d.adbin,d.adrelid)
+               from pg_attribute a left join pg_attrdef d
+               on a.attrelid=d.adrelid and a.attnum=d.adnum
+               where a.attrelid='east.sample'::regclass and a.attnum>0 order by a.attnum""",
+            """select column_name,ordinal_position,data_type,is_nullable,column_default,
+               is_identity,identity_generation,udt_name from information_schema.columns
+               where table_name='sample' and table_schema='east' order by ordinal_position""",
+            """select column_name,is_identity,identity_generation,is_nullable
+               from information_schema.columns where table_name='generated'""",
+            "select oid,relname from pg_class where oid=1259",
+            "select attname,atttypid from pg_attribute where attrelid=1259 and attname='oid'",
+        ):
+            if extended:
+                result = peer.prepare(b"", sql.encode())
+                assert result.status == pq.ExecStatus.COMMAND_OK, (sql, result.error_message)
+                description = observe(peer.describe_prepared(b""))[3]
+                result = peer.exec_prepared(b"", [])
+                assert description == observe(result)[3]
+            else:
+                result = peer.exec_(sql.encode())
+            assert result.ntuples, (sql, result.error_message)
+            yield sql, observe(result)
+
+        assert run(peer, "select 'absent'::regclass", extended) == b"42P01"
+        lookup = b"select to_regclass($1)::oid"
+        assert peer.prepare(b"lookup", lookup).status == pq.ExecStatus.COMMAND_OK
+
+        def oid(name):
+            result = peer.exec_prepared(b"lookup", [name])
+            assert result.ntuples == 1, result.error_message
+            return result.get_value(0, 0)
+
+        original = oid(b"east.sample")
+        assert original and oid(b"sample") == original
+        for end in ("rollback", "commit"):
+            assert run(writer, "begin") == b"BEGIN"
+            assert run(writer, "alter table east.sample rename to renamed") == b"ALTER TABLE"
+            assert oid(b"east.sample") == original
+            assert run(writer, end) == end.upper().encode()
+            assert oid(b"east.sample" if end == "rollback" else b"east.renamed") == original
+        assert run(writer, "drop table east.renamed") == b"DROP TABLE"
+        assert oid(b"east.renamed") is None
+        assert run(writer, "create table east.renamed(v int)") == b"CREATE TABLE"
+        assert oid(b"east.renamed") not in (None, original)
+
+
+def test_relation_details(targets, extended):
+    pg, vedb = targets
+    for reference, actual in zip(relation_details(pg, extended),
+                                 relation_details(vedb, extended), strict=True):
+        assert reference == actual
+
+
+def test_system_relation_links(targets):
+    with session(targets[1]) as conn:
+        def rows(sql):
+            result = conn.exec_(sql.encode())
+            assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+            return [tuple(result.get_value(i, j) for j in range(result.nfields))
+                    for i in range(result.ntuples)]
+
+        relations = rows("select oid,relname,relnamespace,relnatts from pg_class")
+        namespaces = dict(rows("select oid,nspname from pg_namespace"))
+        attributes = rows("select attrelid,attnum,attname,atttypid from pg_attribute")
+        assert (b"1259", b"1", b"oid", b"26") in attributes
+        assert {b"pg_class", b"pg_attribute", b"pg_description", b"pg_attrdef"} <= {
+            name for _, name, _, _ in relations}
+        assert {oid for oid, *_ in relations} == {oid for oid, *_ in attributes}
+        for oid, name, ns, count in relations:
+            assert namespaces[ns] == (b"pg_catalog" if name.startswith(b"pg_")
+                                      else b"information_schema")
+            linked = [int(n) for relation, n, *_ in attributes if relation == oid]
+            assert linked and sorted(linked) == list(range(1, int(count) + 1))

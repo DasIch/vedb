@@ -2443,3 +2443,72 @@ fn discovery_regtype_labels_and_composite_visibility() {
     assert_eq!(set.fields[1].name, "oid");
     assert_eq!(one(set), ["integer", "sample", "t"]);
 }
+
+#[test]
+fn discovery_projects_defaults_and_system_relation_links() {
+    let mut core = Core::default();
+    core.apply_committed(1, redo::ACTIVATE_INDEX).unwrap();
+    let mut user = Session::default();
+    let mut run =
+        |sql: &str| step(&mut core, &mut user, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    run("create table sample(id int primary key,note text)");
+    run("alter table sample add column score int default 7");
+    assert_eq!(one(run("select to_regclass('sample')")), ["sample"]);
+    assert_eq!(one(run("select to_regclass('absent')")), ["NULL"]);
+    assert_eq!(
+        one(run(
+            "select pg_table_is_visible(1259),to_regclass('pg_class')::oid"
+        )),
+        ["t", "1259"]
+    );
+    assert_eq!(
+        one(run(
+            "select attname,atttypid from pg_attribute where attrelid=1259 and attname='oid'"
+        )),
+        ["oid", "26"]
+    );
+    assert_eq!(
+        one(run(
+            "select c.relname,a.atttypid from pg_class c join pg_attribute a on c.oid=a.attrelid where c.oid=1259 and a.attname='relname'"
+        )),
+        ["pg_class", "19"]
+    );
+    assert_eq!(
+        one(run(
+            "select attnotnull,attcollation from pg_attribute where attrelid='sample'::regclass and attname='note'"
+        )),
+        ["f", "100"]
+    );
+    assert_eq!(
+        one(run(
+            "select is_nullable,is_identity,column_default from information_schema.columns where column_name='id'"
+        )),
+        ["NO", "NO", "NULL"]
+    );
+    assert_eq!(
+        one(run(
+            "select pg_get_expr(adbin,adrelid),adnum from pg_attrdef"
+        )),
+        ["7", "3"]
+    );
+    assert_eq!(
+        one(run(
+            "select column_default from information_schema.columns where column_name='score'"
+        )),
+        ["7"]
+    );
+    run("create table parts(v int) partition by range(v)");
+    run("create table part partition of parts for values from (0) to (10)");
+    assert_eq!(
+        one(run(
+            "select relkind,relispartition from pg_class where relname='parts'"
+        )),
+        ["p", "f"]
+    );
+    assert_eq!(
+        one(run(
+            "select relkind,relispartition from pg_class where relname='part'"
+        )),
+        ["r", "t"]
+    );
+}

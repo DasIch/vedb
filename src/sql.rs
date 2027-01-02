@@ -422,6 +422,9 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
                             | "current_schemas"
                             | "format_type"
                             | "to_regtype"
+                            | "to_regclass"
+                            | "pg_table_is_visible"
+                            | "pg_get_expr"
                             | "array_upper"
                             | "array_lower"
                     )

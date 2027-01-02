@@ -218,7 +218,9 @@ impl Parser<'_> {
             self.require("]")?;
             ty = array(ty)?;
         }
-        if v.field.ty == Type::PgLsn && !matches!(ty, Type::Text | Type::Name | Type::Varchar) {
+        if v.field.ty == Type::PgLsn
+            && !matches!(ty, Type::Text | Type::Name | Type::YesOrNo | Type::Varchar)
+        {
             return Err(diagnostic(
                 self.sql,
                 &self.spans[at],
@@ -227,7 +229,7 @@ impl Parser<'_> {
             ));
         }
         let registered = |t| matches!(t, Type::Regclass | Type::Regtype | Type::Regproc);
-        let strings = |t| matches!(t, Type::Text | Type::Varchar | Type::Name);
+        let strings = |t| matches!(t, Type::Text | Type::YesOrNo | Type::Varchar | Type::Name);
         if (registered(ty)
             && !(strings(v.field.ty)
                 || v.field.ty.integer()
@@ -504,7 +506,7 @@ impl Parser<'_> {
                                     | Type::Regproc,
                                 Type::Oid
                             ) | (Type::Int2, Type::Int4)
-                                | (Type::Name | Type::Varchar, Type::Text)
+                                | (Type::Name | Type::YesOrNo | Type::Varchar, Type::Text)
                         ) => {}
                     _ => {
                         return Err(diagnostic(
@@ -526,6 +528,7 @@ impl Parser<'_> {
                             matches!(
                                 arg.field.ty,
                                 Type::Text
+                                    | Type::YesOrNo
                                     | Type::Varchar
                                     | Type::Name
                                     | Type::Oid
@@ -535,7 +538,7 @@ impl Parser<'_> {
                         })
                         && matches!(
                             privilege.field.ty,
-                            Type::Text | Type::Varchar | Type::Name
+                            Type::Text | Type::YesOrNo | Type::Varchar | Type::Name
                         ) =>
                 {
                     Type::Bool

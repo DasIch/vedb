@@ -141,8 +141,8 @@ impl Source {
                 ("ordinal_position", Int4),
                 ("data_type", Varchar),
                 ("column_default", Varchar),
-                ("is_nullable", Varchar),
-                ("is_identity", Varchar),
+                ("is_nullable", YesOrNo),
+                ("is_identity", YesOrNo),
                 ("identity_generation", Varchar),
                 ("collation_name", Name),
                 ("udt_name", Name),
@@ -263,7 +263,7 @@ fn literal(ty: Type, mut value: String) -> Result<Scalar, Diagnostic> {
             value.truncate(value.floor_char_boundary(1));
             Ok(Scalar::Text(value))
         }
-        Type::Text | Type::Varchar => Ok(Scalar::Text(value)),
+        Type::Text | Type::YesOrNo | Type::Varchar => Ok(Scalar::Text(value)),
         _ => Err(error("0A000", "unsupported catalog comparison")),
     }
 }
@@ -623,7 +623,7 @@ impl Parser<'_> {
                         continue;
                     }
                     break;
-                } else if matches!(ty, Type::Name | Type::Varchar | Type::Text)
+                } else if matches!(ty, Type::Name | Type::YesOrNo | Type::Varchar | Type::Text)
                     && matches!(self.peek(), "$1" | "$2" | "$3")
                 {
                     let i = usize::from(self.peek().as_bytes()[1] - b'1');

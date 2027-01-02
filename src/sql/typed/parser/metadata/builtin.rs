@@ -191,13 +191,18 @@ impl Source {
                                         Text(String::new()),
                                         Text(String::new()),
                                         Bool(false),
-                                        Integer(if matches!(ty, Type::Text | Type::Varchar) {
-                                            100
-                                        } else if ty == Type::Name {
-                                            950
-                                        } else {
-                                            0
-                                        }),
+                                        Integer(
+                                            if matches!(
+                                                ty,
+                                                Type::Text | Type::YesOrNo | Type::Varchar
+                                            ) {
+                                                100
+                                            } else if ty == Type::Name {
+                                                950
+                                            } else {
+                                                0
+                                            },
+                                        ),
                                         Integer(ty.size().into()),
                                         Integer(0),
                                     ]

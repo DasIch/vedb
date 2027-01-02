@@ -52,7 +52,7 @@ pub(super) fn cast(v: Scalar, ty: Type) -> ResultOf<Scalar> {
             }))
         }
         Type::Oid => oid_literal(&v.text()),
-        Type::Name | Type::Varchar | Type::Char => literal(ty, v.text()),
+        Type::Name | Type::YesOrNo | Type::Varchar | Type::Char => literal(ty, v.text()),
         _ if expression::element(ty).is_ok() => {
             let values = elements(&v, ty)?;
             Ok(pack(&values, ty))
@@ -282,7 +282,7 @@ impl Select {
                     let mut scan = Metadata::scan(*source);
                     // Avoid materializing unrelated composite descriptors for
                     // point lookups. The normal filter still checks each row.
-                    if *source == Source::Types
+                    if matches!(*source, Source::Types | Source::Class | Source::Attribute)
                         && self.joins.len() == 1
                         && let Some(predicate) = &self.filter
                     {
@@ -659,7 +659,9 @@ fn evaluate(op: &str, v: &[Scalar], args: &[Value], ty: Type, ctx: &Context) -> 
         ),
         "pg_table_is_visible" => {
             let mut result = Null;
-            let dynamic = (ctx.scan)(Metadata::scan(Source::Class))?;
+            let mut scan = Metadata::scan(Source::Class);
+            scan.filters.push(Filter::Values(0, vec![oid(&v[0])]));
+            let dynamic = (ctx.scan)(scan)?;
             for r in Source::Class.inventory().iter().chain(&dynamic) {
                 if r[0] == oid(&v[0])
                     && let Integer(oid) = r[0]

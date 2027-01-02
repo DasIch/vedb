@@ -68,6 +68,8 @@ fn promotion_replays_catalog_and_rows_with_one_outcome() {
         let leader = sim.elect();
         let mut s = Session::default();
         sim.sql(leader, &mut s, "create table t(v int)");
+        let identity = sim.sql(leader, &mut s, "select to_regclass('t')::oid");
+        assert_eq!(identity.len(), 1);
         sim.sql(leader, &mut s, "insert into t values(1)");
         sim.tick();
         for sql in [
@@ -97,11 +99,22 @@ fn promotion_replays_catalog_and_rows_with_one_outcome() {
             );
             assert_eq!(sim.sql(successor, &mut client, "select * from t"), [1]);
         }
+        let original = if commit { "u" } else { "t" };
+        let lookup = format!("select to_regclass('{original}')::oid");
+        assert_eq!(sim.sql(successor, &mut client, &lookup), identity);
+        if commit {
+            assert_ne!(
+                sim.sql(successor, &mut client, "select to_regclass('t')::oid"),
+                identity
+            );
+        }
         let core = &sim.members[successor].node.core;
         assert!(core.unfinished().is_empty());
         let image = core.checkpoint(u64::MAX).unwrap();
         let restored = Core::restore(core.applied, &image).unwrap();
         assert_eq!(restored.checkpoint(u64::MAX).unwrap(), image);
+        sim.members[successor].node.core = restored;
+        assert_eq!(sim.sql(successor, &mut client, &lookup), identity);
     }
 }
 

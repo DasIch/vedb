@@ -1,5 +1,5 @@
 //! Query responses, encoded lazily so the shell can stream each row.
-use vedb::sql::{Diagnostic, Field, ResultSet, Row, Scalar};
+use vedb::sql::{Diagnostic, Field, ResultSet, Row, Scalar, Type};
 
 type Message = (u8, Vec<u8>);
 
@@ -11,9 +11,15 @@ pub fn description(fields: &[Field], formats: &[bool]) -> Message {
         body.push(0);
         body.extend(0u32.to_be_bytes());
         body.extend(0u16.to_be_bytes());
-        body.extend((field.ty as u32).to_be_bytes());
+        // Describe a domain through its base type and type modifier.
+        let (ty, modifier) = if field.ty == Type::YesOrNo {
+            (Type::Varchar, 7i32)
+        } else {
+            (field.ty, -1)
+        };
+        body.extend((ty as u32).to_be_bytes());
         body.extend(field.ty.size().to_be_bytes());
-        body.extend((-1i32).to_be_bytes());
+        body.extend(modifier.to_be_bytes());
         body.extend(u16::from(formats.get(i) == Some(&true)).to_be_bytes());
     }
     (b'T', body)
