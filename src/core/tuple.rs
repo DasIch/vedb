@@ -46,7 +46,9 @@ pub(super) fn descriptor(fields: &[Field]) -> Result<String, Diagnostic> {
             Type::Bool => 'b',
             Type::Text => 't',
             Type::Bytea => 'x',
-            Type::Regproc
+            Type::Regclass
+            | Type::PgNodeTree
+            | Type::Regproc
             | Type::Float4
             | Type::Regtype
             | Type::Json
@@ -348,7 +350,9 @@ pub(super) fn decode(
         let (data, rest) = bytes.split_at_checked(size).ok_or(invalid)?;
         bytes = rest;
         row.push(match field.ty {
-            Type::Regproc
+            Type::Regclass
+            | Type::PgNodeTree
+            | Type::Regproc
             | Type::Float4
             | Type::Regtype
             | Type::Json

@@ -57,6 +57,12 @@ fn name(raw: &str) -> Option<String> {
 }
 
 impl Storage {
+    pub(super) fn tables(&self) -> impl Iterator<Item = (&str, &Table)> {
+        self.current
+            .iter()
+            .map(|(name, table)| (name.as_str(), table.as_ref()))
+    }
+
     pub(super) fn rewind(&mut self, snapshot: &Self) {
         // Keep relation generations unique across rollback and re-creation.
         self.current = snapshot.current.clone();

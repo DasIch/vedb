@@ -5,6 +5,8 @@ use super::{Diagnostic, numeric::Numeric};
 #[repr(u32)]
 pub enum Type {
     Regproc = 24,
+    Regclass = 2205,
+    PgNodeTree = 194,
     Float4 = 700,
     Regtype = 2206,
     Json = 114,
@@ -39,7 +41,7 @@ impl Type {
     pub fn size(self) -> i16 {
         match self {
             Self::Bool | Self::Char => 1,
-            Self::Regtype | Self::Regproc | Self::Float4 => 4,
+            Self::Regclass | Self::Regtype | Self::Regproc | Self::Float4 => 4,
             Self::Name => 64,
             Self::Int2 => 2,
             Self::Int4 | Self::Oid | Self::Xid => 4,
@@ -72,6 +74,8 @@ impl Type {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Regclass => "regclass",
+            Self::PgNodeTree => "pg_node_tree",
             Self::Regtype => "regtype",
             Self::Regproc => "regproc",
             Self::Float4 => "float4",

@@ -609,8 +609,25 @@ impl Heap {
                     .collect(),
                 |scan| self.metadata(session, request, &scan),
                 |name, oid| {
-                    self.resolve_parts(session, None, name)
-                        .is_some_and(|(_, b)| oid == 16384 + 3 * b.relation.1 as i64)
+                    if session.temp.resolves(self, session, name) {
+                        return session
+                            .temp
+                            .source(name)
+                            .is_ok_and(|t| temporary_oid(t.generation).ok() == Some(oid));
+                    }
+                    let user = self.resolve_parts(session, None, name);
+                    let system = Source::Class
+                        .inventory()
+                        .iter()
+                        .find(|row| row[1].text() == name && row[2] == Integer(11));
+                    if let Some(row) = system
+                        && user.as_ref().is_none_or(|(key, _)| {
+                            !precedes_catalog(key.split_once('.').map_or("public", |(s, _)| s))
+                        })
+                    {
+                        return row[0] == Integer(oid);
+                    }
+                    user.is_some_and(|(_, b)| oid == 16384 + 3 * b.relation.1 as i64)
                 },
             );
         }
@@ -821,6 +838,51 @@ impl Heap {
                 vec![Integer(13207), Text("information_schema".into())],
             )?;
         }
+        // Joined scans stream static inventory in the executor. A direct scan
+        // uses the same rows here so filters run before snapshot accounting.
+        if !plan.fields.is_empty() && matches!(plan.source, Source::Class | Source::Attribute) {
+            for row in plan.source.inventory() {
+                let schema = if plan.source == Source::Class && row[2] == Integer(13207) {
+                    "information_schema"
+                } else {
+                    "pg_catalog"
+                };
+                emit(schema, row.clone())?;
+            }
+        }
+        if plan.source == Source::Description {
+            return Ok(vec![]);
+        }
+        if session.temp.tables().next().is_some() && plan.source == Source::Namespace {
+            emit("pg_temp_1", vec![Integer(16383), Text("pg_temp_1".into())])?;
+        }
+        if matches!(
+            plan.source,
+            Source::Class | Source::Tables | Source::Columns | Source::Attribute
+        ) {
+            for (name, table) in session.temp.tables() {
+                let owner = session
+                    .role
+                    .map_or(Ok(10), |role| u32::try_from(role.0.get()))
+                    .map_err(|_| fail("54000", "role OID range exhausted"))?;
+                Discovery {
+                    oid: temporary_oid(table.generation)?,
+                    namespace: 16383,
+                    schema: "pg_temp_1",
+                    name,
+                    owner,
+                    fields: &table.fields,
+                    kind: "r",
+                    persistence: "t",
+                    child: false,
+                    full: false,
+                    constraint: table.constraint,
+                    identity: None,
+                    defaults: vec![],
+                }
+                .project(plan.source, session, &mut emit)?;
+            }
+        }
         for ((db, name), versions) in &self.catalog.names {
             if *db != session.database {
                 continue;
@@ -866,31 +928,59 @@ impl Heap {
                 };
                 oid_for(ns.relation.1)?
             };
-            let namespace_name = || Text(schema.into());
-            let table = || Text(table_name.into());
             match plan.source {
-                Source::Class => emit(
-                    schema,
-                    vec![
-                        Integer(oid),
-                        table(),
-                        Integer(namespace),
-                        Text(if sequence { "S" } else { "r" }.into()),
-                        Integer(if sequence { 0 } else { oid + 2 }),
-                        Text(
-                            if sequence {
-                                "n"
-                            } else if publication
-                                .is_some_and(|p| p.tables.contains_key(&(oid as u32)))
-                            {
-                                "f"
-                            } else {
-                                "d"
-                            }
-                            .into(),
-                        ),
-                    ],
-                )?,
+                Source::Class
+                | Source::Tables
+                | Source::Columns
+                | Source::Attribute
+                | Source::AttrDef => {
+                    let descriptor = &binding.descriptor;
+                    let fields = tuple::fields(descriptor).map_err(storage_error)?;
+                    let owner = binding
+                        .owner
+                        .map_or(Ok(10), |role| u32::try_from(role.0.get()))
+                        .map_err(|_| fail("54000", "role OID range exhausted"))?;
+                    let child = descriptor.starts_with("!B");
+                    let base = if child {
+                        descriptor.split_once(';').unwrap().1
+                    } else {
+                        descriptor
+                    };
+                    let identity = if descriptor.starts_with("!@") {
+                        sequence::decode(descriptor)
+                            .map_err(storage_error)?
+                            .1
+                            .identity
+                    } else {
+                        None
+                    };
+                    Discovery {
+                        oid,
+                        namespace,
+                        schema,
+                        name: table_name,
+                        owner,
+                        fields: &fields,
+                        kind: if sequence {
+                            "S"
+                        } else if descriptor.starts_with("!R") {
+                            "p"
+                        } else {
+                            "r"
+                        },
+                        persistence: if descriptor.starts_with("!L") {
+                            "u"
+                        } else {
+                            "p"
+                        },
+                        child,
+                        full: publication.is_some_and(|p| p.tables.contains_key(&(oid as u32))),
+                        constraint: unique::constraint(base),
+                        identity,
+                        defaults: binding.defaults().unwrap_or_default(),
+                    }
+                    .project(plan.source, session, &mut emit)?;
+                }
                 Source::Types => {
                     let display = if self
                         .resolve_parts(session, None, table_name)
@@ -917,48 +1007,8 @@ impl Heap {
                         emit(schema, row)?;
                     }
                 }
-                Source::Tables => emit(
-                    schema,
-                    vec![namespace_name(), table(), Text("BASE TABLE".into())],
-                )?,
-                Source::Columns | Source::Attribute => {
-                    for (i, f) in tuple::fields(&binding.descriptor)
-                        .map_err(storage_error)?
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let ordinal = Integer(i as i64 + 1);
-                        if plan.source == Source::Columns {
-                            emit(
-                                schema,
-                                vec![
-                                    namespace_name(),
-                                    table(),
-                                    Text(f.name),
-                                    ordinal,
-                                    Text(
-                                        match f.ty {
-                                            sql::Type::Int2 => "smallint",
-                                            sql::Type::Int4 => "integer",
-                                            sql::Type::Int8 => "bigint",
-                                            sql::Type::Bool => "boolean",
-                                            sql::Type::Timestamp => "timestamp without time zone",
-                                            sql::Type::Timestamptz => "timestamp with time zone",
-                                            ty => ty.name(),
-                                        }
-                                        .into(),
-                                    ),
-                                ],
-                            )?;
-                        } else {
-                            emit(
-                                schema,
-                                vec![Integer(oid), Text(f.name), Integer(f.ty as i64), ordinal],
-                            )?;
-                        }
-                    }
-                }
-                Source::Routines
+                Source::Description
+                | Source::Routines
                 | Source::Operators
                 | Source::Casts
                 | Source::Collations
@@ -976,6 +1026,189 @@ impl Heap {
             }
         }
         Ok(finish(rows))
+    }
+}
+
+// Permanent relation OIDs are 1 modulo 3. Use a separate residue for
+// session-local relation generations so rollback cannot resurrect an alias.
+fn temporary_oid(generation: usize) -> Result<i64, Diagnostic> {
+    let id = 16385u64.saturating_add((generation as u64).saturating_mul(3));
+    u32::try_from(id)
+        .map(i64::from)
+        .map_err(|_| schema_error("54000", "temporary OID range exhausted"))
+}
+
+struct Discovery<'a> {
+    oid: i64,
+    namespace: i64,
+    schema: &'a str,
+    name: &'a str,
+    owner: u32,
+    fields: &'a [sql::Field],
+    kind: &'a str,
+    persistence: &'a str,
+    child: bool,
+    full: bool,
+    constraint: Option<sql::Constraint>,
+    identity: Option<(usize, bool)>,
+    defaults: Vec<i64>,
+}
+
+impl Discovery<'_> {
+    fn project(
+        &self,
+        source: sql::typed::Source,
+        session: &Session,
+        emit: &mut impl FnMut(&str, sql::Row) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        use sql::{
+            Scalar::{Bool, Integer, Null, Text},
+            Type,
+            typed::Source,
+        };
+        let oid = Integer(self.oid);
+        let schema = || Text(self.schema.into());
+        let name = || Text(self.name.into());
+        let database = || {
+            session
+                .database_name
+                .as_ref()
+                .map_or(Null, |n| Text(n.to_string()))
+        };
+        match source {
+            Source::Class => {
+                return emit(
+                    self.schema,
+                    vec![
+                        oid,
+                        name(),
+                        Integer(self.namespace),
+                        Text(self.kind.into()),
+                        Integer(if self.kind == "S" || self.persistence == "t" {
+                            0
+                        } else {
+                            self.oid + 2
+                        }),
+                        Text(
+                            if self.kind == "S" {
+                                "n"
+                            } else if self.full {
+                                "f"
+                            } else {
+                                "d"
+                            }
+                            .into(),
+                        ),
+                        Integer(self.owner.into()),
+                        Text(self.persistence.into()),
+                        Integer(if self.kind == "S" {
+                            3
+                        } else {
+                            self.fields.len() as i64
+                        }),
+                        Bool(self.child),
+                    ],
+                );
+            }
+            Source::Tables => {
+                return emit(
+                    self.schema,
+                    vec![
+                        schema(),
+                        name(),
+                        Text(
+                            if self.persistence == "t" {
+                                "LOCAL TEMPORARY"
+                            } else {
+                                "BASE TABLE"
+                            }
+                            .into(),
+                        ),
+                        database(),
+                    ],
+                );
+            }
+            _ => {}
+        }
+        let primary = if self.constraint == Some(sql::Constraint::Primary) {
+            secondary::column(self.fields)
+        } else {
+            None
+        };
+        for (i, f) in self.fields.iter().enumerate() {
+            let ordinal = Integer(i as i64 + 1);
+            let default = i
+                .checked_sub(self.fields.len() - self.defaults.len())
+                .map(|index| self.defaults[index]);
+            let identity = self
+                .identity
+                .filter(|&(col, _)| col == i)
+                .map(|(_, always)| always);
+            let required = primary == Some(i) || identity.is_some();
+            let row = match source {
+                Source::AttrDef => {
+                    let Some(n) = default else { continue };
+                    // Attribute numbers are stable across the supported ALTER operations.
+                    let id = (self.oid - 16384) / 3 * 64 + i as i64 + 16384;
+                    if id > u32::MAX.into() {
+                        return Err(schema_error("54000", "default OID range exhausted"));
+                    }
+                    vec![Integer(id), oid.clone(), ordinal, Text(n.to_string())]
+                }
+                Source::Columns => vec![
+                    schema(),
+                    name(),
+                    Text(f.name.clone()),
+                    ordinal,
+                    Text(
+                        match f.ty {
+                            Type::Int2 => "smallint",
+                            Type::Int4 => "integer",
+                            Type::Int8 => "bigint",
+                            Type::Bool => "boolean",
+                            Type::Timestamp => "timestamp without time zone",
+                            Type::Timestamptz => "timestamp with time zone",
+                            ty => ty.name(),
+                        }
+                        .into(),
+                    ),
+                    default.map_or(Null, |n| Text(n.to_string())),
+                    Text(if required { "NO" } else { "YES" }.into()),
+                    Text(if identity.is_some() { "YES" } else { "NO" }.into()),
+                    identity.map_or(Null, |always| {
+                        Text(if always { "ALWAYS" } else { "BY DEFAULT" }.into())
+                    }),
+                    Null,
+                    Text(f.ty.name().into()),
+                    database(),
+                ],
+                Source::Attribute => vec![
+                    oid.clone(),
+                    Text(f.name.clone()),
+                    Integer(f.ty as i64),
+                    ordinal,
+                    Integer(-1),
+                    Bool(required),
+                    Bool(default.is_some()),
+                    Text(
+                        match identity {
+                            Some(true) => "a",
+                            Some(false) => "d",
+                            None => "",
+                        }
+                        .into(),
+                    ),
+                    Text(String::new()),
+                    Bool(false),
+                    Integer(if f.ty == Type::Text { 100 } else { 0 }),
+                    Integer(f.ty.size().into()),
+                    Integer(0),
+                ],
+                _ => unreachable!(),
+            };
+            emit(self.schema, row)?;
+        }
+        Ok(())
     }
 }
 

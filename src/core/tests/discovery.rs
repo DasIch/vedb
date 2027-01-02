@@ -20,11 +20,12 @@ fn discovery_uses_database_scoped_identity_and_transactional_acl() {
     let mut owner = actor(1);
     let mut reader = actor(2);
     step(&mut core, &mut owner, "create table t(v int, note text)").unwrap();
-    let classes = "select relname, oid, reltype from pg_catalog.pg_class";
+    let classes = "select relname, oid, reltype from pg_catalog.pg_class where relnamespace=2200";
     let types = "select typname, oid, typrelid from pg_type where typtype='c'";
     let columns =
         "select column_name, data_type from information_schema.columns order by ordinal_position";
-    let attrs = "select attname,attrelid,atttypid from pg_attribute order by attnum";
+    let attrs =
+        "select attname,attrelid,atttypid from pg_attribute where attrelid=16384 order by attnum";
     for sql in [classes, types, columns, attrs] {
         assert!(query(&mut core, &mut reader, sql).is_empty());
     }
@@ -189,7 +190,9 @@ fn dump_selection_and_typed_predicates() {
         ["v"]
     );
     assert_eq!(
-        one(run("select attname from pg_attribute where attnum='1'")),
+        one(run(
+            "select attname from pg_attribute where attrelid=16384 and attnum='1'"
+        )),
         ["v"]
     );
     assert_eq!(
@@ -292,7 +295,8 @@ fn discovery_order_prefers_output_alias_unless_qualified() {
         step(&mut core, &mut user, q).unwrap();
     }
     for (key, expected) in [("oid", ["a", "z"]), ("c.oid", ["z", "a"])] {
-        let q = format!("select relname as oid from pg_class c order by {key}");
+        let q =
+            format!("select relname as oid from pg_class c where relnamespace=2200 order by {key}");
         let mut set = step(&mut core, &mut user, &q).unwrap();
         let mut rows = [vec![], vec![]];
         assert_eq!(set.pull_rows(&mut rows).unwrap(), Some(2));
@@ -382,7 +386,12 @@ fn discovery_filters_publication_and_slot_by_login_and_bound_names() {
     core.apply_committed(1, redo::ACTIVATE_LOGICAL).unwrap();
     let mut owner = actor(1);
     step(&mut core, &mut owner, "create table cdc_a(id int)").unwrap();
-    let oid = one(step(&mut core, &mut owner, "select oid from pg_class").unwrap())[0]
+    let oid = one(step(
+        &mut core,
+        &mut owner,
+        "select oid from pg_class where relname='cdc_a'",
+    )
+    .unwrap())[0]
         .parse()
         .unwrap();
     let next = core.applied + 1;
@@ -580,7 +589,7 @@ fn discovery_rejects_cross_schema_parameter_and_non_equality_join() {
         one(step(
             &mut core,
             &mut user,
-            "select relname from pg_class where relkind='r'"
+            "select relname from pg_class where relkind='r' and relname='t'"
         )
         .unwrap()),
         ["t"]
@@ -2313,7 +2322,10 @@ fn discovery_text_payloads_fill_the_catalog_snapshot_budget_exactly() {
         let name = format!("t{i:0digits$}", digits = width - 1);
         step(&mut core, &mut user, &format!("create table {name}(v int)")).unwrap();
     }
-    let sql = format!("select {} from pg_class", ["relname"; 32].join(","));
+    let sql = format!(
+        "select {} from pg_class where relnamespace=2200",
+        ["relname"; 32].join(",")
+    );
     let rows = grouped(step(&mut core, &mut user, &sql).unwrap()).unwrap();
     assert_eq!(rows.len(), 48);
     assert!(

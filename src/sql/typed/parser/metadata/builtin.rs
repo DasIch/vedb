@@ -115,6 +115,33 @@ impl Source {
         }
     }
 
+    // PostgreSQL 18 bootstrap identities. Keep sorted by relation OID for joins.
+    fn relations() -> impl Iterator<Item = (Self, &'static str, i64, i64, i64, &'static str)> {
+        use Source::*;
+        [
+            (Types, "pg_type", 1247, 11, 71, "r"),
+            (Attribute, "pg_attribute", 1249, 11, 75, "r"),
+            (Routines, "pg_proc", 1255, 11, 81, "r"),
+            (Class, "pg_class", 1259, 11, 83, "r"),
+            (Members, "pg_auth_members", 1261, 11, 2843, "r"),
+            (Databases, "pg_database", 1262, 11, 1248, "r"),
+            (AttrDef, "pg_attrdef", 2604, 11, 10001, "r"),
+            (Casts, "pg_cast", 2605, 11, 10043, "r"),
+            (Description, "pg_description", 2609, 11, 10041, "r"),
+            (Namespace, "pg_namespace", 2615, 11, 10047, "r"),
+            (Operators, "pg_operator", 2617, 11, 10009, "r"),
+            (Collations, "pg_collation", 3456, 11, 10095, "r"),
+            (Enums, "pg_enum", 3501, 11, 10045, "r"),
+            (Ranges, "pg_range", 3541, 11, 10101, "r"),
+            (Publication, "pg_publication", 6104, 11, 10107, "r"),
+            (Roles, "pg_roles", 12000, 11, 12002, "v"),
+            (Slots, "pg_replication_slots", 12261, 11, 12263, "v"),
+            (Columns, "columns", 13787, 13207, 13789, "v"),
+            (Tables, "tables", 13916, 13207, 13918, "v"),
+        ]
+        .into_iter()
+    }
+
     pub(crate) fn inventory(self) -> &'static [Row] {
         macro_rules! table {
             ($file:literal) => {{
@@ -123,6 +150,62 @@ impl Source {
             }};
         }
         match self {
+            Self::Class => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    Self::relations()
+                        .map(|(src, name, id, ns, ty, kind)| {
+                            vec![
+                                Integer(id),
+                                Text(name.into()),
+                                Integer(ns),
+                                Text(kind.into()),
+                                Integer(ty),
+                                Text(if kind == "v" { "n" } else { "d" }.into()),
+                                Integer(10),
+                                Text("p".into()),
+                                Integer(src.fields().len() as i64),
+                                Bool(false),
+                            ]
+                        })
+                        .collect()
+                })
+            }
+            Self::Attribute => {
+                static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+                ROWS.get_or_init(|| {
+                    Self::relations()
+                        .flat_map(|(src, _, id, ..)| {
+                            src.fields()
+                                .iter()
+                                .enumerate()
+                                .map(move |(i, &(name, ty))| {
+                                    vec![
+                                        Integer(id),
+                                        Text(name.into()),
+                                        Integer(ty as i64),
+                                        Integer(i as i64 + 1),
+                                        Integer(-1),
+                                        Bool(true),
+                                        Bool(false),
+                                        Text(String::new()),
+                                        Text(String::new()),
+                                        Bool(false),
+                                        Integer(if matches!(ty, Type::Text | Type::Varchar) {
+                                            100
+                                        } else if ty == Type::Name {
+                                            950
+                                        } else {
+                                            0
+                                        }),
+                                        Integer(ty.size().into()),
+                                        Integer(0),
+                                    ]
+                                })
+                        })
+                        .collect()
+                })
+            }
             Self::Types => table!("builtin/types.tsv"),
             Self::Routines => table!("builtin/routines.tsv"),
             Self::Operators => table!("builtin/operators.tsv"),
