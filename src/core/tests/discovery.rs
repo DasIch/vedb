@@ -3429,9 +3429,15 @@ fn discovery_jdbc_metadata_after_rename_and_rollback() {
         let mut output = step(&mut core, &mut user, sql).unwrap();
         let mut rows = vec![];
         let mut buf = [vec![]];
-        while output.pull_rows(&mut buf).unwrap() == Some(1) {
-            rows.push(buf[0].iter().map(sql::Scalar::text).collect::<Vec<_>>());
+        // The largest fixture is pgJDBC's lookup of three attributes.
+        for _ in 0..3 {
+            match output.pull_rows(&mut buf).unwrap() {
+                Some(0) => return rows,
+                Some(1) => rows.push(buf[0].iter().map(sql::Scalar::text).collect::<Vec<_>>()),
+                other => panic!("unexpected batch {other:?} for {sql}"),
+            }
         }
+        assert_eq!(output.pull_rows(&mut buf).unwrap(), Some(0), "{sql}");
         rows
     };
     let tables = include_str!("../../../tests/catalog/jdbc_tables.sql");
@@ -3477,6 +3483,10 @@ fn discovery_jdbc_catalog_expression_boundaries() {
         (
             "select nullif(1,'1'),case 1 when '1' then 5 else 6 end from pg_type where oid=23",
             vec!["NULL", "5"],
+        ),
+        (
+            "select oid as typname from pg_type where oid in (23,20) order by typname desc limit 1",
+            vec!["23"],
         ),
         (
             "select oid as typname from pg_type where oid in (23,20) order by typname limit 1",
