@@ -100,8 +100,6 @@
 13716	character_data	13715	,	0	13699	10	-1	f	d	S	f	t	0	2597:domain_in	1047:varcharout	2598:domain_recv	2433:varcharsend	0:-	0:-	i	x	f	1043	-1	0	950	\N	information_schema.character_data
 13717	_sql_identifier	0	,	0	13699	10	-1	f	b	A	f	t	13718	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	950	\N	information_schema.sql_identifier[]
 13718	sql_identifier	13717	,	0	13699	10	64	f	d	S	f	t	0	2597:domain_in	35:nameout	2598:domain_recv	2423:namesend	0:-	0:-	c	p	f	19	-1	0	950	\N	information_schema.sql_identifier
-13720	_information_schema_catalog_name	0	,	0	13699	10	-1	f	b	A	f	t	13721	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	information_schema.information_schema_catalog_name[]
-13721	information_schema_catalog_name	13720	,	13719	13699	10	-1	f	c	C	f	t	0	2290:record_in	2291:record_out	2402:record_recv	2403:record_send	0:-	0:-	d	x	f	0	-1	0	0	\N	information_schema.information_schema_catalog_name
 13725	_yes_or_no	0	,	0	13699	10	-1	f	b	A	f	t	13726	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	i	x	f	0	-1	0	950	\N	information_schema.yes_or_no[]
 13726	yes_or_no	13725	,	0	13699	10	-1	f	d	S	f	t	0	2597:domain_in	1047:varcharout	2598:domain_recv	2433:varcharsend	0:-	0:-	i	x	f	1043	7	0	950	\N	information_schema.yes_or_no
 13788	_columns	0	,	0	13699	10	-1	f	b	A	f	t	13789	750:array_in	751:array_out	2400:array_recv	2401:array_send	0:-	0:-	d	x	f	0	-1	0	0	\N	information_schema.columns[]
