@@ -3475,6 +3475,18 @@ fn discovery_jdbc_catalog_expression_boundaries() {
     let mut user = Session::default();
     for (sql, expected) in [
         (
+            "select nullif(1,'1'),case 1 when '1' then 5 else 6 end from pg_type where oid=23",
+            vec!["NULL", "5"],
+        ),
+        (
+            "select oid as typname from pg_type where oid in (23,20) order by typname limit 1",
+            vec!["20"],
+        ),
+        (
+            "select oid as typname from pg_type where oid in (23,20) order by pg_type.typname limit 1",
+            vec!["23"],
+        ),
+        (
             "select * from (select 2 as x union all select 1) v order by x desc limit 1",
             vec!["2"],
         ),
@@ -3522,8 +3534,26 @@ fn discovery_jdbc_catalog_expression_boundaries() {
         );
     }
     for (sql, state) in [
+        (
+            "select * from (select 1 as x) a join (select 1 as x) b using (x)",
+            "0A000",
+        ),
+        (
+            "select row_number() over(partition by oid order by oid),unnest(array[1,2]) from pg_type where oid=23",
+            "0A000",
+        ),
+        ("select * from pg_type where oid=23", "0A000"),
+        ("select nullif(1,true) from pg_type", "42883"),
         ("select * from (select 1 union all select true) v", "42804"),
-        ("select * from (select 1 union all select 1,2) v", "42804"),
+        ("select * from (select 1 union all select 1,2) v", "42601"),
+        (
+            "select * from (select 2 as x union all select oid::int4 from pg_type where oid=23 limit 0) v",
+            "0A000",
+        ),
+        (
+            "select * from (select 2 as x union all select oid::int4 from pg_type where oid=23 order by oid) v",
+            "0A000",
+        ),
         ("select * from (select 1 as a) v limit -1", "2201W"),
         (
             "select oid as \"a\",oid as \"a\" from pg_type order by \"a\"",

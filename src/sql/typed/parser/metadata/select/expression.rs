@@ -43,6 +43,17 @@ fn numeric(ty: Type) -> bool {
         )
 }
 
+fn comparison_literal(arg: &mut Value, target: Type) -> ResultOf<()> {
+    if let Node::Literal(v @ (Scalar::Text(_) | Scalar::Null)) = &mut arg.kind {
+        *v = eval::cast(v.clone(), target)?;
+        arg.field.ty = target;
+    }
+    if arg.field.ty != target && !(arg.field.ty.integer() && target.integer()) {
+        return Err(error("42883", "incompatible comparison operands"));
+    }
+    Ok(())
+}
+
 fn value(name: &str, ty: Type, kind: Node) -> Value {
     Value {
         field: Field {
@@ -321,7 +332,10 @@ impl Parser<'_> {
             let mut ty = None;
             loop {
                 self.require("when")?;
-                let test = self.catalog_expr(slots, depth, params, 0)?;
+                let mut test = self.catalog_expr(slots, depth, params, 0)?;
+                if !searched {
+                    comparison_literal(&mut test, args[0].field.ty)?;
+                }
                 if searched && test.field.ty != Type::Bool {
                     return Err(error("42804", "CASE condition must be boolean"));
                 }
@@ -623,15 +637,13 @@ impl Parser<'_> {
                     }
                 }
             }
+            if let ("nullif", [left, right]) = (first, args.as_mut_slice()) {
+                comparison_literal(right, left.field.ty)?;
+            }
             let ty = match (first, args.as_slice()) {
                 ("array_agg", [v]) => array(v.field.ty)?,
                 ("min", [v]) => v.field.ty,
-                ("nullif", [a, b])
-                    if a.field.ty == b.field.ty
-                        || matches!(b.kind, Node::Literal(Scalar::Text(_) | Scalar::Null)) =>
-                {
-                    a.field.ty
-                }
+                ("nullif", [a, _]) => a.field.ty,
                 ("bool_and", [item]) if item.field.ty == Type::Bool => Type::Bool,
                 ("pg_has_role" | "has_database_privilege", [objects @ .., privilege])
                     if matches!(objects, [_] | [_, _])

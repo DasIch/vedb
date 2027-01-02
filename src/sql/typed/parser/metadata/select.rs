@@ -293,16 +293,32 @@ impl<'a> Parser<'a> {
                         self.require("all")?;
                         self.require("select")?;
                         let next = self.bind_select(&[], depth + 1, params)?;
-                        if next.projection.len() != fields.len()
-                            || next
-                                .projection
-                                .iter()
-                                .zip(&fields)
-                                .any(|(v, f)| v.field.ty != f.ty)
+                        if next.projection.len() != fields.len() {
+                            return Err(error(
+                                "42601",
+                                "UNION branches must have the same number of columns",
+                            ));
+                        }
+                        if next
+                            .projection
+                            .iter()
+                            .zip(&fields)
+                            .any(|(v, f)| v.field.ty != f.ty)
                         {
                             return Err(error("42804", "incompatible UNION columns"));
                         }
                         branches.push(next);
+                    }
+                    // Unparenthesized ORDER BY and LIMIT apply to the entire set.
+                    if branches.len() > 1
+                        && branches
+                            .iter()
+                            .any(|q| !q.order.is_empty() || q.limit != usize::MAX)
+                    {
+                        return Err(error(
+                            "0A000",
+                            "ordering or limiting a UNION is unsupported",
+                        ));
                     }
                     self.require(")")?;
                     (Input::Derived(branches), fields, "")
@@ -381,6 +397,20 @@ impl<'a> Parser<'a> {
         let after = self.at;
         self.at = start;
         let projection = if self.take("*") {
+            // USING would need a merged key. Catalog inventory rows can also
+            // have a different layout from PostgreSQL's complete descriptor.
+            if !matches!(
+                joins.as_slice(),
+                [Join {
+                    input: Input::Derived(_),
+                    ..
+                }]
+            ) {
+                return Err(error(
+                    "0A000",
+                    "catalog star requires a single derived table",
+                ));
+            }
             slots
                 .iter()
                 .enumerate()
@@ -401,6 +431,13 @@ impl<'a> Parser<'a> {
         };
         if self.at != end {
             return Err(self.syntax());
+        }
+        let windows = projection
+            .iter()
+            .filter(|v| matches!(&v.kind, Node::Call(op,_) if op=="row_number"))
+            .count();
+        if windows > 1 || (windows == 1 && projection.iter().any(|v| matches!(&v.kind, Node::Call(op,_) if matches!(op.as_str(),"unnest"|"generate_subscripts"|"ordinal"|"expand")))) {
+            return Err(error("0A000","multiple windows or window with set-returning function"));
         }
         if projection.len() > MAX_OUTPUT {
             return Err(error("54000", "too many projected fields"));
@@ -434,24 +471,37 @@ impl<'a> Parser<'a> {
         let order = if self.take("order") {
             self.require("by")?;
             self.list(|p| {
-                let key = if p.peek().starts_with('"') {
+                // A standalone sort name resolves against output labels first.
+                let start = p.at;
+                let mut key = None;
+                if matches!(
+                    p.words.get(start + 1).copied(),
+                    None | Some("," | ")" | "desc" | "asc" | "limit" | "union")
+                ) && (p.peek().starts_with('"') || identifier(p.peek()))
+                {
                     let name = p.catalog_name()?;
                     let mut found = projection
                         .iter()
                         .enumerate()
                         .filter(|(_, v)| v.field.name == name);
-                    let (i, v) = found
-                        .next()
-                        .ok_or_else(|| error("42703", "unknown ORDER BY column"))?;
-                    if found.next().is_some() {
-                        return Err(error("42702", "ambiguous ORDER BY column"));
+                    if let Some((i, v)) = found.next() {
+                        if found.next().is_some() {
+                            return Err(error("42702", "ambiguous ORDER BY column"));
+                        }
+                        key = Some(Value {
+                            field: v.field.clone(),
+                            kind: match v.kind {
+                                Node::Column(j) => Node::Column(j),
+                                _ => Node::Output(i),
+                            },
+                        });
+                    } else {
+                        p.at = start;
                     }
-                    Value {
-                        field: v.field.clone(),
-                        kind: Node::Output(i),
-                    }
-                } else {
-                    p.catalog_expr(&slots, depth, params, 0)?
+                }
+                let key = match key {
+                    Some(k) => k,
+                    None => p.catalog_expr(&slots, depth, params, 0)?,
                 };
                 descending.push(!p.take("asc") && p.take("desc"));
                 Ok(key)

@@ -467,9 +467,6 @@ impl Select {
             let expanded = if let Node::Call(op, args) = &v.kind
                 && op == "row_number"
             {
-                if !window.is_empty() {
-                    return Err(error("0A000", "multiple catalog windows"));
-                }
                 window = keys(args, ctx, row)?;
                 (false, vec![Null])
             } else if let Node::Call(op, args) = &v.kind

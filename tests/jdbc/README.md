@@ -43,5 +43,7 @@ index reports one page and zero tuples. They do not measure VEDB storage
 or track changes after writes or statistics collection. Catalog regex
 support here is limited to anchored literal alphanumeric and underscore
 prefixes. The window supports one row_number over a single partition key
-and ascending sort key. UNION ALL in derived tables requires matching
-column counts and types.
+and ascending sort key without set-returning projections. Catalog star
+expansion requires a single derived table. UNION ALL in derived tables
+requires matching column counts and types. Apply ORDER BY and LIMIT
+in the enclosing SELECT.
