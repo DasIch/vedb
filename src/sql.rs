@@ -298,7 +298,7 @@ pub(crate) fn parse_with_types(sql: &str, declared: &[Option<Type>]) -> Result<S
             }
             _ => return Err(unsupported(&span)),
         },
-        ["prepare", "transaction", ..] => {
+        ["prepare", "transaction", ..] | ["commit" | "rollback", "prepared", ..] => {
             return Err(diagnostic(
                 sql,
                 &span,

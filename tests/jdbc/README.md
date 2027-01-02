@@ -24,8 +24,7 @@ and as a login with SELECT only on public.visible.
 
 VEDB currently hides ungranted tables from catalog scans. PostgreSQL still
 lists them. This is a known gap under [ADR 022](../../docs/adr/022-access-control.md). The comparison
-removes precisely the east and west rows from the restricted PostgreSQL
-result and requires the public grant to remain visible.
+requires all PostgreSQL metadata rows, including the ungranted east and west tables.
 
 The initial PostgreSQL pass writes its single-line extended SELECTs and
 the missing-type bind to `target/jdbc/statements.txt`. Replaying these

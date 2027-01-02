@@ -50,10 +50,32 @@ def test_sqlalchemy(monkeypatch):
                 target = targets[db == "vedb"]
                 setup(target, db, "suite")
                 outcomes[db] = run(root, target, db, password)
+    pairs = compare_cases(outcomes["pg"][1], outcomes["vedb"][1])
+    (REPORT / "suite-comparison.json").write_text(json.dumps(pairs, indent=2))
     summary = {db: dict(exit_code=code, counts=Counter(cases.values()))
                for db, (code, cases) in outcomes.items()}
+    summary["comparison"] = Counter(case["status"] for case in pairs.values())
     (REPORT / "suite-summary.json").write_text(json.dumps(summary, indent=2))
     check(outcomes)
+
+
+def compare_cases(reference, candidate):
+    # A PostgreSQL failure needs independent investigation, even if both
+    # databases fail the same test. Preserve both outcomes in the report.
+    cases = {}
+    for node in sorted(reference.keys() | candidate.keys()):
+        pg = reference.get(node, "missing")
+        vedb = candidate.get(node, "missing")
+        if pg not in ("passed", "skipped", "xfailed"):
+            status = "reference-review"
+        elif pg == vedb:
+            status = pg
+        elif vedb == "passed":
+            status = "reference-review"
+        else:
+            status = "candidate-review"
+        cases[node] = {"pg": pg, "vedb": vedb, "status": status}
+    return cases
 
 
 def check(outcomes):
@@ -63,9 +85,9 @@ def check(outcomes):
         assert set(results.values()) <= {"passed", "skipped", "xfailed"}
     ref, actual = outcomes["pg"][1], outcomes["vedb"][1]
     assert "passed" in ref.values()
-    assert ref.keys() == actual.keys()
-    missing = [node for node, status in ref.items() if actual[node] not in ("passed", status)]
-    assert not missing, missing
+    differences = [node for node, case in compare_cases(ref, actual).items()
+                   if case["status"].endswith("-review")]
+    assert not differences, differences
 
 
 def test_gate_rejects_incomplete_runs():
@@ -73,12 +95,19 @@ def test_gate_rejects_incomplete_runs():
     check({"pg": (0, reference), "vedb": (0, reference)})
     for db in ("pg", "vedb"):
         invalid = [(1, reference), (124, {}), (0, {}), (0, {"one": "passed"})]
-        states = ["failed", "unexecuted"]
-        if db == "vedb":
-            states.extend(["skipped", "xfailed"])
+        states = ["failed", "unexecuted", "skipped", "xfailed"]
         invalid.extend((0, dict(reference, two=state)) for state in states)
         for bad in invalid:
             pair = dict.fromkeys(("pg", "vedb"), (0, reference))
             pair[db] = bad
             with pytest.raises(AssertionError):
                 check(pair)
+
+
+def test_reference_failure_is_not_an_exemption():
+    pg = {"both": "failed", "reference": "failed", "missing": "passed", "skip": "skipped"}
+    vedb = {"both": "failed", "reference": "passed", "skip": "skipped"}
+    cases = compare_cases(pg, vedb)
+    assert cases["both"]["status"] == cases["reference"]["status"] == "reference-review"
+    assert cases["missing"] == {"pg": "passed", "vedb": "missing", "status": "candidate-review"}
+    assert cases["skip"]["status"] == "skipped"

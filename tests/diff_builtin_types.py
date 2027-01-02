@@ -70,7 +70,11 @@ def probe_type_projections(shared_targets, extended):
             DRIVER.replace("$1", "'int4'"), DRIVER.replace("$1", "'hstore'"),
         ]:
             assert fetch(pg, sql, extended) == fetch(db, sql, extended), sql
-        for sql, code in [("select 'abs'::regproc", b"42725"),
+        for sql, code in [("select count(*) from pg_extension where count(*)=0", b"42803"),
+                          ("select count(*) from pg_extension group by count(*)", b"42803"),
+                          ("select min(count(*)) from pg_extension", b"42803"),
+                          ("select e.oid from pg_extension e join pg_type t on count(*)=0", b"42803"),
+                          ("select 'abs'::regproc", b"42725"),
                           ("select 'absent'::regproc", b"42883"),
                           ("select 'array_agg'::regproc", b"42725"),
                           ("select 'pg_has_role'::regproc", b"42725"),

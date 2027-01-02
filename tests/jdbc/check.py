@@ -84,10 +84,7 @@ def check(root):
                 replay(pg, db, (root / "postgres.log").read_text())
             actual = run(root, db.port, db.admin if admin else db.password, user, mode, True)
             if not admin:
-                # Known ADR 022 gap. VEDB still hides ungranted tables.
                 assert "|postgres|west|a_b|" in expected and "|postgres|public|visible|" in expected
-                expected = "".join(line for line in expected.splitlines(keepends=True)
-                                   if not line.startswith(("|postgres|east|", "|postgres|west|")))
             assert expected == actual, "\n".join(unified_diff(expected.splitlines(), actual.splitlines()))
             print(f"{mode} matched {len(expected.splitlines())} lines")
 

@@ -1806,6 +1806,7 @@ fn discovery_builtin_sanity_controls_and_driver_queries() {
     for sql in [
         include_str!("../../../tests/catalog/type_sanity.sql"),
         include_str!("../../../tests/catalog/opr_sanity.sql"),
+        "select extname from pg_extension where extname='pageinspect'",
         "select enumlabel,enumsortorder from pg_enum",
         "select rngtypid,rngsubtype from pg_range",
     ] {
@@ -3882,4 +3883,31 @@ fn connector_xid8_preserves_unsigned_identity_and_json_spelling() {
     assert_eq!(row[1].text(), u64::MAX.to_string());
     assert_eq!(row[2].text(), "63");
     assert_eq!(row[3].text(), "15");
+}
+
+#[test]
+fn catalog_count_validates_empty_inputs_and_aggregate_placement() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (sql, expected) in [
+        (
+            "select count(*) from pg_extension where extname='pageinspect'",
+            "0",
+        ),
+        ("select count(*) from pg_type where oid in (23,25)", "2"),
+    ] {
+        assert_eq!(one(step(&mut core, &mut session, sql).unwrap()), [expected]);
+    }
+    for sql in [
+        "select count(*) from pg_extension where count(*)=0",
+        "select count(*) from pg_extension group by count(*)",
+        "select min(count(*)) from pg_extension",
+        "select e.oid from pg_extension e join pg_type t on count(*)=0",
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, sql).err().unwrap().code,
+            "42803",
+            "{sql}"
+        );
+    }
 }

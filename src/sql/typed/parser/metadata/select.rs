@@ -553,6 +553,18 @@ impl<'a> Parser<'a> {
         } else {
             usize::MAX
         };
+        // Validate at bind time even if a catalog scan will produce no rows.
+        if filter
+            .iter()
+            .chain(&group)
+            .chain(joins.iter().filter_map(|j| j.on.as_ref()))
+            .any(Value::aggregate)
+        {
+            return Err(error(
+                "42803",
+                "aggregate functions are not allowed in this clause",
+            ));
+        }
         if let Some(predicate) = &filter
             && predicate.field.ty != Type::Bool
             && !matches!(predicate.kind, Node::Literal(Scalar::Null))

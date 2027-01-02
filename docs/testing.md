@@ -124,16 +124,36 @@ First use downloads the pinned source archives. For offline use cache
 before extraction. Each database uses disposable storage.
 
 - Review `target/pg-regress/{pg,vedb}-extensions.json` for the first-party
-  inventory and installation checks. Missing optional packages fail the reference run.
+  inventory and lifecycle checks. PostgreSQL exercises all 60. VEDB requires
+  installation of 49 and checks rejection of each of the 11
+  [storage exclusions](adr/003-extension-boundary.md#storage-exclusions).
+  Excluded cases are counted separately. Missing optional packages fail
+  the reference run. Installation alone does not certify member behavior.
 - Inspect `target/pg-regress/{pg,vedb}/` for the 235-script schedule,
-  per-script results and upstream diffs. A setup failure can affect later scripts.
+  per-script results and upstream diffs. Compare raw-results.json with
+  results.json. A trailing psql quit command triggers review even when
+  upstream accepts the output. A setup failure can affect later scripts.
+  The reference enables prepared transactions. Separately verify VEDB
+  rejects external two-phase transactions and arbitrary C functions
+  while allowing ordinary protocol prepared statements.
 - Inspect `target/reflection/{pg,vedb}-suite.log` and the matching JSON for
   the complete SQLAlchemy test tree. The stock run retains upstream provisioning.
+  Review suite-comparison.json for paired outcomes, including missing
+  cases and reference failures. SQLAlchemy is the only mandatory external
+  ecosystem suite. Other driver and connector checks remain regression tests.
   Missing results, nonzero exits, unexecuted cases and newly skipped or
   expected-failing cases block the comparison. The separate
   [reflection run](../tests/reflection/README.md) isolates fixture failures.
 - The [catalog matrix](../tests/catalog/README.md) checks both inventory
   stability and successful comparisons. Updating its baseline cannot clear failures.
+
+Keep raw upstream results under [ADR 001](adr/001-compatibility-boundary.md#accounting-for-compatibility-results).
+An architectural difference requires per-assertion evidence. A failed
+reference needs independent confirmation of an upstream defect before
+exemption. No such defect exemptions are currently granted. The runners
+still block on unclassified raw failures, including scripts mixing
+out-of-scope assertions with ordinary SQL. Track remaining classification
+work under [#326](https://github.com/DasIch/vedb/issues/326).
 
 Name new differential suites `tests/diff_<name>.py`. The `targets` fixture
 starts a fresh PostgreSQL and VEDB pair per case. Use `shared_targets` only

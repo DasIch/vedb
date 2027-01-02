@@ -765,6 +765,9 @@ impl Parser<'_> {
                 }
             };
             let kind = if matches!(first, "array_agg" | "min" | "bool_and") {
+                if args.iter().chain(&order).any(Value::aggregate) {
+                    return Err(error("42803", "aggregate function calls cannot be nested"));
+                }
                 Node::Aggregate(first.into(), Box::new(args.remove(0)), order)
             } else {
                 Node::Call(first.into(), args)

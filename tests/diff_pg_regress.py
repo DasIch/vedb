@@ -54,7 +54,7 @@ def test_schedule(db, monkeypatch):
         names = [name for line in schedule.read_text().splitlines()
                  if line.startswith("test:") for name in line.split()[1:]]
         assert len(set(names)) == len(names) == 235
-        with servers() as targets:
+        with servers(prepared_transactions=True) as targets:
             target = targets[db == "vedb"]
             with psycopg.connect(target, user="postgres", dbname="postgres", autocommit=True) as conn:
                 if db == "pg":
@@ -65,6 +65,8 @@ def test_schedule(db, monkeypatch):
                    "--host=" + address["host"], "--port=" + address["port"],
                    f"--schedule={schedule}", f"--inputdir={root}", f"--dlpath={root}",
                    f"--outputdir={out}"]
+            for name in names:
+                (out / "results" / f"{name}.out").unlink(missing_ok=True)
             with (out / "schedule.log").open("w") as log:
                 result = subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT,
                                         timeout=600)
@@ -74,9 +76,28 @@ def test_schedule(db, monkeypatch):
             for outcome, name in rows:
                 assert outcomes[name] == "unexecuted", name
                 outcomes[name] = "passed" if outcome == "ok" else "failed"
+            (out / "raw-results.json").write_text(json.dumps(outcomes, indent=2))
+            for name in names:
+                path = out / "results" / f"{name}.out"
+                if outcomes[name] == "passed":
+                    outcomes[name] = execution_status(path.read_bytes() if path.exists() else b"")
             (out / "results.json").write_text(json.dumps(outcomes, indent=2))
             assert result.returncode == 0, transcript[-1200:]
             assert set(outcomes.values()) == {"passed"}
             assert not re.search(r"#\s*(SKIP|TODO)\b", transcript, re.I)
-            for name in names:
-                assert (out / "results" / f"{name}.out").stat().st_size, name
+
+
+def execution_status(transcript):
+    # pg_regress accepts alternate expected output for a fixture that quits
+    # before its assertions. Require review of each environment-specific exit.
+    if not transcript.strip():
+        return "unexecuted"
+    if transcript.rstrip().splitlines()[-1].strip() in (b"\\quit", b"\\q"):
+        return "early-exit"
+    return "passed"
+
+
+def test_execution_status():
+    assert execution_status(b"") == "unexecuted"
+    assert execution_status(b"\\if :skip_test\n\\quit\n") == "early-exit"
+    assert execution_status(b"\\if :skip_test\n\\quit\n\\endif\nSELECT 1;") == "passed"

@@ -134,3 +134,30 @@ fn replica_rejects_strong_locks_without_waiting_for_a_grant() {
     assert_eq!(err.code, "25006");
     assert_eq!(session.status(), b'E');
 }
+
+#[test]
+fn synchronous_commit_accepts_only_the_fixed_policy() {
+    let mut core = Core::default();
+    let mut session = Session::default();
+    for (sql, tag) in [
+        ("SET synchronous_commit = on", "SET"),
+        ("SET SESSION synchronous_commit TO 'ON'", "SET"),
+        ("SET synchronous_commit = DEFAULT", "SET"),
+        ("RESET synchronous_commit", "RESET"),
+    ] {
+        assert_eq!(step(&mut core, &mut session, sql).unwrap().tag, tag);
+    }
+    for sql in [
+        "SET synchronous_commit = off",
+        "SET synchronous_commit = 'local'",
+        "COMMIT PREPARED 'x'",
+        "ROLLBACK PREPARED 'x'",
+    ] {
+        assert_eq!(
+            step(&mut core, &mut session, sql).err().unwrap().code,
+            "0A000"
+        );
+    }
+    let result = step(&mut core, &mut session, "SHOW synchronous_commit").unwrap();
+    assert_eq!(result.text.as_deref(), Some("on"));
+}
