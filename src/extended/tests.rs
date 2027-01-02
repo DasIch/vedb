@@ -695,6 +695,7 @@ fn catalog_binary_scalars_enforce_postgres_widths() {
         (21, i16::MIN.to_be_bytes().to_vec(), "-32768"),
         (23, (-42i32).to_be_bytes().to_vec(), "-42"),
         (20, i64::MAX.to_be_bytes().to_vec(), "9223372036854775807"),
+        (2205, u32::MAX.to_be_bytes().to_vec(), "4294967295"),
         (26, u32::MAX.to_be_bytes().to_vec(), "4294967295"),
     ] {
         assert_eq!(binary_catalog_value(&bytes, ty).unwrap(), expected);
@@ -836,6 +837,10 @@ async fn catalog_parse_limits_and_inference_preserve_sync() {
             assert_eq!(read(&mut c, b"Z").await, b"I");
         }
     }
+    let mut parse = b"\0select relname from pg_class where oid=$1::regclass\0\0\x01".to_vec();
+    parse.extend(2205u32.to_be_bytes());
+    write(&mut c, &[(b'P', &parse), (b'S', b"")]).await;
+    assert_eq!(read(&mut c, b"1Z").await, b"I");
     write(&mut c, &[(b'X', b"")]).await;
     session_exit(task).await.unwrap();
 }

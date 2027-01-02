@@ -841,16 +841,22 @@ impl Rows<'_> {
     // Immutable tables are sorted by leading OID, which can repeat. Following
     // these links must not spend the expression budget on a Cartesian product.
     fn candidates(&self, left: &[Scalar]) -> &[Row] {
-        if let Some(Value {
-            kind: Node::Call(op, args),
-            ..
-        }) = &self.join.on
-            && op == "="
-            && let (Node::Column(a), Node::Column(b)) = (&args[0].kind, &args[1].kind)
-            && *a.max(b) == left.len()
-            && let Some(key) = left.get(*a.min(b))
-        {
-            let key = oid(key);
+        fn leading_key(on: &Value, left: &[Scalar]) -> Option<Scalar> {
+            let Node::Call(op, args) = &on.kind else {
+                return None;
+            };
+            if op == "and" {
+                return args.iter().find_map(|v| leading_key(v, left));
+            }
+            if op == "="
+                && let (Node::Column(a), Node::Column(b)) = (&args[0].kind, &args[1].kind)
+                && *a.max(b) == left.len()
+            {
+                return left.get(*a.min(b)).map(oid);
+            }
+            None
+        }
+        if let Some(key) = self.join.on.as_ref().and_then(|v| leading_key(v, left)) {
             let start = self.fixed.partition_point(|row| row[0] < key);
             let end = self.fixed.partition_point(|row| row[0] <= key);
             return &self.fixed[start..end];

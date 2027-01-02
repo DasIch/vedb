@@ -571,8 +571,15 @@ with psycopg 3.3.11. The stock `postgresql+psycopg` dialect reads
 `pg_catalog.version()`, `current_schema()`, the transaction isolation level
 and `standard_conforming_strings`. Its optional hstore lookup returns no
 rows on a fresh database. Connection reuse and reconnect after disposal
-work independently of table reflection. General reflection queries still
-require additional catalog and SQL support.
+work independently of table reflection.
+
+The [reflection comparison](../tests/reflection/README.md) checks schema
+and table discovery, cross-schema OIDs, ordinary and identity columns,
+primary keys and single-column unique constraints with their indexes.
+Catalog joins can follow leading OID equalities inside conjunctions while
+checking the entire join predicate. Extended queries accept regclass
+parameters in text or four-byte binary form. The full upstream module
+also covers unsupported DDL and extensions and reports those separately.
 
 ## Discover a table
 

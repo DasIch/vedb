@@ -3410,3 +3410,19 @@ fn discovery_ordinary_constraint_oid_slots_and_dependencies() {
         }
     }
 }
+
+#[test]
+fn discovery_conjunctive_joins_follow_catalog_oids() {
+    let mut core = Core::default();
+    let mut user = Session::default();
+    let query = "select a.attname from pg_class c left join pg_attribute a
+        on a.attnum>0 and c.oid=a.attrelid and not a.attisdropped
+        where c.relname='pg_class' and a.attname='relname'";
+    assert_eq!(one(step(&mut core, &mut user, query).unwrap()), ["relname"]);
+    let query = "select o.opcname from (select 1979::oid as id) t
+        join pg_opclass o on o.oid=t.id where o.opcdefault";
+    assert_eq!(
+        one(step(&mut core, &mut user, query).unwrap()),
+        ["int2_ops"]
+    );
+}
